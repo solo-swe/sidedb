@@ -16,6 +16,9 @@ include = ["src/**", "README.md", "LICENSE", "Cargo.toml"]
 loro = "=1.21.1"
 # Bundled SQLite, built with FTS5 (design §2.4)
 rusqlite = { version = "0.44", features = ["bundled"] }
+thiserror = "2"
+# Item and link IDs: UUID v7 (design §2.1)
+uuid = { version = "1", default-features = false, features = ["v7", "std"] }
 
 [lints.rust]
 unsafe_code = "forbid"

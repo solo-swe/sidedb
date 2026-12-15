@@ -1,0 +1,559 @@
+use std::collections::BTreeMap;
+
+use super::*;
+use crate::{FieldType, LinkId, Scalar, Value};
+
+fn schema() -> Schema {
+    Schema::new()
+        .kind(
+            "task",
+            KindSchema::new()
+                .field("title", FieldType::Scalar)
+                .field("status", FieldType::Scalar)
+                .field("description", FieldType::Text)
+                .field("notes", FieldType::List)
+                .field("votes", FieldType::Counter)
+                .link("depends_on", ["task"])
+                .link("mentions", Vec::<Kind>::new()),
+        )
+        .kind(
+            "review",
+            KindSchema::new().field("title", FieldType::Scalar),
+        )
+}
+
+fn task(store: &mut Store, title: &str, description: &str) -> ItemId {
+    store
+        .put(
+            Change::create("task")
+                .set("title", title)
+                .set("status", "todo")
+                .set_text("description", description),
+        )
+        .unwrap()
+}
+
+fn field(store: &Store, id: ItemId, name: &str) -> Option<Value> {
+    store.get(id).unwrap().unwrap().field(name).cloned()
+}
+
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "compared with what `field` returns"
+)]
+fn text(s: &str) -> Option<Value> {
+    Some(Value::Text(s.to_owned()))
+}
+
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "compared with what `field` returns"
+)]
+fn scalar(s: impl Into<Scalar>) -> Option<Value> {
+    Some(Value::Scalar(s.into()))
+}
+
+/// Both stores send each other the item's document, as a sync will
+fn sync(a: &mut Store, b: &mut Store, id: ItemId) {
+    let (from_a, from_b) = (a.snapshot(id), b.snapshot(id));
+    a.merge(id, &from_b).unwrap();
+    b.merge(id, &from_a).unwrap();
+}
+
+fn replica_of(store: &Store, id: ItemId, schema: Schema) -> Store {
+    let mut replica = Store::in_memory(schema);
+    replica.merge(id, &store.snapshot(id)).unwrap();
+    replica
+}
+
+#[test]
+fn a_created_item_reads_back() {
+    let mut store = Store::in_memory(schema());
+    let id = task(&mut store, "Sign-in page", "Signs people in.");
+    let item = store.get(id).unwrap().unwrap();
+    assert_eq!(item.id(), id);
+    assert_eq!(item.kind(), &Kind::from("task"));
+    assert!(!item.is_deleted());
+    assert_eq!(item.field("title"), scalar("Sign-in page").as_ref());
+    assert_eq!(item.field("description"), text("Signs people in.").as_ref());
+    assert_eq!(item.field("notes"), None);
+    assert_eq!(item.links().count(), 0);
+}
+
+#[test]
+fn an_item_with_no_fields_reads_back() {
+    let mut store = Store::in_memory(schema());
+    let id = store.put(Change::create("task")).unwrap();
+    let item = store.get(id).unwrap().unwrap();
+    assert_eq!(item.fields().count(), 0);
+    assert_eq!(item.kind(), &Kind::from("task"));
+}
+
+#[test]
+fn each_create_has_its_own_id() {
+    let mut store = Store::in_memory(schema());
+    let a = task(&mut store, "a", "");
+    let b = task(&mut store, "b", "");
+    assert_ne!(a, b);
+    assert_eq!(field(&store, a, "title"), scalar("a"));
+    assert_eq!(field(&store, b, "title"), scalar("b"));
+}
+
+#[test]
+fn a_missing_item_is_none() {
+    let store = Store::in_memory(schema());
+    assert_eq!(store.get(ItemId::generate()).unwrap(), None);
+}
+
+#[test]
+fn an_update_to_a_missing_item_is_refused() {
+    let mut store = Store::in_memory(schema());
+    let id = ItemId::generate();
+    let refused = store.put(Change::update(id).set("title", "x"));
+    assert!(matches!(refused, Err(Error::ItemNotFound(missing)) if missing == id));
+}
+
+#[test]
+fn an_unknown_kind_is_refused() {
+    let mut store = Store::in_memory(schema());
+    let refused = store.put(Change::create("comment"));
+    assert!(matches!(refused, Err(Error::UnknownKind(k)) if k == Kind::from("comment")));
+}
+
+#[test]
+fn every_field_type_is_written_and_read() {
+    let mut store = Store::in_memory(schema());
+    let id = task(&mut store, "T", "middle");
+    store
+        .put(
+            Change::update(id)
+                .set("status", "in_progress")
+                .insert_text("description", 0, "the ")
+                .insert_text("description", 10, " part")
+                .push("notes", "first")
+                .push("notes", Scalar::Int(2))
+                .increment("votes", 3.0)
+                .increment("votes", -1.0),
+        )
+        .unwrap();
+    assert_eq!(field(&store, id, "status"), scalar("in_progress"));
+    assert_eq!(field(&store, id, "description"), text("the middle part"));
+    assert_eq!(
+        field(&store, id, "notes"),
+        Some(Value::List(vec!["first".into(), Scalar::Int(2)]))
+    );
+    assert_eq!(field(&store, id, "votes"), Some(Value::Counter(2.0)));
+}
+
+#[test]
+fn set_text_replaces_the_text() {
+    let mut store = Store::in_memory(schema());
+    let id = task(&mut store, "T", "old words here");
+    store
+        .put(Change::update(id).set_text("description", "new words"))
+        .unwrap();
+    assert_eq!(field(&store, id, "description"), text("new words"));
+    store
+        .put(Change::update(id).set_text("description", ""))
+        .unwrap();
+    assert_eq!(field(&store, id, "description"), text(""));
+}
+
+#[test]
+fn text_positions_count_characters_not_bytes() {
+    let mut store = Store::in_memory(schema());
+    let id = task(&mut store, "T", "çé✓");
+    store
+        .put(
+            Change::update(id)
+                .insert_text("description", 3, "!")
+                .delete_text("description", 0, 1),
+        )
+        .unwrap();
+    assert_eq!(field(&store, id, "description"), text("é✓!"));
+}
+
+#[test]
+fn a_scalar_is_unset() {
+    let mut store = Store::in_memory(schema());
+    let id = task(&mut store, "T", "");
+    store.put(Change::update(id).unset("status")).unwrap();
+    assert_eq!(field(&store, id, "status"), None);
+}
+
+#[test]
+fn a_field_the_kind_lacks_is_refused() {
+    let mut store = Store::in_memory(schema());
+    let refused = store.put(Change::create("review").set("status", "open"));
+    assert!(
+        matches!(refused, Err(Error::UnknownField { kind, field }) if kind == Kind::from("review") && field == "status")
+    );
+}
+
+#[test]
+fn a_field_written_as_another_type_is_refused() {
+    let cases: [(Change, &str, FieldType, FieldType); 6] = [
+        (
+            Change::create("task").set("description", "x"),
+            "description",
+            FieldType::Text,
+            FieldType::Scalar,
+        ),
+        (
+            Change::create("task").set_text("title", "x"),
+            "title",
+            FieldType::Scalar,
+            FieldType::Text,
+        ),
+        (
+            Change::create("task").insert_text("notes", 0, "x"),
+            "notes",
+            FieldType::List,
+            FieldType::Text,
+        ),
+        (
+            Change::create("task").push("votes", 1),
+            "votes",
+            FieldType::Counter,
+            FieldType::List,
+        ),
+        (
+            Change::create("task").increment("title", 1.0),
+            "title",
+            FieldType::Scalar,
+            FieldType::Counter,
+        ),
+        (
+            Change::create("task").unset("notes"),
+            "notes",
+            FieldType::List,
+            FieldType::Scalar,
+        ),
+    ];
+    for (change, name, expected_actual, expected_written) in cases {
+        let mut store = Store::in_memory(schema());
+        match store.put(change) {
+            Err(Error::FieldTypeMismatch {
+                field,
+                actual,
+                written,
+            }) => {
+                assert_eq!(
+                    (field.as_str(), actual, written),
+                    (name, expected_actual, expected_written)
+                );
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_text_edit_at_the_end_is_allowed_and_past_it_refused() {
+    let mut store = Store::in_memory(schema());
+    let id = task(&mut store, "T", "abc");
+    store
+        .put(Change::update(id).insert_text("description", 3, "d"))
+        .unwrap();
+    store
+        .put(Change::update(id).delete_text("description", 3, 1))
+        .unwrap();
+    assert_eq!(field(&store, id, "description"), text("abc"));
+
+    let cases = [
+        (Change::update(id).insert_text("description", 4, "x"), 4),
+        (Change::update(id).delete_text("description", 2, 2), 4),
+        (
+            Change::update(id).delete_text("description", usize::MAX, 1),
+            usize::MAX,
+        ),
+        // Positions count from the text as the change's earlier operations leave it
+        (
+            Change::update(id)
+                .set_text("description", "")
+                .insert_text("description", 1, "x"),
+            1,
+        ),
+    ];
+    for (change, expected) in cases {
+        match store.put(change) {
+            Err(Error::TextOutOfRange {
+                field,
+                position,
+                len,
+            }) => {
+                assert_eq!(field, "description");
+                assert_eq!(position, expected);
+                assert!(len <= 3);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(field(&store, id, "description"), text("abc"));
+}
+
+#[test]
+fn a_refused_change_writes_nothing() {
+    let mut store = Store::in_memory(schema());
+    let id = task(&mut store, "T", "abc");
+    let before = store.get(id).unwrap();
+    let refused = store.put(
+        Change::update(id)
+            .set("title", "changed")
+            .push("notes", "n")
+            .set("nope", 1),
+    );
+    assert!(matches!(refused, Err(Error::UnknownField { .. })));
+    assert_eq!(store.get(id).unwrap(), before);
+
+    let refused_create = store.put(Change::create("task").set("title", "x").set("nope", 1));
+    assert!(refused_create.is_err());
+    assert_eq!(store.snapshots.len(), 1);
+}
+
+#[test]
+fn links_are_added_and_removed() {
+    let mut store = Store::in_memory(schema());
+    let first = task(&mut store, "first", "");
+    let second = task(&mut store, "second", "");
+    let attrs = BTreeMap::from([("why".to_owned(), Scalar::from("needs it"))]);
+    store
+        .put(Change::update(second).link("depends_on", first).link_with(
+            "mentions",
+            first,
+            attrs.clone(),
+        ))
+        .unwrap();
+    let item = store.get(second).unwrap().unwrap();
+    let links: Vec<_> = item.links().collect();
+    assert_eq!(links.len(), 2);
+    let mention = links.iter().find(|(_, l)| l.rel == "mentions").unwrap();
+    assert_eq!(mention.1.target, first);
+    assert_eq!(mention.1.attrs, attrs);
+
+    let (dependency, _) = links.iter().find(|(_, l)| l.rel == "depends_on").unwrap();
+    store
+        .put(Change::update(second).unlink(*dependency))
+        .unwrap();
+    let left: Vec<_> = store
+        .get(second)
+        .unwrap()
+        .unwrap()
+        .links()
+        .map(|(_, l)| l.rel.clone())
+        .collect();
+    assert_eq!(left, ["mentions"]);
+}
+
+#[test]
+fn a_link_the_kind_lacks_is_refused() {
+    let mut store = Store::in_memory(schema());
+    let id = task(&mut store, "T", "");
+    let refused = store.put(Change::update(id).link("blocks", id));
+    assert!(matches!(refused, Err(Error::UnknownRelation { rel, .. }) if rel == "blocks"));
+}
+
+#[test]
+fn a_link_to_a_kind_the_relation_excludes_is_refused() {
+    let mut store = Store::in_memory(schema());
+    let id = task(&mut store, "T", "");
+    let review = store.put(Change::create("review")).unwrap();
+    let refused = store.put(Change::update(id).link("depends_on", review));
+    assert!(
+        matches!(refused, Err(Error::LinkTargetKind { target, target_kind, .. }) if target == review && target_kind == Kind::from("review"))
+    );
+    // A relation without target kinds takes any
+    store
+        .put(Change::update(id).link("mentions", review))
+        .unwrap();
+}
+
+#[test]
+fn a_link_to_an_item_not_here_yet_is_allowed() {
+    let mut store = Store::in_memory(schema());
+    let id = task(&mut store, "T", "");
+    store
+        .put(Change::update(id).link("depends_on", ItemId::generate()))
+        .unwrap();
+    assert_eq!(store.get(id).unwrap().unwrap().links().count(), 1);
+}
+
+#[test]
+fn removing_a_link_the_item_lacks_is_refused() {
+    let mut store = Store::in_memory(schema());
+    let id = task(&mut store, "T", "");
+    let missing = LinkId::generate();
+    let refused = store.put(Change::update(id).unlink(missing));
+    assert!(
+        matches!(refused, Err(Error::UnknownLink { item, link }) if item == id && link == missing)
+    );
+}
+
+#[test]
+fn an_item_is_deleted_and_restored() {
+    let mut store = Store::in_memory(schema());
+    let id = task(&mut store, "T", "");
+    store.put(Change::update(id).delete()).unwrap();
+    let deleted = store.get(id).unwrap().unwrap();
+    assert!(deleted.is_deleted());
+    assert_eq!(deleted.field("title"), scalar("T").as_ref());
+    store.put(Change::update(id).restore()).unwrap();
+    assert!(!store.get(id).unwrap().unwrap().is_deleted());
+}
+
+#[test]
+fn each_store_writes_as_its_own_peer() {
+    let a = Store::in_memory(schema());
+    let b = Store::in_memory(schema());
+    assert_ne!(a.peer, b.peer);
+}
+
+#[test]
+fn a_store_keeps_its_peer_across_writes() {
+    let mut store = Store::in_memory(schema());
+    let id = task(&mut store, "T", "");
+    store.put(Change::update(id).set("status", "done")).unwrap();
+    let doc = load(&store.snapshot(id)).unwrap();
+    let peers: Vec<_> = doc.oplog_vv().keys().copied().collect();
+    assert_eq!(peers, [store.peer]);
+}
+
+#[test]
+fn the_message_is_kept_in_the_history() {
+    let mut store = Store::in_memory(schema());
+    let id = store
+        .put(
+            Change::create("task")
+                .set("title", "T")
+                .message("create the task"),
+        )
+        .unwrap();
+    let doc = load(&store.snapshot(id)).unwrap();
+    let change = doc
+        .get_change(doc.oplog_frontiers().as_single().unwrap())
+        .unwrap();
+    assert_eq!(change.message.as_deref(), Some("create the task"));
+}
+
+#[test]
+fn fields_a_newer_schema_wrote_are_carried_through() {
+    let newer = Schema::new().kind(
+        "task",
+        KindSchema::new()
+            .field("title", FieldType::Scalar)
+            .field("estimate", FieldType::Scalar)
+            .field("log", FieldType::Text),
+    );
+    let older = Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar));
+    let mut new_app = Store::in_memory(newer);
+    let id = new_app
+        .put(
+            Change::create("task")
+                .set("title", "T")
+                .set("estimate", 3)
+                .set_text("log", "started"),
+        )
+        .unwrap();
+    let mut old_app = replica_of(&new_app, id, older);
+
+    // The older application reads the fields it doesn't know, writes what it knows, and refuses the rest
+    assert_eq!(field(&old_app, id, "estimate"), scalar(3));
+    old_app
+        .put(Change::update(id).set("title", "Renamed"))
+        .unwrap();
+    assert!(matches!(
+        old_app.put(Change::update(id).set("estimate", 5)),
+        Err(Error::UnknownField { .. })
+    ));
+
+    sync(&mut new_app, &mut old_app, id);
+    assert_eq!(field(&new_app, id, "title"), scalar("Renamed"));
+    assert_eq!(field(&new_app, id, "estimate"), scalar(3));
+    assert_eq!(field(&new_app, id, "log"), text("started"));
+}
+
+#[test]
+fn merging_another_items_document_is_refused() {
+    let mut store = Store::in_memory(schema());
+    let id = task(&mut store, "T", "");
+    let other = task(&mut store, "U", "");
+    let refused = store.merge(id, &store.snapshot(other));
+    assert!(matches!(refused, Err(Error::MalformedDocument(_))));
+}
+
+// The spike's checks (design §7.1), on sidedb's API
+
+#[test]
+fn text_merged() {
+    let mut a = Store::in_memory(schema());
+    let id = task(&mut a, "T", "The page signs people in.");
+    let mut b = replica_of(&a, id, schema());
+    a.put(Change::update(id).insert_text("description", 0, "Design: "))
+        .unwrap();
+    b.put(Change::update(id).set_text("description", "The page signs people in. With a password."))
+        .unwrap();
+    sync(&mut a, &mut b, id);
+    let merged = text("Design: The page signs people in. With a password.");
+    assert_eq!(field(&a, id, "description"), merged);
+    assert_eq!(a.get(id).unwrap(), b.get(id).unwrap());
+}
+
+#[test]
+fn deletion_merged() {
+    let mut a = Store::in_memory(schema());
+    let id = task(&mut a, "T", "Old text.");
+    let mut b = replica_of(&a, id, schema());
+    a.put(Change::update(id).delete()).unwrap();
+    b.put(
+        Change::update(id)
+            .set("title", "Renamed")
+            .insert_text("description", 0, "New. "),
+    )
+    .unwrap();
+    sync(&mut a, &mut b, id);
+    let item = a.get(id).unwrap().unwrap();
+    assert!(item.is_deleted());
+    assert_eq!(item.field("title"), scalar("Renamed").as_ref());
+    assert_eq!(item.field("description"), text("New. Old text.").as_ref());
+    assert_eq!(Some(item), b.get(id).unwrap());
+}
+
+#[test]
+fn appends_and_increments_on_both_sides_are_all_kept() {
+    let mut a = Store::in_memory(schema());
+    let id = task(&mut a, "T", "");
+    let mut b = replica_of(&a, id, schema());
+    a.put(
+        Change::update(id)
+            .push("notes", "from a")
+            .increment("votes", 1.0),
+    )
+    .unwrap();
+    b.put(
+        Change::update(id)
+            .push("notes", "from b")
+            .increment("votes", 2.0),
+    )
+    .unwrap();
+    sync(&mut a, &mut b, id);
+    let Some(Value::List(notes)) = field(&a, id, "notes") else {
+        panic!()
+    };
+    assert_eq!(notes.len(), 2);
+    assert_eq!(field(&a, id, "votes"), Some(Value::Counter(3.0)));
+    assert_eq!(a.get(id).unwrap(), b.get(id).unwrap());
+}
+
+#[test]
+fn links_added_on_both_sides_are_both_kept() {
+    let mut a = Store::in_memory(schema());
+    let id = task(&mut a, "T", "");
+    let mut b = replica_of(&a, id, schema());
+    a.put(Change::update(id).link("mentions", ItemId::generate()))
+        .unwrap();
+    b.put(Change::update(id).link("mentions", ItemId::generate()))
+        .unwrap();
+    sync(&mut a, &mut b, id);
+    assert_eq!(a.get(id).unwrap().unwrap().links().count(), 2);
+    assert_eq!(a.get(id).unwrap(), b.get(id).unwrap());
+}

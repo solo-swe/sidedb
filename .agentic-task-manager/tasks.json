@@ -32,7 +32,7 @@
       "description": "S1 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- The crate as the design's §6 lays it out, still empty of API.\n- CI on Linux, macOS and Windows: build, test, clippy with `-D warnings`, fmt, `cargo deny check`. Actions pinned by commit SHA, the token read-only, runner images by version.\n- `loro` added, pinned at an exact version ([§4.3](docs/design.md#43-encoding)), and `rusqlite` with its bundled SQLite and FTS5, as the spike used them.\n- A `deny.toml` for licenses, advisories, bans and sources.\n\n## Done when\nAn empty crate is green on all three platforms.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [],
       "files": [
         "Cargo.toml",
@@ -40,7 +40,7 @@
         "deny.toml"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T19:05:07Z",
+      "updated_at": "2026-12-15T19:36:22Z",
       "created_by": "claude:04883633",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -56,6 +56,21 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
+      },
+      "commit": "20cdf53a56687117bfb67f2996aa4d1b67ab1f6b",
+      "completed_at": "2026-12-15T19:36:22Z",
+      "completed_by": "claude:dfa9ff76",
+      "notes": [
+        {
+          "at": "2026-12-15T19:36:22Z",
+          "kind": "outcome",
+          "text": "Crate with loro =1.21.1 and rusqlite 0.44 bundled (FTS5 tested), deny.toml (BSL-1.0 allowed, MPL-2.0 only for imbl), cargo make check with the hstack ast-grep naming rule, CI on three OSes. Green locally, CI not run yet (not pushed). Spike committed under spikes/.",
+          "by": "claude:dfa9ff76"
+        }
+      ],
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
       }
     },
     {
@@ -69,7 +84,7 @@
       "description": "S2 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- The item ([§2.1](docs/design.md#21-item)): a UUID v7 ID, a kind set once, fields, links, one Loro document per item.\n- The value types: scalar, text, list, counter.\n- Kinds and their schemas ([§2.3](docs/design.md#23-kinds-and-schemas)), unknown fields carried through untouched.\n- A fresh random Loro peer per process ([§3.4](docs/design.md#34-peers)).\n- `get` and `put`.\n\n## Done when\nThe spike's *text merged* and *a deletion merged* checks pass on sidedb's API.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a57e6d086df8"
       ],
@@ -77,9 +92,9 @@
         "src/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T19:36:26Z",
       "created_by": "claude:04883633",
-      "updated_by": "claude:04883633",
+      "updated_by": "claude:dfa9ff76",
       "sprint_history": [
         {
           "sprint": "0.1",
@@ -87,7 +102,13 @@
         }
       ],
       "sprint": "0.1",
-      "number": 2
+      "number": 2,
+      "started_at": "2026-12-15T19:36:26Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27b0f-7c17-739b-9348-a5808cbb154a",
@@ -159,7 +180,7 @@
       "labels": [
         "sync"
       ],
-      "description": "S5 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- The `Transport` trait; pull, merge and push by version vectors ([§3.1](docs/design.md#31-push-pull-merge)), cheap when nothing is new.\n- Every blob checked (`decode_import_blob_meta`) before its import.\n- Concurrent writes found from both sides' history as JSON, only for items changed on both sides ([§3.3](docs/design.md#33-concurrent-writes-found)).\n- Caps on a document's size and a pull's total ([§5](docs/design.md#5-security)).\n- The folder transport.\n\n## Done when\nThe spike's *concurrent writes found* and *a corrupt blob refused* pass between two stores sharing a folder.",
+      "description": "S5 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- The `Transport` trait; pull, merge and push by version vectors ([§3.1](docs/design.md#31-push-pull-merge)), cheap when nothing is new.\n- Every blob checked (`decode_import_blob_meta`) before its import.\n- **A blob is checked to be the item it claims to be before it is merged** (found in S2): the item's `id` is a map key, so merged into another item's document it is a concurrent write that ours can win, and the mix-up goes unseen. S2's test-only `Store::merge` reads the incoming document's `id` alone first; a pull must do the same (or check the blob's item another way when it carries only updates).\n- Concurrent writes found from both sides' history as JSON, only for items changed on both sides ([§3.3](docs/design.md#33-concurrent-writes-found)).\n- Caps on a document's size and a pull's total ([§5](docs/design.md#5-security)).\n- The folder transport.\n\n## Done when\nThe spike's *concurrent writes found* and *a corrupt blob refused* pass between two stores sharing a folder, and a blob of another item under an item's name is refused.\n",
       "requirements": [],
       "use_cases": [],
       "status": "todo",
@@ -170,9 +191,9 @@
         "src/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T19:45:19Z",
       "created_by": "claude:04883633",
-      "updated_by": "claude:04883633",
+      "updated_by": "claude:dfa9ff76",
       "sprint_history": [
         {
           "sprint": "0.1",

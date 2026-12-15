@@ -1,0 +1,44 @@
+//! What a store's operations refuse. Every message is safe to print: names, IDs and positions, never item text.
+
+use crate::{FieldType, ItemId, Kind, LinkId};
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    #[error("no kind {0} in the schema")]
+    UnknownKind(Kind),
+    #[error("kind {kind} has no field {field}")]
+    UnknownField { kind: Kind, field: String },
+    #[error("field {field} is {actual:?}, written as {written:?}")]
+    FieldTypeMismatch {
+        field: String,
+        actual: FieldType,
+        written: FieldType,
+    },
+    #[error("kind {kind} has no link relation {rel}")]
+    UnknownRelation { kind: Kind, rel: String },
+    #[error("a {rel} link may not point to {target}, a {target_kind}")]
+    LinkTargetKind {
+        rel: String,
+        target: ItemId,
+        target_kind: Kind,
+    },
+    #[error("item {item} has no link {link}")]
+    UnknownLink { item: ItemId, link: LinkId },
+    #[error("no item {0}")]
+    ItemNotFound(ItemId),
+    #[error("text field {field} is {len} characters long: {position} is past its end")]
+    TextOutOfRange {
+        field: String,
+        position: usize,
+        len: usize,
+    },
+    #[error("item {0}'s document has no valid ID or kind")]
+    MalformedDocument(ItemId),
+    #[error("Loro refused the change: {0}")]
+    Loro(#[from] loro::LoroError),
+    #[error("Loro couldn't export a document: {0}")]
+    LoroExport(#[from] loro::LoroEncodeError),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;

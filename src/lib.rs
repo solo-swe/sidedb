@@ -1,7 +1,35 @@
 //! sidedb: a local-first item store, synced with Loro CRDTs over git refs.
 //!
-//! This release (0.0.0) is a placeholder that holds the name: it has no API yet. The design and the plan are in the
-//! repository, <https://github.com/solo-swe/sidedb> (`docs/design.md`).
+//! Each item is a Loro document: an ID, a kind, fields and links, with its history, merged with any other replica's
+//! changes. The design and the plan are in the repository, <https://github.com/solo-swe/sidedb> (`docs/design.md`).
+//!
+//! ```
+//! use sidedb::{Change, FieldType, KindSchema, Schema, Store, Value};
+//!
+//! let schema = Schema::new().kind(
+//!     "task",
+//!     KindSchema::new().field("title", FieldType::Scalar).field("description", FieldType::Text),
+//! );
+//! let mut store = Store::in_memory(schema);
+//! let id = store.put(Change::create("task").set("title", "Sign-in page").set_text("description", "Signs people in."))?;
+//! let task = store.get(id)?.expect("just written");
+//! assert_eq!(task.field("description"), Some(&Value::Text("Signs people in.".into())));
+//! # Ok::<(), sidedb::Error>(())
+//! ```
+
+mod change;
+mod error;
+mod item;
+mod schema;
+mod store;
+mod value;
+
+pub use change::Change;
+pub use error::{Error, Result};
+pub use item::{Item, ItemId, Link, LinkId};
+pub use schema::{FieldType, Kind, KindSchema, Schema};
+pub use store::Store;
+pub use value::{Scalar, Value};
 
 #[cfg(test)]
 mod tests {
