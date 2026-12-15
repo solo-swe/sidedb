@@ -39,6 +39,8 @@ pub enum Error {
     Loro(#[from] loro::LoroError),
     #[error("Loro couldn't export a document: {0}")]
     LoroExport(#[from] loro::LoroEncodeError),
+    #[error(transparent)]
+    Transport(#[from] crate::TransportError),
     #[error("the store's file: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error(

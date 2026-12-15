@@ -3,6 +3,7 @@
 
 mod db;
 mod index;
+mod sync;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -154,28 +155,15 @@ impl Store {
 
     /// Merges a document another replica sent into this one's copy of the item, or takes it as a new item.
     #[cfg(test)]
-    pub(crate) fn merge(&mut self, id: ItemId, bytes: &[u8]) -> Result<()> {
-        // Checked alone first: merged into ours, another item's `id` could lose to ours and go unseen
-        let incoming = LoroDoc::new();
-        incoming.import(bytes)?;
-        Item::read(id, &incoming)?;
+    pub(crate) fn merge(
+        &mut self,
+        id: ItemId,
+        bytes: &[u8],
+    ) -> Result<std::result::Result<Vec<crate::ConcurrentWrite>, crate::Refusal>> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let ours = db::load(&tx, id)?;
-        let loaded = ours.as_ref().map(LoroDoc::oplog_vv);
-        let doc = ours.unwrap_or_default();
-        doc.import(bytes)?;
-        let item = Item::read(id, &doc)?;
-        db::write(
-            &tx,
-            &db::ItemRow {
-                item: &item,
-                doc: &doc,
-                loaded: loaded.as_ref(),
-                schema: self.schema.get(item.kind()),
-            },
-        )?;
+        let merged = sync::merge_document(&tx, &self.schema, id, bytes)?;
         tx.commit()?;
-        Ok(())
+        Ok(merged)
     }
 }
 

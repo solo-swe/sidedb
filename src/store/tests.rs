@@ -56,8 +56,8 @@ fn scalar(s: impl Into<Scalar>) -> Option<Value> {
 /// Both stores send each other the item's document, as a sync will
 fn sync(a: &mut Store, b: &mut Store, id: ItemId) {
     let (from_a, from_b) = (a.snapshot(id), b.snapshot(id));
-    a.merge(id, &from_b).unwrap();
-    b.merge(id, &from_a).unwrap();
+    a.merge(id, &from_b).unwrap().unwrap();
+    b.merge(id, &from_a).unwrap().unwrap();
 }
 
 fn memory(schema: Schema) -> Store {
@@ -72,7 +72,7 @@ fn load(bytes: &[u8]) -> loro::LoroResult<LoroDoc> {
 
 fn replica_of(store: &Store, id: ItemId, schema: Schema) -> Store {
     let mut replica = memory(schema);
-    replica.merge(id, &store.snapshot(id)).unwrap();
+    replica.merge(id, &store.snapshot(id)).unwrap().unwrap();
     replica
 }
 
@@ -593,8 +593,10 @@ fn merging_another_items_document_is_refused() {
     let mut store = memory(schema());
     let id = task(&mut store, "T", "");
     let other = task(&mut store, "U", "");
-    let refused = store.merge(id, &store.snapshot(other));
-    assert!(matches!(refused, Err(Error::MalformedDocument(_))));
+    let before = store.get(id).unwrap();
+    let refused = store.merge(id, &store.snapshot(other)).unwrap();
+    assert_eq!(refused, Err(crate::Refusal::WrongItem));
+    assert_eq!(store.get(id).unwrap(), before);
 }
 
 // The spike's checks (design §7.1), on sidedb's API

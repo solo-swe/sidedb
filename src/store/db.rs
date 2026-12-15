@@ -82,6 +82,22 @@ pub(crate) fn load(conn: &Connection, id: ItemId) -> Result<Option<LoroDoc>> {
     Ok(Some(doc))
 }
 
+/// Every item's version, as its last write recorded it.
+pub(crate) fn versions(conn: &Connection) -> Result<Vec<(ItemId, VersionVector)>> {
+    let mut stmt = conn.prepare_cached("SELECT id, version FROM items ORDER BY id")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+    })?;
+    let mut versions = Vec::new();
+    for row in rows {
+        let (id, version) = row?;
+        if let Ok(id) = id.parse() {
+            versions.push((id, VersionVector::decode(&version)?));
+        }
+    }
+    Ok(versions)
+}
+
 /// The item's kind from the index, `None` when there's no such item.
 pub(crate) fn kind_of(conn: &Connection, id: ItemId) -> Result<Option<Kind>> {
     Ok(conn

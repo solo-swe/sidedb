@@ -188,7 +188,7 @@
       "description": "S4 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- The index ([§2.4](docs/design.md#24-the-index)): fields, links both ways and FTS5 search, rebuilt from the documents when missing or older.\n- `query`, `links_of`, `search`.\n- FTS5's own copy of the text or an external-content table, decided by measuring: the spike's SQLite file was twice its snapshots ([§7.1](docs/design.md#71-what-the-spike-changed-in-the-plan)).\n\n## Done when\n10,000 items are queried in under a millisecond, as in the spike.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a5808cbb154a"
       ],
@@ -196,7 +196,7 @@
         "src/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T19:50:21Z",
+      "updated_at": "2026-12-15T19:58:49Z",
       "created_by": "claude:04883633",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -212,6 +212,21 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
+      },
+      "commit": "5b7bd76764b2b9bab8e9223354da9396f232c70c",
+      "completed_at": "2026-12-15T19:58:49Z",
+      "completed_by": "claude:dfa9ff76",
+      "notes": [
+        {
+          "at": "2026-12-15T19:58:49Z",
+          "kind": "outcome",
+          "text": "Index tables (items, fields, links both ways, contentless FTS5) written with each document and rebuilt when missing or built for another schema. query, links_of, search and put_all. FTS5 contentless measured at 15.3 MB vs 21.2 MB, recorded in design 2.4. 10k items queried in 0.36 ms release, 0.45 ms debug (SQLite built optimized in dev). Debug timing on slower CI runners may be tight.",
+          "by": "claude:dfa9ff76"
+        }
+      ],
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
       }
     },
     {
@@ -225,7 +240,7 @@
       "description": "S5 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- The `Transport` trait; pull, merge and push by version vectors ([§3.1](docs/design.md#31-push-pull-merge)), cheap when nothing is new.\n- Every blob checked (`decode_import_blob_meta`) before its import.\n- **A blob is checked to be the item it claims to be before it is merged** (found in S2): the item's `id` is a map key, so merged into another item's document it is a concurrent write that ours can win, and the mix-up goes unseen. S2's test-only `Store::merge` reads the incoming document's `id` alone first; a pull must do the same (or check the blob's item another way when it carries only updates).\n- Concurrent writes found from both sides' history as JSON, only for items changed on both sides ([§3.3](docs/design.md#33-concurrent-writes-found)).\n- Caps on a document's size and a pull's total ([§5](docs/design.md#5-security)).\n- The folder transport.\n\n## Done when\nThe spike's *concurrent writes found* and *a corrupt blob refused* pass between two stores sharing a folder, and a blob of another item under an item's name is refused.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a581d3c7045b"
       ],
@@ -233,7 +248,7 @@
         "src/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T19:45:19Z",
+      "updated_at": "2026-12-15T19:58:54Z",
       "created_by": "claude:04883633",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -243,7 +258,13 @@
         }
       ],
       "sprint": "0.1",
-      "number": 5
+      "number": 5,
+      "started_at": "2026-12-15T19:58:54Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27b0f-7c17-739b-9348-a583c141f255",

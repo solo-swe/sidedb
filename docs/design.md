@@ -273,9 +273,15 @@ for debugging, and what an application's checks read against its schema.
 - **A new place data comes from:** the remote's ref, written by anyone with push rights, without a pull request anyone
   reviews. Item text is data, never commands; an application that hands it to agents says so.
 - **A rewritten or deleted remote ref** is merged and pushed back (Loro's merge never loses a change it has seen).
+- **The folder transport** (S5): a folder replicas share, written by anyone who can write to it. Its documents and
+  version files get the same checks as the ref's; a file not named after an item ID is ignored.
 - **Malformed input:** a corrupt or hostile document must fail to import with an error, never crash the application or
-  grow without bound. Each blob is checked before its import (§3.3); sidedb caps a document's size and a pull's total;
-  the import is fuzzed.
+  grow without bound. Each blob is checked before its import (§3.3); sidedb caps a document's size (16 MiB by default)
+  and a pull's total (256 MiB, the rest waiting for the next sync); the import is fuzzed.
+- **A document stored under another item's name** is refused: its `id` is read from the document alone before it's
+  merged, since merged into ours it would be a concurrent write ours could win, unseen (found in S2).
+- **One bad item doesn't stop a sync:** it's refused and reported, the others merge, and it isn't pushed over, since
+  the transport's copy may hold changes this replica lacks.
 - **No item text in commit messages** or in the index's file names.
 - **Its dependencies:** `loro` and `rusqlite` (bundled SQLite), through `cargo deny`.
 - **CI:** the ref triggers nothing.

@@ -23,6 +23,7 @@ mod item;
 mod query;
 mod schema;
 mod store;
+mod sync;
 mod value;
 
 pub use change::Change;
@@ -31,6 +32,10 @@ pub use item::{Item, ItemId, Link, LinkId};
 pub use query::{Direction, Edge, Query};
 pub use schema::{FieldType, Kind, KindSchema, Schema};
 pub use store::Store;
+pub use sync::{
+    ConcurrentWrite, FolderTransport, Refusal, RefusedItem, RemoteItem, SyncLimits, SyncReport,
+    Transport, TransportError, Version,
+};
 pub use value::{Scalar, Value};
 
 #[cfg(test)]

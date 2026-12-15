@@ -1,0 +1,213 @@
+//! A sync between a store and a transport (design §3.1), and the merge of one document into the store.
+
+use std::collections::{BTreeMap, HashMap};
+
+use loro::{
+    ContainerID, ContainerType, ExportMode, JsonMapOp, JsonOpContent, LoroDoc, VersionVector,
+};
+use rusqlite::{Transaction, TransactionBehavior};
+
+use super::{Store, db};
+use crate::item::FIELDS;
+use crate::sync::{
+    ConcurrentWrite, Refusal, RefusedItem, SyncLimits, SyncReport, Transport, TransportError,
+    Version,
+};
+use crate::{Item, ItemId, Result, Scalar, Schema, Value};
+
+impl Store {
+    /// Pulls every item `transport` has changes for, merges them, and pushes every item this store has changes for,
+    /// with the default [`SyncLimits`].
+    ///
+    /// # Errors
+    /// [`Error::Transport`](crate::Error::Transport) when the transport fails; [`Error::Sqlite`](crate::Error::Sqlite)
+    /// when the store's file does. What was merged before the failure stays merged.
+    pub fn sync(&mut self, transport: &mut dyn Transport) -> Result<SyncReport> {
+        self.sync_with(transport, SyncLimits::default())
+    }
+
+    /// [`Store::sync`] with other limits on what it takes in.
+    ///
+    /// Each document is checked before it's imported: its size, its header and checksum, and that it is the item it's
+    /// stored as. One that fails is refused and reported, and the sync goes on. An item whose document wasn't
+    /// imported isn't pushed: the transport's copy has changes this store lacks.
+    ///
+    /// # Errors
+    /// As [`Store::sync`].
+    pub fn sync_with(
+        &mut self,
+        transport: &mut dyn Transport,
+        limits: SyncLimits,
+    ) -> Result<SyncReport> {
+        let mut report = SyncReport::default();
+        let remote: HashMap<ItemId, Version> = transport
+            .list()?
+            .into_iter()
+            .map(|item| (item.id, item.version))
+            .collect();
+        let local: HashMap<ItemId, VersionVector> = db::versions(&self.conn)?.into_iter().collect();
+
+        let mut pull: Vec<_> = remote
+            .iter()
+            .filter(|(id, theirs)| {
+                local
+                    .get(id)
+                    .is_none_or(|ours| !ours.includes_vv(&theirs.0))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        pull.sort();
+        let mut fetched = 0_usize;
+        for id in pull {
+            let bytes = transport.fetch(id)?;
+            if bytes.len() > limits.document_bytes {
+                report.refused.push(RefusedItem {
+                    item: id,
+                    reason: Refusal::TooLarge {
+                        bytes: bytes.len(),
+                        limit: limits.document_bytes,
+                    },
+                });
+                continue;
+            }
+            if fetched.saturating_add(bytes.len()) > limits.pull_bytes {
+                report.deferred.push(id);
+                continue;
+            }
+            fetched += bytes.len();
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            match merge_document(&tx, &self.schema, id, &bytes)? {
+                Ok(writes) => {
+                    tx.commit()?;
+                    report.pulled.push(id);
+                    report.concurrent_writes.extend(writes);
+                }
+                Err(reason) => report.refused.push(RefusedItem { item: id, reason }),
+            }
+        }
+
+        for (id, ours) in db::versions(&self.conn)? {
+            let theirs = remote.get(&id);
+            match theirs {
+                Some(theirs) if theirs.0.includes_vv(&ours) => continue,
+                // It has changes this store didn't import (refused or deferred): storing ours would drop them
+                Some(theirs) if !ours.includes_vv(&theirs.0) => continue,
+                _ => {}
+            }
+            let Some(doc) = db::load(&self.conn, id)? else {
+                continue;
+            };
+            let snapshot = doc.export(ExportMode::snapshot())?;
+            match transport.store(id, &snapshot, &Version(ours), theirs) {
+                Ok(()) => report.pushed.push(id),
+                Err(TransportError::Conflict) => report.deferred.push(id),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+/// Merges another replica's document of item `id` into the store: checked first, then imported, written with its
+/// index rows, and its concurrent writes found. `Ok(Err(_))` when it's refused, with nothing written.
+pub(crate) fn merge_document(
+    tx: &Transaction<'_>,
+    schema: &Schema,
+    id: ItemId,
+    bytes: &[u8],
+) -> Result<Result<Vec<ConcurrentWrite>, Refusal>> {
+    if LoroDoc::decode_import_blob_meta(bytes, true).is_err() {
+        return Ok(Err(Refusal::Corrupt));
+    }
+    // Read alone first: merged into ours, another item's `id` would be a concurrent write ours could win, unseen
+    let incoming = LoroDoc::new();
+    if incoming.import(bytes).is_err() {
+        return Ok(Err(Refusal::Corrupt));
+    }
+    if Item::read(id, &incoming).is_err() {
+        return Ok(Err(Refusal::WrongItem));
+    }
+    let theirs = incoming.oplog_vv();
+
+    let ours = db::load(tx, id)?;
+    let before = ours.as_ref().map(LoroDoc::oplog_vv);
+    let doc = ours.unwrap_or_default();
+    if doc.import(bytes).is_err() {
+        return Ok(Err(Refusal::Corrupt));
+    }
+    let item = Item::read(id, &doc)?;
+    let writes = match &before {
+        Some(before) if !before.includes_vv(&theirs) && !theirs.includes_vv(before) => {
+            concurrent_writes(&doc, &item, before, &theirs)?
+        }
+        _ => Vec::new(),
+    };
+    db::write(
+        tx,
+        &db::ItemRow {
+            item: &item,
+            doc: &doc,
+            loaded: before.as_ref(),
+            schema: schema.get(item.kind()),
+        },
+    )?;
+    Ok(Ok(writes))
+}
+
+/// The scalar fields both sides wrote since they last agreed (design §3.3): one side's changes are those in its
+/// version but not in the other's, read from the merged document's history.
+fn concurrent_writes(
+    doc: &LoroDoc,
+    item: &Item,
+    ours: &VersionVector,
+    theirs: &VersionVector,
+) -> Result<Vec<ConcurrentWrite>> {
+    let our_writes = field_writes(doc, theirs, ours)?;
+    let their_writes = field_writes(doc, ours, theirs)?;
+    Ok(our_writes
+        .into_iter()
+        .filter_map(|(field, our_value)| {
+            let their_value = their_writes.get(&field)?.clone();
+            let kept = match item.field(&field) {
+                Some(Value::Scalar(scalar)) => Some(scalar.clone()),
+                _ => None,
+            };
+            Some(ConcurrentWrite {
+                item: item.id(),
+                field,
+                ours: our_value,
+                theirs: their_value,
+                kept,
+            })
+        })
+        .collect())
+}
+
+/// Each scalar field the changes in `end` but not in `start` wrote, with the last value written (`None`: unset).
+fn field_writes(
+    doc: &LoroDoc,
+    start: &VersionVector,
+    end: &VersionVector,
+) -> Result<BTreeMap<String, Option<Scalar>>> {
+    let fields = ContainerID::new_root(FIELDS, ContainerType::Map);
+    let mut writes = BTreeMap::new();
+    let json = doc.export_json_updates_without_peer_compression(start, end)?;
+    for change in json.changes {
+        for op in change.ops {
+            if op.container != fields {
+                continue;
+            }
+            if let JsonOpContent::Map(map_op) = op.content {
+                let (key, value) = match map_op {
+                    JsonMapOp::Insert { key, value } => (key, Scalar::from_loro(&value)),
+                    JsonMapOp::Delete { key } => (key, None),
+                };
+                writes.insert(key, value);
+            }
+        }
+    }
+    Ok(writes)
+}
