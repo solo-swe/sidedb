@@ -56,8 +56,14 @@ macro_rules! uuid_id {
     };
 }
 
+/// A replica's own ID, a UUID v7: drawn when its store's file is created and kept in it, unlike its Loro peer, which
+/// is drawn each time the store opens. Transports record replicas by it (design §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReplicaId(Uuid);
+
 uuid_id!(ItemId);
 uuid_id!(LinkId);
+uuid_id!(ReplicaId);
 
 /// A typed edge from one item to another.
 #[derive(Debug, Clone, PartialEq)]

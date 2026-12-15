@@ -8,10 +8,11 @@ mod folder;
 mod git;
 
 use std::fmt;
+use std::time::Duration;
 
 use loro::VersionVector;
 
-use crate::{ItemId, Scalar};
+use crate::{ItemId, ReplicaId, Scalar};
 
 pub use folder::FolderTransport;
 pub use git::GitTransport;
@@ -79,13 +80,45 @@ pub trait Transport {
     ) -> Result<(), TransportError>;
 
     /// Makes the stores since the last `list` visible to other replicas, all at once; called at the end of every
-    /// sync. A transport that writes each store as it comes has nothing to do.
+    /// sync, with what the replica tells about itself. A transport that writes each store as it comes, and keeps no
+    /// record of replicas, has nothing to do.
+    ///
+    /// Returns the replicas it dropped from its record, unseen since [`ReplicaRecord::forget_before`].
     ///
     /// # Errors
     /// [`TransportError::Conflict`] when another replica wrote in between: the sync pulls and pushes again.
-    fn finish(&mut self) -> Result<(), TransportError> {
-        Ok(())
+    fn finish(&mut self, record: &ReplicaRecord) -> Result<Vec<ReplicaId>, TransportError> {
+        let _ = record;
+        Ok(Vec::new())
     }
+
+    /// The version of the item that every replica it has recorded since `forget_before` holds, as of their last
+    /// record: an item's history may be trimmed up to it (design §4.2). `None` when it can't tell, as a transport that
+    /// keeps no history can't: its items are never trimmed.
+    ///
+    /// # Errors
+    /// What the transport can't read.
+    fn trim_floor(
+        &mut self,
+        id: ItemId,
+        forget_before: i64,
+    ) -> Result<Option<Version>, TransportError> {
+        let _ = (id, forget_before);
+        Ok(None)
+    }
+}
+
+/// What a store tells its transport about itself at the end of a sync.
+#[derive(Debug, Clone)]
+pub struct ReplicaRecord {
+    pub replica: ReplicaId,
+    /// When the sync ran: milliseconds since the Unix epoch.
+    pub time: i64,
+    /// Whether the store merged every item the transport listed: only then does it hold all the transport had, and
+    /// only then may the transport record that.
+    pub merged_all: bool,
+    /// Replicas last recorded before this time are dropped from the record (90 days by default).
+    pub forget_before: i64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -112,13 +145,18 @@ pub enum TransportError {
     Git { command: String, stderr: String },
 }
 
-/// How much a sync takes in from a transport before it refuses (design §5).
+/// How much a sync takes in from a transport before it refuses (design §5), and when it trims history (§4.2).
 #[derive(Debug, Clone, Copy)]
 pub struct SyncLimits {
     /// The largest document it imports.
     pub document_bytes: usize,
     /// The most it fetches in one sync; the items past it wait for the next.
     pub pull_bytes: usize,
+    /// A document it pushes is trimmed when its snapshot is larger than this, as far as the transport's
+    /// [`Transport::trim_floor`] allows.
+    pub history_bytes: usize,
+    /// A replica the transport hasn't recorded for this long is dropped, and no longer holds trims back.
+    pub replica_ttl: Duration,
 }
 
 impl Default for SyncLimits {
@@ -126,6 +164,8 @@ impl Default for SyncLimits {
         Self {
             document_bytes: 16 << 20,
             pull_bytes: 256 << 20,
+            history_bytes: 1 << 20,
+            replica_ttl: Duration::from_hours(90 * 24),
         }
     }
 }
@@ -143,6 +183,11 @@ pub struct SyncReport {
     pub refused: Vec<RefusedItem>,
     /// Items left for the next sync: past the pull limit, or stored by another replica while this one pushed.
     pub deferred: Vec<ItemId>,
+    /// Items whose history this sync trimmed (design §4.2), here and in what it pushed.
+    pub trimmed: Vec<ItemId>,
+    /// Replicas the transport dropped from its record: unseen for [`SyncLimits::replica_ttl`]. An edit such a replica
+    /// made before then may be refused as [`Refusal::TooFarBehind`] when it syncs.
+    pub dropped_replicas: Vec<ReplicaId>,
 }
 
 /// A field both replicas wrote concurrently, with each side's value and the one the merge kept; `None` is a field
@@ -172,4 +217,8 @@ pub enum Refusal {
     Corrupt,
     /// A document, but not of the item it's stored as: another item's, or none's.
     WrongItem,
+    /// One side's history was trimmed past changes the other lacks (design §4.2): a replica too far behind, dropped
+    /// from the transport's record or never recorded, made changes before the trim. Neither copy is changed and
+    /// nothing is lost: this store keeps its own, and doesn't push it over the transport's.
+    TooFarBehind,
 }

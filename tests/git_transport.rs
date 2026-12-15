@@ -4,7 +4,7 @@
 mod common;
 
 use common::{DATA_REF, Scratch, git, transport};
-use sidedb::{Change, GitTransport, Query, Transport, TransportError, Value};
+use sidedb::{Change, GitTransport, Query, ReplicaRecord, Transport, TransportError, Value};
 
 fn status(store: &sidedb::Store, id: sidedb::ItemId) -> Option<Value> {
     store.get(id).unwrap()?.field("status").cloned()
@@ -145,7 +145,16 @@ fn a_push_another_replica_beat_is_a_conflict_and_the_sync_pushes_again() {
     // What b's sync would store, by hand: a document and a version for a new item
     to_b.store(new, b"placeholder", &listed[0].version, None)
         .unwrap();
-    assert!(matches!(to_b.finish(), Err(TransportError::Conflict)));
+    let record = ReplicaRecord {
+        replica: b.replica(),
+        time: 0,
+        merged_all: true,
+        forget_before: 0,
+    };
+    assert!(matches!(
+        to_b.finish(&record),
+        Err(TransportError::Conflict)
+    ));
 
     // The store's sync pulls a's change and pushes again
     let report = b.sync(&mut transport(&clone_b, &bare)).unwrap();

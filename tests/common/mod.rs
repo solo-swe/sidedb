@@ -15,6 +15,7 @@ pub fn schema() -> Schema {
         KindSchema::new()
             .field("title", FieldType::Scalar)
             .field("status", FieldType::Scalar)
+            .field("priority", FieldType::Scalar)
             .field("description", FieldType::Text)
             .index("status"),
     )

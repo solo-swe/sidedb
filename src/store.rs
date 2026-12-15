@@ -29,7 +29,10 @@ const SEARCH_LIMIT: u32 = 1_000;
 pub struct Store {
     schema: Schema,
     peer: u64,
+    replica: crate::ReplicaId,
     conn: Connection,
+    /// Items [`Store::trim`] asked to trim at the next sync.
+    trim_requests: BTreeSet<ItemId>,
 }
 
 impl Store {
@@ -60,13 +63,28 @@ impl Store {
                 .transpose()
         })?;
         derive::refresh(&tx, &schema, &indexed.into_iter().collect())?;
+        let replica = db::replica(&tx)?;
         tx.commit()?;
         Ok(Self {
             schema,
             // Loro draws a new document's peer at random: the store takes that one
             peer: LoroDoc::new().peer_id(),
+            replica,
             conn,
+            trim_requests: BTreeSet::new(),
         })
+    }
+
+    /// This replica's ID, kept in its file: transports record replicas by it (design §4.2).
+    #[must_use]
+    pub fn replica(&self) -> crate::ReplicaId {
+        self.replica
+    }
+
+    /// Asks the next sync to trim the item's history whatever its size: as far as every replica the transport has
+    /// recorded holds, never further (design §4.2). Its state, and every change after the trim, are kept.
+    pub fn trim(&mut self, id: ItemId) {
+        self.trim_requests.insert(id);
     }
 
     /// The item `id`, or `None` when this replica has no such item.

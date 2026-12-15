@@ -363,6 +363,43 @@ fn a_store_of_a_later_format_is_refused() {
 }
 
 #[test]
+fn a_store_keeps_its_replica_across_opens_and_each_file_has_its_own() {
+    let dir = tempdir();
+    let path = dir.join("items.sqlite");
+    let first = Store::open(&path, schema()).unwrap().replica();
+    assert_eq!(Store::open(&path, schema()).unwrap().replica(), first);
+    assert_ne!(memory(schema()).replica(), first);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_store_of_format_1_is_migrated() {
+    let dir = tempdir();
+    let path = dir.join("items.sqlite");
+    let id = {
+        let mut store = Store::open(&path, schema()).unwrap();
+        task(&mut store, "Sign-in page", "From format 1.")
+    };
+    // What format 1 was: no meta table
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("DROP TABLE meta; PRAGMA user_version = 1;")
+        .unwrap();
+    drop(conn);
+    let store = Store::open(&path, schema()).unwrap();
+    assert_eq!(field(&store, id, "description"), text("From format 1."));
+    let replica = store.replica();
+    drop(store);
+    let conn = Connection::open(&path).unwrap();
+    let format: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(format, db::FORMAT);
+    drop(conn);
+    assert_eq!(Store::open(&path, schema()).unwrap().replica(), replica);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_file_that_isnt_a_database_is_refused() {
     let dir = tempdir();
     let path = dir.join("items.sqlite");

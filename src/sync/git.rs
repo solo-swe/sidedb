@@ -19,8 +19,8 @@ use std::process::{Command, Output, Stdio};
 
 use loro::LoroDoc;
 
-use super::{RemoteItem, Transport, TransportError, Version};
-use crate::ItemId;
+use super::{RemoteItem, ReplicaRecord, Transport, TransportError, Version};
+use crate::{ItemId, ReplicaId};
 
 /// The store's format in `store.json`.
 const STORE_FORMAT: u64 = 1;
@@ -47,6 +47,17 @@ pub struct GitTransport {
     pending: Vec<(ItemId, Vec<u8>)>,
     /// The `store.json` blob last found to be one this sidedb reads and writes.
     checked_store_json: Option<String>,
+    /// The listed tree's record of replicas (design §4.2): each one's last merged commit and when; and the blob it
+    /// was read from.
+    replicas: BTreeMap<ReplicaId, ReplicaLine>,
+    replicas_blob: Option<String>,
+}
+
+/// One replica in the ref's `replicas` file: the commit it last merged whole, and when it said so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReplicaLine {
+    commit: String,
+    time: i64,
 }
 
 impl GitTransport {
@@ -102,6 +113,8 @@ impl GitTransport {
             read: HashMap::new(),
             pending: Vec::new(),
             checked_store_json: None,
+            replicas: BTreeMap::new(),
+            replicas_blob: None,
         };
         transport.load_versions();
         Ok(transport)
@@ -221,30 +234,26 @@ impl Transport for GitTransport {
         self.listed_commit = remote;
         self.listed.clear();
         let Some(commit) = self.listed_commit.clone() else {
+            self.replicas.clear();
+            self.replicas_blob = None;
             return Ok(Vec::new());
         };
 
-        let tree = self.git(&["ls-tree", "-r", "-z", &commit, "--", "items", "store.json"])?;
-        let mut blobs: Vec<(ItemId, String)> = Vec::new();
-        let mut store_json = None;
-        for entry in tree.stdout.split(|b| *b == 0) {
-            let Ok(entry) = std::str::from_utf8(entry) else {
-                continue;
-            };
-            let Some((meta, path)) = entry.split_once('\t') else {
-                continue;
-            };
-            let mut meta = meta.split(' ');
-            let (Some(_mode), Some("blob"), Some(oid)) = (meta.next(), meta.next(), meta.next())
-            else {
-                continue;
-            };
-            if path == "store.json" {
-                store_json = Some(oid.to_owned());
-            } else if let Some(id) = item_of_path(path) {
-                blobs.push((id, oid.to_owned()));
-            }
-        }
+        let tree = self.git(&[
+            "ls-tree",
+            "-r",
+            "-z",
+            &commit,
+            "--",
+            "items",
+            "store.json",
+            "replicas",
+        ])?;
+        let TreeListing {
+            items: blobs,
+            store_json,
+            replicas,
+        } = TreeListing::parse(&tree.stdout);
         if let Some(oid) = store_json
             && self.checked_store_json.as_ref() != Some(&oid)
         {
@@ -254,6 +263,18 @@ impl Transport for GitTransport {
                 .unwrap_or_default();
             check_store_json(&bytes)?;
             self.checked_store_json = Some(oid);
+        }
+        if replicas != self.replicas_blob {
+            self.replicas = match &replicas {
+                Some(oid) => parse_replicas(
+                    &cat_blobs(&self.repo, &[oid])?
+                        .pop()
+                        .map(|(_, bytes)| bytes)
+                        .unwrap_or_default(),
+                ),
+                None => BTreeMap::new(),
+            };
+            self.replicas_blob = replicas;
         }
 
         let unknown: Vec<&str> = blobs
@@ -309,23 +330,178 @@ impl Transport for GitTransport {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<(), TransportError> {
-        if self.pending.is_empty() {
-            return Ok(());
+    /// Commits the stored documents, and the replica's record: the commit it listed, when it merged all of it. A
+    /// replica not yet recorded is recorded by a commit of its own, its first sync's; otherwise a sync with nothing to
+    /// push writes nothing, and the record stays where it was, which holds trims back no further than it should. A
+    /// commit only to record a replica that fails (no push rights, or another push won) is let go: the next sync
+    /// tries again, and a replica that can't push has no changes to lose.
+    fn finish(&mut self, record: &ReplicaRecord) -> Result<Vec<ReplicaId>, TransportError> {
+        let mut replicas = self.replicas.clone();
+        let dropped: Vec<ReplicaId> = replicas
+            .iter()
+            .filter(|(id, line)| line.time < record.forget_before && **id != record.replica)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &dropped {
+            replicas.remove(id);
+        }
+        let first_record = !replicas.contains_key(&record.replica);
+        if record.merged_all {
+            // On an empty remote, the zero ID: no commit it holds yet, so no floor until its next push
+            let commit = self
+                .listed_commit
+                .clone()
+                .unwrap_or_else(|| ZERO_OID.to_owned());
+            replicas.insert(
+                record.replica,
+                ReplicaLine {
+                    commit,
+                    time: record.time,
+                },
+            );
+        }
+        let record_only = self.pending.is_empty();
+        if record_only && !(first_record && replicas.contains_key(&record.replica)) {
+            return Ok(Vec::new());
         }
         let pending = std::mem::take(&mut self.pending);
         let work = self.git_dir.join("sidedb").join(unique("work"));
         std::fs::create_dir_all(&work)?;
-        let result = self.commit_and_push(&pending, &work);
+        let result = self.commit_and_push(&pending, &replicas, &work);
         let _ = std::fs::remove_dir_all(&work);
-        result
+        match result {
+            Ok(()) => Ok(dropped),
+            Err(_) if record_only => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
     }
+
+    fn trim_floor(
+        &mut self,
+        id: ItemId,
+        forget_before: i64,
+    ) -> Result<Option<Version>, TransportError> {
+        let Some((_, listed)) = self.listed.get(&id) else {
+            return Ok(None);
+        };
+        let mut floor = listed.0.clone();
+        let path = path_of_item(id);
+        let commits: Vec<String> = self
+            .replicas
+            .values()
+            .filter(|line| line.time >= forget_before)
+            .map(|line| line.commit.clone())
+            .collect();
+        for commit in commits {
+            // A commit this clone lacks, or one without the item: what that replica holds of it can't be told
+            let Ok(found) = self.git(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{commit}:{path}"),
+            ]) else {
+                return Ok(None);
+            };
+            let oid = text(&found);
+            if !self.versions.contains_key(&oid) {
+                let bytes = self.git(&["cat-file", "blob", &oid])?.stdout;
+                self.versions.insert(oid.clone(), version_of_blob(&bytes));
+            }
+            floor = lowest(&floor, &self.versions[&oid].0);
+        }
+        Ok((!floor.is_empty()).then_some(Version(floor)))
+    }
+}
+
+/// The blobs of a data commit's tree that sidedb reads, from `git ls-tree -r -z`; any other entry is left alone.
+struct TreeListing {
+    items: Vec<(ItemId, String)>,
+    store_json: Option<String>,
+    replicas: Option<String>,
+}
+
+impl TreeListing {
+    fn parse(stdout: &[u8]) -> Self {
+        let mut listing = Self {
+            items: Vec::new(),
+            store_json: None,
+            replicas: None,
+        };
+        for entry in stdout.split(|b| *b == 0) {
+            let Ok(entry) = std::str::from_utf8(entry) else {
+                continue;
+            };
+            let Some((meta, path)) = entry.split_once('\t') else {
+                continue;
+            };
+            let mut meta = meta.split(' ');
+            let (Some(_mode), Some("blob"), Some(oid)) = (meta.next(), meta.next(), meta.next())
+            else {
+                continue;
+            };
+            if path == "store.json" {
+                listing.store_json = Some(oid.to_owned());
+            } else if path == "replicas" {
+                listing.replicas = Some(oid.to_owned());
+            } else if let Some(id) = item_of_path(path) {
+                listing.items.push((id, oid.to_owned()));
+            }
+        }
+        listing
+    }
+}
+
+/// The version both hold: each peer's lower counter.
+fn lowest(a: &loro::VersionVector, b: &loro::VersionVector) -> loro::VersionVector {
+    let mut low = loro::VersionVector::new();
+    for (peer, counter) in a.iter() {
+        let both = b.get(peer).copied().unwrap_or(0).min(*counter);
+        if both > 0 {
+            low.insert(*peer, both);
+        }
+    }
+    low
+}
+
+/// The `replicas` file: a line per replica, `<replica ID> <commit> <time>`. It's read from the remote, so a line that
+/// doesn't parse is left out, as is a commit that isn't a hex object ID.
+fn parse_replicas(bytes: &[u8]) -> BTreeMap<ReplicaId, ReplicaLine> {
+    let mut replicas = BTreeMap::new();
+    for line in String::from_utf8_lossy(bytes).lines() {
+        let mut parts = line.split(' ');
+        let (Some(id), Some(commit), Some(time), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let commit_is_oid =
+            matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit());
+        if let (Ok(id), true, Ok(time)) = (id.parse(), commit_is_oid, time.parse()) {
+            replicas.insert(
+                id,
+                ReplicaLine {
+                    commit: commit.to_ascii_lowercase(),
+                    time,
+                },
+            );
+        }
+    }
+    replicas
+}
+
+fn format_replicas(replicas: &BTreeMap<ReplicaId, ReplicaLine>) -> String {
+    let mut file = String::new();
+    for (id, line) in replicas {
+        let _ = writeln!(file, "{id} {} {}", line.commit, line.time);
+    }
+    file
 }
 
 impl GitTransport {
     fn commit_and_push(
         &mut self,
         pending: &[(ItemId, Vec<u8>)],
+        replicas: &BTreeMap<ReplicaId, ReplicaLine>,
         work: &Path,
     ) -> Result<(), TransportError> {
         // Every blob in one process: their paths on stdin, their IDs back in order
@@ -365,7 +541,14 @@ impl GitTransport {
             Some(commit) => run(&self.repo, &["read-tree", commit], None, &index_env)?,
             None => run(&self.repo, &["read-tree", "--empty"], None, &index_env)?,
         };
-        let mut entries = format!("100644 {store_json_oid}\tstore.json\n");
+        let replicas_oid = text(&run(
+            &self.repo,
+            &["hash-object", "-w", "--stdin"],
+            Some(format_replicas(replicas).as_bytes()),
+            &[],
+        )?);
+        let mut entries =
+            format!("100644 {store_json_oid}\tstore.json\n100644 {replicas_oid}\treplicas\n");
         for ((id, _), oid) in pending.iter().zip(&oids) {
             let _ = writeln!(entries, "100644 {oid}\t{}", path_of_item(*id));
         }
@@ -650,6 +833,70 @@ mod tests {
                 accepted,
                 "{json:?}"
             );
+        }
+    }
+
+    #[test]
+    fn the_replicas_file_round_trips_and_lines_that_dont_parse_are_left_out() {
+        let (a, b) = (ReplicaId::generate(), ReplicaId::generate());
+        let commit = "ab".repeat(20);
+        let replicas = BTreeMap::from([
+            (
+                a,
+                ReplicaLine {
+                    commit: commit.clone(),
+                    time: 5,
+                },
+            ),
+            (
+                b,
+                ReplicaLine {
+                    commit: "cd".repeat(32),
+                    time: -1,
+                },
+            ),
+        ]);
+        assert_eq!(
+            parse_replicas(format_replicas(&replicas).as_bytes()),
+            replicas
+        );
+        let bad = [
+            String::new(),
+            format!("{a} {commit}"),
+            format!("{a} {commit} 5 extra"),
+            format!("not-an-id {commit} 5"),
+            format!("{a} {} 5", "zz".repeat(20)),
+            format!("{a} {} 5", "ab".repeat(19)),
+            format!("{a} {commit} soon"),
+        ];
+        for line in bad {
+            assert_eq!(parse_replicas(line.as_bytes()), BTreeMap::new(), "{line:?}");
+        }
+        let upper = format!("{a} {} 5", commit.to_uppercase());
+        assert_eq!(parse_replicas(upper.as_bytes())[&a].commit, commit);
+    }
+
+    #[test]
+    fn the_lowest_version_holds_each_peers_lower_counter() {
+        let vv = |pairs: &[(u64, i32)]| {
+            let mut vv = loro::VersionVector::new();
+            for (peer, counter) in pairs {
+                vv.insert(*peer, *counter);
+            }
+            vv
+        };
+        let cases = [
+            (
+                vv(&[(1, 5), (2, 3)]),
+                vv(&[(1, 2), (2, 7)]),
+                vv(&[(1, 2), (2, 3)]),
+            ),
+            (vv(&[(1, 5)]), vv(&[(2, 7)]), vv(&[])),
+            (vv(&[]), vv(&[(1, 1)]), vv(&[])),
+        ];
+        for (a, b, low) in cases {
+            assert_eq!(lowest(&a, &b), low);
+            assert_eq!(lowest(&b, &a), low);
         }
     }
 

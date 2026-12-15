@@ -354,6 +354,7 @@ fn a_document_past_the_size_limit_is_refused_and_one_at_it_taken() {
     let limits = |document_bytes| SyncLimits {
         document_bytes,
         pull_bytes: usize::MAX,
+        ..SyncLimits::default()
     };
     let mut b = store();
     let report = b.sync_with(&mut transport, limits(size - 1)).unwrap();
@@ -382,6 +383,7 @@ fn items_past_the_pull_limit_wait_for_the_next_sync() {
     let limits = SyncLimits {
         document_bytes: usize::MAX,
         pull_bytes: one + one / 2,
+        ..SyncLimits::default()
     };
 
     let mut b = store();
@@ -439,4 +441,101 @@ fn a_deletion_on_one_side_and_an_edit_on_the_other_both_survive_a_sync() {
     assert_eq!(Some(item), b.get(id).unwrap());
     // The index follows the merge: a deleted item leaves lists on both sides
     assert_eq!(b.query(&crate::Query::kind("task")).unwrap(), []);
+}
+
+/// The item's document as `store` holds it, trimmed at its current version: as a trimming replica would push it
+fn trimmed_at_its_version(store: &Store, id: ItemId) -> Vec<u8> {
+    let doc = LoroDoc::new();
+    doc.import(&store.snapshot(id)).unwrap();
+    doc.export(loro::ExportMode::shallow_snapshot(&doc.oplog_frontiers()))
+        .unwrap()
+}
+
+fn is_shallow(bytes: &[u8]) -> bool {
+    let doc = LoroDoc::new();
+    doc.import(bytes).unwrap();
+    doc.is_shallow()
+}
+
+/// An item with a history of `edits` writes, and a replica holding it
+fn item_with_history(edits: usize) -> (Store, Store, ItemId) {
+    let mut a = store();
+    let id = task(&mut a, "T");
+    for n in 0..edits {
+        a.put(Change::update(id).set("title", format!("edit {n}")))
+            .unwrap();
+    }
+    let mut b = store();
+    b.merge(id, &a.snapshot(id)).unwrap().unwrap();
+    (a, b, id)
+}
+
+#[test]
+fn a_trimmed_document_with_nothing_to_add_to_replaces_ours() {
+    let (mut a, mut b, id) = item_with_history(100);
+    a.put(Change::update(id).set("status", "done")).unwrap();
+    b.merge(id, &trimmed_at_its_version(&a, id))
+        .unwrap()
+        .unwrap();
+    assert!(is_shallow(&b.snapshot(id)));
+    assert_eq!(a.get(id).unwrap(), b.get(id).unwrap());
+    // And it goes on from there
+    b.put(Change::update(id).set("priority", "P1")).unwrap();
+    a.merge(id, &b.snapshot(id)).unwrap().unwrap();
+    assert_eq!(scalar(&a, id, "priority"), Some("P1".into()));
+}
+
+#[test]
+fn a_trimmed_document_is_merged_into_ours_with_our_unpushed_changes() {
+    let (mut a, mut b, id) = item_with_history(100);
+    let trimmed = trimmed_at_its_version(&a, id);
+    b.put(Change::update(id).set("priority", "P2")).unwrap();
+    a.put(Change::update(id).set("status", "done")).unwrap();
+    b.merge(id, &a.snapshot(id)).unwrap().unwrap();
+    b.merge(id, &trimmed).unwrap().unwrap();
+    // b has a change the trimmed one lacks: it keeps its own whole
+    assert!(!is_shallow(&b.snapshot(id)));
+    assert_eq!(scalar(&b, id, "priority"), Some("P2".into()));
+    assert_eq!(scalar(&b, id, "status"), Some("done".into()));
+}
+
+#[test]
+fn a_replica_behind_a_trim_refuses_the_trimmed_document_and_keeps_its_own() {
+    let (mut a, mut behind, id) = item_with_history(50);
+    behind
+        .put(Change::update(id).set("status", "blocked"))
+        .unwrap();
+    for n in 0..50 {
+        a.put(Change::update(id).set("title", format!("later {n}")))
+            .unwrap();
+    }
+    let before = behind.get(id).unwrap();
+    assert_eq!(
+        behind.merge(id, &trimmed_at_its_version(&a, id)).unwrap(),
+        Err(Refusal::TooFarBehind)
+    );
+    assert_eq!(behind.get(id).unwrap(), before);
+}
+
+#[test]
+fn a_trimmed_replica_refuses_an_edit_from_before_its_trim() {
+    let (mut a, mut behind, id) = item_with_history(50);
+    behind
+        .put(Change::update(id).set("status", "blocked"))
+        .unwrap();
+    for n in 0..50 {
+        a.put(Change::update(id).set("title", format!("later {n}")))
+            .unwrap();
+    }
+    let mut trimmed = store();
+    trimmed
+        .merge(id, &trimmed_at_its_version(&a, id))
+        .unwrap()
+        .unwrap();
+    let before = trimmed.get(id).unwrap();
+    assert_eq!(
+        trimmed.merge(id, &behind.snapshot(id)).unwrap(),
+        Err(Refusal::TooFarBehind)
+    );
+    assert_eq!(trimmed.get(id).unwrap(), before);
 }

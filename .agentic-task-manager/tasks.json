@@ -292,7 +292,7 @@
       "description": "S6 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- The application's hook after every write and merge, given the merge's concurrent writes ([§2.5](docs/design.md#25-derived-data)).\n- The `events` table, and a query over time windows and buckets.\n\n## Done when\nA test kind's derived field and events come out the same on two replicas and after an index rebuild.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a5827dbc8a43"
       ],
@@ -300,7 +300,7 @@
         "src/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T20:14:08Z",
+      "updated_at": "2026-12-15T20:20:53Z",
       "created_by": "claude:04883633",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -316,6 +316,21 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
+      },
+      "commit": "dd9337e0852a99c775b544583e9f49aad3f28bb5",
+      "completed_at": "2026-12-15T20:20:53Z",
+      "completed_by": "claude:dfa9ff76",
+      "notes": [
+        {
+          "at": "2026-12-15T20:20:53Z",
+          "kind": "outcome",
+          "text": "Hook trait on the Schema: derive(item, neighbors one link away) in the write or merge transaction, former link targets included. resolve(concurrent writes) written before push. version() rebuilds the index. Declared derived fields in field_index (queryable, Store::derived). events table with Store::events and event_counts (fixed-width buckets). Same on two replicas and after a rebuild. Design 2.5 notes what was built.",
+          "by": "claude:dfa9ff76"
+        }
+      ],
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
       }
     },
     {
@@ -329,7 +344,7 @@
       "description": "S7 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n[§4.2](docs/design.md#42-no-archive-history-trimmed-instead): each replica's last version recorded; a shallow snapshot only behind all of them, over 1 MB or on demand; a replica unseen for 90 days dropped, and said so.\n\n## Done when\nThe spike's *shallow snapshot, then sync* passes, and an edit from before the trim is reported as a replica too far behind, never lost silently.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a5827dbc8a43"
       ],
@@ -337,9 +352,9 @@
         "src/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T20:20:57Z",
       "created_by": "claude:04883633",
-      "updated_by": "claude:04883633",
+      "updated_by": "claude:dfa9ff76",
       "sprint_history": [
         {
           "sprint": "0.1",
@@ -347,7 +362,13 @@
         }
       ],
       "sprint": "0.1",
-      "number": 7
+      "number": 7,
+      "started_at": "2026-12-15T20:20:57Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27b0f-7c17-739b-9348-a585b8ee6d57",

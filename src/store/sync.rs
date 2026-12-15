@@ -10,8 +10,8 @@ use rusqlite::{Transaction, TransactionBehavior};
 use super::{Store, db, derive, put_in_all};
 use crate::item::FIELDS;
 use crate::sync::{
-    ConcurrentWrite, Refusal, RefusedItem, SyncLimits, SyncReport, Transport, TransportError,
-    Version,
+    ConcurrentWrite, Refusal, RefusedItem, ReplicaRecord, SyncLimits, SyncReport, Transport,
+    TransportError, Version,
 };
 use crate::{Item, ItemId, Result, Scalar, Schema, Value};
 
@@ -43,15 +43,26 @@ impl Store {
         limits: SyncLimits,
     ) -> Result<SyncReport> {
         let mut report = SyncReport::default();
+        let now = now_millis();
+        let ttl = i64::try_from(limits.replica_ttl.as_millis()).unwrap_or(i64::MAX);
+        let forget_before = now.saturating_sub(ttl);
         for attempt in 1..=PUSH_ATTEMPTS {
-            let this = self.sync_once(transport, limits)?;
+            let (this, merged_all) = self.sync_once(transport, limits, forget_before)?;
             report.pulled.extend(this.pulled);
             report.concurrent_writes.extend(this.concurrent_writes);
             report.refused.extend(this.refused);
-            match transport.finish() {
-                Ok(()) => {
+            report.trimmed.extend(this.trimmed);
+            let record = ReplicaRecord {
+                replica: self.replica,
+                time: now,
+                merged_all,
+                forget_before,
+            };
+            match transport.finish(&record) {
+                Ok(dropped) => {
                     report.pushed = this.pushed;
                     report.deferred = this.deferred;
+                    report.dropped_replicas = dropped;
                     break;
                 }
                 // Another replica pushed in between: pull its changes and push again
@@ -65,14 +76,18 @@ impl Store {
         }
         report.pulled.sort();
         report.pulled.dedup();
+        report.trimmed.sort();
+        report.trimmed.dedup();
         Ok(report)
     }
 
+    /// One pull and push; with whether it merged every item the transport listed.
     fn sync_once(
         &mut self,
         transport: &mut dyn Transport,
         limits: SyncLimits,
-    ) -> Result<SyncReport> {
+        forget_before: i64,
+    ) -> Result<(SyncReport, bool)> {
         let mut report = SyncReport::default();
         let remote: HashMap<ItemId, Version> = transport
             .list()?
@@ -131,27 +146,85 @@ impl Store {
                 tx.commit()?;
             }
         }
+        let merged_all = report.refused.is_empty() && report.deferred.is_empty();
 
         for (id, ours) in db::versions(&self.conn)? {
             let theirs = remote.get(&id);
+            let requested = self.trim_requests.contains(&id);
             match theirs {
-                Some(theirs) if theirs.0.includes_vv(&ours) => continue,
+                Some(theirs) if theirs.0.includes_vv(&ours) && !requested => continue,
                 // It has changes this store didn't import (refused or deferred): storing ours would drop them
                 Some(theirs) if !ours.includes_vv(&theirs.0) => continue,
                 _ => {}
             }
-            let Some(doc) = db::load(&self.conn, id)? else {
+            let Some(mut doc) = db::load(&self.conn, id)? else {
                 continue;
             };
-            let snapshot = doc.export(ExportMode::snapshot())?;
-            match transport.store(id, &snapshot, &Version(ours), theirs) {
+            let mut snapshot = doc.export(ExportMode::snapshot())?;
+            if requested || snapshot.len() > limits.history_bytes {
+                if let Some(trimmed) = trimmed_document(transport, &doc, id, forget_before)? {
+                    let tx =
+                        Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+                    db::replace_document(&tx, id, &trimmed)?;
+                    tx.commit()?;
+                    snapshot = trimmed.export(ExportMode::snapshot())?;
+                    doc = trimmed;
+                    report.trimmed.push(id);
+                }
+                self.trim_requests.remove(&id);
+            }
+            match transport.store(id, &snapshot, &Version(doc.oplog_vv()), theirs) {
                 Ok(()) => report.pushed.push(id),
                 Err(TransportError::Conflict) => report.deferred.push(id),
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(report)
+        Ok((report, merged_all))
     }
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+/// The document trimmed (design §4.2) as far as every replica the transport recorded holds: a shallow snapshot at the
+/// version they all have, which keeps the state and every change after it. `None` when the transport can't tell how
+/// far, or the document is trimmed that far already.
+fn trimmed_document(
+    transport: &mut dyn Transport,
+    doc: &LoroDoc,
+    id: ItemId,
+    forget_before: i64,
+) -> Result<Option<LoroDoc>> {
+    let Some(floor) = transport.trim_floor(id, forget_before)? else {
+        return Ok(None);
+    };
+    // Never past this replica's own version
+    let ours = doc.oplog_vv();
+    let mut at = VersionVector::new();
+    for (peer, counter) in floor.0.iter() {
+        let held = ours.get(peer).copied().unwrap_or(0).min(*counter);
+        if held > 0 {
+            at.insert(*peer, held);
+        }
+    }
+    if doc.is_shallow() {
+        let root = doc.shallow_since_vv().to_vv();
+        if at == root || !at.includes_vv(&root) {
+            return Ok(None);
+        }
+    }
+    let frontiers = doc.vv_to_frontiers(&at);
+    if frontiers.is_empty() {
+        return Ok(None);
+    }
+    let trimmed = LoroDoc::new();
+    trimmed.import(&doc.export(ExportMode::shallow_snapshot(&frontiers))?)?;
+    Ok(Some(trimmed))
 }
 
 #[cfg(test)]
@@ -180,9 +253,24 @@ pub(crate) fn merge_document(
 
     let ours = db::load(tx, id)?;
     let before = ours.as_ref().map(LoroDoc::oplog_vv);
-    let doc = ours.unwrap_or_default();
-    if doc.import(bytes).is_err() {
-        return Ok(Err(Refusal::Corrupt));
+    let mut doc = ours.unwrap_or_default();
+    match doc.import(bytes) {
+        Ok(status) if status.pending.is_none() => {}
+        // Changes that depend on history one side trimmed (design §4.2): Loro applies none of them
+        Ok(_) | Err(loro::LoroError::ImportUpdatesThatDependsOnOutdatedVersion) => {
+            return Ok(Err(Refusal::TooFarBehind));
+        }
+        Err(_) => return Ok(Err(Refusal::Corrupt)),
+    }
+    // A trimmed document this replica has nothing to add to replaces its own whole, so its history is trimmed too
+    let mut loaded = before.as_ref();
+    if incoming.is_shallow()
+        && before
+            .as_ref()
+            .is_some_and(|before| theirs.includes_vv(before))
+    {
+        doc = incoming;
+        loaded = None;
     }
     let item = Item::read(id, &doc)?;
     let writes = match &before {
@@ -196,7 +284,7 @@ pub(crate) fn merge_document(
         &db::ItemRow {
             item: &item,
             doc: &doc,
-            loaded: before.as_ref(),
+            loaded,
             schema: schema.get(item.kind()),
         },
     )?;

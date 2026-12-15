@@ -287,6 +287,30 @@ most on Windows. D makes every command pay for git processes, and applications l
   - a replica not seen for a long time (90 days by default) is dropped from that record, which is said when it
     happens.
 
+**As built (S7):**
+- **A replica has an ID** (`ReplicaId`), drawn when its SQLite file is created and kept in it. Its Loro peer is still
+  drawn each time it opens (§3.4).
+- **The record is a git commit per replica,** not a version: one item's version vector says nothing about another's,
+  and a version per item per replica would be too large to rewrite on every sync. A replica that merged everything it
+  listed holds everything in that commit, so the ref's `replicas` file (beside `store.json`) records, per replica, the
+  commit its sync built on and when.
+  - The record is written with every push. A replica's first sync writes it with a commit of its own, if it can push.
+    Otherwise a sync with nothing to push writes nothing, and the record stays where it was, which holds trims back
+    only further than they need be.
+  - On an empty remote it's the zero ID: nothing is held yet.
+- **The floor:** an item may be trimmed up to the version every live record's commit holds of it (each peer's lowest
+  counter). If a commit lacks the item, or the clone lacks the commit, what that replica holds can't be told, and the
+  item isn't trimmed. The folder transport keeps no history, so its items are never trimmed (`Transport::trim_floor`
+  says `None`).
+- **When:** a document being pushed whose snapshot is over `SyncLimits::history_bytes`, or one `Store::trim` asked for.
+  The trimming replica replaces its own copy with the shallow snapshot, and so does a replica that receives one and
+  has nothing to add to it. A replica with changes the trimmed copy lacks merges it and keeps its own whole.
+- **Too far behind:** Loro refuses, and changes nothing, when one side's changes depend on history the other trimmed
+  (S7 measured both directions). The sync reports `Refusal::TooFarBehind` and doesn't push over the transport's copy.
+  Both copies are kept, so nothing is lost silently. It happens only to a replica dropped from the record, or one that
+  edited before its first record.
+- `SyncReport::trimmed` names the items trimmed and `SyncReport::dropped_replicas` the replicas dropped.
+
 ### 4.3 Encoding
 
 Loro's docs state no promise that 1.x stays able to read what an earlier 1.x wrote. So:
@@ -309,6 +333,10 @@ for debugging, and what an application's checks read against its schema.
   A blob whose header doesn't read lists with an empty version: nothing is pulled from it, and a replica that has the
   item pushes its own copy over it (git's history keeps the old one). A file in the ref's tree that isn't
   `items/<xx>/<id>.loro` or `store.json` is ignored and kept. A `store.json` of a later format stops the sync.
+- **The `replicas` file** (S7) is read from the remote too. A line that doesn't parse, or names no hex object ID, is
+  left out. A forged line can hold trims back, or move a real replica's record forward so a trim goes past its edits.
+  Those edits are then refused as too far behind and kept on that replica, not lost. Anyone who can push could do worse
+  to the ref itself.
 - **git runs with fixed arguments,** never with item text: an item ID, a blob ID or a ref name the application gave
   (checked with `git check-ref-format`, and refused under `refs/heads/` or `refs/tags/`), always after `--` where git
   takes one. Its errors carry git's stderr, never item text.

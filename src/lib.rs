@@ -30,13 +30,13 @@ mod value;
 pub use change::Change;
 pub use derive::{DerivedData, Event, EventQuery, Hook, Neighbor};
 pub use error::{Error, Result};
-pub use item::{Item, ItemId, Link, LinkId};
+pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
 pub use query::{Direction, Edge, Query};
 pub use schema::{FieldType, Kind, KindSchema, Schema};
 pub use store::Store;
 pub use sync::{
-    ConcurrentWrite, FolderTransport, GitTransport, Refusal, RefusedItem, RemoteItem, SyncLimits,
-    SyncReport, Transport, TransportError, Version,
+    ConcurrentWrite, FolderTransport, GitTransport, Refusal, RefusedItem, RemoteItem,
+    ReplicaRecord, SyncLimits, SyncReport, Transport, TransportError, Version,
 };
 pub use value::{Scalar, Value};
 

@@ -10,10 +10,11 @@ use loro::{ExportMode, LoroDoc, VersionVector};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::index;
-use crate::{Error, Item, ItemId, Kind, KindSchema, Result};
+use crate::{Error, Item, ItemId, Kind, KindSchema, ReplicaId, Result};
 
 /// The file's format, in SQLite's `user_version`; a later sidedb that changes it migrates from every earlier one.
-pub(crate) const FORMAT: i64 = 1;
+/// 2 added `meta`, with the replica's ID.
+pub(crate) const FORMAT: i64 = 2;
 
 /// How many pending updates an item may have before a write folds them into its snapshot.
 pub(crate) const FOLD_AT: i64 = 32;
@@ -33,6 +34,9 @@ const SCHEMA: &str = "
     CREATE INDEX updates_item ON updates (item, seq);
 ";
 
+/// Format 2's addition: what the store keeps about itself.
+const META: &str = "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;";
+
 /// Opens the connection's database, creating the tables in an empty one.
 pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -46,8 +50,9 @@ pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
     match found {
         0 => {
             tx.execute_batch(SCHEMA)?;
-            tx.pragma_update(None, "user_version", FORMAT)?;
+            tx.execute_batch(META)?;
         }
+        1 => tx.execute_batch(META)?,
         FORMAT => {}
         newer => {
             return Err(Error::NewerStoreFormat {
@@ -56,7 +61,40 @@ pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
             });
         }
     }
+    tx.pragma_update(None, "user_version", FORMAT)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// The store's replica ID, drawn the first time it's asked for and kept.
+pub(crate) fn replica(conn: &Connection) -> Result<ReplicaId> {
+    let kept: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'replica'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if let Some(id) = kept.and_then(|kept| kept.parse().ok()) {
+        return Ok(id);
+    }
+    let id = ReplicaId::generate();
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('replica', ?1)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [id.to_string()],
+    )?;
+    Ok(id)
+}
+
+/// Replaces the item's stored document with `doc` whole, its pending updates folded in: how a trimmed document
+/// replaces the full one (design §4.2). The index is unchanged: the item's state is the same.
+pub(crate) fn replace_document(tx: &Transaction<'_>, id: ItemId, doc: &LoroDoc) -> Result<()> {
+    let key = id.to_string();
+    let snapshot = doc.export(ExportMode::snapshot())?;
+    tx.execute("DELETE FROM updates WHERE item = ?1", [&key])?;
+    tx.execute(
+        "UPDATE items SET version = ?2, snapshot = ?3 WHERE id = ?1",
+        params![key, doc.oplog_vv().encode(), snapshot],
+    )?;
     Ok(())
 }
 
