@@ -11,6 +11,12 @@ keywords = ["crdt", "loro", "git", "local-first", "sync"]
 categories = ["database"]
 include = ["src/**", "README.md", "LICENSE", "Cargo.toml"]
 
+[dependencies]
+# Pinned at an exact version: Loro states no compatibility promise for its encoding across 1.x (design §4.3)
+loro = "=1.21.1"
+# Bundled SQLite, built with FTS5 (design §2.4)
+rusqlite = { version = "0.44", features = ["bundled"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 

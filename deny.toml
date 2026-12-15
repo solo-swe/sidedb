@@ -1,0 +1,41 @@
+# cargo-deny's checks (`cargo deny check`): licenses, advisories, bans and sources. A dependency's users get its
+# dependencies too, so what this file allows is kept small (docs/guides/rust.md, Dependencies)
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+  "Apache-2.0",
+  "MIT",
+  "BSD-2-Clause",
+  # xxhash-rust, through loro
+  "BSL-1.0",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+# MPL-2.0 is copyleft per file: allowed only for the crates loro needs it for, never as a rule
+exceptions = [
+  { crate = "imbl", allow = ["MPL-2.0"] },
+  { crate = "imbl-sized-chunks", allow = ["MPL-2.0"] },
+]
+
+[bans]
+# Every duplicate today comes from loro's own tree (thiserror 1 and 2, hashbrown, getrandom, …), which pinning it
+# keeps as it is
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

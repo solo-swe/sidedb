@@ -32,7 +32,7 @@
       "description": "S1 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- The crate as the design's §6 lays it out, still empty of API.\n- CI on Linux, macOS and Windows: build, test, clippy with `-D warnings`, fmt, `cargo deny check`. Actions pinned by commit SHA, the token read-only, runner images by version.\n- `loro` added, pinned at an exact version ([§4.3](docs/design.md#43-encoding)), and `rusqlite` with its bundled SQLite and FTS5, as the spike used them.\n- A `deny.toml` for licenses, advisories, bans and sources.\n\n## Done when\nAn empty crate is green on all three platforms.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [],
       "files": [
         "Cargo.toml",
@@ -40,9 +40,9 @@
         "deny.toml"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T19:05:07Z",
       "created_by": "claude:04883633",
-      "updated_by": "claude:04883633",
+      "updated_by": "claude:dfa9ff76",
       "sprint_history": [
         {
           "sprint": "0.1",
@@ -50,7 +50,13 @@
         }
       ],
       "sprint": "0.1",
-      "number": 1
+      "number": 1,
+      "started_at": "2026-12-15T19:05:07Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27b0f-7c17-739b-9348-a57fd329465f",

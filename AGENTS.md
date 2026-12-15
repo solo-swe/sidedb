@@ -38,6 +38,9 @@ sidedb is written in American English: its API, errors, docs, code and tests (co
 
 ## Commands
 From the repository root:
+- `cargo make check` runs every check CI runs: fmt, the type-name rules (`ast-grep scan`, `sgconfig.yml` and `rules/`,
+  from [hstack](https://github.com/hakanserce/hstack/tree/main/ast-grep)), clippy, the tests and `cargo deny check`;
+  `cargo make dev` formats first. Its tasks are in `Makefile.toml`
 - `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all`, `cargo deny check`
 - `cargo publish --dry-run` before a release; publishing is the maintainer's to approve
 

@@ -1,0 +1,3 @@
+# ast-grep's config: `ast-grep scan` checks the code against the naming rules in rules/ (AGENTS.md, Naming and types)
+ruleDirs:
+  - rules

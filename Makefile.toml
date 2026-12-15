@@ -1,0 +1,43 @@
+# cargo-make's tasks (`cargo make <task>`): `check` runs every check CI runs, `dev` formats first
+[config]
+default_to_workspace = false
+
+[tasks.fmt]
+description = "Format the code"
+command = "cargo"
+args = ["fmt", "--all"]
+
+[tasks.fmt-check]
+description = "Check the code is formatted"
+command = "cargo"
+args = ["fmt", "--all", "--", "--check"]
+
+[tasks.type-names]
+description = "Check type names against the naming rules with ast-grep (sgconfig.yml, rules/)"
+install_crate = { crate_name = "ast-grep", binary = "ast-grep", test_arg = "--version" }
+command = "ast-grep"
+args = ["scan"]
+
+[tasks.lint]
+description = "Run clippy on every target, warnings as errors"
+command = "cargo"
+args = ["clippy", "--all-targets", "--", "-D", "warnings"]
+
+[tasks.test]
+description = "Run the tests"
+command = "cargo"
+args = ["test"]
+
+[tasks.deny]
+description = "Check dependencies' licenses, advisories, bans and sources (deny.toml)"
+install_crate = { crate_name = "cargo-deny", binary = "cargo-deny", test_arg = "--version" }
+command = "cargo"
+args = ["deny", "check"]
+
+[tasks.check]
+description = "Every check CI runs"
+dependencies = ["fmt-check", "type-names", "lint", "test", "deny"]
+
+[tasks.dev]
+description = "Format, then every check"
+dependencies = ["fmt", "type-names", "lint", "test", "deny"]
