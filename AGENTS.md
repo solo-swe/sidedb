@@ -1,0 +1,60 @@
+# sidedb — development
+
+sidedb is a Rust library: a local-first item store, each item a Loro document, indexed in SQLite with FTS5, synced over
+git refs ([docs/design.md](docs/design.md)). It is published on crates.io as `sidedb`, Apache-2.0. Its first user is
+[atm](https://github.com/solo-swe/agentic-task-manager); nothing in sidedb knows about atm, and nothing atm-specific is
+added here: an application brings its kinds, rules and hooks.
+
+sidedb is written in American English: its API, errors, docs, code and tests (color, behavior, license, canceled).
+
+## Layout
+- `src/` — the crate (one crate for now; the design's §6 says what is public)
+- `docs/design.md` — the design: the data model, sync, storage, security, and the plan (§7: tasks S1 to S11)
+- `docs/adr/` — architecture decisions, one per file (`ADR-NNN-<title>.md`: status, context, decision, consequences);
+  a decision that changes one is a new ADR that replaces it. The first records what the design's §8 lists
+- `docs/guides/rust.md` — the coding guide: follow it in new code
+- `.agentic-task-manager/` — this repository's task list, managed with [atm](https://github.com/solo-swe/agentic-task-manager)
+  (`atm project status`); never read or edit its files directly
+- `.githooks/` — the commit-message hook (below)
+
+## Naming and types
+- **Types are concrete nouns.** Name a struct, enum, trait's associated type or type alias after **what the data is**,
+  never after **what happened to it**: `VisitedSet`, not `Seen`; `MergeReport`, not `Merged`; `VerifiedBlob`, not
+  `Validated`.
+- **No state-wrapper newtypes.** Never wrap a boolean or a status flag in a type named after an adjective
+  (`struct Synced(bool)`). Use `Result`, `Option`, or an enum that names the outcomes.
+- **Past participles only for typestate markers:** zero-sized types used only as generic parameters.
+- **No tautological doc comments.** A doc comment says what the name can't: an invariant, a lifecycle constraint,
+  non-obvious behavior.
+
+## Security
+- **No AI attribution in a commit message:** no `Co-Authored-By` naming an assistant, no session trailer or link.
+  `.githooks/commit-msg` refuses one; a clone turns it on with `git config core.hooksPath .githooks`.
+- **Everything sidedb reads from a remote is untrusted** (the design's §5): a blob is checked before it is imported,
+  sizes are capped, and item text is data, never commands. A change that adds a place data comes from, or loosens a
+  check, updates §5 in the same change.
+- **Dependencies:** a new one is proposed first, with the reason and the alternatives. `loro` is pinned at an exact
+  version (§4.3); `cargo deny check` passes (licenses, advisories, bans, sources).
+
+## Commands
+From the repository root:
+- `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all`, `cargo deny check`
+- `cargo publish --dry-run` before a release; publishing is the maintainer's to approve
+
+## Testing conventions
+- **Unit or integration.** A unit test tests its unit alone: what it integrates with (git, the clock, the file system
+  beyond a folder of its own, a process, the network) is replaced by a fake behind a trait that names something real.
+  A test through real git, a real SQLite file shared by processes, or timing is an integration test, in `tests/`.
+- **Every case, not a coverage number:** happy paths, each failure and refusal, each class of input (empty, one, many;
+  missing, malformed, too large; at and past each limit), each state, and where two meet. Tables of cases for one rule
+  over many inputs.
+- **No abstraction only for a test.** A trait earns its place when it names something real the code works with (a
+  transport, a clock).
+- **Property tests** (`proptest`) for the merge: any order of the same changes converges.
+- **Fuzzing** (`cargo fuzz`) for everything that imports bytes from a remote (S9).
+- CI runs on Linux, macOS and Windows (S1).
+
+## Commits and releases
+- Small commits, each green. No `/` needed in messages; a message says what changed and why.
+- The crate's version follows semver; until 1.0, a minor release may break the API. The encoding policy (§4.3) is
+  stricter than the API's: data written by a release stays readable by every later one.

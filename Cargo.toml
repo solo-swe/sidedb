@@ -1,0 +1,19 @@
+[package]
+name = "sidedb"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+description = "A local-first item store synced with Loro CRDTs over git refs (a placeholder: nothing usable yet)"
+license = "Apache-2.0"
+repository = "https://github.com/solo-swe/sidedb"
+readme = "README.md"
+keywords = ["crdt", "loro", "git", "local-first", "sync"]
+categories = ["database"]
+include = ["src/**", "README.md", "LICENSE", "Cargo.toml"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }

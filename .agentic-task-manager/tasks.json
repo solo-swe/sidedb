@@ -1,0 +1,372 @@
+{
+  "meta": {
+    "created": "2026-12-15",
+    "project": "sidedb",
+    "description": "A local-first item store synced with Loro CRDTs over git refs",
+    "key": "SDB",
+    "format": 2,
+    "next_number": 12,
+    "id": "820732ab",
+    "repository": "https://github.com/solo-swe/sidedb",
+    "sprints": [
+      {
+        "id": "0.1",
+        "state": "planned",
+        "goal": "sidedb 0.1: items, the local store, sync over a folder and a git ref, published"
+      }
+    ],
+    "workflow": {
+      "type": "direct"
+    }
+  },
+  "tasks": [
+    {
+      "id": "01a27b0f-7c17-739b-9348-a57e6d086df8",
+      "name": "S1: The skeleton: CI on three platforms, cargo deny, loro pinned",
+      "type": "infra",
+      "priority": "P1",
+      "labels": [
+        "skeleton"
+      ],
+      "description": "S1 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- The crate as the design's §6 lays it out, still empty of API.\n- CI on Linux, macOS and Windows: build, test, clippy with `-D warnings`, fmt, `cargo deny check`. Actions pinned by commit SHA, the token read-only, runner images by version.\n- `loro` added, pinned at an exact version ([§4.3](docs/design.md#43-encoding)), and `rusqlite` with its bundled SQLite and FTS5, as the spike used them.\n- A `deny.toml` for licenses, advisories, bans and sources.\n\n## Done when\nAn empty crate is green on all three platforms.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "Cargo.toml",
+        ".github/workflows/ci.yml",
+        "deny.toml"
+      ],
+      "created_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T18:55:42Z",
+      "created_by": "claude:04883633",
+      "updated_by": "claude:04883633",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-15T18:55:42Z"
+        }
+      ],
+      "sprint": "0.1",
+      "number": 1
+    },
+    {
+      "id": "01a27b0f-7c17-739b-9348-a57fd329465f",
+      "name": "S2: Items and their documents",
+      "type": "feature",
+      "priority": "P1",
+      "labels": [
+        "model"
+      ],
+      "description": "S2 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- The item ([§2.1](docs/design.md#21-item)): a UUID v7 ID, a kind set once, fields, links, one Loro document per item.\n- The value types: scalar, text, list, counter.\n- Kinds and their schemas ([§2.3](docs/design.md#23-kinds-and-schemas)), unknown fields carried through untouched.\n- A fresh random Loro peer per process ([§3.4](docs/design.md#34-peers)).\n- `get` and `put`.\n\n## Done when\nThe spike's *text merged* and *a deletion merged* checks pass on sidedb's API.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27b0f-7c17-739b-9348-a57e6d086df8"
+      ],
+      "files": [
+        "src/"
+      ],
+      "created_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T18:55:42Z",
+      "created_by": "claude:04883633",
+      "updated_by": "claude:04883633",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-15T18:55:42Z"
+        }
+      ],
+      "sprint": "0.1",
+      "number": 2
+    },
+    {
+      "id": "01a27b0f-7c17-739b-9348-a5808cbb154a",
+      "name": "S3: The local store: one SQLite file, documents and index in one transaction",
+      "type": "feature",
+      "priority": "P1",
+      "labels": [
+        "storage"
+      ],
+      "description": "S3 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- [§4.1](docs/design.md#41-local)'s option C: one SQLite file with the documents' snapshots and pending updates.\n- A write is one transaction, documents and index together.\n- `Store::open(path, schema)`.\n\n## Done when\nA crash between a document and its index rows can't happen: a test kills a write midway and finds both or neither.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27b0f-7c17-739b-9348-a57fd329465f"
+      ],
+      "files": [
+        "src/"
+      ],
+      "created_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T18:55:42Z",
+      "created_by": "claude:04883633",
+      "updated_by": "claude:04883633",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-15T18:55:42Z"
+        }
+      ],
+      "sprint": "0.1",
+      "number": 3
+    },
+    {
+      "id": "01a27b0f-7c17-739b-9348-a581d3c7045b",
+      "name": "S4: The index: fields, links both ways, FTS5 search",
+      "type": "feature",
+      "priority": "P1",
+      "labels": [
+        "storage"
+      ],
+      "description": "S4 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- The index ([§2.4](docs/design.md#24-the-index)): fields, links both ways and FTS5 search, rebuilt from the documents when missing or older.\n- `query`, `links_of`, `search`.\n- FTS5's own copy of the text or an external-content table, decided by measuring: the spike's SQLite file was twice its snapshots ([§7.1](docs/design.md#71-what-the-spike-changed-in-the-plan)).\n\n## Done when\n10,000 items are queried in under a millisecond, as in the spike.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27b0f-7c17-739b-9348-a5808cbb154a"
+      ],
+      "files": [
+        "src/"
+      ],
+      "created_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T18:55:42Z",
+      "created_by": "claude:04883633",
+      "updated_by": "claude:04883633",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-15T18:55:42Z"
+        }
+      ],
+      "sprint": "0.1",
+      "number": 4
+    },
+    {
+      "id": "01a27b0f-7c17-739b-9348-a5827dbc8a43",
+      "name": "S5: Sync and the folder transport",
+      "type": "feature",
+      "priority": "P1",
+      "labels": [
+        "sync"
+      ],
+      "description": "S5 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- The `Transport` trait; pull, merge and push by version vectors ([§3.1](docs/design.md#31-push-pull-merge)), cheap when nothing is new.\n- Every blob checked (`decode_import_blob_meta`) before its import.\n- Concurrent writes found from both sides' history as JSON, only for items changed on both sides ([§3.3](docs/design.md#33-concurrent-writes-found)).\n- Caps on a document's size and a pull's total ([§5](docs/design.md#5-security)).\n- The folder transport.\n\n## Done when\nThe spike's *concurrent writes found* and *a corrupt blob refused* pass between two stores sharing a folder.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27b0f-7c17-739b-9348-a581d3c7045b"
+      ],
+      "files": [
+        "src/"
+      ],
+      "created_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T18:55:42Z",
+      "created_by": "claude:04883633",
+      "updated_by": "claude:04883633",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-15T18:55:42Z"
+        }
+      ],
+      "sprint": "0.1",
+      "number": 5
+    },
+    {
+      "id": "01a27b0f-7c17-739b-9348-a583c141f255",
+      "name": "S6: Derived data and events",
+      "type": "feature",
+      "priority": "P2",
+      "labels": [
+        "model"
+      ],
+      "description": "S6 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- The application's hook after every write and merge, given the merge's concurrent writes ([§2.5](docs/design.md#25-derived-data)).\n- The `events` table, and a query over time windows and buckets.\n\n## Done when\nA test kind's derived field and events come out the same on two replicas and after an index rebuild.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27b0f-7c17-739b-9348-a5827dbc8a43"
+      ],
+      "files": [
+        "src/"
+      ],
+      "created_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T18:55:42Z",
+      "created_by": "claude:04883633",
+      "updated_by": "claude:04883633",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-15T18:55:42Z"
+        }
+      ],
+      "sprint": "0.1",
+      "number": 6
+    },
+    {
+      "id": "01a27b0f-7c17-739b-9348-a5848241dff5",
+      "name": "S7: History trimmed behind every replica",
+      "type": "feature",
+      "priority": "P2",
+      "labels": [
+        "storage"
+      ],
+      "description": "S7 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n[§4.2](docs/design.md#42-no-archive-history-trimmed-instead): each replica's last version recorded; a shallow snapshot only behind all of them, over 1 MB or on demand; a replica unseen for 90 days dropped, and said so.\n\n## Done when\nThe spike's *shallow snapshot, then sync* passes, and an edit from before the trim is reported as a replica too far behind, never lost silently.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27b0f-7c17-739b-9348-a5827dbc8a43"
+      ],
+      "files": [
+        "src/"
+      ],
+      "created_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T18:55:42Z",
+      "created_by": "claude:04883633",
+      "updated_by": "claude:04883633",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-15T18:55:42Z"
+        }
+      ],
+      "sprint": "0.1",
+      "number": 7
+    },
+    {
+      "id": "01a27b0f-7c17-739b-9348-a585b8ee6d57",
+      "name": "S8: The encoding policy: fixtures per pinned Loro version",
+      "type": "feature",
+      "priority": "P2",
+      "labels": [
+        "storage"
+      ],
+      "description": "S8 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n[§4.3](docs/design.md#43-encoding): documents written by each pinned Loro version kept as fixtures, read by every upgrade in CI; the writing version recorded in the store; a store marked by a newer one is read but never written.\n\n## Done when\nCI reads the fixtures, and a store marked by a newer Loro is read-only.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27b0f-7c17-739b-9348-a57fd329465f"
+      ],
+      "files": [
+        "src/",
+        "tests/"
+      ],
+      "created_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T18:55:42Z",
+      "created_by": "claude:04883633",
+      "updated_by": "claude:04883633",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-15T18:55:42Z"
+        }
+      ],
+      "sprint": "0.1",
+      "number": 8
+    },
+    {
+      "id": "01a27b0f-7c17-739b-9348-a58620eca16e",
+      "name": "S9: Fuzzing the import",
+      "type": "test",
+      "priority": "P2",
+      "labels": [
+        "security"
+      ],
+      "description": "S9 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n`cargo fuzz` targets for a document's import and a pull's blobs ([§5](docs/design.md#5-security)).\n\n## Done when\nAn hour's run on each target ends without a crash or an unbounded allocation.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27b0f-7c17-739b-9348-a5827dbc8a43"
+      ],
+      "files": [
+        "fuzz/"
+      ],
+      "created_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T18:55:42Z",
+      "created_by": "claude:04883633",
+      "updated_by": "claude:04883633",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-15T18:55:42Z"
+        }
+      ],
+      "sprint": "0.1",
+      "number": 9
+    },
+    {
+      "id": "01a27b0f-7c17-739b-9348-a587a45ebbac",
+      "name": "S10: The git-ref transport",
+      "type": "feature",
+      "priority": "P1",
+      "labels": [
+        "sync"
+      ],
+      "description": "S10 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- [§3.2](docs/design.md#32-the-git-ref-transport): the fan-out tree and `store.json`; pull by tree diff; push by compare-and-set under the clone's lock, with retries; offline; a remote ref rewritten or deleted ([§5](docs/design.md#5-security)).\n- Integration tests on real git.\n- The costs the spike didn't measure: a commit for a sync of 1, 20 and 1,000 items, and the tree diff.\n\n## Done when\nTwo clones of one bare repository converge, offline edits included, on all three platforms; a sync with nothing new costs one remote query and writes nothing.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27b0f-7c17-739b-9348-a5827dbc8a43"
+      ],
+      "files": [
+        "src/",
+        "tests/"
+      ],
+      "created_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T18:55:42Z",
+      "created_by": "claude:04883633",
+      "updated_by": "claude:04883633",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-15T18:55:42Z"
+        }
+      ],
+      "sprint": "0.1",
+      "number": 10
+    },
+    {
+      "id": "01a27b0f-7c17-739b-9348-a588b913193e",
+      "name": "S11: Export, history, docs, and 0.1 on crates.io",
+      "type": "feature",
+      "priority": "P2",
+      "labels": [
+        "release"
+      ],
+      "description": "S11 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- `export --json` ([§4.4](docs/design.md#44-readable-without-loro)) and `history`.\n- The docs others need ([§6](docs/design.md#6-the-crate-in-public)): the model, the merge, trimming, the encoding caveat.\n- Version 0.1 on crates.io.\n\n## Done when\n0.1 is published, with the maintainer's approval.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27b0f-7c17-739b-9348-a583c141f255",
+        "01a27b0f-7c17-739b-9348-a5848241dff5",
+        "01a27b0f-7c17-739b-9348-a585b8ee6d57",
+        "01a27b0f-7c17-739b-9348-a58620eca16e",
+        "01a27b0f-7c17-739b-9348-a587a45ebbac"
+      ],
+      "files": [
+        "src/",
+        "README.md"
+      ],
+      "created_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T18:55:42Z",
+      "created_by": "claude:04883633",
+      "updated_by": "claude:04883633",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-15T18:55:42Z"
+        }
+      ],
+      "sprint": "0.1",
+      "number": 11
+    }
+  ]
+}
