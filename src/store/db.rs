@@ -10,6 +10,7 @@ use loro::{ExportMode, LoroDoc, VersionVector};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::index;
+use crate::encoding::{LORO_VERSION, is_newer_loro};
 use crate::{Error, Item, ItemId, Kind, KindSchema, ReplicaId, Result};
 
 /// The file's format, in SQLite's `user_version`; a later sidedb that changes it migrates from every earlier one.
@@ -83,6 +84,28 @@ pub(crate) fn replica(conn: &Connection) -> Result<ReplicaId> {
         [id.to_string()],
     )?;
     Ok(id)
+}
+
+/// The Loro version that last wrote the store (design §4.3): `None` when it's this sidedb's or earlier, now recorded
+/// as this one's; the later version when it's later, and the store is to be read and never written.
+pub(crate) fn newer_loro(conn: &Connection) -> Result<Option<String>> {
+    let recorded: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'loro'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    match recorded {
+        Some(found) if is_newer_loro(&found) => Ok(Some(found)),
+        Some(found) if found == LORO_VERSION => Ok(None),
+        _ => {
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('loro', ?1)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                [LORO_VERSION],
+            )?;
+            Ok(None)
+        }
+    }
 }
 
 /// Replaces the item's stored document with `doc` whole, its pending updates folded in: how a trimmed document

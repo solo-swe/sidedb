@@ -19,6 +19,7 @@
 
 mod change;
 mod derive;
+mod encoding;
 mod error;
 mod item;
 mod query;

@@ -33,6 +33,8 @@ pub struct Store {
     conn: Connection,
     /// Items [`Store::trim`] asked to trim at the next sync.
     trim_requests: BTreeSet<ItemId>,
+    /// The later Loro version that wrote the store, when one did: it's read, never written (design §4.3).
+    newer_loro: Option<String>,
 }
 
 impl Store {
@@ -64,6 +66,7 @@ impl Store {
         })?;
         derive::refresh(&tx, &schema, &indexed.into_iter().collect())?;
         let replica = db::replica(&tx)?;
+        let newer_loro = db::newer_loro(&tx)?;
         tx.commit()?;
         Ok(Self {
             schema,
@@ -72,7 +75,19 @@ impl Store {
             replica,
             conn,
             trim_requests: BTreeSet::new(),
+            newer_loro,
         })
+    }
+
+    /// Refuses a write to a store a later Loro wrote: its documents may be in an encoding this one can't write back.
+    fn writable(&self) -> Result<()> {
+        match &self.newer_loro {
+            Some(found) => Err(Error::NewerLoro {
+                found: found.clone(),
+                supported: crate::encoding::LORO_VERSION.to_owned(),
+            }),
+            None => Ok(()),
+        }
     }
 
     /// This replica's ID, kept in its file: transports record replicas by it (design §4.2).
@@ -110,7 +125,8 @@ impl Store {
     /// - [`Error::TextOutOfRange`] for a text edit past the text's end;
     /// - [`Error::UnknownRelation`] or [`Error::LinkTargetKind`] for a link the kind doesn't allow; a target this
     ///   replica doesn't have yet is allowed, since a sync may bring it;
-    /// - [`Error::UnknownLink`] for removing a link the item doesn't have.
+    /// - [`Error::UnknownLink`] for removing a link the item doesn't have;
+    /// - [`Error::NewerLoro`] for a store a later Loro wrote: it's read, never written.
     pub fn put(&mut self, change: Change) -> Result<ItemId> {
         let mut ids = self.put_all([change])?;
         Ok(ids.remove(0))
@@ -121,6 +137,7 @@ impl Store {
     /// # Errors
     /// As [`Store::put`], for the first change refused.
     pub fn put_all(&mut self, changes: impl IntoIterator<Item = Change>) -> Result<Vec<ItemId>> {
+        self.writable()?;
         // Immediate: the items are read and written under the write lock, so another process's write to one can't
         // land in between and be folded away
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;

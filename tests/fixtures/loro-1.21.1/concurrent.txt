@@ -1,0 +1,7 @@
+id 01a27b6c-405c-7746-82c5-514d9c540e0e
+kind task
+deleted false
+field description Text("A. Base.")
+field notes List([String("from b")])
+field status Scalar(String("b"))
+field title Scalar(String("Concurrent"))

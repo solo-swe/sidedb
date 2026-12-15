@@ -1,0 +1,13 @@
+id 01a27b6c-4058-74db-8bc1-eb2c5b17ccfa
+kind task
+deleted false
+field description Text("Edited. Text, with ünïcödé and a line\nbreak.")
+field done Scalar(Bool(false))
+field estimate Scalar(Float(2.5))
+field meta Scalar(Map({"k": String("v"), "n": Int(-3)}))
+field notes List([String("first note"), Int(2)])
+field status Scalar(String("todo"))
+field tags Scalar(List([String("a"), Int(7), Null]))
+field title Scalar(String("Every field"))
+field votes Counter(2.0)
+link 01a27b6c-4058-74db-8bc1-eb2bf3eb5387 Link { rel: "depends_on", target: ItemId(01a27b6c-4057-738d-ae16-5bfede279825), attrs: {} }

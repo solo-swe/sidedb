@@ -1,0 +1,3 @@
+# The encoding fixtures (design §4.3) are read byte for byte: never converted
+tests/fixtures/**/*.loro binary
+tests/fixtures/**/*.sqlite binary

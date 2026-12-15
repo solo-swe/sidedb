@@ -20,6 +20,7 @@ use std::process::{Command, Output, Stdio};
 use loro::LoroDoc;
 
 use super::{RemoteItem, ReplicaRecord, Transport, TransportError, Version};
+use crate::encoding::{LORO_VERSION, is_newer_loro};
 use crate::{ItemId, ReplicaId};
 
 /// The store's format in `store.json`.
@@ -47,6 +48,8 @@ pub struct GitTransport {
     pending: Vec<(ItemId, Vec<u8>)>,
     /// The `store.json` blob last found to be one this sidedb reads and writes.
     checked_store_json: Option<String>,
+    /// The later Loro version that wrote the remote store, when one did: it's pulled from, never pushed to.
+    newer_loro: Option<String>,
     /// The listed tree's record of replicas (design §4.2): each one's last merged commit and when; and the blob it
     /// was read from.
     replicas: BTreeMap<ReplicaId, ReplicaLine>,
@@ -113,6 +116,7 @@ impl GitTransport {
             read: HashMap::new(),
             pending: Vec::new(),
             checked_store_json: None,
+            newer_loro: None,
             replicas: BTreeMap::new(),
             replicas_blob: None,
         };
@@ -254,15 +258,20 @@ impl Transport for GitTransport {
             store_json,
             replicas,
         } = TreeListing::parse(&tree.stdout);
-        if let Some(oid) = store_json
-            && self.checked_store_json.as_ref() != Some(&oid)
-        {
-            let bytes = cat_blobs(&self.repo, &[&oid])?
-                .pop()
-                .map(|(_, bytes)| bytes)
-                .unwrap_or_default();
-            check_store_json(&bytes)?;
-            self.checked_store_json = Some(oid);
+        match store_json {
+            Some(oid) if self.checked_store_json.as_ref() != Some(&oid) => {
+                let bytes = cat_blobs(&self.repo, &[&oid])?
+                    .pop()
+                    .map(|(_, bytes)| bytes)
+                    .unwrap_or_default();
+                self.newer_loro = check_store_json(&bytes)?;
+                self.checked_store_json = Some(oid);
+            }
+            Some(_) => {}
+            None => {
+                self.newer_loro = None;
+                self.checked_store_json = None;
+            }
         }
         if replicas != self.replicas_blob {
             self.replicas = match &replicas {
@@ -361,6 +370,17 @@ impl Transport for GitTransport {
             );
         }
         let record_only = self.pending.is_empty();
+        if let Some(found) = &self.newer_loro {
+            // Read, never written (design §4.3): not even a replica's record
+            if record_only {
+                return Ok(Vec::new());
+            }
+            self.pending.clear();
+            return Err(TransportError::NewerLoro {
+                found: found.clone(),
+                supported: LORO_VERSION.to_owned(),
+            });
+        }
         if record_only && !(first_record && replicas.contains_key(&record.replica)) {
             return Ok(Vec::new());
         }
@@ -523,10 +543,8 @@ impl GitTransport {
             self.versions.insert(oid.clone(), version_of_blob(document));
             self.versions_changed = true;
         }
-        let store_json = format!(
-            "{{\"format\":{STORE_FORMAT},\"fan_out\":2,\"loro\":\"{}\"}}\n",
-            loro::LORO_VERSION
-        );
+        let store_json =
+            format!("{{\"format\":{STORE_FORMAT},\"fan_out\":2,\"loro\":\"{LORO_VERSION}\"}}\n");
         let store_json_oid = text(&run(
             &self.repo,
             &["hash-object", "-w", "--stdin"],
@@ -709,23 +727,22 @@ fn unique(prefix: &str) -> String {
     format!("{prefix}-{}-{n}.tmp", std::process::id())
 }
 
-/// Refuses a `store.json` of a later format or another fan-out. Only its two numbers are read, without a JSON parser:
-/// a field that's missing or isn't a number counts as this sidedb's own value, and the rest is ignored.
-fn check_store_json(bytes: &[u8]) -> Result<(), TransportError> {
+/// Refuses a `store.json` of a later format or another fan-out, and returns the Loro version that wrote it when it's
+/// later than this sidedb's (design §4.3). Only its three values are read, without a JSON parser: a field that's
+/// missing or doesn't read counts as this sidedb's own value, and the rest is ignored.
+fn check_store_json(bytes: &[u8]) -> Result<Option<String>, TransportError> {
     let json = String::from_utf8_lossy(bytes);
-    let number = |key: &str, default: u64| -> u64 {
-        let Some(at) = json.find(&format!("\"{key}\"")) else {
-            return default;
-        };
+    // What follows `"key":`, its leading spaces skipped
+    let value_of = |key: &str| -> Option<&str> {
+        let at = json.find(&format!("\"{key}\""))?;
         let rest = json[at + key.len() + 2..].trim_start();
-        let Some(rest) = rest.strip_prefix(':') else {
+        Some(rest.strip_prefix(':')?.trim_start())
+    };
+    let number = |key: &str, default: u64| -> u64 {
+        let Some(value) = value_of(key) else {
             return default;
         };
-        let digits: String = rest
-            .trim_start()
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
+        let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
         digits.parse().unwrap_or(default)
     };
     let (found, fan_out) = (number("format", STORE_FORMAT), number("fan_out", 2));
@@ -736,7 +753,11 @@ fn check_store_json(bytes: &[u8]) -> Result<(), TransportError> {
             supported: STORE_FORMAT,
         });
     }
-    Ok(())
+    let loro = value_of("loro")
+        .and_then(|value| value.strip_prefix('"'))
+        .and_then(|value| value.split_once('"'))
+        .map(|(version, _)| version.to_owned());
+    Ok(loro.filter(|version| is_newer_loro(version)))
 }
 
 /// The version a blob's header names. A blob whose header doesn't read lists with an empty version: nothing to pull,
@@ -831,6 +852,27 @@ mod tests {
             assert_eq!(
                 check_store_json(json.as_bytes()).is_ok(),
                 accepted,
+                "{json:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn store_json_names_the_loro_that_wrote_it_when_its_later() {
+        let ours = format!(r#"{{"format":1,"loro":"{LORO_VERSION}"}}"#);
+        let cases = [
+            (ours.as_str(), None),
+            (r#"{"format":1,"loro":"0.1.0"}"#, None),
+            (r#"{"format":1}"#, None),
+            (r#"{"format":1,"loro":17}"#, None),
+            (r#"{"format":1,"loro":"99.0.0"}"#, Some("99.0.0")),
+            (r#"{"format":1, "loro" : "99.0.0"}"#, Some("99.0.0")),
+            (r#"{"format":1,"loro":"garbage"}"#, Some("garbage")),
+        ];
+        for (json, newer) in cases {
+            assert_eq!(
+                check_store_json(json.as_bytes()).unwrap().as_deref(),
+                newer,
                 "{json:?}"
             );
         }

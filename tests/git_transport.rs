@@ -182,29 +182,28 @@ fn a_sync_with_nothing_new_writes_nothing() {
     assert_eq!(git(&clone_a, &["count-objects", "-v"]), objects_before);
 }
 
-#[test]
-fn a_store_of_a_later_format_is_neither_read_nor_written() {
-    let scratch = Scratch::new("format");
-    let bare = scratch.bare("remote.git");
-    let (clone_a, mut a) = (scratch.clone_dir("a"), scratch.store("a"));
-    a.put(Change::create("task").set("title", "T")).unwrap();
-    a.sync(&mut transport(&clone_a, &bare)).unwrap();
-    // A later sidedb rewrites store.json
+/// Pushes a commit on the remote's data ref whose `store.json` is `json`, as a later sidedb would; returns it
+fn rewrite_store_json(
+    scratch: &Scratch,
+    clone_a: &std::path::Path,
+    bare: &std::path::Path,
+    json: &[u8],
+) -> String {
     let remote = bare.to_str().unwrap();
     git(
-        &clone_a,
+        clone_a,
         &[
             "fetch",
             "--quiet",
             remote,
-            &format!("{DATA_REF}:refs/later"),
+            &format!("+{DATA_REF}:refs/later"),
         ],
     );
     let index = scratch.0.join("later-index");
     let run = |args: &[&str], input: &[u8]| {
         use std::io::Write;
         let mut child = std::process::Command::new("git")
-            .current_dir(&clone_a)
+            .current_dir(clone_a)
             .env("GIT_INDEX_FILE", &index)
             .args(args)
             .stdin(std::process::Stdio::piped())
@@ -217,10 +216,7 @@ fn a_store_of_a_later_format_is_neither_read_nor_written() {
             .trim()
             .to_owned()
     };
-    let blob = run(
-        &["hash-object", "-w", "--stdin"],
-        br#"{"format":2,"fan_out":2}"#,
-    );
+    let blob = run(&["hash-object", "-w", "--stdin"], json);
     run(&["read-tree", "refs/later"], b"");
     run(
         &[
@@ -232,7 +228,7 @@ fn a_store_of_a_later_format_is_neither_read_nor_written() {
     );
     let tree = run(&["write-tree"], b"");
     let commit = git(
-        &clone_a,
+        clone_a,
         &[
             "-c",
             "user.name=t",
@@ -247,9 +243,20 @@ fn a_store_of_a_later_format_is_neither_read_nor_written() {
         ],
     );
     git(
-        &clone_a,
+        clone_a,
         &["push", "--quiet", remote, &format!("{commit}:{DATA_REF}")],
     );
+    commit
+}
+
+#[test]
+fn a_store_of_a_later_format_is_neither_read_nor_written() {
+    let scratch = Scratch::new("format");
+    let bare = scratch.bare("remote.git");
+    let (clone_a, mut a) = (scratch.clone_dir("a"), scratch.store("a"));
+    a.put(Change::create("task").set("title", "T")).unwrap();
+    a.sync(&mut transport(&clone_a, &bare)).unwrap();
+    let commit = rewrite_store_json(&scratch, &clone_a, &bare, br#"{"format":2,"fan_out":2}"#);
 
     a.put(Change::create("task").set("title", "not pushed"))
         .unwrap();
@@ -262,6 +269,39 @@ fn a_store_of_a_later_format_is_neither_read_nor_written() {
         "{error}"
     );
     assert_eq!(git(&bare, &["rev-parse", DATA_REF]), commit);
+}
+
+#[test]
+fn a_remote_store_a_later_loro_wrote_is_pulled_from_and_never_pushed_to() {
+    let scratch = Scratch::new("later-loro");
+    let bare = scratch.bare("remote.git");
+    let (clone_a, clone_b) = (scratch.clone_dir("a"), scratch.clone_dir("b"));
+    let (mut a, mut b) = (scratch.store("a"), scratch.store("b"));
+    let id = a.put(Change::create("task").set("title", "T")).unwrap();
+    a.sync(&mut transport(&clone_a, &bare)).unwrap();
+    let commit = rewrite_store_json(
+        &scratch,
+        &clone_a,
+        &bare,
+        br#"{"format":1,"fan_out":2,"loro":"99.0.0"}"#,
+    );
+
+    // Read: a new replica pulls the item; its own record isn't written
+    assert_eq!(
+        b.sync(&mut transport(&clone_b, &bare)).unwrap().pulled,
+        [id]
+    );
+    assert_eq!(git(&bare, &["rev-parse", DATA_REF]), commit);
+    // Never written: a change is refused at the push, and stays here
+    b.put(Change::update(id).set("status", "kept here"))
+        .unwrap();
+    let error = b.sync(&mut transport(&clone_b, &bare)).unwrap_err();
+    assert!(
+        matches!(&error, sidedb::Error::Transport(TransportError::NewerLoro { found, .. }) if found == "99.0.0"),
+        "{error}"
+    );
+    assert_eq!(git(&bare, &["rev-parse", DATA_REF]), commit);
+    assert_eq!(status(&b, id), Some(Value::Scalar("kept here".into())));
 }
 
 #[test]

@@ -47,6 +47,12 @@ pub enum Error {
         "the store's file is in format {found}, written by a later sidedb: this one reads format {supported}"
     )]
     NewerStoreFormat { found: i64, supported: i64 },
+    /// The store was written with a later Loro than this sidedb's (design §4.3): it reads the store, and never writes
+    /// it, which an older Loro's documents might not be readable by the newer.
+    #[error(
+        "the store was written with Loro {found}, later than this sidedb's {supported}: it's read, never written; upgrade sidedb to write to it"
+    )]
+    NewerLoro { found: String, supported: String },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

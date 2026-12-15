@@ -320,6 +320,23 @@ Loro's docs state no promise that 1.x stays able to read what an earlier 1.x wro
 - **Recorded:** `store.json` records the Loro version that wrote the store. A sidedb that finds a newer one refuses to
   write, says to upgrade, and still reads.
 
+**As built (S8):**
+- **Fixtures:** `tests/fixtures/loro-<version>/` holds, for each pinned Loro:
+  - documents sidedb wrote: every field type with a link, a deleted item, a concurrent merge, a shallow snapshot;
+  - a store file;
+  - next to each, the item as sidedb read it then.
+  `tests/encoding_fixtures.rs` reads every version's folder as a sync would, with the checks and the merge, and
+  fails when the pinned version has none. An upgrade writes its own with the ignored
+  `write_fixtures_for_the_pinned_loro`, which never rewrites a folder, and commits them.
+- **The local store** records the Loro version in its `meta` table (set at open when it's this one's or earlier). One
+  a later Loro wrote opens, and reads, queries and searches work. A put or a sync is refused with `Error::NewerLoro`.
+  The index may still be rebuilt from the documents, since it's derived.
+- **The git ref:** a `store.json` naming a later Loro (or one that doesn't parse) lets a sync pull. Its push is refused
+  with `TransportError::NewerLoro`, and nothing is committed, not even the replica's record. The change stays in the
+  local store.
+- **The folder transport** records no version: an older sidedb that can't read a newer document refuses it as corrupt
+  (§3.3) and reports it, so nothing is lost silently.
+
 ### 4.4 Readable without Loro
 
 `sidedb export --json` writes every item as JSON: its fields, links and history summary. It's the way out, the input

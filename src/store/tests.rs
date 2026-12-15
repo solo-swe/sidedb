@@ -399,6 +399,65 @@ fn a_store_of_format_1_is_migrated() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+fn set_loro_marker(path: &std::path::Path, version: &str) {
+    Connection::open(path)
+        .unwrap()
+        .execute("UPDATE meta SET value = ?1 WHERE key = 'loro'", [version])
+        .unwrap();
+}
+
+fn loro_marker(path: &std::path::Path) -> String {
+    Connection::open(path)
+        .unwrap()
+        .query_row("SELECT value FROM meta WHERE key = 'loro'", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_store_records_the_loro_that_writes_it() {
+    let dir = tempdir();
+    let path = dir.join("items.sqlite");
+    drop(Store::open(&path, schema()).unwrap());
+    assert_eq!(loro_marker(&path), crate::encoding::LORO_VERSION);
+    // An earlier Loro's store is this one's from now on
+    set_loro_marker(&path, "0.1.0");
+    let mut store = Store::open(&path, schema()).unwrap();
+    task(&mut store, "T", "Written.");
+    drop(store);
+    assert_eq!(loro_marker(&path), crate::encoding::LORO_VERSION);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_store_a_later_loro_wrote_is_read_and_never_written() {
+    let dir = tempdir();
+    let path = dir.join("items.sqlite");
+    let id = {
+        let mut store = Store::open(&path, schema()).unwrap();
+        task(&mut store, "Sign-in page", "Readable.")
+    };
+    set_loro_marker(&path, "99.0.0");
+    let mut store = Store::open(&path, schema()).unwrap();
+    assert_eq!(field(&store, id, "description"), text("Readable."));
+    assert_eq!(store.query(&crate::Query::kind("task")).unwrap(), [id]);
+    let refused = store.put(Change::update(id).set("title", "No"));
+    assert!(
+        matches!(&refused, Err(Error::NewerLoro { found, .. }) if found == "99.0.0"),
+        "{refused:?}"
+    );
+    let mut folder = crate::FolderTransport::new(dir.join("shared"));
+    assert!(matches!(
+        store.sync(&mut folder),
+        Err(Error::NewerLoro { .. })
+    ));
+    drop(store);
+    assert_eq!(loro_marker(&path), "99.0.0");
+    assert!(!dir.join("shared").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_file_that_isnt_a_database_is_refused() {
     let dir = tempdir();

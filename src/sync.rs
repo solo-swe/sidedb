@@ -140,6 +140,11 @@ pub enum TransportError {
         fan_out: u64,
         supported: u64,
     },
+    /// The transport's store was written with a later Loro (design §4.3): this sidedb pulls from it, and never pushes.
+    #[error(
+        "the remote store was written with Loro {found}, later than this sidedb's {supported}: it's read, never written; upgrade sidedb to push"
+    )]
+    NewerLoro { found: String, supported: String },
     /// A git command failed: its arguments and what it printed on stderr, never item text.
     #[error("git {command}: {stderr}")]
     Git { command: String, stderr: String },

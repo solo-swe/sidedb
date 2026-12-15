@@ -344,7 +344,7 @@
       "description": "S7 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n[§4.2](docs/design.md#42-no-archive-history-trimmed-instead): each replica's last version recorded; a shallow snapshot only behind all of them, over 1 MB or on demand; a replica unseen for 90 days dropped, and said so.\n\n## Done when\nThe spike's *shallow snapshot, then sync* passes, and an edit from before the trim is reported as a replica too far behind, never lost silently.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a5827dbc8a43"
       ],
@@ -352,7 +352,7 @@
         "src/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T20:20:57Z",
+      "updated_at": "2026-12-15T20:32:40Z",
       "created_by": "claude:04883633",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -368,6 +368,21 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
+      },
+      "commit": "cfc0d4fedd824de20c2cfa4274869a5025264546",
+      "completed_at": "2026-12-15T20:32:40Z",
+      "completed_by": "claude:dfa9ff76",
+      "notes": [
+        {
+          "at": "2026-12-15T20:32:40Z",
+          "kind": "outcome",
+          "text": "ReplicaId kept in the store file (format 2, migrates from 1). Git ref gains a replicas file: each replica, the commit it last merged whole, and when. trim_floor = what every live record commit holds of the item. Trim at push over 1 MiB or on Store::trim, a shallow snapshot here and pushed. Dropped replicas reported. Edits from before a trim refused as TooFarBehind, both copies kept. Folder transport never trims (no history). Design 4.2 and 5 updated.",
+          "by": "claude:dfa9ff76"
+        }
+      ],
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
       }
     },
     {
@@ -381,7 +396,7 @@
       "description": "S8 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n[§4.3](docs/design.md#43-encoding): documents written by each pinned Loro version kept as fixtures, read by every upgrade in CI; the writing version recorded in the store; a store marked by a newer one is read but never written.\n\n## Done when\nCI reads the fixtures, and a store marked by a newer Loro is read-only.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a57fd329465f"
       ],
@@ -390,9 +405,9 @@
         "tests/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T20:32:45Z",
       "created_by": "claude:04883633",
-      "updated_by": "claude:04883633",
+      "updated_by": "claude:dfa9ff76",
       "sprint_history": [
         {
           "sprint": "0.1",
@@ -400,7 +415,13 @@
         }
       ],
       "sprint": "0.1",
-      "number": 8
+      "number": 8,
+      "started_at": "2026-12-15T20:32:45Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27b0f-7c17-739b-9348-a58620eca16e",

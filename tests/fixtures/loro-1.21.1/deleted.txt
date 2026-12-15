@@ -1,0 +1,4 @@
+id 01a27b6c-405b-76b5-a2c1-1b6a65871ed4
+kind task
+deleted true
+field title Scalar(String("Deleted"))

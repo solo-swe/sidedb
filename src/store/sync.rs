@@ -23,8 +23,10 @@ impl Store {
     /// with the default [`SyncLimits`].
     ///
     /// # Errors
-    /// [`Error::Transport`](crate::Error::Transport) when the transport fails; [`Error::Sqlite`](crate::Error::Sqlite)
-    /// when the store's file does. What was merged before the failure stays merged.
+    /// [`Error::Transport`](crate::Error::Transport) when the transport fails, also when it refuses a push to a remote
+    /// store a later Loro wrote; [`Error::Sqlite`](crate::Error::Sqlite) when the store's file does;
+    /// [`Error::NewerLoro`](crate::Error::NewerLoro) for a store a later Loro wrote, before anything is pulled. What was
+    /// merged before a failure stays merged.
     pub fn sync(&mut self, transport: &mut dyn Transport) -> Result<SyncReport> {
         self.sync_with(transport, SyncLimits::default())
     }
@@ -42,6 +44,8 @@ impl Store {
         transport: &mut dyn Transport,
         limits: SyncLimits,
     ) -> Result<SyncReport> {
+        // A merge writes to the store as much as a put does
+        self.writable()?;
         let mut report = SyncReport::default();
         let now = now_millis();
         let ttl = i64::try_from(limits.replica_ttl.as_millis()).unwrap_or(i64::MAX);
