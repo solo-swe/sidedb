@@ -39,6 +39,12 @@ pub enum Error {
     Loro(#[from] loro::LoroError),
     #[error("Loro couldn't export a document: {0}")]
     LoroExport(#[from] loro::LoroEncodeError),
+    #[error("the store's file: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(
+        "the store's file is in format {found}, written by a later sidedb: this one reads format {supported}"
+    )]
+    NewerStoreFormat { found: i64, supported: i64 },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

@@ -10,7 +10,7 @@
 //!     "task",
 //!     KindSchema::new().field("title", FieldType::Scalar).field("description", FieldType::Text),
 //! );
-//! let mut store = Store::in_memory(schema);
+//! let mut store = Store::in_memory(schema)?; // or Store::open(path, schema)
 //! let id = store.put(Change::create("task").set("title", "Sign-in page").set_text("description", "Signs people in."))?;
 //! let task = store.get(id)?.expect("just written");
 //! assert_eq!(task.field("description"), Some(&Value::Text("Signs people in.".into())));

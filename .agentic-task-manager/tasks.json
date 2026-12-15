@@ -84,7 +84,7 @@
       "description": "S2 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- The item ([§2.1](docs/design.md#21-item)): a UUID v7 ID, a kind set once, fields, links, one Loro document per item.\n- The value types: scalar, text, list, counter.\n- Kinds and their schemas ([§2.3](docs/design.md#23-kinds-and-schemas)), unknown fields carried through untouched.\n- A fresh random Loro peer per process ([§3.4](docs/design.md#34-peers)).\n- `get` and `put`.\n\n## Done when\nThe spike's *text merged* and *a deletion merged* checks pass on sidedb's API.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a57e6d086df8"
       ],
@@ -92,7 +92,7 @@
         "src/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T19:36:26Z",
+      "updated_at": "2026-12-15T19:45:27Z",
       "created_by": "claude:04883633",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -108,6 +108,21 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
+      },
+      "commit": "a811a0880008ac0152e686670749b62a9c656fb4",
+      "completed_at": "2026-12-15T19:45:27Z",
+      "completed_by": "claude:dfa9ff76",
+      "notes": [
+        {
+          "at": "2026-12-15T19:45:27Z",
+          "kind": "outcome",
+          "text": "Item, Change, Schema, Store (in memory, S3 makes it SQLite) with get and put. Root containers per text, list and counter field. One random peer per store. The spike checks text merged and deletion merged pass. New deps uuid and thiserror (approved). Found a blob identity gap and added it to SDB-5.",
+          "by": "claude:dfa9ff76"
+        }
+      ],
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
       }
     },
     {
@@ -121,7 +136,7 @@
       "description": "S3 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- [§4.1](docs/design.md#41-local)'s option C: one SQLite file with the documents' snapshots and pending updates.\n- A write is one transaction, documents and index together.\n- `Store::open(path, schema)`.\n\n## Done when\nA crash between a document and its index rows can't happen: a test kills a write midway and finds both or neither.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a57fd329465f"
       ],
@@ -129,9 +144,9 @@
         "src/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T19:45:31Z",
       "created_by": "claude:04883633",
-      "updated_by": "claude:04883633",
+      "updated_by": "claude:dfa9ff76",
       "sprint_history": [
         {
           "sprint": "0.1",
@@ -139,7 +154,13 @@
         }
       ],
       "sprint": "0.1",
-      "number": 3
+      "number": 3,
+      "started_at": "2026-12-15T19:45:31Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27b0f-7c17-739b-9348-a581d3c7045b",

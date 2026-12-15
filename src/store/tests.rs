@@ -60,15 +60,25 @@ fn sync(a: &mut Store, b: &mut Store, id: ItemId) {
     b.merge(id, &from_a).unwrap();
 }
 
+fn memory(schema: Schema) -> Store {
+    Store::in_memory(schema).unwrap()
+}
+
+fn load(bytes: &[u8]) -> loro::LoroResult<LoroDoc> {
+    let doc = LoroDoc::new();
+    doc.import(bytes)?;
+    Ok(doc)
+}
+
 fn replica_of(store: &Store, id: ItemId, schema: Schema) -> Store {
-    let mut replica = Store::in_memory(schema);
+    let mut replica = memory(schema);
     replica.merge(id, &store.snapshot(id)).unwrap();
     replica
 }
 
 #[test]
 fn a_created_item_reads_back() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let id = task(&mut store, "Sign-in page", "Signs people in.");
     let item = store.get(id).unwrap().unwrap();
     assert_eq!(item.id(), id);
@@ -82,7 +92,7 @@ fn a_created_item_reads_back() {
 
 #[test]
 fn an_item_with_no_fields_reads_back() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let id = store.put(Change::create("task")).unwrap();
     let item = store.get(id).unwrap().unwrap();
     assert_eq!(item.fields().count(), 0);
@@ -91,7 +101,7 @@ fn an_item_with_no_fields_reads_back() {
 
 #[test]
 fn each_create_has_its_own_id() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let a = task(&mut store, "a", "");
     let b = task(&mut store, "b", "");
     assert_ne!(a, b);
@@ -101,13 +111,13 @@ fn each_create_has_its_own_id() {
 
 #[test]
 fn a_missing_item_is_none() {
-    let store = Store::in_memory(schema());
+    let store = memory(schema());
     assert_eq!(store.get(ItemId::generate()).unwrap(), None);
 }
 
 #[test]
 fn an_update_to_a_missing_item_is_refused() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let id = ItemId::generate();
     let refused = store.put(Change::update(id).set("title", "x"));
     assert!(matches!(refused, Err(Error::ItemNotFound(missing)) if missing == id));
@@ -115,14 +125,14 @@ fn an_update_to_a_missing_item_is_refused() {
 
 #[test]
 fn an_unknown_kind_is_refused() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let refused = store.put(Change::create("comment"));
     assert!(matches!(refused, Err(Error::UnknownKind(k)) if k == Kind::from("comment")));
 }
 
 #[test]
 fn every_field_type_is_written_and_read() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let id = task(&mut store, "T", "middle");
     store
         .put(
@@ -147,7 +157,7 @@ fn every_field_type_is_written_and_read() {
 
 #[test]
 fn set_text_replaces_the_text() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let id = task(&mut store, "T", "old words here");
     store
         .put(Change::update(id).set_text("description", "new words"))
@@ -161,7 +171,7 @@ fn set_text_replaces_the_text() {
 
 #[test]
 fn text_positions_count_characters_not_bytes() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let id = task(&mut store, "T", "çé✓");
     store
         .put(
@@ -175,7 +185,7 @@ fn text_positions_count_characters_not_bytes() {
 
 #[test]
 fn a_scalar_is_unset() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let id = task(&mut store, "T", "");
     store.put(Change::update(id).unset("status")).unwrap();
     assert_eq!(field(&store, id, "status"), None);
@@ -183,7 +193,7 @@ fn a_scalar_is_unset() {
 
 #[test]
 fn a_field_the_kind_lacks_is_refused() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let refused = store.put(Change::create("review").set("status", "open"));
     assert!(
         matches!(refused, Err(Error::UnknownField { kind, field }) if kind == Kind::from("review") && field == "status")
@@ -231,7 +241,7 @@ fn a_field_written_as_another_type_is_refused() {
         ),
     ];
     for (change, name, expected_actual, expected_written) in cases {
-        let mut store = Store::in_memory(schema());
+        let mut store = memory(schema());
         match store.put(change) {
             Err(Error::FieldTypeMismatch {
                 field,
@@ -250,7 +260,7 @@ fn a_field_written_as_another_type_is_refused() {
 
 #[test]
 fn a_text_edit_at_the_end_is_allowed_and_past_it_refused() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let id = task(&mut store, "T", "abc");
     store
         .put(Change::update(id).insert_text("description", 3, "d"))
@@ -294,7 +304,7 @@ fn a_text_edit_at_the_end_is_allowed_and_past_it_refused() {
 
 #[test]
 fn a_refused_change_writes_nothing() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let id = task(&mut store, "T", "abc");
     let before = store.get(id).unwrap();
     let refused = store.put(
@@ -308,12 +318,118 @@ fn a_refused_change_writes_nothing() {
 
     let refused_create = store.put(Change::create("task").set("title", "x").set("nope", 1));
     assert!(refused_create.is_err());
-    assert_eq!(store.snapshots.len(), 1);
+    assert_eq!(rows(&store, "items"), 1);
+    assert_eq!(rows(&store, "item_index"), 1);
+    assert_eq!(rows(&store, "updates"), 0);
+}
+
+fn rows(store: &Store, table: &str) -> i64 {
+    store
+        .conn
+        .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn a_store_reopens_with_its_items() {
+    let dir = tempdir();
+    let path = dir.join("items.sqlite");
+    let id = {
+        let mut store = Store::open(&path, schema()).unwrap();
+        let id = task(&mut store, "T", "kept");
+        store.put(Change::update(id).set("status", "done")).unwrap();
+        id
+    };
+    let store = Store::open(&path, schema()).unwrap();
+    assert_eq!(field(&store, id, "description"), text("kept"));
+    assert_eq!(field(&store, id, "status"), scalar("done"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_store_of_a_later_format_is_refused() {
+    let dir = tempdir();
+    let path = dir.join("items.sqlite");
+    drop(Store::open(&path, schema()).unwrap());
+    Connection::open(&path)
+        .unwrap()
+        .pragma_update(None, "user_version", db::FORMAT + 1)
+        .unwrap();
+    let refused = Store::open(&path, schema());
+    assert!(
+        matches!(refused, Err(Error::NewerStoreFormat { found, supported }) if found == db::FORMAT + 1 && supported == db::FORMAT)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_file_that_isnt_a_database_is_refused() {
+    let dir = tempdir();
+    let path = dir.join("items.sqlite");
+    std::fs::write(
+        &path,
+        b"not a database, just some bytes long enough to have a header",
+    )
+    .unwrap();
+    assert!(matches!(
+        Store::open(&path, schema()),
+        Err(Error::Sqlite(_))
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A folder of the test's own, under the system's temporary folder
+fn tempdir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("sidedb-test-{}", ItemId::generate()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn writes_append_updates_until_they_are_folded() {
+    let mut store = memory(schema());
+    let id = task(&mut store, "T", "");
+    assert_eq!(db::pending_updates(&store.conn, id), 0);
+    for n in 1..db::FOLD_AT {
+        store
+            .put(Change::update(id).increment("votes", 1.0))
+            .unwrap();
+        assert_eq!(db::pending_updates(&store.conn, id), n);
+    }
+    // The write that would make FOLD_AT pending updates folds them all into the snapshot instead
+    store
+        .put(Change::update(id).increment("votes", 1.0))
+        .unwrap();
+    assert_eq!(db::pending_updates(&store.conn, id), 0);
+    #[allow(clippy::cast_precision_loss, reason = "FOLD_AT is small")]
+    let expected = db::FOLD_AT as f64;
+    assert_eq!(field(&store, id, "votes"), Some(Value::Counter(expected)));
+}
+
+#[test]
+fn the_index_follows_the_tombstone() {
+    let mut store = memory(schema());
+    let id = task(&mut store, "T", "");
+    let deleted = |store: &Store| -> bool {
+        store
+            .conn
+            .query_row(
+                "SELECT deleted FROM item_index WHERE id = ?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert!(!deleted(&store));
+    store.put(Change::update(id).delete()).unwrap();
+    assert!(deleted(&store));
+    store.put(Change::update(id).restore()).unwrap();
+    assert!(!deleted(&store));
 }
 
 #[test]
 fn links_are_added_and_removed() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let first = task(&mut store, "first", "");
     let second = task(&mut store, "second", "");
     let attrs = BTreeMap::from([("why".to_owned(), Scalar::from("needs it"))]);
@@ -347,7 +463,7 @@ fn links_are_added_and_removed() {
 
 #[test]
 fn a_link_the_kind_lacks_is_refused() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let id = task(&mut store, "T", "");
     let refused = store.put(Change::update(id).link("blocks", id));
     assert!(matches!(refused, Err(Error::UnknownRelation { rel, .. }) if rel == "blocks"));
@@ -355,7 +471,7 @@ fn a_link_the_kind_lacks_is_refused() {
 
 #[test]
 fn a_link_to_a_kind_the_relation_excludes_is_refused() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let id = task(&mut store, "T", "");
     let review = store.put(Change::create("review")).unwrap();
     let refused = store.put(Change::update(id).link("depends_on", review));
@@ -370,7 +486,7 @@ fn a_link_to_a_kind_the_relation_excludes_is_refused() {
 
 #[test]
 fn a_link_to_an_item_not_here_yet_is_allowed() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let id = task(&mut store, "T", "");
     store
         .put(Change::update(id).link("depends_on", ItemId::generate()))
@@ -380,7 +496,7 @@ fn a_link_to_an_item_not_here_yet_is_allowed() {
 
 #[test]
 fn removing_a_link_the_item_lacks_is_refused() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let id = task(&mut store, "T", "");
     let missing = LinkId::generate();
     let refused = store.put(Change::update(id).unlink(missing));
@@ -391,7 +507,7 @@ fn removing_a_link_the_item_lacks_is_refused() {
 
 #[test]
 fn an_item_is_deleted_and_restored() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let id = task(&mut store, "T", "");
     store.put(Change::update(id).delete()).unwrap();
     let deleted = store.get(id).unwrap().unwrap();
@@ -403,14 +519,14 @@ fn an_item_is_deleted_and_restored() {
 
 #[test]
 fn each_store_writes_as_its_own_peer() {
-    let a = Store::in_memory(schema());
-    let b = Store::in_memory(schema());
+    let a = memory(schema());
+    let b = memory(schema());
     assert_ne!(a.peer, b.peer);
 }
 
 #[test]
 fn a_store_keeps_its_peer_across_writes() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let id = task(&mut store, "T", "");
     store.put(Change::update(id).set("status", "done")).unwrap();
     let doc = load(&store.snapshot(id)).unwrap();
@@ -420,7 +536,7 @@ fn a_store_keeps_its_peer_across_writes() {
 
 #[test]
 fn the_message_is_kept_in_the_history() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let id = store
         .put(
             Change::create("task")
@@ -445,7 +561,7 @@ fn fields_a_newer_schema_wrote_are_carried_through() {
             .field("log", FieldType::Text),
     );
     let older = Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar));
-    let mut new_app = Store::in_memory(newer);
+    let mut new_app = memory(newer);
     let id = new_app
         .put(
             Change::create("task")
@@ -474,7 +590,7 @@ fn fields_a_newer_schema_wrote_are_carried_through() {
 
 #[test]
 fn merging_another_items_document_is_refused() {
-    let mut store = Store::in_memory(schema());
+    let mut store = memory(schema());
     let id = task(&mut store, "T", "");
     let other = task(&mut store, "U", "");
     let refused = store.merge(id, &store.snapshot(other));
@@ -485,7 +601,7 @@ fn merging_another_items_document_is_refused() {
 
 #[test]
 fn text_merged() {
-    let mut a = Store::in_memory(schema());
+    let mut a = memory(schema());
     let id = task(&mut a, "T", "The page signs people in.");
     let mut b = replica_of(&a, id, schema());
     a.put(Change::update(id).insert_text("description", 0, "Design: "))
@@ -500,7 +616,7 @@ fn text_merged() {
 
 #[test]
 fn deletion_merged() {
-    let mut a = Store::in_memory(schema());
+    let mut a = memory(schema());
     let id = task(&mut a, "T", "Old text.");
     let mut b = replica_of(&a, id, schema());
     a.put(Change::update(id).delete()).unwrap();
@@ -520,7 +636,7 @@ fn deletion_merged() {
 
 #[test]
 fn appends_and_increments_on_both_sides_are_all_kept() {
-    let mut a = Store::in_memory(schema());
+    let mut a = memory(schema());
     let id = task(&mut a, "T", "");
     let mut b = replica_of(&a, id, schema());
     a.put(
@@ -546,7 +662,7 @@ fn appends_and_increments_on_both_sides_are_all_kept() {
 
 #[test]
 fn links_added_on_both_sides_are_both_kept() {
-    let mut a = Store::in_memory(schema());
+    let mut a = memory(schema());
     let id = task(&mut a, "T", "");
     let mut b = replica_of(&a, id, schema());
     a.put(Change::update(id).link("mentions", ItemId::generate()))

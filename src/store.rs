@@ -1,46 +1,66 @@
-//! The store: items read and written through their documents, every write checked against the schema.
-//!
-//! The documents are kept in memory for now; S3 keeps them in a SQLite file, with `Store::open(path, schema)`.
+//! The store: items read and written through their documents, every write checked against the schema and written in
+//! one SQLite transaction with the index ([`db`]).
 
-use std::collections::{BTreeMap, HashMap};
+mod db;
 
-use loro::{ExportMode, LoroDoc, LoroValue, UpdateOptions};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use loro::{LoroDoc, LoroValue, UpdateOptions};
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::change::{ChangeTarget, FieldOp};
 use crate::item::{self, COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, Link, TEXT_PREFIX};
 use crate::{Change, Error, Item, ItemId, Kind, KindSchema, Result, Schema};
 
-/// A replica's items.
+/// A replica's items, in one SQLite file.
 ///
-/// Each store writes as a fresh random Loro peer, drawn when it opens and never stored: two writers sharing a peer
-/// would corrupt a document (design §3.4).
+/// Several processes may open the same file: a write is one transaction, and waits up to 5 seconds for another
+/// process's. Each store writes as a fresh random Loro peer, drawn when it opens and never stored: two writers
+/// sharing a peer would corrupt a document (design §3.4).
 #[derive(Debug)]
 pub struct Store {
     schema: Schema,
     peer: u64,
-    snapshots: HashMap<ItemId, Vec<u8>>,
+    conn: Connection,
 }
 
 impl Store {
-    /// A store that keeps its items in memory, gone when it is dropped.
-    #[must_use]
-    pub fn in_memory(schema: Schema) -> Self {
-        Self {
+    /// Opens the store at `path`, creating the file when there is none.
+    ///
+    /// # Errors
+    /// - [`Error::Sqlite`] when the file can't be opened or isn't a SQLite database;
+    /// - [`Error::NewerStoreFormat`] when a later sidedb wrote it in a format this one doesn't know.
+    pub fn open(path: impl AsRef<Path>, schema: Schema) -> Result<Self> {
+        Self::with_connection(Connection::open(path)?, schema)
+    }
+
+    /// A store in memory, gone when it is dropped.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`] when SQLite can't create it.
+    pub fn in_memory(schema: Schema) -> Result<Self> {
+        Self::with_connection(Connection::open_in_memory()?, schema)
+    }
+
+    fn with_connection(mut conn: Connection, schema: Schema) -> Result<Self> {
+        db::prepare(&mut conn)?;
+        Ok(Self {
             schema,
             // Loro draws a new document's peer at random: the store takes that one
             peer: LoroDoc::new().peer_id(),
-            snapshots: HashMap::new(),
-        }
+            conn,
+        })
     }
 
     /// The item `id`, or `None` when this replica has no such item.
     ///
     /// # Errors
-    /// [`Error::MalformedDocument`] when its document doesn't hold an item.
+    /// - [`Error::MalformedDocument`] when its document doesn't hold an item;
+    /// - [`Error::Sqlite`] or [`Error::Loro`] when the file can't be read.
     pub fn get(&self, id: ItemId) -> Result<Option<Item>> {
-        self.snapshots
-            .get(&id)
-            .map(|bytes| Item::read(id, &load(bytes)?))
+        db::load(&self.conn, id)?
+            .map(|doc| Item::read(id, &doc))
             .transpose()
     }
 
@@ -58,11 +78,13 @@ impl Store {
     ///   replica doesn't have yet is allowed, since a sync may bring it;
     /// - [`Error::UnknownLink`] for removing a link the item doesn't have.
     pub fn put(&mut self, change: Change) -> Result<ItemId> {
+        // Immediate: the item is read and written under the write lock, so another process's write to it can't land
+        // in between and be folded away
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let (id, doc, kind) = match &change.target {
             ChangeTarget::Create(kind) => (ItemId::generate(), LoroDoc::new(), kind.clone()),
             ChangeTarget::Update(id) => {
-                let bytes = self.snapshots.get(id).ok_or(Error::ItemNotFound(*id))?;
-                let doc = load(bytes)?;
+                let doc = db::load(&tx, *id)?.ok_or(Error::ItemNotFound(*id))?;
                 let kind = Item::read(*id, &doc)?.kind().clone();
                 (*id, doc, kind)
             }
@@ -71,7 +93,8 @@ impl Store {
             .schema
             .get(&kind)
             .ok_or_else(|| Error::UnknownKind(kind.clone()))?;
-        self.check(id, &kind, kind_schema, &doc, &change.ops)?;
+        check(&tx, id, &kind, kind_schema, &doc, &change.ops)?;
+        let loaded = matches!(change.target, ChangeTarget::Update(_)).then(|| doc.oplog_vv());
 
         doc.set_peer_id(self.peer)?;
         if matches!(change.target, ChangeTarget::Create(_)) {
@@ -86,19 +109,68 @@ impl Store {
             doc.set_next_commit_message(message);
         }
         doc.commit();
-        self.snapshots
-            .insert(id, doc.export(ExportMode::snapshot())?);
+        let deleted = Item::read(id, &doc)?.is_deleted();
+        db::write(
+            &tx,
+            &db::ItemRow {
+                id,
+                kind: &kind,
+                deleted,
+                doc: &doc,
+                loaded: loaded.as_ref(),
+            },
+        )?;
+        tx.commit()?;
         Ok(id)
     }
 
-    fn check(
-        &self,
-        id: ItemId,
-        kind: &Kind,
-        schema: &KindSchema,
-        doc: &LoroDoc,
-        ops: &[FieldOp],
-    ) -> Result<()> {
+    /// The item's whole document, as a sync would send it.
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self, id: ItemId) -> Vec<u8> {
+        db::load(&self.conn, id)
+            .unwrap()
+            .unwrap()
+            .export(loro::ExportMode::snapshot())
+            .unwrap()
+    }
+
+    /// Merges a document another replica sent into this one's copy of the item, or takes it as a new item.
+    #[cfg(test)]
+    pub(crate) fn merge(&mut self, id: ItemId, bytes: &[u8]) -> Result<()> {
+        // Checked alone first: merged into ours, another item's `id` could lose to ours and go unseen
+        let incoming = LoroDoc::new();
+        incoming.import(bytes)?;
+        Item::read(id, &incoming)?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let ours = db::load(&tx, id)?;
+        let loaded = ours.as_ref().map(LoroDoc::oplog_vv);
+        let doc = ours.unwrap_or_default();
+        doc.import(bytes)?;
+        let item = Item::read(id, &doc)?;
+        db::write(
+            &tx,
+            &db::ItemRow {
+                id,
+                kind: item.kind(),
+                deleted: item.is_deleted(),
+                doc: &doc,
+                loaded: loaded.as_ref(),
+            },
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn check(
+    conn: &Connection,
+    id: ItemId,
+    kind: &Kind,
+    schema: &KindSchema,
+    doc: &LoroDoc,
+    ops: &[FieldOp],
+) -> Result<()> {
+    {
         let mut text_lens: BTreeMap<&str, usize> = BTreeMap::new();
         let mut links_added = Vec::new();
         for op in ops {
@@ -154,13 +226,13 @@ impl Store {
                                 rel: rel.clone(),
                             })?;
                     if !targets.is_empty()
-                        && let Some(target_item) = self.get(*target)?
-                        && !targets.contains(target_item.kind())
+                        && let Some(target_kind) = db::kind_of(conn, *target)?
+                        && !targets.contains(&target_kind)
                     {
                         return Err(Error::LinkTargetKind {
                             rel: rel.clone(),
                             target: *target,
-                            target_kind: target_item.kind().clone(),
+                            target_kind,
                         });
                     }
                     links_added.push(*link);
@@ -183,35 +255,8 @@ impl Store {
                 | FieldOp::Restore => {}
             }
         }
-        Ok(())
     }
-
-    /// The item's whole document, as a sync would send it.
-    #[cfg(test)]
-    pub(crate) fn snapshot(&self, id: ItemId) -> Vec<u8> {
-        self.snapshots[&id].clone()
-    }
-
-    /// Merges a document another replica sent into this one's copy of the item, or takes it as a new item.
-    #[cfg(test)]
-    pub(crate) fn merge(&mut self, id: ItemId, bytes: &[u8]) -> Result<()> {
-        // Checked alone first: merged into ours, another item's `id` could lose to ours and go unseen
-        Item::read(id, &load(bytes)?)?;
-        let doc = match self.snapshots.get(&id) {
-            Some(ours) => load(ours)?,
-            None => LoroDoc::new(),
-        };
-        doc.import(bytes)?;
-        self.snapshots
-            .insert(id, doc.export(ExportMode::snapshot())?);
-        Ok(())
-    }
-}
-
-fn load(bytes: &[u8]) -> Result<LoroDoc> {
-    let doc = LoroDoc::new();
-    doc.import(bytes)?;
-    Ok(doc)
+    Ok(())
 }
 
 fn apply(doc: &LoroDoc, op: FieldOp) -> Result<()> {

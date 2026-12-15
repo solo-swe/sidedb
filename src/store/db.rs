@@ -1,0 +1,159 @@
+//! The store's SQLite file (design §4.1, option C): documents, their pending updates and the index, so that one
+//! transaction writes them together and they can never disagree.
+//!
+//! - `items`: an item's last folded snapshot, its kind and its current version vector;
+//! - `updates`: the updates written since that snapshot, in order: a write appends one instead of rewriting the
+//!   snapshot, and every `FOLD_AT` of them are folded into a new snapshot;
+//! - `item_index`: the index's rows for an item (S4 adds its fields, links and text).
+
+use loro::{ExportMode, LoroDoc, VersionVector};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+use crate::{Error, ItemId, Kind, Result};
+
+/// The file's format, in SQLite's `user_version`; a later sidedb that changes it migrates from every earlier one.
+pub(crate) const FORMAT: i64 = 1;
+
+/// How many pending updates an item may have before a write folds them into its snapshot.
+pub(crate) const FOLD_AT: i64 = 32;
+
+const SCHEMA: &str = "
+    CREATE TABLE items (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        version BLOB NOT NULL,
+        snapshot BLOB NOT NULL
+    ) STRICT;
+    CREATE TABLE updates (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        item TEXT NOT NULL REFERENCES items (id),
+        bytes BLOB NOT NULL
+    ) STRICT;
+    CREATE INDEX updates_item ON updates (item, seq);
+    CREATE TABLE item_index (
+        id TEXT PRIMARY KEY REFERENCES items (id),
+        kind TEXT NOT NULL,
+        deleted INTEGER NOT NULL
+    ) STRICT;
+";
+
+/// Opens the connection's database, creating the tables in an empty one.
+pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    // WAL: readers in other processes don't block a writer. NORMAL: a power loss can lose the last commits, but a
+    // crash or a kill never leaves a transaction half written
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let found: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    match found {
+        0 => {
+            tx.execute_batch(SCHEMA)?;
+            tx.pragma_update(None, "user_version", FORMAT)?;
+        }
+        FORMAT => {}
+        newer => {
+            return Err(Error::NewerStoreFormat {
+                found: newer,
+                supported: FORMAT,
+            });
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// The item's document as it stands: its snapshot with its pending updates imported. `None` when there's no such item.
+pub(crate) fn load(conn: &Connection, id: ItemId) -> Result<Option<LoroDoc>> {
+    let key = id.to_string();
+    let Some(snapshot) = conn
+        .query_row("SELECT snapshot FROM items WHERE id = ?1", [&key], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let doc = LoroDoc::new();
+    doc.import(&snapshot)?;
+    let mut stmt = conn.prepare_cached("SELECT bytes FROM updates WHERE item = ?1 ORDER BY seq")?;
+    let updates = stmt.query_map([&key], |row| row.get::<_, Vec<u8>>(0))?;
+    let updates = updates.collect::<rusqlite::Result<Vec<_>>>()?;
+    if !updates.is_empty() {
+        doc.import_batch(&updates)?;
+    }
+    Ok(Some(doc))
+}
+
+/// The item's kind from the index, `None` when there's no such item.
+pub(crate) fn kind_of(conn: &Connection, id: ItemId) -> Result<Option<Kind>> {
+    Ok(conn
+        .query_row(
+            "SELECT kind FROM item_index WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(Kind::new))
+}
+
+/// What a write stores for one item, in the caller's transaction.
+pub(crate) struct ItemRow<'a> {
+    pub id: ItemId,
+    pub kind: &'a Kind,
+    pub deleted: bool,
+    pub doc: &'a LoroDoc,
+    /// The version the document had when it was loaded; `None` for a new item.
+    pub loaded: Option<&'a VersionVector>,
+}
+
+/// Writes the item's document and its index rows: the changes since it was loaded as one pending update, or a new
+/// snapshot when the item is new or has `FOLD_AT` pending updates.
+pub(crate) fn write(tx: &Transaction<'_>, row: &ItemRow<'_>) -> Result<()> {
+    let key = row.id.to_string();
+    let version = row.doc.oplog_vv().encode();
+    let pending: i64 = tx.query_row(
+        "SELECT count(*) FROM updates WHERE item = ?1",
+        [&key],
+        |r| r.get(0),
+    )?;
+    match row.loaded {
+        Some(loaded) if pending + 1 < FOLD_AT => {
+            let update = row.doc.export(ExportMode::updates(loaded))?;
+            tx.execute(
+                "INSERT INTO updates (item, bytes) VALUES (?1, ?2)",
+                params![key, update],
+            )?;
+            tx.execute(
+                "UPDATE items SET version = ?2 WHERE id = ?1",
+                params![key, version],
+            )?;
+        }
+        _ => {
+            let snapshot = row.doc.export(ExportMode::snapshot())?;
+            tx.execute("DELETE FROM updates WHERE item = ?1", [&key])?;
+            tx.execute(
+                "INSERT INTO items (id, kind, version, snapshot) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (id) DO UPDATE SET version = excluded.version, snapshot = excluded.snapshot",
+                params![key, row.kind.as_str(), version, snapshot],
+            )?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO item_index (id, kind, deleted) VALUES (?1, ?2, ?3)
+         ON CONFLICT (id) DO UPDATE SET deleted = excluded.deleted",
+        params![key, row.kind.as_str(), row.deleted],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn pending_updates(conn: &Connection, id: ItemId) -> i64 {
+    conn.query_row(
+        "SELECT count(*) FROM updates WHERE item = ?1",
+        [id.to_string()],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
