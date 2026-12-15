@@ -1,0 +1,506 @@
+use std::collections::BTreeMap;
+
+use crate::{
+    Change, Direction, Error, FieldType, ItemId, Kind, KindSchema, Query, Scalar, Schema, Store,
+};
+
+fn task_schema() -> KindSchema {
+    KindSchema::new()
+        .field("title", FieldType::Scalar)
+        .field("status", FieldType::Scalar)
+        .field("sprint", FieldType::Scalar)
+        .field("estimate", FieldType::Scalar)
+        .field("tags", FieldType::Scalar)
+        .field("votes", FieldType::Counter)
+        .field("description", FieldType::Text)
+        .field("secret", FieldType::Text)
+        .index("status")
+        .index("sprint")
+        .index("estimate")
+        .index("tags")
+        .index("votes")
+        .search("title")
+        .search("description")
+        .link("depends_on", ["task"])
+}
+
+fn schema() -> Schema {
+    Schema::new().kind("task", task_schema()).kind(
+        "review",
+        KindSchema::new()
+            .field("status", FieldType::Scalar)
+            .index("status"),
+    )
+}
+
+fn store() -> Store {
+    Store::in_memory(schema()).unwrap()
+}
+
+fn task(store: &mut Store, status: &str, sprint: &str) -> ItemId {
+    store
+        .put(
+            Change::create("task")
+                .set("status", status)
+                .set("sprint", sprint),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_query_by_kind_lists_that_kind_in_creation_order() {
+    let mut store = store();
+    let a = task(&mut store, "todo", "S1");
+    let review = store
+        .put(Change::create("review").set("status", "todo"))
+        .unwrap();
+    let b = task(&mut store, "done", "S1");
+    assert_eq!(store.query(&Query::kind("task")).unwrap(), [a, b]);
+    assert_eq!(store.query(&Query::kind("review")).unwrap(), [review]);
+    assert_eq!(store.query(&Query::kind("comment")).unwrap(), []);
+    assert_eq!(store.query(&Query::all()).unwrap(), [a, review, b]);
+}
+
+#[test]
+fn an_empty_store_lists_nothing() {
+    let store = store();
+    assert_eq!(store.query(&Query::all()).unwrap(), []);
+    assert_eq!(store.search("anything").unwrap(), []);
+}
+
+#[test]
+fn conditions_on_indexed_fields_all_apply() {
+    let mut store = store();
+    let todo_s1 = task(&mut store, "todo", "S1");
+    let doing_s1 = task(&mut store, "in_progress", "S1");
+    let _todo_s2 = task(&mut store, "todo", "S2");
+    let _done_s1 = task(&mut store, "done", "S1");
+    let open = || [Scalar::from("todo"), Scalar::from("in_progress")];
+    let cases: Vec<(Query, Vec<ItemId>)> = vec![
+        (
+            Query::kind("task").eq("status", "todo").eq("sprint", "S1"),
+            vec![todo_s1],
+        ),
+        (
+            Query::kind("task")
+                .is_in("status", open())
+                .eq("sprint", "S1"),
+            vec![todo_s1, doing_s1],
+        ),
+        (
+            Query::kind("task").is_in("status", [Scalar::from("in_progress")]),
+            vec![doing_s1],
+        ),
+        (Query::kind("task").is_in("status", []), vec![]),
+        (Query::kind("task").eq("status", "blocked"), vec![]),
+        // The same field and value on another kind
+        (Query::kind("review").eq("status", "todo"), vec![]),
+    ];
+    for (query, expected) in cases {
+        assert_eq!(store.query(&query).unwrap(), expected, "{query:?}");
+    }
+}
+
+#[test]
+fn a_condition_on_a_field_that_isnt_indexed_matches_nothing() {
+    let mut store = store();
+    store
+        .put(Change::create("task").set("title", "Sign-in page"))
+        .unwrap();
+    assert_eq!(
+        store
+            .query(&Query::kind("task").eq("title", "Sign-in page"))
+            .unwrap(),
+        []
+    );
+}
+
+#[test]
+fn numbers_compare_by_value_and_null_matches_null() {
+    let mut store = store();
+    let two = store
+        .put(Change::create("task").set("estimate", 2))
+        .unwrap();
+    let half = store
+        .put(Change::create("task").set("estimate", 0.5))
+        .unwrap();
+    let none = store
+        .put(Change::create("task").set("estimate", Scalar::Null))
+        .unwrap();
+    let flagged = store
+        .put(Change::create("task").set("estimate", true))
+        .unwrap();
+    let cases: Vec<(Scalar, Vec<ItemId>)> = vec![
+        (Scalar::Float(2.0), vec![two]),
+        (Scalar::Int(2), vec![two]),
+        (Scalar::Float(0.5), vec![half]),
+        (Scalar::Null, vec![none]),
+        (Scalar::Bool(true), vec![flagged]),
+        (Scalar::from("2"), vec![]),
+    ];
+    for (value, expected) in cases {
+        let query = Query::kind("task").eq("estimate", value.clone());
+        assert_eq!(store.query(&query).unwrap(), expected, "{value:?}");
+    }
+    let either = Query::kind("task").is_in("estimate", [Scalar::Null, Scalar::Int(2)]);
+    assert_eq!(store.query(&either).unwrap(), [two, none]);
+}
+
+#[test]
+fn a_list_or_map_value_isnt_indexed() {
+    let mut store = store();
+    let id = store
+        .put(Change::create("task").set("tags", Scalar::List(vec!["a".into()])))
+        .unwrap();
+    assert_eq!(
+        store
+            .query(&Query::kind("task").eq("tags", Scalar::List(vec!["a".into()])))
+            .unwrap(),
+        []
+    );
+    store
+        .put(Change::update(id).set("tags", Scalar::Map(BTreeMap::new())))
+        .unwrap();
+    assert_eq!(
+        store
+            .query(&Query::kind("task").eq("tags", Scalar::Map(BTreeMap::new())))
+            .unwrap(),
+        []
+    );
+    store.put(Change::update(id).set("tags", "a")).unwrap();
+    assert_eq!(
+        store.query(&Query::kind("task").eq("tags", "a")).unwrap(),
+        [id]
+    );
+}
+
+#[test]
+fn a_counter_is_indexed_by_its_value() {
+    let mut store = store();
+    let id = store
+        .put(Change::create("task").increment("votes", 3.0))
+        .unwrap();
+    assert_eq!(
+        store.query(&Query::kind("task").eq("votes", 3)).unwrap(),
+        [id]
+    );
+    store
+        .put(Change::update(id).increment("votes", 1.0))
+        .unwrap();
+    assert_eq!(
+        store.query(&Query::kind("task").eq("votes", 3)).unwrap(),
+        []
+    );
+    assert_eq!(
+        store.query(&Query::kind("task").eq("votes", 4)).unwrap(),
+        [id]
+    );
+}
+
+#[test]
+fn an_update_moves_the_item_between_queries() {
+    let mut store = store();
+    let id = task(&mut store, "todo", "S1");
+    store.put(Change::update(id).set("status", "done")).unwrap();
+    assert_eq!(
+        store
+            .query(&Query::kind("task").eq("status", "todo"))
+            .unwrap(),
+        []
+    );
+    assert_eq!(
+        store
+            .query(&Query::kind("task").eq("status", "done"))
+            .unwrap(),
+        [id]
+    );
+    store.put(Change::update(id).unset("status")).unwrap();
+    assert_eq!(
+        store
+            .query(&Query::kind("task").eq("status", "done"))
+            .unwrap(),
+        []
+    );
+    assert_eq!(
+        store
+            .query(&Query::kind("task").eq("status", Scalar::Null))
+            .unwrap(),
+        []
+    );
+}
+
+#[test]
+fn deleted_items_are_left_out_unless_asked_for() {
+    let mut store = store();
+    let kept = task(&mut store, "todo", "S1");
+    let deleted = task(&mut store, "todo", "S1");
+    store.put(Change::update(deleted).delete()).unwrap();
+    assert_eq!(store.query(&Query::kind("task")).unwrap(), [kept]);
+    assert_eq!(
+        store.query(&Query::kind("task").with_deleted()).unwrap(),
+        [kept, deleted]
+    );
+}
+
+#[test]
+fn a_limit_keeps_the_first_items() {
+    let mut store = store();
+    let ids: Vec<_> = (0..5).map(|_| task(&mut store, "todo", "S1")).collect();
+    assert_eq!(
+        store.query(&Query::kind("task").limit(2)).unwrap(),
+        ids[..2]
+    );
+    assert_eq!(store.query(&Query::kind("task").limit(0)).unwrap(), []);
+    assert_eq!(store.query(&Query::kind("task").limit(9)).unwrap(), ids);
+}
+
+#[test]
+fn links_are_found_from_both_ends() {
+    let mut store = store();
+    let a = task(&mut store, "todo", "S1");
+    let b = task(&mut store, "todo", "S1");
+    let c = store
+        .put(
+            Change::create("task")
+                .link("depends_on", a)
+                .link("depends_on", b),
+        )
+        .unwrap();
+    let outgoing = store.links_of(c, None, Direction::Outgoing).unwrap();
+    let mut targets: Vec<_> = outgoing.iter().map(|e| e.to).collect();
+    targets.sort();
+    assert_eq!(targets, [a, b]);
+    assert!(
+        outgoing
+            .iter()
+            .all(|e| e.from == c && e.rel == "depends_on")
+    );
+
+    let incoming = store
+        .links_of(a, Some("depends_on"), Direction::Incoming)
+        .unwrap();
+    assert_eq!(incoming.len(), 1);
+    assert_eq!((incoming[0].from, incoming[0].to), (c, a));
+    assert_eq!(
+        store
+            .links_of(a, Some("blocks"), Direction::Incoming)
+            .unwrap(),
+        []
+    );
+    assert_eq!(store.links_of(a, None, Direction::Outgoing).unwrap(), []);
+
+    store
+        .put(Change::update(c).unlink(incoming[0].link))
+        .unwrap();
+    assert_eq!(store.links_of(a, None, Direction::Incoming).unwrap(), []);
+    assert_eq!(
+        store.links_of(c, None, Direction::Outgoing).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn search_finds_words_in_searched_fields_only() {
+    let mut store = store();
+    let by_title = store
+        .put(Change::create("task").set("title", "Sign-in page"))
+        .unwrap();
+    let by_text = store
+        .put(
+            Change::create("task")
+                .set_text("description", "The page signs people in with a password."),
+        )
+        .unwrap();
+    let hidden = store
+        .put(Change::create("task").set_text("secret", "password page"))
+        .unwrap();
+    let mut found = store.search("page").unwrap();
+    found.sort();
+    assert_eq!(found, [by_title, by_text]);
+    assert_eq!(store.search("password").unwrap(), [by_text]);
+    assert_eq!(store.search("pass*").unwrap(), [by_text]);
+    assert_eq!(store.search("\"with a password\"").unwrap(), [by_text]);
+    assert_eq!(store.search("page NOT password").unwrap(), [by_title]);
+    assert!(!store.search("password page").unwrap().contains(&hidden));
+}
+
+#[test]
+fn an_item_matching_in_two_fields_is_found_once() {
+    let mut store = store();
+    let id = store
+        .put(
+            Change::create("task")
+                .set("title", "loro")
+                .set_text("description", "loro and more loro"),
+        )
+        .unwrap();
+    assert_eq!(store.search("loro").unwrap(), [id]);
+}
+
+#[test]
+fn search_follows_changes_and_the_tombstone() {
+    let mut store = store();
+    let id = store
+        .put(Change::create("task").set_text("description", "old words"))
+        .unwrap();
+    store
+        .put(Change::update(id).set_text("description", "new words"))
+        .unwrap();
+    assert_eq!(store.search("old").unwrap(), []);
+    assert_eq!(store.search("new").unwrap(), [id]);
+    store
+        .put(Change::update(id).set_text("description", ""))
+        .unwrap();
+    assert_eq!(store.search("new").unwrap(), []);
+    store
+        .put(Change::update(id).set_text("description", "back"))
+        .unwrap();
+    store.put(Change::update(id).delete()).unwrap();
+    assert_eq!(store.search("back").unwrap(), []);
+}
+
+#[test]
+fn a_query_fts5_cant_parse_is_an_error() {
+    let mut store = store();
+    store.put(Change::create("task").set("title", "x")).unwrap();
+    for bad in ["\"unclosed", "AND", "(", "title:"] {
+        assert!(
+            matches!(store.search(bad), Err(Error::Sqlite(_))),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn put_all_writes_every_change_or_none() {
+    let mut store = store();
+    let refused = store.put_all([
+        Change::create("task").set("status", "todo"),
+        Change::create("task").set("nope", 1),
+    ]);
+    assert!(matches!(refused, Err(Error::UnknownField { .. })));
+    assert_eq!(store.query(&Query::all()).unwrap(), []);
+
+    let ids = store
+        .put_all([Change::create("task"), Change::create("review")])
+        .unwrap();
+    assert_eq!(store.query(&Query::all()).unwrap(), ids);
+    assert_eq!(store.put_all([]).unwrap(), []);
+}
+
+fn tempdir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("sidedb-test-{}", ItemId::generate()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn the_index_is_rebuilt_for_a_schema_with_other_indexed_fields() {
+    let dir = tempdir();
+    let path = dir.join("items.sqlite");
+    let id = {
+        let mut store = Store::open(&path, schema()).unwrap();
+        store
+            .put(
+                Change::create("task")
+                    .set("title", "Sign-in page")
+                    .set_text("secret", "hidden words"),
+            )
+            .unwrap()
+    };
+    let more = Schema::new().kind("task", task_schema().index("title").search("secret"));
+    let store = Store::open(&path, more).unwrap();
+    assert_eq!(
+        store
+            .query(&Query::kind("task").eq("title", "Sign-in page"))
+            .unwrap(),
+        [id]
+    );
+    assert_eq!(store.search("hidden").unwrap(), [id]);
+    drop(store);
+
+    // And back: what the first schema doesn't index or search is gone from the index
+    let store = Store::open(&path, schema()).unwrap();
+    assert_eq!(
+        store
+            .query(&Query::kind("task").eq("title", "Sign-in page"))
+            .unwrap(),
+        []
+    );
+    assert_eq!(store.search("hidden").unwrap(), []);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_missing_index_is_rebuilt_from_the_documents() {
+    let dir = tempdir();
+    let path = dir.join("items.sqlite");
+    let (a, b) = {
+        let mut store = Store::open(&path, schema()).unwrap();
+        let a = task(&mut store, "todo", "S1");
+        let b = store
+            .put(
+                Change::create("task")
+                    .set("title", "loro")
+                    .link("depends_on", a),
+            )
+            .unwrap();
+        (a, b)
+    };
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(super::DROP)
+        .unwrap();
+    let store = Store::open(&path, schema()).unwrap();
+    assert_eq!(
+        store
+            .query(&Query::kind("task").eq("status", "todo"))
+            .unwrap(),
+        [a]
+    );
+    assert_eq!(store.search("loro").unwrap(), [b]);
+    assert_eq!(
+        store.links_of(a, None, Direction::Incoming).unwrap().len(),
+        1
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn items_of_a_kind_the_schema_lacks_are_indexed_by_kind_and_links() {
+    let dir = tempdir();
+    let path = dir.join("items.sqlite");
+    let newer = schema().kind(
+        "comment",
+        KindSchema::new()
+            .field("body", FieldType::Text)
+            .search("body")
+            .link("on", Vec::<Kind>::new()),
+    );
+    let (task_id, comment) = {
+        let mut store = Store::open(&path, newer).unwrap();
+        let task_id = task(&mut store, "todo", "S1");
+        let comment = store
+            .put(
+                Change::create("comment")
+                    .set_text("body", "looks good")
+                    .link("on", task_id),
+            )
+            .unwrap();
+        (task_id, comment)
+    };
+    let store = Store::open(&path, schema()).unwrap();
+    assert_eq!(store.query(&Query::kind("comment")).unwrap(), [comment]);
+    assert_eq!(store.search("good").unwrap(), []);
+    let incoming = store
+        .links_of(task_id, Some("on"), Direction::Incoming)
+        .unwrap();
+    assert_eq!(
+        incoming.iter().map(|e| e.from).collect::<Vec<_>>(),
+        [comment]
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -136,7 +136,7 @@
       "description": "S3 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- [§4.1](docs/design.md#41-local)'s option C: one SQLite file with the documents' snapshots and pending updates.\n- A write is one transaction, documents and index together.\n- `Store::open(path, schema)`.\n\n## Done when\nA crash between a document and its index rows can't happen: a test kills a write midway and finds both or neither.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a57fd329465f"
       ],
@@ -144,7 +144,7 @@
         "src/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T19:45:31Z",
+      "updated_at": "2026-12-15T19:50:17Z",
       "created_by": "claude:04883633",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -160,6 +160,21 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
+      },
+      "commit": "ddc907e0e1b40d9a4a65b3e7deba25e1a3fb9788",
+      "completed_at": "2026-12-15T19:50:17Z",
+      "completed_by": "claude:dfa9ff76",
+      "notes": [
+        {
+          "at": "2026-12-15T19:50:17Z",
+          "kind": "outcome",
+          "text": "Store::open(path, schema) on one SQLite file (WAL, format in user_version, a newer format refused): items (snapshot, version), updates (pending, folded every 32), item_index (kind, tombstone), all in one immediate transaction per put. tests/crash.rs kills a writer 20 times and finds documents and index always agreeing.",
+          "by": "claude:dfa9ff76"
+        }
+      ],
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
       }
     },
     {
@@ -173,7 +188,7 @@
       "description": "S4 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- The index ([§2.4](docs/design.md#24-the-index)): fields, links both ways and FTS5 search, rebuilt from the documents when missing or older.\n- `query`, `links_of`, `search`.\n- FTS5's own copy of the text or an external-content table, decided by measuring: the spike's SQLite file was twice its snapshots ([§7.1](docs/design.md#71-what-the-spike-changed-in-the-plan)).\n\n## Done when\n10,000 items are queried in under a millisecond, as in the spike.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a5808cbb154a"
       ],
@@ -181,9 +196,9 @@
         "src/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T19:50:21Z",
       "created_by": "claude:04883633",
-      "updated_by": "claude:04883633",
+      "updated_by": "claude:dfa9ff76",
       "sprint_history": [
         {
           "sprint": "0.1",
@@ -191,7 +206,13 @@
         }
       ],
       "sprint": "0.1",
-      "number": 4
+      "number": 4,
+      "started_at": "2026-12-15T19:50:21Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27b0f-7c17-739b-9348-a5827dbc8a43",

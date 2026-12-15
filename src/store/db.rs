@@ -4,12 +4,13 @@
 //! - `items`: an item's last folded snapshot, its kind and its current version vector;
 //! - `updates`: the updates written since that snapshot, in order: a write appends one instead of rewriting the
 //!   snapshot, and every `FOLD_AT` of them are folded into a new snapshot;
-//! - `item_index`: the index's rows for an item (S4 adds its fields, links and text).
+//! - the index's tables ([`index`](super::index)), derived from the documents and rebuilt from them at will.
 
 use loro::{ExportMode, LoroDoc, VersionVector};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::{Error, ItemId, Kind, Result};
+use super::index;
+use crate::{Error, Item, ItemId, Kind, KindSchema, Result};
 
 /// The file's format, in SQLite's `user_version`; a later sidedb that changes it migrates from every earlier one.
 pub(crate) const FORMAT: i64 = 1;
@@ -30,11 +31,6 @@ const SCHEMA: &str = "
         bytes BLOB NOT NULL
     ) STRICT;
     CREATE INDEX updates_item ON updates (item, seq);
-    CREATE TABLE item_index (
-        id TEXT PRIMARY KEY REFERENCES items (id),
-        kind TEXT NOT NULL,
-        deleted INTEGER NOT NULL
-    ) STRICT;
 ";
 
 /// Opens the connection's database, creating the tables in an empty one.
@@ -100,18 +96,18 @@ pub(crate) fn kind_of(conn: &Connection, id: ItemId) -> Result<Option<Kind>> {
 
 /// What a write stores for one item, in the caller's transaction.
 pub(crate) struct ItemRow<'a> {
-    pub id: ItemId,
-    pub kind: &'a Kind,
-    pub deleted: bool,
+    pub item: &'a Item,
     pub doc: &'a LoroDoc,
     /// The version the document had when it was loaded; `None` for a new item.
     pub loaded: Option<&'a VersionVector>,
+    /// The item's kind's schema; `None` for a kind the application doesn't know.
+    pub schema: Option<&'a KindSchema>,
 }
 
 /// Writes the item's document and its index rows: the changes since it was loaded as one pending update, or a new
 /// snapshot when the item is new or has `FOLD_AT` pending updates.
 pub(crate) fn write(tx: &Transaction<'_>, row: &ItemRow<'_>) -> Result<()> {
-    let key = row.id.to_string();
+    let key = row.item.id().to_string();
     let version = row.doc.oplog_vv().encode();
     let pending: i64 = tx.query_row(
         "SELECT count(*) FROM updates WHERE item = ?1",
@@ -136,16 +132,11 @@ pub(crate) fn write(tx: &Transaction<'_>, row: &ItemRow<'_>) -> Result<()> {
             tx.execute(
                 "INSERT INTO items (id, kind, version, snapshot) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (id) DO UPDATE SET version = excluded.version, snapshot = excluded.snapshot",
-                params![key, row.kind.as_str(), version, snapshot],
+                params![key, row.item.kind().as_str(), version, snapshot],
             )?;
         }
     }
-    tx.execute(
-        "INSERT INTO item_index (id, kind, deleted) VALUES (?1, ?2, ?3)
-         ON CONFLICT (id) DO UPDATE SET deleted = excluded.deleted",
-        params![key, row.kind.as_str(), row.deleted],
-    )?;
-    Ok(())
+    index::write(tx, row.item, row.schema)
 }
 
 #[cfg(test)]

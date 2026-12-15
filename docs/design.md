@@ -103,6 +103,11 @@ older. It holds:
 **SQLite with FTS5** (settled, CR-422), through `rusqlite` with its bundled SQLite: one file, with queries. The spike
 measured queries under a millisecond at 10,000 items, and full-text in 2 ms at 50,000.
 
+**FTS5 contentless** (decided in S4, by measuring): the search table keeps the words' index but not the text, which
+the documents already hold. On 10,000 items like the spike's, the file is 15.3 MB against 21.2 MB with FTS5's own
+copy, and a search is as fast once its segments are merged (0.34 ms), which a rebuild does. What it gives up is
+FTS5's `snippet()` and `highlight()`: an application that wants them builds them from the item.
+
 ### 2.5 Derived data
 
 The application's hook runs after every local write and after every merge, for each item that changed and the items

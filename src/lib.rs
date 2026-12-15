@@ -20,6 +20,7 @@
 mod change;
 mod error;
 mod item;
+mod query;
 mod schema;
 mod store;
 mod value;
@@ -27,6 +28,7 @@ mod value;
 pub use change::Change;
 pub use error::{Error, Result};
 pub use item::{Item, ItemId, Link, LinkId};
+pub use query::{Direction, Edge, Query};
 pub use schema::{FieldType, Kind, KindSchema, Schema};
 pub use store::Store;
 pub use value::{Scalar, Value};

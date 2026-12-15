@@ -1,17 +1,22 @@
 //! The store: items read and written through their documents, every write checked against the schema and written in
-//! one SQLite transaction with the index ([`db`]).
+//! one SQLite transaction with the index ([`db`], [`index`]).
 
 mod db;
+mod index;
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use loro::{LoroDoc, LoroValue, UpdateOptions};
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::change::{ChangeTarget, FieldOp};
 use crate::item::{self, COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, Link, TEXT_PREFIX};
+use crate::query::{Direction, Edge, Query};
 use crate::{Change, Error, Item, ItemId, Kind, KindSchema, Result, Schema};
+
+/// The most items a search returns.
+const SEARCH_LIMIT: u32 = 1_000;
 
 /// A replica's items, in one SQLite file.
 ///
@@ -26,7 +31,8 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens the store at `path`, creating the file when there is none.
+    /// Opens the store at `path`, creating the file when there is none. The index is rebuilt from the documents when
+    /// it's missing, or was built for a schema with other indexed or searched fields.
     ///
     /// # Errors
     /// - [`Error::Sqlite`] when the file can't be opened or isn't a SQLite database;
@@ -45,6 +51,13 @@ impl Store {
 
     fn with_connection(mut conn: Connection, schema: Schema) -> Result<Self> {
         db::prepare(&mut conn)?;
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        index::ensure(&tx, &schema, |conn, id| {
+            db::load(conn, id)?
+                .map(|doc| Item::read(id, &doc))
+                .transpose()
+        })?;
+        tx.commit()?;
         Ok(Self {
             schema,
             // Loro draws a new document's peer at random: the store takes that one
@@ -78,50 +91,55 @@ impl Store {
     ///   replica doesn't have yet is allowed, since a sync may bring it;
     /// - [`Error::UnknownLink`] for removing a link the item doesn't have.
     pub fn put(&mut self, change: Change) -> Result<ItemId> {
-        // Immediate: the item is read and written under the write lock, so another process's write to it can't land
-        // in between and be folded away
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let (id, doc, kind) = match &change.target {
-            ChangeTarget::Create(kind) => (ItemId::generate(), LoroDoc::new(), kind.clone()),
-            ChangeTarget::Update(id) => {
-                let doc = db::load(&tx, *id)?.ok_or(Error::ItemNotFound(*id))?;
-                let kind = Item::read(*id, &doc)?.kind().clone();
-                (*id, doc, kind)
-            }
-        };
-        let kind_schema = self
-            .schema
-            .get(&kind)
-            .ok_or_else(|| Error::UnknownKind(kind.clone()))?;
-        check(&tx, id, &kind, kind_schema, &doc, &change.ops)?;
-        let loaded = matches!(change.target, ChangeTarget::Update(_)).then(|| doc.oplog_vv());
+        let mut ids = self.put_all([change])?;
+        Ok(ids.remove(0))
+    }
 
-        doc.set_peer_id(self.peer)?;
-        if matches!(change.target, ChangeTarget::Create(_)) {
-            let meta = doc.get_map(ITEM);
-            meta.insert("id", id.to_string())?;
-            meta.insert("kind", kind.as_str())?;
+    /// Writes every change in one transaction: all of them or, when any is refused, none.
+    ///
+    /// # Errors
+    /// As [`Store::put`], for the first change refused.
+    pub fn put_all(&mut self, changes: impl IntoIterator<Item = Change>) -> Result<Vec<ItemId>> {
+        // Immediate: the items are read and written under the write lock, so another process's write to one can't
+        // land in between and be folded away
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut ids = Vec::new();
+        for change in changes {
+            ids.push(put_in(&tx, &self.schema, self.peer, change)?);
         }
-        for op in change.ops {
-            apply(&doc, op)?;
-        }
-        if let Some(message) = &change.message {
-            doc.set_next_commit_message(message);
-        }
-        doc.commit();
-        let deleted = Item::read(id, &doc)?.is_deleted();
-        db::write(
-            &tx,
-            &db::ItemRow {
-                id,
-                kind: &kind,
-                deleted,
-                doc: &doc,
-                loaded: loaded.as_ref(),
-            },
-        )?;
         tx.commit()?;
-        Ok(id)
+        Ok(ids)
+    }
+
+    /// The items the query matches, in ID order.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`] when the file can't be read.
+    pub fn query(&self, query: &Query) -> Result<Vec<ItemId>> {
+        index::query(&self.conn, query)
+    }
+
+    /// The item's links of relation `rel` (any relation for `None`): those it holds, or those pointing to it.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`] when the file can't be read.
+    pub fn links_of(
+        &self,
+        id: ItemId,
+        rel: Option<&str>,
+        direction: Direction,
+    ) -> Result<Vec<Edge>> {
+        index::links_of(&self.conn, id, rel, direction)
+    }
+
+    /// The items whose searched fields match `fts`, best match first, at most 1,000; items with the tombstone are left
+    /// out. `fts` is an [FTS5 query](https://sqlite.org/fts5.html#full_text_query_syntax): words are all required,
+    /// `OR`, `NOT`, `"a phrase"` and `prefix*` work.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`] for a query FTS5 can't parse, or when the file can't be read.
+    pub fn search(&self, fts: &str) -> Result<Vec<ItemId>> {
+        index::search(&self.conn, fts, SEARCH_LIMIT)
     }
 
     /// The item's whole document, as a sync would send it.
@@ -141,7 +159,7 @@ impl Store {
         let incoming = LoroDoc::new();
         incoming.import(bytes)?;
         Item::read(id, &incoming)?;
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let ours = db::load(&tx, id)?;
         let loaded = ours.as_ref().map(LoroDoc::oplog_vv);
         let doc = ours.unwrap_or_default();
@@ -150,16 +168,56 @@ impl Store {
         db::write(
             &tx,
             &db::ItemRow {
-                id,
-                kind: item.kind(),
-                deleted: item.is_deleted(),
+                item: &item,
                 doc: &doc,
                 loaded: loaded.as_ref(),
+                schema: self.schema.get(item.kind()),
             },
         )?;
         tx.commit()?;
         Ok(())
     }
+}
+
+fn put_in(tx: &Transaction<'_>, schema: &Schema, peer: u64, change: Change) -> Result<ItemId> {
+    let (id, doc, kind) = match &change.target {
+        ChangeTarget::Create(kind) => (ItemId::generate(), LoroDoc::new(), kind.clone()),
+        ChangeTarget::Update(id) => {
+            let doc = db::load(tx, *id)?.ok_or(Error::ItemNotFound(*id))?;
+            let kind = Item::read(*id, &doc)?.kind().clone();
+            (*id, doc, kind)
+        }
+    };
+    let kind_schema = schema
+        .get(&kind)
+        .ok_or_else(|| Error::UnknownKind(kind.clone()))?;
+    check(tx, id, &kind, kind_schema, &doc, &change.ops)?;
+    let loaded = matches!(change.target, ChangeTarget::Update(_)).then(|| doc.oplog_vv());
+
+    doc.set_peer_id(peer)?;
+    if matches!(change.target, ChangeTarget::Create(_)) {
+        let meta = doc.get_map(ITEM);
+        meta.insert("id", id.to_string())?;
+        meta.insert("kind", kind.as_str())?;
+    }
+    for op in change.ops {
+        apply(&doc, op)?;
+    }
+    if let Some(message) = &change.message {
+        doc.set_next_commit_message(message);
+    }
+    doc.commit();
+    let item = Item::read(id, &doc)?;
+    db::write(
+        tx,
+        &db::ItemRow {
+            item: &item,
+            doc: &doc,
+            loaded: loaded.as_ref(),
+            schema: Some(kind_schema),
+        },
+    )?;
+    Ok(id)
 }
 
 fn check(
@@ -170,90 +228,87 @@ fn check(
     doc: &LoroDoc,
     ops: &[FieldOp],
 ) -> Result<()> {
-    {
-        let mut text_lens: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut links_added = Vec::new();
-        for op in ops {
-            if let Some((field, written)) = op.field() {
-                let actual = schema
-                    .field_type(field)
-                    .ok_or_else(|| Error::UnknownField {
+    let mut text_lens: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut links_added = Vec::new();
+    for op in ops {
+        if let Some((field, written)) = op.field() {
+            let actual = schema
+                .field_type(field)
+                .ok_or_else(|| Error::UnknownField {
+                    kind: kind.clone(),
+                    field: field.to_owned(),
+                })?;
+            if actual != written {
+                return Err(Error::FieldTypeMismatch {
+                    field: field.to_owned(),
+                    actual,
+                    written,
+                });
+            }
+        }
+        match op {
+            FieldOp::SetText(field, text) => {
+                text_lens.insert(field, text.chars().count());
+            }
+            FieldOp::InsertText(field, position, text) => {
+                let len = text_lens
+                    .entry(field)
+                    .or_insert_with(|| doc.get_text(text_container(field)).len_unicode());
+                if *position > *len {
+                    return Err(out_of_range(field, *position, *len));
+                }
+                *len += text.chars().count();
+            }
+            FieldOp::DeleteText(field, position, count) => {
+                let len = text_lens
+                    .entry(field)
+                    .or_insert_with(|| doc.get_text(text_container(field)).len_unicode());
+                let end = position.saturating_add(*count);
+                if end > *len {
+                    return Err(out_of_range(field, end, *len));
+                }
+                *len -= count;
+            }
+            FieldOp::Link {
+                id: link,
+                rel,
+                target,
+                ..
+            } => {
+                let targets = schema
+                    .link_targets(rel)
+                    .ok_or_else(|| Error::UnknownRelation {
                         kind: kind.clone(),
-                        field: field.to_owned(),
+                        rel: rel.clone(),
                     })?;
-                if actual != written {
-                    return Err(Error::FieldTypeMismatch {
-                        field: field.to_owned(),
-                        actual,
-                        written,
+                if !targets.is_empty()
+                    && let Some(target_kind) = db::kind_of(conn, *target)?
+                    && !targets.contains(&target_kind)
+                {
+                    return Err(Error::LinkTargetKind {
+                        rel: rel.clone(),
+                        target: *target,
+                        target_kind,
+                    });
+                }
+                links_added.push(*link);
+            }
+            FieldOp::Unlink(link) => {
+                let present = doc.get_map(LINKS).get(&link.to_string()).is_some()
+                    || links_added.contains(link);
+                if !present {
+                    return Err(Error::UnknownLink {
+                        item: id,
+                        link: *link,
                     });
                 }
             }
-            match op {
-                FieldOp::SetText(field, text) => {
-                    text_lens.insert(field, text.chars().count());
-                }
-                FieldOp::InsertText(field, position, text) => {
-                    let len = text_lens
-                        .entry(field)
-                        .or_insert_with(|| doc.get_text(text_container(field)).len_unicode());
-                    if *position > *len {
-                        return Err(out_of_range(field, *position, *len));
-                    }
-                    *len += text.chars().count();
-                }
-                FieldOp::DeleteText(field, position, count) => {
-                    let len = text_lens
-                        .entry(field)
-                        .or_insert_with(|| doc.get_text(text_container(field)).len_unicode());
-                    let end = position.saturating_add(*count);
-                    if end > *len {
-                        return Err(out_of_range(field, end, *len));
-                    }
-                    *len -= count;
-                }
-                FieldOp::Link {
-                    id: link,
-                    rel,
-                    target,
-                    ..
-                } => {
-                    let targets =
-                        schema
-                            .link_targets(rel)
-                            .ok_or_else(|| Error::UnknownRelation {
-                                kind: kind.clone(),
-                                rel: rel.clone(),
-                            })?;
-                    if !targets.is_empty()
-                        && let Some(target_kind) = db::kind_of(conn, *target)?
-                        && !targets.contains(&target_kind)
-                    {
-                        return Err(Error::LinkTargetKind {
-                            rel: rel.clone(),
-                            target: *target,
-                            target_kind,
-                        });
-                    }
-                    links_added.push(*link);
-                }
-                FieldOp::Unlink(link) => {
-                    let present = doc.get_map(LINKS).get(&link.to_string()).is_some()
-                        || links_added.contains(link);
-                    if !present {
-                        return Err(Error::UnknownLink {
-                            item: id,
-                            link: *link,
-                        });
-                    }
-                }
-                FieldOp::Set(..)
-                | FieldOp::Unset(_)
-                | FieldOp::Push(..)
-                | FieldOp::Increment(..)
-                | FieldOp::Delete
-                | FieldOp::Restore => {}
-            }
+            FieldOp::Set(..)
+            | FieldOp::Unset(_)
+            | FieldOp::Push(..)
+            | FieldOp::Increment(..)
+            | FieldOp::Delete
+            | FieldOp::Restore => {}
         }
     }
     Ok(())

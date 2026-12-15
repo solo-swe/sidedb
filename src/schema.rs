@@ -44,11 +44,13 @@ pub enum FieldType {
     Counter,
 }
 
-/// A kind's fields and link relations.
+/// A kind's fields and link relations, and which fields the index answers queries and searches on.
 #[derive(Debug, Clone, Default)]
 pub struct KindSchema {
     fields: BTreeMap<String, FieldType>,
     links: BTreeMap<String, BTreeSet<Kind>>,
+    indexed: BTreeSet<String>,
+    searched: BTreeSet<String>,
 }
 
 impl KindSchema {
@@ -61,6 +63,31 @@ impl KindSchema {
     pub fn field(mut self, name: impl Into<String>, field_type: FieldType) -> Self {
         self.fields.insert(name.into(), field_type);
         self
+    }
+
+    /// Makes [`Store::query`](crate::Store::query) able to filter on the field: a scalar or a counter. A scalar's
+    /// list or map value isn't indexed.
+    #[must_use]
+    pub fn index(mut self, field: impl Into<String>) -> Self {
+        self.indexed.insert(field.into());
+        self
+    }
+
+    /// Makes [`Store::search`](crate::Store::search) find words in the field: a text, or a scalar's string.
+    #[must_use]
+    pub fn search(mut self, field: impl Into<String>) -> Self {
+        self.searched.insert(field.into());
+        self
+    }
+
+    #[must_use]
+    pub fn is_indexed(&self, field: &str) -> bool {
+        self.indexed.contains(field)
+    }
+
+    #[must_use]
+    pub fn is_searched(&self, field: &str) -> bool {
+        self.searched.contains(field)
     }
 
     /// A link relation, and the kinds its target may be; no kinds means any kind.
@@ -108,6 +135,24 @@ impl Schema {
     #[must_use]
     pub fn get(&self, kind: &Kind) -> Option<&KindSchema> {
         self.kinds.get(kind)
+    }
+
+    /// What the index's contents depend on: the indexed and searched fields of every kind. The index is rebuilt
+    /// when a store is opened with a schema whose signature differs from the one it was built with.
+    pub(crate) fn index_signature(&self) -> String {
+        use std::fmt::Write as _;
+        let mut signature = String::new();
+        for (kind, schema) in &self.kinds {
+            // Lengths first, so no name can run into the next
+            let _ = write!(signature, "{}:{kind}", kind.as_str().len());
+            for (mark, fields) in [("i", &schema.indexed), ("s", &schema.searched)] {
+                for field in fields {
+                    let _ = write!(signature, ";{mark}{}:{field}", field.len());
+                }
+            }
+            signature.push('\n');
+        }
+        signature
     }
 }
 

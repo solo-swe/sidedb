@@ -20,6 +20,10 @@ thiserror = "2"
 # Item and link IDs: UUID v7 (design §2.1)
 uuid = { version = "1", default-features = false, features = ["v7", "std"] }
 
+# SQLite's C code optimized in debug builds too: tests and timing checks then measure what users get
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
 [lints.rust]
 unsafe_code = "forbid"
 
