@@ -121,8 +121,8 @@ pub(crate) struct ItemRow<'a> {
 }
 
 /// Writes the item's document and its index rows: the changes since it was loaded as one pending update, or a new
-/// snapshot when the item is new or has `FOLD_AT` pending updates.
-pub(crate) fn write(tx: &Transaction<'_>, row: &ItemRow<'_>) -> Result<()> {
+/// snapshot when the item is new or has `FOLD_AT` pending updates. Returns the items it linked to before the write.
+pub(crate) fn write(tx: &Transaction<'_>, row: &ItemRow<'_>) -> Result<Vec<ItemId>> {
     let key = row.item.id().to_string();
     let version = row.doc.oplog_vv().encode();
     let pending: i64 = tx.query_row(

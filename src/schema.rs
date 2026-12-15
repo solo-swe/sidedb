@@ -2,6 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
+
+use crate::Hook;
 
 /// The application's name for what an item is (atm: `task`, `review`): set when the item is created, never changed.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -51,6 +54,7 @@ pub struct KindSchema {
     links: BTreeMap<String, BTreeSet<Kind>>,
     indexed: BTreeSet<String>,
     searched: BTreeSet<String>,
+    derived: BTreeSet<String>,
 }
 
 impl KindSchema {
@@ -78,6 +82,20 @@ impl KindSchema {
     pub fn search(mut self, field: impl Into<String>) -> Self {
         self.searched.insert(field.into());
         self
+    }
+
+    /// A field the schema's [`Hook`] derives: kept in the index, where [`Store::query`](crate::Store::query) filters
+    /// on it like an indexed field, and read with [`Store::derived`](crate::Store::derived). A change can't write it,
+    /// and a name the kind also has as a field is the field's.
+    #[must_use]
+    pub fn derived(mut self, field: impl Into<String>) -> Self {
+        self.derived.insert(field.into());
+        self
+    }
+
+    #[must_use]
+    pub fn is_derived(&self, field: &str) -> bool {
+        self.derived.contains(field) && !self.fields.contains_key(field)
     }
 
     #[must_use]
@@ -114,10 +132,11 @@ impl KindSchema {
     }
 }
 
-/// Every kind an application registers.
+/// Every kind an application registers, and its hook.
 #[derive(Debug, Clone, Default)]
 pub struct Schema {
     kinds: BTreeMap<Kind, KindSchema>,
+    hook: Option<Arc<dyn Hook>>,
 }
 
 impl Schema {
@@ -137,20 +156,44 @@ impl Schema {
         self.kinds.get(kind)
     }
 
-    /// What the index's contents depend on: the indexed and searched fields of every kind. The index is rebuilt
-    /// when a store is opened with a schema whose signature differs from the one it was built with.
+    /// The application's [`Hook`]: what it derives from its items, and what it writes about concurrent writes.
+    #[must_use]
+    pub fn hook(mut self, hook: impl Hook + 'static) -> Self {
+        self.hook = Some(Arc::new(hook));
+        self
+    }
+
+    pub(crate) fn derive_hook(&self) -> Option<&dyn Hook> {
+        self.hook.as_deref()
+    }
+
+    /// What the index's contents depend on: the indexed, searched and derived fields of every kind, and the hook's
+    /// version. The index is rebuilt when a store is opened with a schema whose signature differs from the one it was
+    /// built with.
     pub(crate) fn index_signature(&self) -> String {
         use std::fmt::Write as _;
         let mut signature = String::new();
         for (kind, schema) in &self.kinds {
             // Lengths first, so no name can run into the next
             let _ = write!(signature, "{}:{kind}", kind.as_str().len());
-            for (mark, fields) in [("i", &schema.indexed), ("s", &schema.searched)] {
+            for (mark, fields) in [
+                ("i", &schema.indexed),
+                ("s", &schema.searched),
+                ("d", &schema.derived),
+            ] {
                 for field in fields {
                     let _ = write!(signature, ";{mark}{}:{field}", field.len());
                 }
             }
             signature.push('\n');
+        }
+        if let Some(hook) = &self.hook {
+            let _ = write!(
+                signature,
+                "hook {}:{}",
+                hook.version().len(),
+                hook.version()
+            );
         }
         signature
     }

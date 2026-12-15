@@ -2,10 +2,11 @@
 //! one SQLite transaction with the index ([`db`], [`index`]).
 
 mod db;
+mod derive;
 mod index;
 mod sync;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use loro::{LoroDoc, LoroValue, UpdateOptions};
@@ -53,11 +54,12 @@ impl Store {
     fn with_connection(mut conn: Connection, schema: Schema) -> Result<Self> {
         db::prepare(&mut conn)?;
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
-        index::ensure(&tx, &schema, |conn, id| {
+        let indexed = index::ensure(&tx, &schema, |conn, id| {
             db::load(conn, id)?
                 .map(|doc| Item::read(id, &doc))
                 .transpose()
         })?;
+        derive::refresh(&tx, &schema, &indexed.into_iter().collect())?;
         tx.commit()?;
         Ok(Self {
             schema,
@@ -104,12 +106,46 @@ impl Store {
         // Immediate: the items are read and written under the write lock, so another process's write to one can't
         // land in between and be folded away
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let mut ids = Vec::new();
-        for change in changes {
-            ids.push(put_in(&tx, &self.schema, self.peer, change)?);
-        }
+        let ids = put_in_all(&tx, &self.schema, self.peer, changes)?;
         tx.commit()?;
         Ok(ids)
+    }
+
+    /// The item's derived fields (design §2.5): those its kind declares with [`KindSchema::derived`], as the
+    /// schema's [`Hook`](crate::Hook) last derived them. Empty for an item this replica doesn't have.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`] when the file can't be read.
+    pub fn derived(&self, id: ItemId) -> Result<BTreeMap<String, crate::Scalar>> {
+        let Some(kind) = db::kind_of(&self.conn, id)? else {
+            return Ok(BTreeMap::new());
+        };
+        match self.schema.get(&kind) {
+            Some(schema) => index::derived_fields(&self.conn, id, schema),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
+    /// The events the query matches, by time, then item, then the order the hook gave them in.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`] when the file can't be read.
+    pub fn events(&self, query: &crate::EventQuery) -> Result<Vec<(ItemId, crate::Event)>> {
+        index::events(&self.conn, query)
+    }
+
+    /// How many events the query matches in each bucket of `width` (atm: a day, for a burndown): each bucket starts
+    /// at a multiple of `width`, and only those with events are given, by time.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`] when the file can't be read.
+    pub fn event_counts(
+        &self,
+        query: &crate::EventQuery,
+        width: std::num::NonZeroU64,
+    ) -> Result<Vec<(i64, u64)>> {
+        let width = i64::try_from(width.get()).unwrap_or(i64::MAX);
+        index::event_counts(&self.conn, query, width)
     }
 
     /// The items the query matches, in ID order.
@@ -162,12 +198,37 @@ impl Store {
     ) -> Result<std::result::Result<Vec<crate::ConcurrentWrite>, crate::Refusal>> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let merged = sync::merge_document(&tx, &self.schema, id, bytes)?;
-        tx.commit()?;
+        if merged.is_ok() {
+            tx.commit()?;
+        }
         Ok(merged)
     }
 }
 
-fn put_in(tx: &Transaction<'_>, schema: &Schema, peer: u64, change: Change) -> Result<ItemId> {
+/// Writes every change, then derives again what they changed, in the caller's transaction.
+fn put_in_all(
+    tx: &Transaction<'_>,
+    schema: &Schema,
+    peer: u64,
+    changes: impl IntoIterator<Item = Change>,
+) -> Result<Vec<ItemId>> {
+    let mut touched = BTreeSet::new();
+    let mut ids = Vec::new();
+    for change in changes {
+        ids.push(put_in(tx, schema, peer, change, &mut touched)?);
+    }
+    derive::refresh(tx, schema, &touched)?;
+    Ok(ids)
+}
+
+/// Writes one change; adds to `changed` the item and the items it linked to before.
+fn put_in(
+    tx: &Transaction<'_>,
+    schema: &Schema,
+    peer: u64,
+    change: Change,
+    changed: &mut BTreeSet<ItemId>,
+) -> Result<ItemId> {
     let (id, doc, kind) = match &change.target {
         ChangeTarget::Create(kind) => (ItemId::generate(), LoroDoc::new(), kind.clone()),
         ChangeTarget::Update(id) => {
@@ -196,7 +257,7 @@ fn put_in(tx: &Transaction<'_>, schema: &Schema, peer: u64, change: Change) -> R
     }
     doc.commit();
     let item = Item::read(id, &doc)?;
-    db::write(
+    let former_targets = db::write(
         tx,
         &db::ItemRow {
             item: &item,
@@ -205,6 +266,8 @@ fn put_in(tx: &Transaction<'_>, schema: &Schema, peer: u64, change: Change) -> R
             schema: Some(kind_schema),
         },
     )?;
+    changed.insert(id);
+    changed.extend(former_targets);
     Ok(id)
 }
 

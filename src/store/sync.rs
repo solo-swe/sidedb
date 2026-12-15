@@ -1,13 +1,13 @@
 //! A sync between a store and a transport (design §3.1), and the merge of one document into the store.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use loro::{
     ContainerID, ContainerType, ExportMode, JsonMapOp, JsonOpContent, LoroDoc, VersionVector,
 };
 use rusqlite::{Transaction, TransactionBehavior};
 
-use super::{Store, db};
+use super::{Store, db, derive, put_in_all};
 use crate::item::FIELDS;
 use crate::sync::{
     ConcurrentWrite, Refusal, RefusedItem, SyncLimits, SyncReport, Transport, TransportError,
@@ -120,6 +120,18 @@ impl Store {
             }
         }
 
+        // The application's answer to the concurrent writes, written as this store's own changes and pushed below
+        if let Some(hook) = self.schema.derive_hook()
+            && !report.concurrent_writes.is_empty()
+        {
+            let resolutions = hook.resolve(&report.concurrent_writes);
+            if !resolutions.is_empty() {
+                let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+                put_in_all(&tx, &self.schema, self.peer, resolutions)?;
+                tx.commit()?;
+            }
+        }
+
         for (id, ours) in db::versions(&self.conn)? {
             let theirs = remote.get(&id);
             match theirs {
@@ -179,7 +191,7 @@ pub(crate) fn merge_document(
         }
         _ => Vec::new(),
     };
-    db::write(
+    let former_targets = db::write(
         tx,
         &db::ItemRow {
             item: &item,
@@ -188,6 +200,9 @@ pub(crate) fn merge_document(
             schema: schema.get(item.kind()),
         },
     )?;
+    let mut changed: BTreeSet<ItemId> = former_targets.into_iter().collect();
+    changed.insert(id);
+    derive::refresh(tx, schema, &changed)?;
     Ok(Ok(writes))
 }
 

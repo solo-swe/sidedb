@@ -292,7 +292,7 @@
       "description": "S6 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- The application's hook after every write and merge, given the merge's concurrent writes ([§2.5](docs/design.md#25-derived-data)).\n- The `events` table, and a query over time windows and buckets.\n\n## Done when\nA test kind's derived field and events come out the same on two replicas and after an index rebuild.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a5827dbc8a43"
       ],
@@ -300,9 +300,9 @@
         "src/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T20:14:08Z",
       "created_by": "claude:04883633",
-      "updated_by": "claude:04883633",
+      "updated_by": "claude:dfa9ff76",
       "sprint_history": [
         {
           "sprint": "0.1",
@@ -310,7 +310,13 @@
         }
       ],
       "sprint": "0.1",
-      "number": 6
+      "number": 6,
+      "started_at": "2026-12-15T20:14:08Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27b0f-7c17-739b-9348-a5848241dff5",
@@ -417,7 +423,7 @@
       "description": "S10 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- [§3.2](docs/design.md#32-the-git-ref-transport): the fan-out tree and `store.json`; pull by tree diff; push by compare-and-set under the clone's lock, with retries; offline; a remote ref rewritten or deleted ([§5](docs/design.md#5-security)).\n- Integration tests on real git.\n- The costs the spike didn't measure: a commit for a sync of 1, 20 and 1,000 items, and the tree diff.\n\n## Done when\nTwo clones of one bare repository converge, offline edits included, on all three platforms; a sync with nothing new costs one remote query and writes nothing.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a5827dbc8a43"
       ],
@@ -426,7 +432,7 @@
         "tests/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T20:05:20Z",
+      "updated_at": "2026-12-15T20:14:03Z",
       "created_by": "claude:04883633",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -440,6 +446,21 @@
       "started_at": "2026-12-15T20:05:20Z",
       "started_by": "claude:dfa9ff76",
       "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      },
+      "commit": "4c3b70a4058616d503751a59174543b82f8ecebd",
+      "completed_at": "2026-12-15T20:14:03Z",
+      "completed_by": "claude:dfa9ff76",
+      "notes": [
+        {
+          "at": "2026-12-15T20:14:03Z",
+          "kind": "outcome",
+          "text": "GitTransport over the git CLI: ls-remote first (one remote query), fetch only when the ref moved, blob versions cached by blob ID, one commit on the fetched one, never-forced push as compare-and-set, 3 attempts. store.json of a later format refused. Clones converge with offline edits, deleted or rewritten refs pushed back. Costs in design 3.2. Design 4.1 changed: no local data ref. macOS and Windows unverified: CI has not run.",
+          "by": "claude:dfa9ff76"
+        }
+      ],
+      "completed_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       }

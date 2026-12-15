@@ -134,6 +134,17 @@ a query over time windows and buckets.
 A merge's hook also gets the merge's **concurrent writes** (§3.3), so the application can turn them into whatever its
 rules say: a value a rule picks, written as a normal change, or an entry for a person to resolve (atm's `conflicts`).
 
+**As built (S6):**
+- The `Hook` is set on the `Schema`. `derive(item, neighbors)` runs in the write's or merge's transaction for each item
+  it changed and every item one link away, before or after: a link removed derives its former target again too.
+  Deeper chains are the application's to express through what each item holds.
+- Derived fields a kind declares (`KindSchema::derived`) go into the index's field table, so `query` filters on them,
+  and `Store::derived` reads them back as the index holds them (a bool as 0 or 1).
+- Events are replaced whole for each item it derives again. `Store::events` and `Store::event_counts` (fixed-width
+  buckets) read them.
+- `resolve(concurrent_writes)` returns changes the sync writes before it pushes.
+- The hook's `version()` is part of the index's signature: new rules rebuild the index, deriving every item again.
+
 ## 3. Sync
 
 ### 3.1 Push, pull, merge

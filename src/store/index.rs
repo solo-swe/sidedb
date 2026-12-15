@@ -8,16 +8,19 @@
 //!   10,000 items like the spike's: 15.3 MB against 21.2 MB with FTS5's own copy, and a search as fast once its
 //!   segments are merged (0.34 ms), which a rebuild does. `search_rows` maps its rows to items and fields.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, Transaction, params, params_from_iter};
 
 use crate::query::{Condition, Direction, Edge, Query};
-use crate::{Item, ItemId, KindSchema, Result, Scalar, Schema, Value};
+use crate::{
+    DerivedData, Event, EventQuery, Item, ItemId, KindSchema, Result, Scalar, Schema, Value,
+};
 
 /// The index's own format: a change to its tables or to what it stores bumps it, and every index is rebuilt.
-const INDEX_FORMAT: u32 = 1;
+const INDEX_FORMAT: u32 = 2;
 
 const TABLES: &str = "
     CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -49,9 +52,22 @@ const TABLES: &str = "
     ) STRICT;
     CREATE INDEX search_rows_item ON search_rows (item);
     CREATE VIRTUAL TABLE search USING fts5 (body, content = '', contentless_delete = 1);
+    CREATE TABLE events (
+        seq INTEGER PRIMARY KEY,
+        item TEXT NOT NULL REFERENCES items (id),
+        time INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        actor TEXT,
+        what TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX events_time ON events (time);
+    CREATE INDEX events_item ON events (item, time);
+    CREATE INDEX events_kind ON events (kind, time);
+    CREATE INDEX events_actor ON events (actor, time);
 ";
 
 const DROP: &str = "
+    DROP TABLE IF EXISTS events;
     DROP TABLE IF EXISTS search;
     DROP TABLE IF EXISTS search_rows;
     DROP TABLE IF EXISTS link_index;
@@ -65,11 +81,12 @@ fn version(schema: &Schema) -> String {
 }
 
 /// Rebuilds the index from the documents when it's missing or was built for another schema; `load` reads an item.
+/// Returns the items it indexed again, whose derived data is to be derived again: none when the index was current.
 pub(crate) fn ensure(
     tx: &Transaction<'_>,
     schema: &Schema,
     load: impl Fn(&Connection, ItemId) -> Result<Option<Item>>,
-) -> Result<()> {
+) -> Result<Vec<ItemId>> {
     let built: Option<String> = tx
         .query_row(
             "SELECT value FROM index_meta WHERE key = 'version'",
@@ -79,20 +96,22 @@ pub(crate) fn ensure(
         .ok();
     let wanted = version(schema);
     if built.as_deref() == Some(wanted.as_str()) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     tx.execute_batch(DROP)?;
     tx.execute_batch(TABLES)?;
-    let ids: Vec<String> = tx
+    let keys: Vec<String> = tx
         .prepare("SELECT id FROM items")?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    for id in ids {
-        let Ok(id) = id.parse::<ItemId>() else {
+    let mut indexed = Vec::new();
+    for key in keys {
+        let Ok(id) = key.parse::<ItemId>() else {
             continue;
         };
         if let Some(item) = load(tx, id)? {
             write(tx, &item, schema.get(item.kind()))?;
+            indexed.push(id);
         }
     }
     tx.execute("INSERT INTO search (search) VALUES ('optimize')", [])?;
@@ -100,13 +119,23 @@ pub(crate) fn ensure(
         "INSERT INTO index_meta (key, value) VALUES ('version', ?1)",
         [wanted],
     )?;
-    Ok(())
+    Ok(indexed)
 }
 
 /// Replaces the item's rows with what it holds now; `schema` is its kind's, `None` for a kind the application
-/// doesn't know, whose items are indexed by kind and links only.
-pub(crate) fn write(tx: &Transaction<'_>, item: &Item, schema: Option<&KindSchema>) -> Result<()> {
+/// doesn't know, whose items are indexed by kind and links only. Its derived fields go too, until they're derived
+/// again. Returns the items it linked to before: a link it lost changes what they derive.
+pub(crate) fn write(
+    tx: &Transaction<'_>,
+    item: &Item,
+    schema: Option<&KindSchema>,
+) -> Result<Vec<ItemId>> {
     let key = item.id().to_string();
+    let former_targets = ids(
+        tx,
+        "SELECT target FROM link_index WHERE item = ?1",
+        vec![SqlValue::Text(key.clone())],
+    )?;
     tx.execute(
         "DELETE FROM search WHERE rowid IN (SELECT row FROM search_rows WHERE item = ?1)",
         [&key],
@@ -126,7 +155,7 @@ pub(crate) fn write(tx: &Transaction<'_>, item: &Item, schema: Option<&KindSchem
         )?;
     }
     let Some(schema) = schema else {
-        return Ok(());
+        return Ok(former_targets);
     };
     for (field, value) in item.fields() {
         if schema.is_indexed(field)
@@ -151,7 +180,160 @@ pub(crate) fn write(tx: &Transaction<'_>, item: &Item, schema: Option<&KindSchem
             )?;
         }
     }
+    Ok(former_targets)
+}
+
+/// Replaces the item's derived fields and events with `derived`'s: only the fields its kind declares.
+pub(crate) fn write_derived(
+    tx: &Transaction<'_>,
+    id: ItemId,
+    schema: Option<&KindSchema>,
+    derived: &DerivedData,
+) -> Result<()> {
+    let key = id.to_string();
+    tx.execute("DELETE FROM events WHERE item = ?1", [&key])?;
+    if let Some(schema) = schema {
+        let mut delete =
+            tx.prepare_cached("DELETE FROM field_index WHERE item = ?1 AND field = ?2")?;
+        let mut insert =
+            tx.prepare_cached("INSERT INTO field_index (item, field, value) VALUES (?1, ?2, ?3)")?;
+        for (field, value) in &derived.fields {
+            if schema.is_derived(field)
+                && let Some(value) = scalar_value(value)
+            {
+                delete.execute(params![key, field])?;
+                insert.execute(params![key, field, value])?;
+            }
+        }
+    }
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO events (item, time, kind, actor, what) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for event in &derived.events {
+        insert.execute(params![
+            key,
+            event.time,
+            event.kind,
+            event.actor,
+            event.what
+        ])?;
+    }
     Ok(())
+}
+
+/// The item's derived fields its kind declares, as the index holds them.
+pub(crate) fn derived_fields(
+    conn: &Connection,
+    id: ItemId,
+    schema: &KindSchema,
+) -> Result<BTreeMap<String, Scalar>> {
+    let mut stmt = conn.prepare_cached("SELECT field, value FROM field_index WHERE item = ?1")?;
+    let rows = stmt.query_map([id.to_string()], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, SqlValue>(1)?))
+    })?;
+    let mut fields = BTreeMap::new();
+    for row in rows {
+        let (field, value) = row?;
+        if schema.is_derived(&field) {
+            let scalar = match value {
+                SqlValue::Null | SqlValue::Blob(_) => Scalar::Null,
+                SqlValue::Integer(i) => Scalar::Int(i),
+                SqlValue::Real(f) => Scalar::Float(f),
+                SqlValue::Text(s) => Scalar::String(s),
+            };
+            fields.insert(field, scalar);
+        }
+    }
+    Ok(fields)
+}
+
+/// The conditions of an event query, as SQL and its arguments.
+fn event_conditions(query: &EventQuery) -> (String, Vec<SqlValue>) {
+    let mut wheres = Vec::new();
+    let mut args = Vec::new();
+    if let Some(from) = query.from {
+        wheres.push("time >= ?".to_owned());
+        args.push(SqlValue::Integer(from));
+    }
+    if let Some(until) = query.until {
+        wheres.push("time < ?".to_owned());
+        args.push(SqlValue::Integer(until));
+    }
+    if !query.kinds.is_empty() {
+        wheres.push(format!(
+            "kind IN ({})",
+            vec!["?"; query.kinds.len()].join(", ")
+        ));
+        args.extend(query.kinds.iter().cloned().map(SqlValue::Text));
+    }
+    if let Some(item) = query.item {
+        wheres.push("item = ?".to_owned());
+        args.push(SqlValue::Text(item.to_string()));
+    }
+    if let Some(actor) = &query.actor {
+        wheres.push("actor = ?".to_owned());
+        args.push(SqlValue::Text(actor.clone()));
+    }
+    let sql = if wheres.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", wheres.join(" AND "))
+    };
+    (sql, args)
+}
+
+pub(crate) fn events(conn: &Connection, query: &EventQuery) -> Result<Vec<(ItemId, Event)>> {
+    let (wheres, args) = event_conditions(query);
+    let sql = format!(
+        "SELECT item, time, kind, actor, what FROM events{wheres} ORDER BY time, item, seq"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            Event {
+                time: r.get(1)?,
+                kind: r.get(2)?,
+                actor: r.get(3)?,
+                what: r.get(4)?,
+            },
+        ))
+    })?;
+    let mut events = Vec::new();
+    for row in rows {
+        let (item, event) = row?;
+        if let Ok(item) = item.parse() {
+            events.push((item, event));
+        }
+    }
+    Ok(events)
+}
+
+/// How many events fall in each bucket of `width`: buckets start at multiples of `width`, and only those with events
+/// are given, in time order.
+pub(crate) fn event_counts(
+    conn: &Connection,
+    query: &EventQuery,
+    width: i64,
+) -> Result<Vec<(i64, u64)>> {
+    let (wheres, mut args) = event_conditions(query);
+    // The start of a time's bucket, rounded down for negative times too. ?1 is the width: SQLite numbers each bare ?
+    // of the conditions one past the largest before it, so they are ?2, ?3, …
+    let sql = format!(
+        "SELECT time - (((time % ?1) + ?1) % ?1) AS bucket, count(*) FROM events{wheres}
+         GROUP BY bucket ORDER BY bucket"
+    );
+    args.insert(0, SqlValue::Integer(width));
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args), |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    let mut counts = Vec::new();
+    for row in rows {
+        let (bucket, count) = row?;
+        counts.push((bucket, u64::try_from(count).unwrap_or(0)));
+    }
+    Ok(counts)
 }
 
 fn indexed_value(value: &Value) -> Option<SqlValue> {

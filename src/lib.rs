@@ -18,6 +18,7 @@
 //! ```
 
 mod change;
+mod derive;
 mod error;
 mod item;
 mod query;
@@ -27,6 +28,7 @@ mod sync;
 mod value;
 
 pub use change::Change;
+pub use derive::{DerivedData, Event, EventQuery, Hook, Neighbor};
 pub use error::{Error, Result};
 pub use item::{Item, ItemId, Link, LinkId};
 pub use query::{Direction, Edge, Query};
