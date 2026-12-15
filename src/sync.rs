@@ -5,6 +5,7 @@
 //! has changes for.
 
 mod folder;
+mod git;
 
 use std::fmt;
 
@@ -13,6 +14,7 @@ use loro::VersionVector;
 use crate::{ItemId, Scalar};
 
 pub use folder::FolderTransport;
+pub use git::GitTransport;
 
 /// The version of an item's document: which changes, by which peers, it holds.
 ///
@@ -75,6 +77,15 @@ pub trait Transport {
         version: &Version,
         expected: Option<&Version>,
     ) -> Result<(), TransportError>;
+
+    /// Makes the stores since the last `list` visible to other replicas, all at once; called at the end of every
+    /// sync. A transport that writes each store as it comes has nothing to do.
+    ///
+    /// # Errors
+    /// [`TransportError::Conflict`] when another replica wrote in between: the sync pulls and pushes again.
+    fn finish(&mut self) -> Result<(), TransportError> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -86,6 +97,19 @@ pub enum TransportError {
     MalformedVersion,
     #[error("the transport: {0}")]
     Io(#[from] std::io::Error),
+    /// The transport's store was written in a format, or with a layout, this sidedb doesn't know: it neither reads nor
+    /// writes it, and says to upgrade.
+    #[error(
+        "the remote store is format {found} with fan-out {fan_out}: this sidedb knows format {supported} with fan-out 2; upgrade sidedb"
+    )]
+    UnsupportedStore {
+        found: u64,
+        fan_out: u64,
+        supported: u64,
+    },
+    /// A git command failed: its arguments and what it printed on stderr, never item text.
+    #[error("git {command}: {stderr}")]
+    Git { command: String, stderr: String },
 }
 
 /// How much a sync takes in from a transport before it refuses (design §5).

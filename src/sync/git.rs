@@ -1,0 +1,665 @@
+//! The git-ref transport (design §3.2): every item's document as a blob in one ref's tree, outside `refs/heads/`, so
+//! the data travels with the repository without being in its working tree, and no branch rule or CI applies.
+//!
+//! The tree: `items/<the ID's last two hex digits>/<id>.loro`, and `store.json`. A sync is:
+//! - `list`: `git ls-remote` (the one remote query); a `git fetch` only when the ref moved; then `git ls-tree`. Each
+//!   blob's version is read from its header once and cached by blob ID, so only changed blobs are read.
+//! - `store`: buffered, checked against the listed tree.
+//! - `finish`: the blobs written in one `git hash-object`, the tree built in a temporary index, one commit on the
+//!   fetched one, a `git push` that is never forced (rejected: [`TransportError::Conflict`], and the sync pulls again),
+//!   then the tracking ref moved by compare-and-set.
+//!
+//! It runs the `git` command line: no library, and the user's own git configuration and credentials.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use loro::LoroDoc;
+
+use super::{RemoteItem, Transport, TransportError, Version};
+use crate::ItemId;
+
+/// The store's format in `store.json`.
+const STORE_FORMAT: u64 = 1;
+const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+
+/// One ref of a remote, through a clone.
+#[derive(Debug)]
+pub struct GitTransport {
+    repo: PathBuf,
+    remote: String,
+    data_ref: String,
+    tracking_ref: String,
+    git_dir: PathBuf,
+    author: Option<(String, String)>,
+    message: String,
+    /// Blob ID → the version its document's header names.
+    versions: HashMap<String, Version>,
+    versions_changed: bool,
+    /// The tree as the last `list` saw it: the tracking commit, and each item's blob and version.
+    listed_commit: Option<String>,
+    listed: BTreeMap<ItemId, (String, Version)>,
+    /// Blobs read while listing, kept for the `fetch` that follows.
+    read: HashMap<String, Vec<u8>>,
+    pending: Vec<(ItemId, Vec<u8>)>,
+    /// The `store.json` blob last found to be one this sidedb reads and writes.
+    checked_store_json: Option<String>,
+}
+
+impl GitTransport {
+    /// The ref `data_ref` (atm: `refs/atm/data`) of `remote` (a remote's name or URL), through the clone at `repo`.
+    ///
+    /// # Errors
+    /// [`TransportError::Git`] when `repo` isn't a git repository or `data_ref` isn't a valid ref outside
+    /// `refs/heads/` and `refs/tags/`.
+    pub fn new(
+        repo: impl Into<PathBuf>,
+        remote: impl Into<String>,
+        data_ref: impl Into<String>,
+    ) -> Result<Self, TransportError> {
+        let repo = repo.into();
+        let remote = remote.into();
+        let data_ref = data_ref.into();
+        let invalid = |why: &str| TransportError::Git {
+            command: "check-ref-format".into(),
+            stderr: format!("{data_ref}: {why}"),
+        };
+        if !data_ref.starts_with("refs/")
+            || data_ref.starts_with("refs/heads/")
+            || data_ref.starts_with("refs/tags/")
+        {
+            return Err(invalid(
+                "a data ref is under refs/, outside refs/heads/ and refs/tags/",
+            ));
+        }
+        run(&repo, &["check-ref-format", &data_ref], None, &[])?;
+        let git_dir = PathBuf::from(text(&run(
+            &repo,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            None,
+            &[],
+        )?));
+        let tracking_ref = format!(
+            "refs/sidedb/{:016x}/{}",
+            fnv1a(remote.as_bytes()),
+            &data_ref["refs/".len()..]
+        );
+        let mut transport = Self {
+            repo,
+            remote,
+            data_ref,
+            tracking_ref,
+            git_dir,
+            author: None,
+            message: "sidedb sync".into(),
+            versions: HashMap::new(),
+            versions_changed: false,
+            listed_commit: None,
+            listed: BTreeMap::new(),
+            read: HashMap::new(),
+            pending: Vec::new(),
+            checked_store_json: None,
+        };
+        transport.load_versions();
+        Ok(transport)
+    }
+
+    /// The author and committer of its commits: the person the application runs for. Without it, git's own
+    /// configuration decides.
+    #[must_use]
+    pub fn with_author(mut self, name: impl Into<String>, email: impl Into<String>) -> Self {
+        self.author = Some((name.into(), email.into()));
+        self
+    }
+
+    /// Its commits' message: the application's, never item text (design §3.2).
+    #[must_use]
+    pub fn with_message(mut self, message: impl Into<String>) -> Self {
+        self.message = message.into();
+        self
+    }
+
+    fn git(&self, args: &[&str]) -> Result<Output, TransportError> {
+        run(&self.repo, args, None, &[])
+    }
+
+    fn cache_path(&self) -> PathBuf {
+        self.git_dir.join("sidedb").join(format!(
+            "versions-{:016x}",
+            fnv1a(self.tracking_ref.as_bytes())
+        ))
+    }
+
+    /// The cache of blob versions: a line per blob, its ID and its version in hex. A line that doesn't parse is
+    /// skipped: the blob is read again.
+    fn load_versions(&mut self) {
+        let Ok(cache) = std::fs::read_to_string(self.cache_path()) else {
+            return;
+        };
+        for line in cache.lines() {
+            if let Some((oid, hex)) = line.split_once(' ')
+                && let Some(bytes) = from_hex(hex)
+                && let Ok(version) = Version::from_bytes(&bytes)
+            {
+                self.versions.insert(oid.to_owned(), version);
+            }
+        }
+    }
+
+    fn save_versions(&mut self) -> Result<(), TransportError> {
+        if !self.versions_changed {
+            return Ok(());
+        }
+        // Only the blobs the tree still has: the cache doesn't grow past it
+        let live: std::collections::HashSet<&str> =
+            self.listed.values().map(|(oid, _)| oid.as_str()).collect();
+        let mut cache = String::new();
+        for (oid, version) in &self.versions {
+            if live.contains(oid.as_str()) {
+                let _ = writeln!(cache, "{oid} {}", to_hex(&version.to_bytes()));
+            }
+        }
+        let path = self.cache_path();
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let temporary = path.with_file_name(unique("versions"));
+        std::fs::write(&temporary, cache)?;
+        std::fs::rename(&temporary, &path)?;
+        self.versions_changed = false;
+        Ok(())
+    }
+
+    /// The remote ref's commit, from the one remote query; `None` when it has no such ref.
+    fn remote_commit(&self) -> Result<Option<String>, TransportError> {
+        let output = self.git(&["ls-remote", "--", &self.remote, &self.data_ref])?;
+        Ok(text(&output).lines().find_map(|line| {
+            let (oid, name) = line.split_once('\t')?;
+            (name == self.data_ref).then(|| oid.to_owned())
+        }))
+    }
+
+    fn tracking_commit(&self) -> Option<String> {
+        self.git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{}^{{commit}}", self.tracking_ref),
+        ])
+        .ok()
+        .map(|output| text(&output))
+        .filter(|oid| !oid.is_empty())
+    }
+}
+
+impl Transport for GitTransport {
+    fn list(&mut self) -> Result<Vec<RemoteItem>, TransportError> {
+        self.pending.clear();
+        let remote = self.remote_commit()?;
+        let tracking = self.tracking_commit();
+        match (&remote, &tracking) {
+            (None, Some(_)) => {
+                // The remote ref was deleted (design §5): the remote is empty, and the next push makes it again
+                self.git(&["update-ref", "-d", &self.tracking_ref])?;
+            }
+            (Some(remote), tracking) if tracking.as_ref() != Some(remote) => {
+                // Forced into the tracking ref: a rewritten remote ref is merged like any other
+                self.git(&[
+                    "fetch",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--",
+                    &self.remote,
+                    &format!("+{}:{}", self.data_ref, self.tracking_ref),
+                ])?;
+            }
+            _ => {}
+        }
+        self.listed_commit = remote;
+        self.listed.clear();
+        let Some(commit) = self.listed_commit.clone() else {
+            return Ok(Vec::new());
+        };
+
+        let tree = self.git(&["ls-tree", "-r", "-z", &commit, "--", "items", "store.json"])?;
+        let mut blobs: Vec<(ItemId, String)> = Vec::new();
+        let mut store_json = None;
+        for entry in tree.stdout.split(|b| *b == 0) {
+            let Ok(entry) = std::str::from_utf8(entry) else {
+                continue;
+            };
+            let Some((meta, path)) = entry.split_once('\t') else {
+                continue;
+            };
+            let mut meta = meta.split(' ');
+            let (Some(_mode), Some("blob"), Some(oid)) = (meta.next(), meta.next(), meta.next())
+            else {
+                continue;
+            };
+            if path == "store.json" {
+                store_json = Some(oid.to_owned());
+            } else if let Some(id) = item_of_path(path) {
+                blobs.push((id, oid.to_owned()));
+            }
+        }
+        if let Some(oid) = store_json
+            && self.checked_store_json.as_ref() != Some(&oid)
+        {
+            let bytes = cat_blobs(&self.repo, &[&oid])?
+                .pop()
+                .map(|(_, bytes)| bytes)
+                .unwrap_or_default();
+            check_store_json(&bytes)?;
+            self.checked_store_json = Some(oid);
+        }
+
+        let unknown: Vec<&str> = blobs
+            .iter()
+            .map(|(_, oid)| oid.as_str())
+            .filter(|oid| !self.versions.contains_key(*oid))
+            .collect();
+        for (oid, bytes) in cat_blobs(&self.repo, &unknown)? {
+            self.versions.insert(oid.clone(), version_of_blob(&bytes));
+            self.versions_changed = true;
+            self.read.insert(oid, bytes);
+        }
+        // Blobs read before and still in the tree stay for a fetch; the rest go
+        let live: std::collections::HashSet<&String> = blobs.iter().map(|(_, oid)| oid).collect();
+        self.read.retain(|oid, _| live.contains(oid));
+        for (id, oid) in blobs {
+            let version = self.versions[&oid].clone();
+            self.listed.insert(id, (oid, version));
+        }
+        self.save_versions()?;
+        Ok(self
+            .listed
+            .iter()
+            .map(|(id, (_, version))| RemoteItem {
+                id: *id,
+                version: version.clone(),
+            })
+            .collect())
+    }
+
+    fn fetch(&mut self, id: ItemId) -> Result<Vec<u8>, TransportError> {
+        let (oid, _) = self.listed.get(&id).ok_or_else(|| TransportError::Git {
+            command: "fetch".into(),
+            stderr: format!("no item {id} in the listed tree"),
+        })?;
+        if let Some(bytes) = self.read.remove(oid) {
+            return Ok(bytes);
+        }
+        Ok(self.git(&["cat-file", "blob", oid])?.stdout)
+    }
+
+    fn store(
+        &mut self,
+        id: ItemId,
+        document: &[u8],
+        _version: &Version,
+        expected: Option<&Version>,
+    ) -> Result<(), TransportError> {
+        if self.listed.get(&id).map(|(_, v)| v) != expected {
+            return Err(TransportError::Conflict);
+        }
+        self.pending.push((id, document.to_vec()));
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), TransportError> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let work = self.git_dir.join("sidedb").join(unique("work"));
+        std::fs::create_dir_all(&work)?;
+        let result = self.commit_and_push(&pending, &work);
+        let _ = std::fs::remove_dir_all(&work);
+        result
+    }
+}
+
+impl GitTransport {
+    fn commit_and_push(
+        &mut self,
+        pending: &[(ItemId, Vec<u8>)],
+        work: &Path,
+    ) -> Result<(), TransportError> {
+        // Every blob in one process: their paths on stdin, their IDs back in order
+        let mut paths = String::new();
+        for (n, (_, document)) in pending.iter().enumerate() {
+            let path = work.join(format!("{n}.loro"));
+            std::fs::write(&path, document)?;
+            let _ = writeln!(paths, "{}", path.display());
+        }
+        let hashed = run(
+            &self.repo,
+            &["hash-object", "-w", "--stdin-paths"],
+            Some(paths.as_bytes()),
+            &[],
+        )?;
+        let oids: Vec<String> = text(&hashed).lines().map(str::to_owned).collect();
+        // Our own blobs' versions, read from their headers here: the next list doesn't read them back
+        for ((_, document), oid) in pending.iter().zip(&oids) {
+            self.versions.insert(oid.clone(), version_of_blob(document));
+            self.versions_changed = true;
+        }
+        let store_json = format!(
+            "{{\"format\":{STORE_FORMAT},\"fan_out\":2,\"loro\":\"{}\"}}\n",
+            loro::LORO_VERSION
+        );
+        let store_json_oid = text(&run(
+            &self.repo,
+            &["hash-object", "-w", "--stdin"],
+            Some(store_json.as_bytes()),
+            &[],
+        )?);
+
+        // The tree, in an index of its own: the fetched tree, with the stored items replaced
+        let index = work.join("index");
+        let index_env = [("GIT_INDEX_FILE", index.as_os_str())];
+        match &self.listed_commit {
+            Some(commit) => run(&self.repo, &["read-tree", commit], None, &index_env)?,
+            None => run(&self.repo, &["read-tree", "--empty"], None, &index_env)?,
+        };
+        let mut entries = format!("100644 {store_json_oid}\tstore.json\n");
+        for ((id, _), oid) in pending.iter().zip(&oids) {
+            let _ = writeln!(entries, "100644 {oid}\t{}", path_of_item(*id));
+        }
+        run(
+            &self.repo,
+            &["update-index", "--index-info"],
+            Some(entries.as_bytes()),
+            &index_env,
+        )?;
+        let tree = text(&run(&self.repo, &["write-tree"], None, &index_env)?);
+
+        let mut commit_args = vec!["commit-tree", tree.as_str(), "-m", self.message.as_str()];
+        if let Some(parent) = &self.listed_commit {
+            commit_args.extend(["-p", parent.as_str()]);
+        }
+        let author_env: Vec<(&str, &std::ffi::OsStr)> = match &self.author {
+            Some((name, email)) => vec![
+                ("GIT_AUTHOR_NAME", name.as_ref()),
+                ("GIT_AUTHOR_EMAIL", email.as_ref()),
+                ("GIT_COMMITTER_NAME", name.as_ref()),
+                ("GIT_COMMITTER_EMAIL", email.as_ref()),
+            ],
+            None => Vec::new(),
+        };
+        let commit = text(&run(&self.repo, &commit_args, None, &author_env)?);
+
+        let push = Command::new("git")
+            .current_dir(&self.repo)
+            .env("LC_ALL", "C")
+            .args([
+                "push",
+                "--porcelain",
+                "--",
+                &self.remote,
+                &format!("{commit}:{}", self.data_ref),
+            ])
+            .stdin(Stdio::null())
+            .output()?;
+        if !push.status.success() {
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&push.stdout),
+                String::from_utf8_lossy(&push.stderr)
+            );
+            if said.contains("[rejected]")
+                || said.contains("non-fast-forward")
+                || said.contains("fetch first")
+            {
+                return Err(TransportError::Conflict);
+            }
+            return Err(TransportError::Git {
+                command: "push".into(),
+                stderr: said.trim().to_owned(),
+            });
+        }
+        // The tracking ref follows by compare-and-set: another sync in this clone that moved it wins, and the next
+        // list fetches again
+        let old = self
+            .listed_commit
+            .clone()
+            .unwrap_or_else(|| ZERO_OID.to_owned());
+        let _ = self.git(&["update-ref", &self.tracking_ref, &commit, &old]);
+        Ok(())
+    }
+}
+
+/// Runs git in `repo` with `input` on stdin; a failure is [`TransportError::Git`] with its stderr.
+fn run(
+    repo: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    env: &[(&str, &std::ffi::OsStr)],
+) -> Result<Output, TransportError> {
+    let mut command = Command::new("git");
+    command
+        .current_dir(repo)
+        .env("LC_ALL", "C")
+        .args(args)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn()?;
+    if let Some(input) = input {
+        let mut stdin = child
+            .stdin
+            .take()
+            .expect("stdin is piped when there is input");
+        stdin.write_all(input)?;
+    }
+    let output = child.wait_with_output()?;
+    if output.status.success() {
+        Ok(output)
+    } else {
+        Err(TransportError::Git {
+            command: args.first().copied().unwrap_or_default().to_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        })
+    }
+}
+
+/// Reads blobs through one `git cat-file --batch`.
+fn cat_blobs(repo: &Path, oids: &[&str]) -> Result<Vec<(String, Vec<u8>)>, TransportError> {
+    if oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut child = Command::new("git")
+        .current_dir(repo)
+        .env("LC_ALL", "C")
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let request: String = oids.iter().fold(String::new(), |mut request, oid| {
+        let _ = writeln!(request, "{oid}");
+        request
+    });
+    // Written from a thread: git answers while it reads, and a full pipe both ways would stall
+    let writer = std::thread::spawn(move || stdin.write_all(request.as_bytes()));
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
+    let mut blobs = Vec::new();
+    for oid in oids {
+        let mut header = String::new();
+        stdout.read_line(&mut header)?;
+        let mut parts = header.split_whitespace();
+        let (Some(_), Some(kind), Some(size)) = (parts.next(), parts.next(), parts.next()) else {
+            continue; // "<oid> missing"
+        };
+        let size: usize = size.parse().map_err(|_| TransportError::Git {
+            command: "cat-file".into(),
+            stderr: format!("unreadable header {header:?}"),
+        })?;
+        let mut bytes = vec![0; size];
+        stdout.read_exact(&mut bytes)?;
+        let mut newline = [0; 1];
+        stdout.read_exact(&mut newline)?;
+        if kind == "blob" {
+            blobs.push(((*oid).to_owned(), bytes));
+        }
+    }
+    let _ = writer.join();
+    child.wait()?;
+    Ok(blobs)
+}
+
+/// A name no other sync uses at the same time, in this process or another: for a work folder or a temporary file.
+fn unique(prefix: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}-{}-{n}.tmp", std::process::id())
+}
+
+/// Refuses a `store.json` of a later format or another fan-out. Only its two numbers are read, without a JSON parser:
+/// a field that's missing or isn't a number counts as this sidedb's own value, and the rest is ignored.
+fn check_store_json(bytes: &[u8]) -> Result<(), TransportError> {
+    let json = String::from_utf8_lossy(bytes);
+    let number = |key: &str, default: u64| -> u64 {
+        let Some(at) = json.find(&format!("\"{key}\"")) else {
+            return default;
+        };
+        let rest = json[at + key.len() + 2..].trim_start();
+        let Some(rest) = rest.strip_prefix(':') else {
+            return default;
+        };
+        let digits: String = rest
+            .trim_start()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().unwrap_or(default)
+    };
+    let (found, fan_out) = (number("format", STORE_FORMAT), number("fan_out", 2));
+    if found > STORE_FORMAT || fan_out != 2 {
+        return Err(TransportError::UnsupportedStore {
+            found,
+            fan_out,
+            supported: STORE_FORMAT,
+        });
+    }
+    Ok(())
+}
+
+/// The version a blob's header names. A blob whose header doesn't read lists with an empty version: nothing to pull,
+/// and a replica that has the item pushes its own copy over it.
+fn version_of_blob(bytes: &[u8]) -> Version {
+    LoroDoc::decode_import_blob_meta(bytes, true).map_or_else(
+        |_| Version(loro::VersionVector::new()),
+        |meta| Version(meta.partial_end_vv),
+    )
+}
+
+fn path_of_item(id: ItemId) -> String {
+    let name = id.to_string();
+    format!("items/{}/{name}.loro", &name[name.len() - 2..])
+}
+
+/// The item a tree path holds: only `items/<its last two hex digits>/<id>.loro`; anything else isn't an item.
+fn item_of_path(path: &str) -> Option<ItemId> {
+    let id: ItemId = path
+        .strip_prefix("items/")?
+        .get(3..)?
+        .strip_suffix(".loro")?
+        .parse()
+        .ok()?;
+    (path_of_item(id) == path).then_some(id)
+}
+
+fn text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut hex, b| {
+        let _ = write!(hex, "{b:02x}");
+        hex
+    })
+}
+
+fn from_hex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_item_path_round_trips_and_nothing_else_is_an_item() {
+        let id = ItemId::generate();
+        assert_eq!(item_of_path(&path_of_item(id)), Some(id));
+        let name = id.to_string();
+        let cases = [
+            format!("items/zz/{name}.loro"),
+            format!("items/{name}.loro"),
+            format!("items/{}/{name}.txt", &name[name.len() - 2..]),
+            format!("other/{}/{name}.loro", &name[name.len() - 2..]),
+            "items/ab/not-an-id.loro".to_owned(),
+            "store.json".to_owned(),
+            String::new(),
+        ];
+        for path in cases {
+            assert_eq!(item_of_path(&path), None, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn store_json_of_a_later_format_or_another_fan_out_is_refused() {
+        let cases: [(&str, bool); 9] = [
+            (r#"{"format":1,"fan_out":2,"loro":"1.21.1"}"#, true),
+            (r#"{ "format" : 1 }"#, true),
+            ("", true),
+            ("not json at all", true),
+            (r#"{"format":"two"}"#, true),
+            (r#"{"format":0,"fan_out":2}"#, true),
+            (r#"{"format":2,"fan_out":2}"#, false),
+            (r#"{"format":1,"fan_out":3}"#, false),
+            (r#"{"fan_out":0}"#, false),
+        ];
+        for (json, accepted) in cases {
+            assert_eq!(
+                check_store_json(json.as_bytes()).is_ok(),
+                accepted,
+                "{json:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hex_round_trips_and_refuses_what_isnt() {
+        for bytes in [vec![], vec![0], vec![0xab, 0x01, 0xff]] {
+            assert_eq!(from_hex(&to_hex(&bytes)), Some(bytes));
+        }
+        for bad in ["a", "zz", "0g"] {
+            assert_eq!(from_hex(bad), None, "{bad:?}");
+        }
+    }
+}

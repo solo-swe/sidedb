@@ -240,7 +240,7 @@
       "description": "S5 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- The `Transport` trait; pull, merge and push by version vectors ([§3.1](docs/design.md#31-push-pull-merge)), cheap when nothing is new.\n- Every blob checked (`decode_import_blob_meta`) before its import.\n- **A blob is checked to be the item it claims to be before it is merged** (found in S2): the item's `id` is a map key, so merged into another item's document it is a concurrent write that ours can win, and the mix-up goes unseen. S2's test-only `Store::merge` reads the incoming document's `id` alone first; a pull must do the same (or check the blob's item another way when it carries only updates).\n- Concurrent writes found from both sides' history as JSON, only for items changed on both sides ([§3.3](docs/design.md#33-concurrent-writes-found)).\n- Caps on a document's size and a pull's total ([§5](docs/design.md#5-security)).\n- The folder transport.\n\n## Done when\nThe spike's *concurrent writes found* and *a corrupt blob refused* pass between two stores sharing a folder, and a blob of another item under an item's name is refused.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a581d3c7045b"
       ],
@@ -248,7 +248,7 @@
         "src/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T19:58:54Z",
+      "updated_at": "2026-12-15T20:05:11Z",
       "created_by": "claude:04883633",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -262,6 +262,21 @@
       "started_at": "2026-12-15T19:58:54Z",
       "started_by": "claude:dfa9ff76",
       "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      },
+      "commit": "d8597d4b996155d655b193dcac8788bfa3467150",
+      "completed_at": "2026-12-15T20:05:11Z",
+      "completed_by": "claude:dfa9ff76",
+      "notes": [
+        {
+          "at": "2026-12-15T20:05:11Z",
+          "kind": "outcome",
+          "text": "Transport trait (list, fetch, store as compare-and-set), Store::sync and sync_with: pull by version, each blob size-capped, header-checked and identity-checked before merge, concurrent writes found from history, push only where ours includes theirs. Bad items refused and reported without stopping the sync. FolderTransport with a lock file. Design 5 updated. Spike checks pass between two stores sharing a folder.",
+          "by": "claude:dfa9ff76"
+        }
+      ],
+      "completed_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       }
@@ -402,7 +417,7 @@
       "description": "S10 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- [§3.2](docs/design.md#32-the-git-ref-transport): the fan-out tree and `store.json`; pull by tree diff; push by compare-and-set under the clone's lock, with retries; offline; a remote ref rewritten or deleted ([§5](docs/design.md#5-security)).\n- Integration tests on real git.\n- The costs the spike didn't measure: a commit for a sync of 1, 20 and 1,000 items, and the tree diff.\n\n## Done when\nTwo clones of one bare repository converge, offline edits included, on all three platforms; a sync with nothing new costs one remote query and writes nothing.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a5827dbc8a43"
       ],
@@ -411,9 +426,9 @@
         "tests/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T20:05:20Z",
       "created_by": "claude:04883633",
-      "updated_by": "claude:04883633",
+      "updated_by": "claude:dfa9ff76",
       "sprint_history": [
         {
           "sprint": "0.1",
@@ -421,7 +436,13 @@
         }
       ],
       "sprint": "0.1",
-      "number": 10
+      "number": 10,
+      "started_at": "2026-12-15T20:05:20Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27b0f-7c17-739b-9348-a588b913193e",

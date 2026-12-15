@@ -172,16 +172,38 @@ next one picks up.
   - **Alternatives:** one blob per kind (any change rewrites a large blob), or update blobs appended per change and
     compacted (smaller writes, more objects). Measure before choosing either over snapshots.
 - **Pulling:**
-  - `git fetch <remote> +<ref>:<ref's remote-tracking name>`.
-  - git's tree diff between the last merged commit and the fetched one names the items that changed there, so only
-    those blobs are read and imported.
-- **Pushing:**
-  - The changed items' snapshots are written as blobs, then the trees.
-  - The commit's parents are the local data commit and, after a pull, the remote's.
-  - The ref moves by compare-and-set under a lock in the clone, then `git push`, never forced. A rejection means pull
-    and push again.
-- **Who:** a commit's author is the person the application runs for, and its message is the application's, never
-  item text.
+  - `git ls-remote <remote> <ref>`, the one remote query. When the ref is still the commit last fetched, nothing else
+    touches the remote. Otherwise it's `git fetch <remote> +<ref>:refs/sidedb/<remote's hash>/<ref>`, forced into that
+    tracking ref, since a rewritten remote ref is merged like any other (§5).
+  - `git ls-tree` lists the fetched tree's blob IDs. Each blob's version is read from its header once and cached by
+    blob ID in the clone's git folder, so a listing reads only the blobs that changed since: this is the tree diff, done
+    by blob ID, so it needs no last merged commit. The store then imports the items whose versions it lacks (§3.1).
+- **Pushing** (S10 built it simpler than first planned):
+  - The changed items' snapshots are written as blobs in one `git hash-object`, and the tree is built in an index file
+    of its own from the fetched tree, so files in the tree that aren't items are kept.
+  - The commit has one parent: the fetched commit. The replica's unsynced changes are in its SQLite file (§4.1), not in
+    a local ref.
+  - `git push <remote> <commit>:<ref>`, never forced, is the compare-and-set: a rejection, from another replica or from
+    another sync in the same clone, means pull and push again (three attempts a sync; then the items wait for the next
+    one). No lock is needed.
+  - `store.json` is written on every push. One of a later format or another fan-out is neither read nor written:
+    the sync fails, saying to upgrade.
+- **Who:** a commit's author is the person the application runs for (`with_author`), and its message is the
+  application's (`with_message`), never item text.
+- **The git command line,** not a library: no new dependency, and the user's own git configuration and credentials.
+
+**Measured** (S10, `tests/git_costs.rs`, a release build on Linux with a local bare remote, 1,000 items):
+
+| A sync | Push | Listing after another replica's push (the tree diff) | Pull |
+|---|---|---|---|
+| 1,000 new items | 125 ms | | 67 ms, into an empty store |
+| 1 item changed | 22 ms | 12 ms | 5 ms |
+| 20 items changed | 27 ms | 15 ms | 6 ms |
+| 1,000 items changed | 169 ms | 33 ms | 73 ms |
+| Nothing new | | | 5 to 7 ms: one `ls-remote`, nothing written |
+
+The cost follows the change, not the store. A real remote adds its round trips: one for a sync with nothing new, and a
+fetch and a push otherwise.
 
 A snapshot per item rewrites that item's whole blob on every change. git's deltas keep the pack small, and an item is
 kilobytes. Storing updates as separate blobs and compacting them now and then is the alternative if measuring shows a
@@ -235,9 +257,9 @@ worktree), under the application's folder (atm: `.git/atm/items.sqlite`).
 a write is one transaction that also updates the index, so the two can never disagree. Files per item (A, B) cost the
 most on Windows. D makes every command pay for git processes, and applications like atm run many short commands.
 
-- **With the git transport, the ref is the record:** the SQLite file is a cache of it plus the changes not yet
-  committed to it. Each write commits to the local ref after its transaction, so the file can always be rebuilt from
-  the ref. It isn't in the working tree, and is never committed.
+- **With the git transport, the ref is the shared record:** the SQLite file holds what the last sync merged plus the
+  changes not yet pushed (S10 dropped the plan to commit each write to a local ref: two records to keep in step, for
+  nothing a sync needs). It isn't in the working tree, and is never committed.
 - **Without git,** the SQLite file is the replica, and the folder transport is what replicas share.
 
 ### 4.2 No archive: history trimmed instead
@@ -273,6 +295,12 @@ for debugging, and what an application's checks read against its schema.
 - **A new place data comes from:** the remote's ref, written by anyone with push rights, without a pull request anyone
   reviews. Item text is data, never commands; an application that hands it to agents says so.
 - **A rewritten or deleted remote ref** is merged and pushed back (Loro's merge never loses a change it has seen).
+  A blob whose header doesn't read lists with an empty version: nothing is pulled from it, and a replica that has the
+  item pushes its own copy over it (git's history keeps the old one). A file in the ref's tree that isn't
+  `items/<xx>/<id>.loro` or `store.json` is ignored and kept. A `store.json` of a later format stops the sync.
+- **git runs with fixed arguments,** never with item text: an item ID, a blob ID or a ref name the application gave
+  (checked with `git check-ref-format`, and refused under `refs/heads/` or `refs/tags/`), always after `--` where git
+  takes one. Its errors carry git's stderr, never item text.
 - **The folder transport** (S5): a folder replicas share, written by anyone who can write to it. Its documents and
   version files get the same checks as the ref's; a file not named after an item ID is ignored.
 - **Malformed input:** a corrupt or hostile document must fail to import with an error, never crash the application or

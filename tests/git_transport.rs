@@ -1,0 +1,355 @@
+//! The git-ref transport on real git (S10): two clones of one bare repository converge, offline edits included; a
+//! remote ref deleted or rewritten is merged and pushed back; a push another replica beat is pulled and pushed again.
+
+mod common;
+
+use common::{DATA_REF, Scratch, git, transport};
+use sidedb::{Change, GitTransport, Query, Transport, TransportError, Value};
+
+fn status(store: &sidedb::Store, id: sidedb::ItemId) -> Option<Value> {
+    store.get(id).unwrap()?.field("status").cloned()
+}
+
+#[test]
+fn two_clones_converge_offline_edits_included() {
+    let scratch = Scratch::new("converge");
+    let bare = scratch.bare("remote.git");
+    let (clone_a, clone_b) = (scratch.clone_dir("a"), scratch.clone_dir("b"));
+    let (mut a, mut b) = (scratch.store("a"), scratch.store("b"));
+    let (mut to_a, mut to_b) = (transport(&clone_a, &bare), transport(&clone_b, &bare));
+
+    let first = a
+        .put(
+            Change::create("task")
+                .set("title", "first")
+                .set("status", "todo"),
+        )
+        .unwrap();
+    let second = a
+        .put(
+            Change::create("task")
+                .set("title", "second")
+                .set_text("description", "Some text."),
+        )
+        .unwrap();
+    assert_eq!(a.sync(&mut to_a).unwrap().pushed.len(), 2);
+    assert_eq!(b.sync(&mut to_b).unwrap().pulled, [first, second]);
+    assert_eq!(b.get(second).unwrap(), a.get(second).unwrap());
+
+    // a goes offline: its sync fails, and its edits wait in its store
+    let mut offline = transport(&clone_a, &scratch.0.join("unreachable.git"));
+    a.put(Change::update(first).set("status", "done")).unwrap();
+    a.put(Change::update(second).insert_text("description", 0, "Offline. "))
+        .unwrap();
+    let offline_new = a
+        .put(Change::create("task").set("title", "made offline"))
+        .unwrap();
+    assert!(matches!(
+        a.sync(&mut offline),
+        Err(sidedb::Error::Transport(_))
+    ));
+    // b edits online meanwhile
+    b.put(Change::update(second).set("title", "renamed by b"))
+        .unwrap();
+    b.sync(&mut to_b).unwrap();
+
+    // Back online: both converge
+    a.sync(&mut to_a).unwrap();
+    b.sync(&mut to_b).unwrap();
+    for id in [first, second, offline_new] {
+        assert_eq!(a.get(id).unwrap(), b.get(id).unwrap(), "{id}");
+    }
+    assert_eq!(status(&b, first), Some(Value::Scalar("done".into())));
+    let description = b
+        .get(second)
+        .unwrap()
+        .unwrap()
+        .field("description")
+        .cloned();
+    assert_eq!(description, Some(Value::Text("Offline. Some text.".into())));
+    assert_eq!(b.query(&Query::kind("task")).unwrap().len(), 3);
+}
+
+#[test]
+fn a_remote_ref_deleted_is_pushed_back() {
+    let scratch = Scratch::new("deleted");
+    let bare = scratch.bare("remote.git");
+    let clone_a = scratch.clone_dir("a");
+    let mut a = scratch.store("a");
+    let mut to_a = transport(&clone_a, &bare);
+    let id = a.put(Change::create("task").set("title", "kept")).unwrap();
+    a.sync(&mut to_a).unwrap();
+    git(&bare, &["update-ref", "-d", DATA_REF]);
+
+    assert_eq!(a.sync(&mut to_a).unwrap().pushed, [id]);
+    let (clone_b, mut b) = (scratch.clone_dir("b"), scratch.store("b"));
+    b.sync(&mut transport(&clone_b, &bare)).unwrap();
+    assert_eq!(b.get(id).unwrap(), a.get(id).unwrap());
+}
+
+#[test]
+fn a_remote_ref_rewritten_is_merged_and_pushed_back() {
+    let scratch = Scratch::new("rewritten");
+    let bare = scratch.bare("remote.git");
+    let elsewhere = scratch.bare("elsewhere.git");
+    let (clone_a, clone_c) = (scratch.clone_dir("a"), scratch.clone_dir("c"));
+    let (mut a, mut c) = (scratch.store("a"), scratch.store("c"));
+    let ours = a.put(Change::create("task").set("title", "ours")).unwrap();
+    a.sync(&mut transport(&clone_a, &bare)).unwrap();
+
+    // Another history entirely, forced over the remote ref
+    let theirs = c
+        .put(Change::create("task").set("title", "theirs"))
+        .unwrap();
+    c.sync(&mut transport(&clone_c, &elsewhere)).unwrap();
+    let unrelated = git(&elsewhere, &["rev-parse", DATA_REF]);
+    git(
+        &elsewhere,
+        &[
+            "push",
+            "--quiet",
+            "--force",
+            bare.to_str().unwrap(),
+            &format!("{unrelated}:{DATA_REF}"),
+        ],
+    );
+
+    let report = a.sync(&mut transport(&clone_a, &bare)).unwrap();
+    assert_eq!(report.pulled, [theirs]);
+    assert_eq!(report.pushed, [ours]);
+    let (clone_b, mut b) = (scratch.clone_dir("b"), scratch.store("b"));
+    b.sync(&mut transport(&clone_b, &bare)).unwrap();
+    assert!(b.get(ours).unwrap().is_some() && b.get(theirs).unwrap().is_some());
+}
+
+#[test]
+fn a_push_another_replica_beat_is_a_conflict_and_the_sync_pushes_again() {
+    let scratch = Scratch::new("conflict");
+    let bare = scratch.bare("remote.git");
+    let (clone_a, clone_b) = (scratch.clone_dir("a"), scratch.clone_dir("b"));
+    let (mut a, mut b) = (scratch.store("a"), scratch.store("b"));
+    let id = a
+        .put(Change::create("task").set("title", "shared"))
+        .unwrap();
+    a.sync(&mut transport(&clone_a, &bare)).unwrap();
+    b.sync(&mut transport(&clone_b, &bare)).unwrap();
+
+    // b lists, then a pushes, then b stores and finishes on the tree it listed
+    let mut to_b = transport(&clone_b, &bare);
+    let listed = to_b.list().unwrap();
+    a.put(Change::update(id).set("status", "a was first"))
+        .unwrap();
+    a.sync(&mut transport(&clone_a, &bare)).unwrap();
+    let new = b.put(Change::create("task").set("title", "b's")).unwrap();
+    assert!(listed.iter().all(|item| item.id != new));
+    // What b's sync would store, by hand: a document and a version for a new item
+    to_b.store(new, b"placeholder", &listed[0].version, None)
+        .unwrap();
+    assert!(matches!(to_b.finish(), Err(TransportError::Conflict)));
+
+    // The store's sync pulls a's change and pushes again
+    let report = b.sync(&mut transport(&clone_b, &bare)).unwrap();
+    assert_eq!(report.pushed, [new]);
+    assert_eq!(status(&b, id), Some(Value::Scalar("a was first".into())));
+    a.sync(&mut transport(&clone_a, &bare)).unwrap();
+    assert_eq!(a.get(new).unwrap(), b.get(new).unwrap());
+}
+
+#[test]
+fn a_sync_with_nothing_new_writes_nothing() {
+    let scratch = Scratch::new("quiet");
+    let bare = scratch.bare("remote.git");
+    let clone_a = scratch.clone_dir("a");
+    let mut a = scratch.store("a");
+    let mut to_a = transport(&clone_a, &bare);
+    a.put(Change::create("task").set("title", "T")).unwrap();
+    a.sync(&mut to_a).unwrap();
+    let remote_before = git(&bare, &["rev-parse", DATA_REF]);
+    let objects_before = git(&clone_a, &["count-objects", "-v"]);
+
+    let report = a.sync(&mut to_a).unwrap();
+    assert!(report.pulled.is_empty() && report.pushed.is_empty());
+    assert_eq!(git(&bare, &["rev-parse", DATA_REF]), remote_before);
+    assert_eq!(git(&clone_a, &["count-objects", "-v"]), objects_before);
+}
+
+#[test]
+fn a_store_of_a_later_format_is_neither_read_nor_written() {
+    let scratch = Scratch::new("format");
+    let bare = scratch.bare("remote.git");
+    let (clone_a, mut a) = (scratch.clone_dir("a"), scratch.store("a"));
+    a.put(Change::create("task").set("title", "T")).unwrap();
+    a.sync(&mut transport(&clone_a, &bare)).unwrap();
+    // A later sidedb rewrites store.json
+    let remote = bare.to_str().unwrap();
+    git(
+        &clone_a,
+        &[
+            "fetch",
+            "--quiet",
+            remote,
+            &format!("{DATA_REF}:refs/later"),
+        ],
+    );
+    let index = scratch.0.join("later-index");
+    let run = |args: &[&str], input: &[u8]| {
+        use std::io::Write;
+        let mut child = std::process::Command::new("git")
+            .current_dir(&clone_a)
+            .env("GIT_INDEX_FILE", &index)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let blob = run(
+        &["hash-object", "-w", "--stdin"],
+        br#"{"format":2,"fan_out":2}"#,
+    );
+    run(&["read-tree", "refs/later"], b"");
+    run(
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("100644,{blob},store.json"),
+        ],
+        b"",
+    );
+    let tree = run(&["write-tree"], b"");
+    let commit = git(
+        &clone_a,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit-tree",
+            &tree,
+            "-p",
+            "refs/later",
+            "-m",
+            "later",
+        ],
+    );
+    git(
+        &clone_a,
+        &["push", "--quiet", remote, &format!("{commit}:{DATA_REF}")],
+    );
+
+    a.put(Change::create("task").set("title", "not pushed"))
+        .unwrap();
+    let error = a.sync(&mut transport(&clone_a, &bare)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            sidedb::Error::Transport(TransportError::UnsupportedStore { found: 2, .. })
+        ),
+        "{error}"
+    );
+    assert_eq!(git(&bare, &["rev-parse", DATA_REF]), commit);
+}
+
+#[test]
+fn a_data_ref_among_branches_or_tags_is_refused() {
+    let scratch = Scratch::new("refs");
+    let clone = scratch.clone_dir("a");
+    for bad in ["refs/heads/main", "refs/tags/v1", "main", "refs/bad..name"] {
+        assert!(GitTransport::new(&clone, "origin", bad).is_err(), "{bad:?}");
+    }
+    assert!(GitTransport::new(&clone, "origin", "refs/atm/data").is_ok());
+}
+
+#[test]
+fn files_in_the_ref_that_arent_items_are_left_alone() {
+    let scratch = Scratch::new("strays");
+    let bare = scratch.bare("remote.git");
+    let (clone_a, mut a) = (scratch.clone_dir("a"), scratch.store("a"));
+    let id = a.put(Change::create("task").set("title", "T")).unwrap();
+    a.sync(&mut transport(&clone_a, &bare)).unwrap();
+    // Someone commits stray files into the ref's tree
+    let remote = bare.to_str().unwrap();
+    git(
+        &clone_a,
+        &[
+            "fetch",
+            "--quiet",
+            remote,
+            &format!("{DATA_REF}:refs/stray"),
+        ],
+    );
+    // The empty blob: git's stdin is closed
+    let blob = git(&clone_a, &["hash-object", "-w", "--stdin"]);
+    let index = scratch.0.join("stray-index");
+    let index = index.to_str().unwrap();
+    let with_index = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&clone_a)
+            .env("GIT_INDEX_FILE", index)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    with_index(&["read-tree", "refs/stray"]);
+    for path in [
+        "notes.txt",
+        "items/README.loro",
+        "items/zz/not-an-id.loro",
+        &format!("items/zz/{id}.loro"),
+    ] {
+        with_index(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},{path}"),
+        ]);
+    }
+    let tree = with_index(&["write-tree"]);
+    let commit = git(
+        &clone_a,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit-tree",
+            &tree,
+            "-p",
+            "refs/stray",
+            "-m",
+            "stray",
+        ],
+    );
+    git(
+        &clone_a,
+        &["push", "--quiet", remote, &format!("{commit}:{DATA_REF}")],
+    );
+
+    let mut to_b = transport(&scratch.clone_dir("b"), &bare);
+    let listed = to_b.list().unwrap();
+    assert_eq!(listed.iter().map(|i| i.id).collect::<Vec<_>>(), [id]);
+    // A sync keeps them: it builds on the tree it fetched
+    a.put(Change::update(id).set("status", "kept")).unwrap();
+    a.sync(&mut transport(&clone_a, &bare)).unwrap();
+    let files = git(
+        &clone_a,
+        &[
+            "ls-tree",
+            "-r",
+            "--name-only",
+            &git(&bare, &["rev-parse", DATA_REF]),
+        ],
+    );
+    assert!(files.lines().any(|f| f == "notes.txt"), "{files}");
+}

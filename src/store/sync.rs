@@ -15,6 +15,9 @@ use crate::sync::{
 };
 use crate::{Item, ItemId, Result, Scalar, Schema, Value};
 
+/// How many times a sync pulls and pushes again when another replica's push beats its own.
+const PUSH_ATTEMPTS: u32 = 3;
+
 impl Store {
     /// Pulls every item `transport` has changes for, merges them, and pushes every item this store has changes for,
     /// with the default [`SyncLimits`].
@@ -35,6 +38,37 @@ impl Store {
     /// # Errors
     /// As [`Store::sync`].
     pub fn sync_with(
+        &mut self,
+        transport: &mut dyn Transport,
+        limits: SyncLimits,
+    ) -> Result<SyncReport> {
+        let mut report = SyncReport::default();
+        for attempt in 1..=PUSH_ATTEMPTS {
+            let this = self.sync_once(transport, limits)?;
+            report.pulled.extend(this.pulled);
+            report.concurrent_writes.extend(this.concurrent_writes);
+            report.refused.extend(this.refused);
+            match transport.finish() {
+                Ok(()) => {
+                    report.pushed = this.pushed;
+                    report.deferred = this.deferred;
+                    break;
+                }
+                // Another replica pushed in between: pull its changes and push again
+                Err(TransportError::Conflict) if attempt < PUSH_ATTEMPTS => {}
+                Err(TransportError::Conflict) => {
+                    report.deferred = this.deferred;
+                    report.deferred.extend(this.pushed);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        report.pulled.sort();
+        report.pulled.dedup();
+        Ok(report)
+    }
+
+    fn sync_once(
         &mut self,
         transport: &mut dyn Transport,
         limits: SyncLimits,

@@ -33,8 +33,8 @@ pub use query::{Direction, Edge, Query};
 pub use schema::{FieldType, Kind, KindSchema, Schema};
 pub use store::Store;
 pub use sync::{
-    ConcurrentWrite, FolderTransport, Refusal, RefusedItem, RemoteItem, SyncLimits, SyncReport,
-    Transport, TransportError, Version,
+    ConcurrentWrite, FolderTransport, GitTransport, Refusal, RefusedItem, RemoteItem, SyncLimits,
+    SyncReport, Transport, TransportError, Version,
 };
 pub use value::{Scalar, Value};
 
