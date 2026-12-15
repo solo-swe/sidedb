@@ -15,9 +15,6 @@ without branches, pull requests or CI runs), and a folder second, for tests and 
 What that gives an application: no archive (50,000 settled items cost what their index rows cost), concurrent edits
 that both survive, every item's history, and working offline first.
 
-Its first user is [atm](https://github.com/solo-swe/agentic-task-manager), the Agentic Task Manager, for its tasks and
-reviews. Nothing in sidedb knows about atm.
-
 ## Read more
 
 - [The design](docs/design.md): the data model, sync, storage, security, and the plan (S1 to S11).
