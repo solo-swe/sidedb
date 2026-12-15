@@ -1,0 +1,37 @@
+[package]
+name = "sidedb-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+# The fuzzing engine `cargo fuzz` drives; its `arbitrary` builds structured inputs from the fuzzer's bytes
+libfuzzer-sys = "0.4"
+# The version the crate pins (design §4.3): used only to read the ID a blob claims, as a hostile transport would
+loro = "=1.21.1"
+sidedb = { path = ".." }
+
+# Its own workspace: never built, linted or published with the crate
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "import_document"
+path = "fuzz_targets/import_document.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pull"
+path = "fuzz_targets/pull.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1

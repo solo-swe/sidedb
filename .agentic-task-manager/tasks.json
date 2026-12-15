@@ -396,7 +396,7 @@
       "description": "S8 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n[§4.3](docs/design.md#43-encoding): documents written by each pinned Loro version kept as fixtures, read by every upgrade in CI; the writing version recorded in the store; a store marked by a newer one is read but never written.\n\n## Done when\nCI reads the fixtures, and a store marked by a newer Loro is read-only.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a57fd329465f"
       ],
@@ -405,7 +405,7 @@
         "tests/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T20:32:45Z",
+      "updated_at": "2026-12-15T20:38:55Z",
       "created_by": "claude:04883633",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -421,6 +421,21 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
+      },
+      "commit": "671c3015fe67431f3c480de7de622e3271f95cc4",
+      "completed_at": "2026-12-15T20:38:55Z",
+      "completed_by": "claude:dfa9ff76",
+      "notes": [
+        {
+          "at": "2026-12-15T20:38:55Z",
+          "kind": "outcome",
+          "text": "Fixtures in tests/fixtures/loro-1.21.1 (every field type, a deletion, a concurrent merge, a shallow snapshot, a store file) with the item as read. encoding_fixtures reads each version folder through the sync checks and fails without one for the pinned Loro. An ignored test writes a new folder, never rewriting one. Store meta records the Loro version: a later one opens read-only (Error::NewerLoro). Git store.json naming a later Loro allows pulls, refuses pushes. Design 4.3.",
+          "by": "claude:dfa9ff76"
+        }
+      ],
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
       }
     },
     {
@@ -431,10 +446,10 @@
       "labels": [
         "security"
       ],
-      "description": "S9 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n`cargo fuzz` targets for a document's import and a pull's blobs ([§5](docs/design.md#5-security)).\n\n## Done when\nAn hour's run on each target ends without a crash or an unbounded allocation.",
+      "description": "S9 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n`cargo fuzz` targets for a document's import and a pull's blobs ([§5](docs/design.md#5-security)).\n\n## Done when\nA 5-minute run on each target ends without a crash or an unbounded allocation. Longer runs are by hand, never over 15 minutes.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a5827dbc8a43"
       ],
@@ -442,9 +457,9 @@
         "fuzz/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T23:29:18Z",
       "created_by": "claude:04883633",
-      "updated_by": "claude:04883633",
+      "updated_by": "claude:dfa9ff76",
       "sprint_history": [
         {
           "sprint": "0.1",
@@ -452,7 +467,35 @@
         }
       ],
       "sprint": "0.1",
-      "number": 9
+      "number": 9,
+      "blocks": [
+        {
+          "from": "2026-12-15T20:39:13Z",
+          "to": "2026-12-15T23:28:49Z",
+          "on": "user"
+        }
+      ],
+      "attempts": [
+        {
+          "from": "2026-12-15T20:38:59Z",
+          "to": "2026-12-15T20:39:13Z",
+          "by": "claude:dfa9ff76"
+        }
+      ],
+      "notes": [
+        {
+          "at": "2026-12-15T23:28:49Z",
+          "kind": "answer",
+          "text": "Fuzzing needs a new dependency and tools on this machine. Proposal: a fuzz/ crate (not published, excluded from the workspace) depending on libfuzzer-sys (the crate cargo fuzz generates, MIT/Apache-2.0, maintained by rust-fuzz). Alternatives: afl.rs (needs AFL++ installed), or bolero (wraps both, more deps). Running it needs a nightly toolchain (rustup toolchain install nightly) and cargo install cargo-fuzz. Approve libfuzzer-sys, and may I install nightly and cargo-fuzz? → Yes: add libfuzzer-sys in fuzz/, install nightly and cargo-fuzz.; The done-when is an hour on each target (two targets: one document import, one pull of blobs through a transport). Should that hour run here as part of the task, or in a scheduled CI job instead (a short smoke run in CI, the long one by hand)? → No hour-long runs: 5 minutes a target is enough for the task. Longer runs by hand, never over 15 minutes.",
+          "by": "claude:dfa9ff76"
+        }
+      ],
+      "started_at": "2026-12-15T23:29:05Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27b0f-7c17-739b-9348-a587a45ebbac",

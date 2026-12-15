@@ -1,0 +1,31 @@
+# cargo-deny's checks for the fuzz crate, never published: the crate's own (../deny.toml), plus the fuzzing engine.
+# cargo-deny finds it next to the fuzz manifest: `cargo make deny-fuzz`.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSL-1.0", "Unicode-3.0", "Zlib"]
+exceptions = [
+  { crate = "imbl", allow = ["MPL-2.0"] },
+  { crate = "imbl-sized-chunks", allow = ["MPL-2.0"] },
+  # LLVM's libFuzzer, which libfuzzer-sys bundles
+  { crate = "libfuzzer-sys", allow = ["NCSA"] },
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

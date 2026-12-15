@@ -362,6 +362,15 @@ for debugging, and what an application's checks read against its schema.
 - **Malformed input:** a corrupt or hostile document must fail to import with an error, never crash the application or
   grow without bound. Each blob is checked before its import (§3.3); sidedb caps a document's size (16 MiB by default)
   and a pull's total (256 MiB, the rest waiting for the next sync); the import is fuzzed.
+  - **As built (S9):** `fuzz/` (its own crate, never published) has two `cargo fuzz` targets, run with
+    `cargo make fuzz`. Both go through a transport held in memory, and the whole sync runs: the checks, the merge,
+    the index and the push.
+    - `import_document` takes one document of any bytes, seeded with the encoding fixtures.
+    - `pull` takes up to 16 documents, each listed under any ID and version, sometimes with small limits.
+    - The store already holds the fixtures, so a document claiming one of their IDs merges into real history.
+    - A run fails on a panic, a crash, an allocation past libFuzzer's limit (2 GiB), or a sync that returns an
+      error: every bad document must be refused, never stop the sync.
+    - A run is 5 minutes a target; longer runs are by hand, never over 15 minutes.
 - **A document stored under another item's name** is refused: its `id` is read from the document alone before it's
   merged, since merged into ours it would be a concurrent write ours could win, unseen (found in S2).
 - **One bad item doesn't stop a sync:** it's refused and reported, the others merge, and it isn't pushed over, since
@@ -409,7 +418,7 @@ Step 1, the spike (ATM-1065), is done: its report says go. These tasks are this 
 | S6 | **Derived data** | the hook after every write and merge, with the merge's concurrent writes (§2.5); the `events` table; a query over time windows and buckets | a test kind's derived field and events come out the same on two replicas and after an index rebuild | S5 |
 | S7 | **History trimmed** | §4.2: each replica's last version recorded, a shallow snapshot only behind all of them, over 1 MB or on demand, a replica unseen for 90 days dropped and said so | the spike's *shallow snapshot, then sync* passes, and a too-old edit is reported, not lost silently | S5 |
 | S8 | **The encoding policy** | §4.3: fixtures written by each pinned Loro version, read by every upgrade in CI; the writing version recorded; a newer one refuses to write and still reads | CI reads the fixtures; a store marked by a newer Loro is read-only | S2 |
-| S9 | **Fuzzing the import** | `cargo fuzz` targets for a document's import and a pull's blobs (§5) | an hour's run on each target without a crash or an unbounded allocation | S5 |
+| S9 | **Fuzzing the import** | `cargo fuzz` targets for a document's import and a pull's blobs (§5) | a 5-minute run on each target without a crash or an unbounded allocation (longer runs by hand, at most 15 minutes) | S5 |
 | S10 | **The git-ref transport** | §3.2: the fan-out tree and `store.json`, pull by tree diff, push by compare-and-set under the clone's lock, retries, offline, a rewritten or deleted remote ref (§5); integration tests on real git; the costs the spike didn't measure (a commit for a sync of 1, 20 and 1,000 items, the tree diff) | two clones of one bare repository converge, offline edits included, on all three platforms; a sync with nothing new costs one remote query and writes nothing | S5 |
 | S11 | **Export and the first release** | `export --json` (§4.4), `history`, the docs others need (§6: the model, the merge, trimming, the encoding caveat); version 0.1 on crates.io | published, with the user's approval | S6 to S10 |
 

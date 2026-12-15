@@ -42,6 +42,8 @@ From the repository root:
   from [hstack](https://github.com/hakanserce/hstack/tree/main/ast-grep)), clippy, the tests and `cargo deny check`;
   `cargo make dev` formats first. Its tasks are in `Makefile.toml`
 - `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all`, `cargo deny check`
+- `cargo make fuzz` fuzzes the import, 5 minutes a target (`FUZZ_SECONDS` sets it; by hand, never over 15 minutes);
+  it needs a nightly toolchain and cargo-fuzz. `cargo make deny-fuzz` checks the fuzz crate's dependencies
 - `cargo publish --dry-run` before a release; publishing is the maintainer's to approve
 
 ## Testing conventions

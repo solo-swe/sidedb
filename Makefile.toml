@@ -41,3 +41,33 @@ dependencies = ["fmt-check", "type-names", "lint", "test", "deny"]
 [tasks.dev]
 description = "Format, then every check"
 dependencies = ["fmt", "type-names", "lint", "test", "deny"]
+
+# Fuzzing (S9, design §5): needs a nightly toolchain and cargo-fuzz, on Linux or macOS. Each target runs for
+# FUZZ_SECONDS, 5 minutes by default; a longer run by hand stays under 15 minutes. A finding is saved under
+# fuzz/artifacts/<target>/, and `cargo +nightly fuzz run <target> <file>` replays it.
+[env]
+FUZZ_SECONDS = { value = "300", condition = { env_not_set = ["FUZZ_SECONDS"] } }
+
+[tasks.fuzz-import-document]
+description = "Fuzz the import of one document, seeded with the encoding fixtures"
+script = '''
+mkdir -p fuzz/corpus/import_document
+cargo +nightly fuzz run import_document fuzz/corpus/import_document tests/fixtures -- -max_total_time=${FUZZ_SECONDS} -max_len=65536
+'''
+
+[tasks.fuzz-pull]
+description = "Fuzz a pull: several documents listed under any ID and version"
+script = '''
+mkdir -p fuzz/corpus/pull
+cargo +nightly fuzz run pull fuzz/corpus/pull -- -max_total_time=${FUZZ_SECONDS} -max_len=4096 -len_control=0
+'''
+
+[tasks.fuzz]
+description = "Fuzz every target, FUZZ_SECONDS each"
+dependencies = ["fuzz-import-document", "fuzz-pull"]
+
+[tasks.deny-fuzz]
+description = "Check the fuzz crate's dependencies (fuzz/deny.toml)"
+install_crate = { crate_name = "cargo-deny", binary = "cargo-deny", test_arg = "--version" }
+command = "cargo"
+args = ["deny", "--manifest-path", "fuzz/Cargo.toml", "check"]
