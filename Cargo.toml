@@ -1,9 +1,9 @@
 [package]
 name = "sidedb"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
-description = "A local-first item store synced with Loro CRDTs over git refs (a placeholder: nothing usable yet)"
+description = "A local-first item store: each item a Loro CRDT document, indexed in SQLite with full-text search, synced over git refs"
 license = "Apache-2.0"
 repository = "https://github.com/solo-swe/sidedb"
 readme = "README.md"

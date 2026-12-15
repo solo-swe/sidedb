@@ -67,6 +67,33 @@ pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// Checks a file opened read-only is a store of this sidedb's format, which it reads without changing anything.
+pub(crate) fn check_read_only(conn: &Connection) -> Result<()> {
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let found: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    match found {
+        FORMAT => Ok(()),
+        newer if newer > FORMAT => Err(Error::NewerStoreFormat {
+            found: newer,
+            supported: FORMAT,
+        }),
+        older => Err(Error::OlderStoreFormat {
+            found: older,
+            current: FORMAT,
+        }),
+    }
+}
+
+/// The store's replica ID as kept, without drawing one.
+pub(crate) fn kept_replica(conn: &Connection) -> Result<Option<ReplicaId>> {
+    let kept: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'replica'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(kept.and_then(|kept| kept.parse().ok()))
+}
+
 /// The store's replica ID, drawn the first time it's asked for and kept.
 pub(crate) fn replica(conn: &Connection) -> Result<ReplicaId> {
     let kept: Option<String> = conn

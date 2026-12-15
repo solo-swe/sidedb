@@ -449,7 +449,7 @@
       "description": "S9 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n`cargo fuzz` targets for a document's import and a pull's blobs ([§5](docs/design.md#5-security)).\n\n## Done when\nA 5-minute run on each target ends without a crash or an unbounded allocation. Longer runs are by hand, never over 15 minutes.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a5827dbc8a43"
       ],
@@ -457,7 +457,7 @@
         "fuzz/"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T23:29:18Z",
+      "updated_at": "2026-12-15T23:50:56Z",
       "created_by": "claude:04883633",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -488,11 +488,24 @@
           "kind": "answer",
           "text": "Fuzzing needs a new dependency and tools on this machine. Proposal: a fuzz/ crate (not published, excluded from the workspace) depending on libfuzzer-sys (the crate cargo fuzz generates, MIT/Apache-2.0, maintained by rust-fuzz). Alternatives: afl.rs (needs AFL++ installed), or bolero (wraps both, more deps). Running it needs a nightly toolchain (rustup toolchain install nightly) and cargo install cargo-fuzz. Approve libfuzzer-sys, and may I install nightly and cargo-fuzz? → Yes: add libfuzzer-sys in fuzz/, install nightly and cargo-fuzz.; The done-when is an hour on each target (two targets: one document import, one pull of blobs through a transport). Should that hour run here as part of the task, or in a scheduled CI job instead (a short smoke run in CI, the long one by hand)? → No hour-long runs: 5 minutes a target is enough for the task. Longer runs by hand, never over 15 minutes.",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-15T23:50:56Z",
+          "kind": "outcome",
+          "text": "fuzz/ crate (unpublished, own deny.toml allowing libFuzzer NCSA) with import_document and pull targets through an in-memory transport, store pre-seeded with the S8 fixtures. Fails on panic, crash, OOM or a failed sync. cargo make fuzz runs 5 min each. Results: import_document 21603 runs, pull 32616 runs, no findings. Design 5 and the S9 row updated to 5-minute runs.",
+          "by": "claude:dfa9ff76"
         }
       ],
       "started_at": "2026-12-15T23:29:05Z",
       "started_by": "claude:dfa9ff76",
       "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      },
+      "commit": "385c2b8dff512ebacc1cc553628ee6edf150cf67",
+      "completed_at": "2026-12-15T23:50:56Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       }
@@ -561,7 +574,7 @@
       "description": "S11 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- `export --json` ([§4.4](docs/design.md#44-readable-without-loro)) and `history`.\n- The docs others need ([§6](docs/design.md#6-the-crate-in-public)): the model, the merge, trimming, the encoding caveat.\n- Version 0.1 on crates.io.\n\n## Done when\n0.1 is published, with the maintainer's approval.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a583c141f255",
         "01a27b0f-7c17-739b-9348-a5848241dff5",
@@ -574,9 +587,9 @@
         "README.md"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T18:55:42Z",
+      "updated_at": "2026-12-15T23:50:59Z",
       "created_by": "claude:04883633",
-      "updated_by": "claude:04883633",
+      "updated_by": "claude:dfa9ff76",
       "sprint_history": [
         {
           "sprint": "0.1",
@@ -584,7 +597,13 @@
         }
       ],
       "sprint": "0.1",
-      "number": 11
+      "number": 11,
+      "started_at": "2026-12-15T23:50:59Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     }
   ]
 }

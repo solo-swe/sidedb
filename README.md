@@ -2,8 +2,8 @@
 
 **A local-first item store, synced with [Loro](https://loro.dev) CRDTs over git refs.**
 
-> **Early days.** This repository holds the design and the plan; the published crate is a placeholder (0.0.0) that
-> holds the name. Nothing here is usable yet.
+> **0.1, the first release.** Until 1.0 a minor release may change the API; data written by any release stays
+> readable by every later one.
 
 sidedb stores **items**: each has an ID, a kind, key/value fields and links to other items. Every item is a Loro
 document, so its history is kept and two replicas' changes merge, text character by character. A local SQLite index
@@ -14,6 +14,28 @@ without branches, pull requests or CI runs), and a folder second, for tests and 
 
 What that gives an application: no archive (50,000 settled items cost what their index rows cost), concurrent edits
 that both survive, every item's history, and working offline first.
+
+## Use
+
+```toml
+[dependencies]
+sidedb = "0.1"
+```
+
+```rust
+use sidedb::{Change, FieldType, GitTransport, KindSchema, Schema, Store};
+
+let schema = Schema::new().kind(
+    "task",
+    KindSchema::new().field("title", FieldType::Scalar).field("description", FieldType::Text).search("description"),
+);
+let mut store = Store::open("items.sqlite", schema)?;
+let id = store.put(Change::create("task").set("title", "Sign-in page").message("add the sign-in task"))?;
+let report = store.sync(&mut GitTransport::new(".", "origin", "refs/sidedb/items")?)?;
+```
+
+The model, the merge, trimming and the encoding caveat are in the [crate's docs](https://docs.rs/sidedb).
+`sidedb export --json <store file>` (`cargo install sidedb`) prints a store's items as JSON, without changing it.
 
 ## Read more
 

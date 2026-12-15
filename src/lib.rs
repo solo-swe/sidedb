@@ -1,7 +1,9 @@
 //! sidedb: a local-first item store, synced with Loro CRDTs over git refs.
 //!
-//! Each item is a Loro document: an ID, a kind, fields and links, with its history, merged with any other replica's
-//! changes. The design and the plan are in the repository, <https://github.com/solo-swe/sidedb> (`docs/design.md`).
+//! Each item is a [Loro](https://loro.dev) document: an ID, a kind, fields and links, with its history, merged with any
+//! other replica's changes. A SQLite file holds the documents and an index of them, with full-text search. Replicas
+//! meet through a [`Transport`]: a git ref ([`GitTransport`]) or a shared folder ([`FolderTransport`]). The design is
+//! in the repository, <https://github.com/solo-swe/sidedb> (`docs/design.md`).
 //!
 //! ```
 //! use sidedb::{Change, FieldType, KindSchema, Schema, Store, Value};
@@ -16,11 +18,87 @@
 //! assert_eq!(task.field("description"), Some(&Value::Text("Signs people in.".into())));
 //! # Ok::<(), sidedb::Error>(())
 //! ```
+//!
+//! # The model
+//!
+//! - **An item** has an [`ItemId`] (a UUID v7, ordered by creation), a [`Kind`] set when it's created, fields and
+//!   links. Deleting it sets a tombstone ([`Change::delete`]): its document stays, so a deletion merges like any edit
+//!   and can be undone ([`Change::restore`]).
+//! - **A field** is one of four types ([`FieldType`]):
+//!   - a scalar ([`Scalar`]), the last write winning;
+//!   - text, merged character by character;
+//!   - a list, appended to from every side;
+//!   - a counter, whose increments add up.
+//! - **A link** is a typed edge to another item, with its own [`LinkId`], so links two replicas add are both kept.
+//! - **A schema** ([`Schema`]) says which kinds exist and which fields and links each has, and which are indexed and
+//!   searched. A write it doesn't allow is refused. Fields a newer schema wrote are carried through untouched.
+//! - **A [`Change`]** is one commit: its fields, links and an optional message, kept in the item's [`History`].
+//! - **Derived data**: a [`Hook`] the application sets on the schema computes fields and [`Event`]s from an item and
+//!   its linked neighbors, after every write and merge. They're stored in the index, never in the document, so every
+//!   replica derives the same.
+//!
+//! # The merge
+//!
+//! [`Store::sync`] pulls what the transport has that the store lacks, merges it, and pushes what the store has that
+//! the transport lacks, by version vectors.
+//!
+//! - Everything a transport returns is untrusted. A document is checked before its import: its size, its header, and
+//!   that it is the item it's stored as. A bad one is refused and reported in [`SyncReport::refused`], and the sync
+//!   goes on.
+//! - Two replicas' changes always merge. Where both wrote the same scalar field since they last agreed, one value is
+//!   kept (Loro's choice: the later Lamport time, then the higher peer). The other is reported as a
+//!   [`ConcurrentWrite`], and the hook's [`Hook::resolve`] may write the application's answer, which is pushed like
+//!   any change.
+//! - Each store writes as a new random Loro peer each time it opens. Two writers sharing a peer would corrupt a
+//!   document.
+//!
+//! # Trimming
+//!
+//! There's no archive: an item's history is trimmed instead (design §4.2).
+//!
+//! - The git transport records, for each replica, the last commit it merged whole.
+//! - At a push, a document larger than [`SyncLimits::history_bytes`] (1 MiB), or one [`Store::trim`] asked for, is
+//!   trimmed to a shallow snapshot. The snapshot is only at a version every replica recorded since
+//!   [`SyncLimits::replica_ttl`] (90 days) holds. Its state and every change after the trim are kept.
+//! - A replica unseen for longer is dropped from the record ([`SyncReport::dropped_replicas`]). If it comes back with
+//!   edits from before a trim, they are refused as [`Refusal::TooFarBehind`] and stay on that replica, never lost
+//!   silently.
+//! - The folder transport keeps no history, so its items are never trimmed.
+//!
+//! # The encoding caveat
+//!
+//! Loro doesn't promise that one 1.x reads what a later 1.x wrote, so sidedb pins `loro` at an exact version.
+//!
+//! - Documents written by each pinned version are kept as test fixtures, and every later sidedb must read them.
+//! - The store file and the git ref record the Loro version that wrote them. A sidedb with an older Loro reads them,
+//!   and refuses to write with [`Error::NewerLoro`] (or [`TransportError::NewerLoro`]) until it's upgraded.
+//! - Replicas syncing through a folder should run the same sidedb version: the folder records no version, and a
+//!   document an older Loro can't read is refused as corrupt.
+//!
+//! # Reading without Loro
+//!
+//! [`Store::export`] writes every item as JSON: its fields, links and a summary of its history. The same comes out of
+//! the binary, `sidedb export --json <store file>`, which opens the file with [`Store::open_read_only`] and changes
+//! nothing in it. The format:
+//!
+//! ```json
+//! {"sidedb_export":1,"items":[
+//! {"id":"…","kind":"task","deleted":false,"fields":{"title":"…","votes":2.0},"links":[{"id":"…","rel":"depends_on","target":"…","attrs":{}}],"history":{"commits":3,"peers":2,"first":1765843200000,"last":1765843260000,"trimmed":false}}
+//! ]}
+//! ```
+//!
+//! - Items come in creation order, deleted ones included.
+//! - A field's value is its JSON: a scalar as itself, text as a string, a list as an array, a counter as a number.
+//!   The schema says which. A float that isn't finite is `null`.
+//! - `first` and `last` are the history's first and last commit times in milliseconds since the Unix epoch, or `null`
+//!   when none was recorded. A change in a field's meaning would be a new `sidedb_export` number.
 
 mod change;
 mod derive;
 mod encoding;
 mod error;
+mod export;
+mod history;
 mod item;
 mod query;
 mod schema;
@@ -31,6 +109,7 @@ mod value;
 pub use change::Change;
 pub use derive::{DerivedData, Event, EventQuery, Hook, Neighbor};
 pub use error::{Error, Result};
+pub use history::{Commit, History};
 pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
 pub use query::{Direction, Edge, Query};
 pub use schema::{FieldType, Kind, KindSchema, Schema};

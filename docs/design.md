@@ -342,6 +342,16 @@ Loro's docs state no promise that 1.x stays able to read what an earlier 1.x wro
 `sidedb export --json` writes every item as JSON: its fields, links and history summary. It's the way out, the input
 for debugging, and what an application's checks read against its schema.
 
+**As built (S11):**
+- `Store::export(out)` writes the JSON, item by item in creation order, deleted ones included. The format is in the
+  crate's docs and is numbered (`sidedb_export: 1`).
+- The binary `sidedb export --json <file>` opens the file with `Store::open_read_only`. That needs no schema, never
+  rebuilds the index and changes nothing in the file. Writes and syncs are refused with `Error::ReadOnly`.
+- `Store::history(id)` lists the item's commits from Loro's change metadata: peer, Lamport time, time, message,
+  operation count, and whether the document was trimmed.
+  - A write records its time from 0.1, to the second. Documents written before that have none.
+  - Loro may fold a peer's consecutive commits without a message into one.
+
 ## 5. Security
 
 - **A new place data comes from:** the remote's ref, written by anyone with push rights, without a pull request anyone
@@ -386,6 +396,7 @@ for debugging, and what an application's checks read against its schema.
   their own kinds.
 - **Its API, in one breath:** `Store::open(path, schema)`, `get`, `put` (a change: fields, links, a message),
   `query`, `links_of`, `search`, `history`, `sync(transport)`, `export`. Plus the `Transport` trait and the hooks.
+  As built (S11), also `Store::open_read_only`, `derived`, `events`, `event_counts` and `trim`.
 - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
 
 ## 7. Implementation, in order

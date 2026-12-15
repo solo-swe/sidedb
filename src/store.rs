@@ -33,8 +33,16 @@ pub struct Store {
     conn: Connection,
     /// Items [`Store::trim`] asked to trim at the next sync.
     trim_requests: BTreeSet<ItemId>,
-    /// The later Loro version that wrote the store, when one did: it's read, never written (design §4.3).
-    newer_loro: Option<String>,
+    /// Why the store is read and never written, when it is.
+    read_only: Option<ReadOnlyCause>,
+}
+
+#[derive(Debug)]
+enum ReadOnlyCause {
+    /// A later Loro version wrote the store (design §4.3).
+    NewerLoro(String),
+    /// [`Store::open_read_only`].
+    Opened,
 }
 
 impl Store {
@@ -75,19 +83,67 @@ impl Store {
             replica,
             conn,
             trim_requests: BTreeSet::new(),
-            newer_loro,
+            read_only: newer_loro.map(ReadOnlyCause::NewerLoro),
         })
     }
 
-    /// Refuses a write to a store a later Loro wrote: its documents may be in an encoding this one can't write back.
+    /// Opens the store at `path` to read it, without its application's schema: [`Store::get`], [`Store::history`],
+    /// [`Store::export`] and the index's queries work, and nothing in the file changes, not even its index. A write or
+    /// a sync is refused with [`Error::ReadOnly`]; [`Store::derived`] is empty, the hook being the application's.
+    ///
+    /// # Errors
+    /// - [`Error::Sqlite`] when the file doesn't exist, can't be opened or isn't a SQLite database;
+    /// - [`Error::NewerStoreFormat`] or [`Error::OlderStoreFormat`] for a file in another format than this sidedb's.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db::check_read_only(&conn)?;
+        // A store opened read-only never syncs: an ID drawn here is only ever reported
+        let replica = db::kept_replica(&conn)?.unwrap_or_else(crate::ReplicaId::generate);
+        Ok(Self {
+            schema: Schema::new(),
+            peer: LoroDoc::new().peer_id(),
+            replica,
+            conn,
+            trim_requests: BTreeSet::new(),
+            read_only: Some(ReadOnlyCause::Opened),
+        })
+    }
+
+    /// Refuses a write to a store opened read-only, or one a later Loro wrote: its documents may be in an encoding
+    /// this one can't write back.
     fn writable(&self) -> Result<()> {
-        match &self.newer_loro {
-            Some(found) => Err(Error::NewerLoro {
+        match &self.read_only {
+            Some(ReadOnlyCause::NewerLoro(found)) => Err(Error::NewerLoro {
                 found: found.clone(),
                 supported: crate::encoding::LORO_VERSION.to_owned(),
             }),
+            Some(ReadOnlyCause::Opened) => Err(Error::ReadOnly),
             None => Ok(()),
         }
+    }
+
+    /// Writes every item as JSON to `out` (design §4.4), in creation order, deleted ones too: its fields, links and a
+    /// summary of its history. The format is in the crate's docs.
+    ///
+    /// # Errors
+    /// [`Error::Io`] when `out` can't be written; [`Error::Sqlite`], [`Error::Loro`] or
+    /// [`Error::MalformedDocument`] when an item can't be read.
+    pub fn export(&self, out: &mut dyn std::io::Write) -> Result<()> {
+        crate::export::write_header(out)?;
+        let mut first = true;
+        for (id, _) in db::versions(&self.conn)? {
+            let Some(doc) = db::load(&self.conn, id)? else {
+                continue;
+            };
+            let item = Item::read(id, &doc)?;
+            crate::export::write_item(out, &item, &crate::History::of(&doc), first)?;
+            first = false;
+        }
+        crate::export::write_footer(out)?;
+        Ok(())
     }
 
     /// This replica's ID, kept in its file: transports record replicas by it (design §4.2).
@@ -111,6 +167,15 @@ impl Store {
         db::load(&self.conn, id)?
             .map(|doc| Item::read(id, &doc))
             .transpose()
+    }
+
+    /// The item's history: its commits, oldest first, as far back as its document keeps them. `None` when this
+    /// replica has no such item.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`] or [`Error::Loro`] when the file can't be read.
+    pub fn history(&self, id: ItemId) -> Result<Option<crate::History>> {
+        Ok(db::load(&self.conn, id)?.map(|doc| crate::History::of(&doc)))
     }
 
     /// Writes `change` as one commit to its item, creating the item for [`Change::create`], and returns its ID.
@@ -290,6 +355,8 @@ fn put_in(
     if let Some(message) = &change.message {
         doc.set_next_commit_message(message);
     }
+    // Its time, for the history (to the second, as Loro keeps it)
+    doc.set_record_timestamp(true);
     doc.commit();
     let item = Item::read(id, &doc)?;
     let former_targets = db::write(

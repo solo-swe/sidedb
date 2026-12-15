@@ -53,6 +53,17 @@ pub enum Error {
         "the store was written with Loro {found}, later than this sidedb's {supported}: it's read, never written; upgrade sidedb to write to it"
     )]
     NewerLoro { found: String, supported: String },
+    /// A write to a store opened with [`Store::open_read_only`](crate::Store::open_read_only).
+    #[error("the store was opened read-only")]
+    ReadOnly,
+    /// [`Store::open_read_only`](crate::Store::open_read_only) of a file in an earlier format, which it can't migrate.
+    #[error(
+        "the store's file is in format {found}, earlier than this sidedb's {current}: open it with Store::open once to upgrade it"
+    )]
+    OlderStoreFormat { found: i64, current: i64 },
+    /// Writing the export failed.
+    #[error("writing the export: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

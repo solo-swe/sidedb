@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use crate::{FieldType, LinkId, Scalar, Value};
@@ -770,4 +770,238 @@ fn links_added_on_both_sides_are_both_kept() {
     sync(&mut a, &mut b, id);
     assert_eq!(a.get(id).unwrap().unwrap().links().count(), 2);
     assert_eq!(a.get(id).unwrap(), b.get(id).unwrap());
+}
+
+fn now_millis() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_history_holds_each_write_with_its_message_and_time() {
+    let mut store = memory(schema());
+    let before = now_millis() - 2000;
+    let id = store
+        .put(Change::create("task").set("title", "T").message("create"))
+        .unwrap();
+    store
+        .put(Change::update(id).set("status", "doing").message("start"))
+        .unwrap();
+    store
+        .put(
+            Change::update(id)
+                .set("status", "done")
+                .push("notes", "n")
+                .message("finish"),
+        )
+        .unwrap();
+    let history = store.history(id).unwrap().unwrap();
+    assert!(!history.trimmed);
+    let messages: Vec<_> = history
+        .commits
+        .iter()
+        .map(|c| c.message.as_deref())
+        .collect();
+    assert_eq!(messages, [Some("create"), Some("start"), Some("finish")]);
+    let operations: Vec<_> = history.commits.iter().map(|c| c.operations).collect();
+    // id, kind and title; status; status and the note
+    assert_eq!(operations, [3, 1, 2]);
+    for commit in &history.commits {
+        assert_eq!(commit.peer, store.peer);
+        // Kept to the second
+        let time = commit.time.unwrap();
+        assert!(time >= before && time <= now_millis() + 2000, "{time}");
+    }
+    assert!(
+        history
+            .commits
+            .windows(2)
+            .all(|w| w[0].lamport < w[1].lamport)
+    );
+}
+
+#[test]
+fn a_missing_item_has_no_history() {
+    let store = memory(schema());
+    assert_eq!(store.history(ItemId::generate()).unwrap(), None);
+}
+
+#[test]
+fn a_merged_history_holds_both_replicas_commits() {
+    let mut a = memory(schema());
+    let id = a
+        .put(
+            Change::create("task")
+                .set("title", "T")
+                .message("a creates"),
+        )
+        .unwrap();
+    let mut b = replica_of(&a, id, schema());
+    a.put(Change::update(id).set("status", "a").message("a edits"))
+        .unwrap();
+    b.put(Change::update(id).push("notes", "b").message("b edits"))
+        .unwrap();
+    sync(&mut a, &mut b, id);
+    let history = a.history(id).unwrap().unwrap();
+    assert_eq!(history, b.history(id).unwrap().unwrap());
+    let mut messages: Vec<_> = history
+        .commits
+        .iter()
+        .filter_map(|c| c.message.clone())
+        .collect();
+    messages.sort();
+    assert_eq!(messages, ["a creates", "a edits", "b edits"]);
+    let peers: BTreeSet<u64> = history.commits.iter().map(|c| c.peer).collect();
+    assert_eq!(peers, BTreeSet::from([a.peer, b.peer]));
+}
+
+#[test]
+fn an_empty_store_exports_no_items() {
+    let mut out = Vec::new();
+    memory(schema()).export(&mut out).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "{\"sidedb_export\":1,\"items\":[\n]}\n"
+    );
+}
+
+#[test]
+fn every_item_is_exported_with_its_fields_links_and_history() {
+    let mut store = memory(schema());
+    let first = task(&mut store, "Say \"hi\"", "Line one\nline two");
+    let second = store
+        .put(
+            Change::create("task")
+                .set("title", "Second")
+                .push("notes", Scalar::Int(7))
+                .increment("votes", 2.5)
+                .link("depends_on", first)
+                .message("second"),
+        )
+        .unwrap();
+    store.put(Change::update(second).delete()).unwrap();
+    let link = store
+        .get(second)
+        .unwrap()
+        .unwrap()
+        .links()
+        .next()
+        .unwrap()
+        .0;
+    let review = store
+        .put(Change::create("review").set("title", "R"))
+        .unwrap();
+
+    let mut out = Vec::new();
+    store.export(&mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 5, "{out}");
+    assert_eq!(lines[0], "{\"sidedb_export\":1,\"items\":[");
+    assert_eq!(lines[4], "]}");
+    let history = |id| {
+        let h = store.history(id).unwrap().unwrap();
+        let times: Vec<i64> = h.commits.iter().filter_map(|c| c.time).collect();
+        format!(
+            "\"history\":{{\"commits\":{},\"peers\":1,\"first\":{},\"last\":{},\"trimmed\":false}}}}",
+            h.commits.len(),
+            times.iter().min().unwrap(),
+            times.iter().max().unwrap()
+        )
+    };
+    assert_eq!(
+        lines[1],
+        format!(
+            "{{\"id\":\"{first}\",\"kind\":\"task\",\"deleted\":false,\"fields\":{{\"description\":\"Line one\\nline two\",\"status\":\"todo\",\"title\":\"Say \\\"hi\\\"\"}},\"links\":[],{},",
+            history(first)
+        )
+    );
+    assert_eq!(
+        lines[2],
+        format!(
+            "{{\"id\":\"{second}\",\"kind\":\"task\",\"deleted\":true,\"fields\":{{\"notes\":[7],\"title\":\"Second\",\"votes\":2.5}},\"links\":[{{\"id\":\"{link}\",\"rel\":\"depends_on\",\"target\":\"{first}\",\"attrs\":{{}}}}],{},",
+            history(second)
+        )
+    );
+    assert_eq!(
+        lines[3],
+        format!(
+            "{{\"id\":\"{review}\",\"kind\":\"review\",\"deleted\":false,\"fields\":{{\"title\":\"R\"}},\"links\":[],{}",
+            history(review)
+        )
+    );
+}
+
+#[test]
+fn a_store_opened_read_only_reads_and_changes_nothing() {
+    let dir = tempdir();
+    let path = dir.join("items.sqlite");
+    let id = {
+        let mut store = Store::open(&path, schema()).unwrap();
+        task(&mut store, "Sign-in page", "Readable.")
+    };
+    let before = std::fs::read(&path).unwrap();
+
+    let mut store = Store::open_read_only(&path).unwrap();
+    assert_eq!(field(&store, id, "description"), text("Readable."));
+    assert_eq!(store.query(&Query::kind("task")).unwrap(), [id]);
+    assert_eq!(store.history(id).unwrap().unwrap().commits.len(), 1);
+    let mut out = Vec::new();
+    store.export(&mut out).unwrap();
+    assert!(String::from_utf8(out).unwrap().contains(&id.to_string()));
+    assert!(matches!(
+        store.put(Change::update(id).set("title", "No")),
+        Err(Error::ReadOnly)
+    ));
+    let mut folder = crate::FolderTransport::new(dir.join("shared"));
+    assert!(matches!(store.sync(&mut folder), Err(Error::ReadOnly)));
+    drop(store);
+
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!dir.join("shared").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_read_only_open_refuses_what_it_cant_read_as_is() {
+    let dir = tempdir();
+    // A file that isn't there isn't created
+    let missing = dir.join("missing.sqlite");
+    assert!(matches!(
+        Store::open_read_only(&missing),
+        Err(Error::Sqlite(_))
+    ));
+    assert!(!missing.exists());
+    // Another format than this sidedb's
+    let path = dir.join("items.sqlite");
+    drop(Store::open(&path, schema()).unwrap());
+    let set_format = |format: i64| {
+        Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", format)
+            .unwrap();
+    };
+    set_format(db::FORMAT + 1);
+    assert!(matches!(
+        Store::open_read_only(&path),
+        Err(Error::NewerStoreFormat { .. })
+    ));
+    set_format(db::FORMAT - 1);
+    assert!(matches!(
+        Store::open_read_only(&path),
+        Err(Error::OlderStoreFormat { found, current }) if found == db::FORMAT - 1 && current == db::FORMAT
+    ));
+    // Not a database
+    let junk = dir.join("junk.sqlite");
+    std::fs::write(&junk, b"not a database at all, not even close to one").unwrap();
+    assert!(matches!(
+        Store::open_read_only(&junk),
+        Err(Error::Sqlite(_))
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
 }
