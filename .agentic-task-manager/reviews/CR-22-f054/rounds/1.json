@@ -1,0 +1,147 @@
+{
+  "number": 1,
+  "kind": {
+    "kind": "range",
+    "base": "86debfb6bc73f9e4f5c1c4e640493cd972f1d490",
+    "head": "8be069dd14b07e8d548fa5a7f6e904aa2b7fca8e"
+  },
+  "files": [
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/README.md",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/main.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/changes.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/changes/tests.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/derive.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/error.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/item.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/lib.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/changes.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/changes/tests.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/db.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/memory_transport_tests.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/migrate.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/migrate/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/revert.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/sync.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/sync/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/folder.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git/transport_tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/tests.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/value.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/example_tasks.rs",
+      "status": "modified",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T09:48:28Z"
+}

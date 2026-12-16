@@ -1,0 +1,3227 @@
+diff --git a/docs/design.md b/docs/design.md
+index 5a5b760..7939c3f 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -605,9 +605,10 @@ pub struct SyncStatus {
+   `GitRepository::database_at` (§4.5).
+ 
+ **The change log.** Two tables in the store file, written in the same transaction as the change they record:
+-- `change_log(seq INTEGER PRIMARY KEY AUTOINCREMENT, item, kind, version, deleted, source, time)`: a row per item a write,
+-  a merge, a migration or a resolve wrote, and a row per refusal (`source` refused, with its reason). `AUTOINCREMENT`,
+-  so a number is never used twice, also after rows are trimmed.
++- `change_log(seq INTEGER PRIMARY KEY AUTOINCREMENT, item, kind, version, deleted, source, reason, time)`: a row per
++  item a write, a merge, a migration or a resolve wrote, and a row per refusal (`source` refused, `reason` the
++  refusal). `AUTOINCREMENT`, so a number is never used twice, also after rows are trimmed. A merge that migrated what
++  it pulled writes two rows: the pull, then the migration.
+ - `change_conflicts(seq, field, ours, theirs, kept)`: the concurrent writes a merge found, against the merge's row.
+ - Written where the documents are (`db::write` gets the source): nothing writes an item without its row.
+ - **Bounded:** past 10,000 rows, a write drops the oldest. A cursor older than the oldest row kept may have missed
+@@ -632,10 +633,14 @@ SyncPolicy::default()                    // every 60 s; 5 s after a write; backo
+   and a pending write waits for it too: an offline command doesn't try at every run.
+ - **Jitter** spreads replicas that started together: each wait is lengthened by up to 10%, by a fraction derived from
+   the replica ID and the attempt number, not drawn at random, so tests know it and no RNG is needed.
+-- **Its state is in the store file,** in a one-row table `sync_state` (last attempt, last success, last failure and its
+-  kind, failures in a row, the oldest pending write's time, the last commit), so every process on the file shares one
+-  schedule. A sync starts only after a process takes it in an immediate transaction (the last attempt still the one it
+-  read): two processes finding it due at once make one sync, not two.
++- **Its state is in the store file,** in a one-row table `sync_state` (last attempt, attempts, last success, last
++  failure's time and message, failures in a row, the last log row pushed, the last commit), so every process on the
++  file shares one schedule. A sync starts only after a process takes it in an immediate transaction (the schedule read
++  and the attempt recorded in one): two processes finding it due at once make one sync, not two.
++- **Pending writes come from the log:** the oldest row of this file's own (a write, a migration, a resolve) after the
++  last one a sync pushed. A sync that succeeds with nothing deferred has pushed every row before it started; a write
++  another process made while it ran may not be in it, so it records the row before that write's.
++- **`Store::sync` counts too:** a sync by hand records its attempt and its outcome as a scheduled one does.
+ - An invalid policy (an interval under 5 s, a write delay over the interval, a cap under it) is refused when it's
+   attached, with `Error::InvalidPolicy`.
+ 
+@@ -648,12 +653,11 @@ SyncPolicy::default()                    // every 60 s; 5 s after a write; backo
+   read and not write) without reading it, and say "upgrade to edit this" before a person tries.
+ - **The open migrates before the first call:** `changes` from `Since::Now` doesn't report the open's migration;
+   a cursor kept from before the upgrade does.
+-- **A step failing in a sync** (proposed, for the user to decide): today it fails the merge, so the sync fails, and in a
+-  loop every call fails the same way until the application is fixed. Proposed instead: the merge refuses that item, as
+-  §5's "one bad item doesn't stop a sync" does for a bad document (`Refusal::Migration { step, error }`, in
+-  `Changes::refused` and the `SyncReport`); the other items merge, and the item isn't pushed over. The open still fails
+-  on a failing step: nothing there is from elsewhere, and going on would leave the file half migrated without a way
+-  to report it.
++- **A step failing in a sync** (CR-16, built in SDB-35) refuses that item, as §5's "one bad item doesn't stop a sync"
++  does for a bad document (`Refusal::Migration { step, error }`, in `Changes::refused` and the `SyncReport`); the other
++  items merge, and the item isn't pushed over. Before, it failed the sync, and in a loop every call failed the same way
++  until the application was fixed. The open still fails on a failing step: nothing there is from elsewhere, and going
++  on would leave the file half migrated without a way to report it.
+ 
+ **The easy way: `Store::watch`** (CR-16 c9). The loop below is what most applications need, and too much to ask each
+ to write without a mistake, so sidedb writes it once. `watch` runs it on the caller's thread and hands a closure one
+@@ -758,13 +762,12 @@ fn text(value: Option<&Value>) -> String { /* a scalar string, or empty */ }
+   knows, or newer.
+ - **Newer items** are the one new case: readable, maybe not writable. `writable_from` decides, read from the item; the
+   banner uses `schema_version` from the change, without reading anything.
+-- **A failing step** comes as a refusal (if the proposal under *With migrations* is taken), not as the loop's end: the
+-  other items keep syncing.
++- **A failing step** comes as a refusal, not as the loop's end: the other items keep syncing.
+ - **Writes** go through another `Store` on the same file, from the request or UI thread; the loop sees them like any
+   change, with the source `Write`.
+ 
+ **Upgrading a store file:** the three tables come with store format 4 (3 added `remigrate`, SDB-37); opening a format
+-2 or 3 file creates them, empty, and its first call is `complete: true` from `Since::Now`, as for a new file. A format
++1 to 3 file creates them, empty, and its first call is `complete: true` from `Since::Now`, as for a new file. A format
+ 4 file is refused by an older sidedb (`NewerStoreFormat`), as every format change is: an older one would write without
+ logging.
+ 
+@@ -781,6 +784,12 @@ transport, waiting on what `changes` returns, never on time.
+ 
+ **Untrusted input (§5):** nothing new is read from a remote; the log records what the merge already checked.
+ 
++**Built in SDB-35:** the log, the cursor, `changes`, `sync_through`, `sync_if_due`, the policy and its schedule, a
++failing step's refusal, and `Transport::last_commit` (the git transport's; `None` for the folder's). `changes` doesn't
++wait yet: with a timeout above zero it returns at once, the only difference being that a pending write waits for its
++delay. The wait, `watch` and `watching`, `Update` and `Notice` are SDB-36's. `SyncFailure` is the failure's time and
++the transport's message, without a kind.
++
+ ## 4. Storage and keeping it small
+ 
+ ### 4.1 Local
+diff --git a/examples/tasks/README.md b/examples/tasks/README.md
+new file mode 100644
+index 0000000..88f6b40
+--- /dev/null
++++ b/examples/tasks/README.md
+@@ -0,0 +1,53 @@
++# tasks: a task manager on sidedb
++
++A command-line task manager, to show what an application brings to sidedb: its kinds (`task`, `project`), its rules
++(a hook that derives a task's open subtasks, and a `completed` event that `log` lists) and its sync. Each task is a sidedb item, indexed in the SQLite file
++`--db` names (`tasks.sqlite` by default).
++
++## Try it
++
++From the repository's root:
++
++```sh
++examples/tasks/seed.sh            # 3 projects and 25 tasks, due dates relative to today
++cargo run --example tasks -- list
++cargo run --example tasks -- list --due today
++cargo run --example tasks -- find 'report OR invoice'
++cargo run --example tasks -- add 'Call the plumber' -p Home -P 1 --due +2 -l errand
++cargo run --example tasks -- show <id>
++cargo run --example tasks -- complete <id>
++cargo run --example tasks -- log
++```
++
++`cargo run --example tasks -- help` lists every command: `add`, `list`, `find`, `show`, `update`, `complete`,
++`reopen`, `remove`, `restore`, `projects`, `project-add`, `labels`, `history`, `undo`, `revert`, `log` and `sync`.
++A task is named by the short ID `list` prints (its ID's last 8 characters), more of its end, or its whole ID.
++
++## Two replicas
++
++Two files are two replicas: each edits on its own, and `sync` merges them through a folder they share, or a git ref.
++
++```sh
++t() { cargo run --quiet --example tasks -- "$@"; }
++t --db a.sqlite add 'Pay rent'
++t --db a.sqlite sync --folder shared
++t --db b.sqlite sync --folder shared        # b has the task
++t --db b.sqlite complete <id>
++t --db a.sqlite update <id> --title 'Pay the rent'
++t --db b.sqlite sync --folder shared
++t --db a.sqlite sync --folder shared        # both edits, merged
++```
++
++Through git, `sync --git <clone>` keeps the tasks in the clone's remote at `refs/tasks/data` (`--remote` and `--ref`
++change them), away from the branches.
++
++### Syncing on its own
++
++With `--sync-folder <folder>` or `--sync-git <clone>`, any command syncs before it exits when a sync is due: a change it
++made is pushed at once, and otherwise it syncs once a minute. When the remote fails, the change stays in the file, the
++command still succeeds, and it says so on stderr; it then tries again less often, up to every 15 minutes, until a sync
++works. Every process on the file shares that schedule, which is kept in the file: `sidedb`'s `Store::sync_if_due`.
++
++```sh
++t --db a.sqlite --sync-folder shared add 'Water the plants'    # pushed
++```
+diff --git a/examples/tasks/main.rs b/examples/tasks/main.rs
+index 786129f..0dc456c 100644
+--- a/examples/tasks/main.rs
++++ b/examples/tasks/main.rs
+@@ -15,7 +15,7 @@ use clap::{Args, Parser, Subcommand};
+ use model::{Date, Due, Edit, NewTask, Project, Task, TaskFilter, TaskUpdate};
+ use sidedb::{
+     CommitId, FolderTransport, GitRepository, GitTransport, ItemId, RefSource, RevertReport, Store,
+-    SyncReport,
++    SyncPolicy, SyncReport,
+ };
+ 
+ #[derive(Debug, Parser)]
+@@ -29,6 +29,17 @@ struct Cli {
+         global = true
+     )]
+     db: PathBuf,
++    /// Sync through this clone's `origin` and `refs/tasks/data` whenever a sync is due, after each command
++    #[arg(
++        long,
++        value_name = "CLONE",
++        global = true,
++        conflicts_with = "sync_folder"
++    )]
++    sync_git: Option<PathBuf>,
++    /// Sync through this shared folder whenever a sync is due, after each command
++    #[arg(long, value_name = "FOLDER", global = true)]
++    sync_folder: Option<PathBuf>,
+     #[command(subcommand)]
+     command: Command,
+ }
+@@ -181,12 +192,46 @@ struct RevertArgs {
+ fn main() -> anyhow::Result<()> {
+     let cli = Cli::parse();
+     let mut store = model::open(&cli.db)?;
++    let syncs_itself = matches!(cli.command, Command::Sync(_));
+     for line in run(&mut store, cli.command)? {
+         println!("{line}");
+     }
++    if !syncs_itself && let Some(failure) = sync_if_due(&mut store, cli.sync_git, cli.sync_folder)?
++    {
++        eprintln!("{failure}");
++    }
+     Ok(())
+ }
+ 
++/// With a remote configured, syncs when the store's schedule says one is due: a write pushed at once, else every
++/// minute, backing off while the remote fails. A line about the failure, when the last sync failed.
++fn sync_if_due(
++    store: &mut Store,
++    git: Option<PathBuf>,
++    folder: Option<PathBuf>,
++) -> anyhow::Result<Option<String>> {
++    match (git, folder) {
++        (Some(clone), _) => store.sync_through(
++            GitTransport::new(clone, "origin", "refs/tasks/data")?.with_message("tasks: sync"),
++            SyncPolicy::default(),
++        )?,
++        (None, Some(folder)) => {
++            store.sync_through(FolderTransport::new(folder), SyncPolicy::default())?;
++        }
++        (None, None) => return Ok(None),
++    }
++    let status = store.sync_if_due()?;
++    Ok(status
++        .last_failure
++        .filter(|_| status.failures > 0)
++        .map(|failure| {
++            format!(
++                "not synced ({} in a row): {}; changes are kept here",
++                status.failures, failure.message
++            )
++        }))
++}
++
+ fn now_millis() -> i64 {
+     SystemTime::now()
+         .duration_since(UNIX_EPOCH)
+diff --git a/src/changes.rs b/src/changes.rs
+new file mode 100644
+index 0000000..9f8024f
+--- /dev/null
++++ b/src/changes.rs
+@@ -0,0 +1,300 @@
++//! What changed in a store, and when it syncs (design §3.5): [`Store::changes`](crate::Store::changes) returns the
++//! items changed since a [`Cursor`], and syncs when its [`SyncPolicy`] says one is due.
++
++use std::fmt;
++use std::str::FromStr;
++use std::time::Duration;
++
++use crate::{ConcurrentWrite, ItemId, Kind, RefusedItem, ReplicaId};
++
++/// Where [`Store::changes`](crate::Store::changes) starts from.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Since {
++    /// Nothing from before the call: what its own sync brought, and what changes during it.
++    Now,
++    /// Everything after the cursor a call returned.
++    After(Cursor),
++}
++
++/// A place in a store file's change log: opaque, and good only in the file it came from. It reads and writes as text
++/// (`Display`, `FromStr`), for a command that keeps it between runs.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub struct Cursor {
++    pub(crate) replica: ReplicaId,
++    pub(crate) seq: i64,
++}
++
++impl fmt::Display for Cursor {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "{}.{}", self.replica, self.seq)
++    }
++}
++
++/// Text that isn't a [`Cursor`].
++#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
++#[error("not a cursor: expected the text a Changes::cursor wrote")]
++pub struct MalformedCursor;
++
++impl FromStr for Cursor {
++    type Err = MalformedCursor;
++
++    fn from_str(text: &str) -> Result<Self, MalformedCursor> {
++        let (replica, seq) = text.split_once('.').ok_or(MalformedCursor)?;
++        let digits = !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit());
++        Ok(Self {
++            replica: replica.parse().map_err(|_| MalformedCursor)?,
++            seq: digits
++                .then(|| seq.parse().ok())
++                .flatten()
++                .ok_or(MalformedCursor)?,
++        })
++    }
++}
++
++/// What a call to [`Store::changes`](crate::Store::changes) returns.
++#[derive(Debug, Clone, PartialEq)]
++#[non_exhaustive]
++pub struct Changes {
++    /// Where the next call starts from, as `Since::After(cursor)`; the one passed in when nothing changed.
++    pub cursor: Cursor,
++    /// Each item that changed, once, in the order of its latest change.
++    pub items: Vec<ItemChange>,
++    /// What a sync refused since `since`, and why.
++    pub refused: Vec<RefusedItem>,
++    /// `false` when `since` is older than the log keeps, or from another file: changes may be missing, so read
++    /// everything again.
++    pub complete: bool,
++    pub sync: SyncStatus,
++}
++
++impl Changes {
++    /// Whether there's nothing to redraw: no item changed and nothing was refused.
++    #[must_use]
++    pub fn is_empty(&self) -> bool {
++        self.items.is_empty() && self.refused.is_empty()
++    }
++}
++
++/// An item that changed: its ID, not its contents, which [`Store::get`](crate::Store::get) reads.
++#[derive(Debug, Clone, PartialEq)]
++#[non_exhaustive]
++pub struct ItemChange {
++    pub id: ItemId,
++    pub kind: Kind,
++    /// Its kind's version: above the application's, it's read and may not be writable (design §2.6).
++    pub schema_version: u32,
++    pub deleted: bool,
++    /// Where its changes came from, each once, latest first.
++    pub sources: Vec<ChangeSource>,
++    /// What the merges since `since` found both sides wrote (design §3.3).
++    pub concurrent_writes: Vec<ConcurrentWrite>,
++}
++
++/// Where a change came from.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++#[non_exhaustive]
++pub enum ChangeSource {
++    /// A write through a store on this file: [`Store::put`](crate::Store::put), a revert.
++    Write,
++    /// A merge of another replica's changes, from a sync.
++    Pull,
++    /// A migration to the kind's version (design §2.6), on an open or in a merge.
++    Migration,
++    /// The hook's answer to concurrent writes ([`Hook::resolve`](crate::Hook::resolve)).
++    Resolve,
++}
++
++impl ChangeSource {
++    pub(crate) fn as_str(self) -> &'static str {
++        match self {
++            Self::Write => "write",
++            Self::Pull => "pull",
++            Self::Migration => "migration",
++            Self::Resolve => "resolve",
++        }
++    }
++
++    pub(crate) fn parse(text: &str) -> Option<Self> {
++        Some(match text {
++            "write" => Self::Write,
++            "pull" => Self::Pull,
++            "migration" => Self::Migration,
++            "resolve" => Self::Resolve,
++            _ => return None,
++        })
++    }
++}
++
++/// How syncing goes, as of a call: for a status line ("synced 2 min ago", "offline, retrying at 10:15").
++#[derive(Debug, Clone, PartialEq, Eq, Default)]
++#[non_exhaustive]
++pub struct SyncStatus {
++    /// When the last sync succeeded, in milliseconds since the epoch.
++    pub last_success: Option<i64>,
++    pub last_failure: Option<SyncFailure>,
++    /// Syncs failed in a row: the backoff follows it.
++    pub failures: u32,
++    /// When the next sync is due, in milliseconds since the epoch; `None` without a transport.
++    pub next_due: Option<i64>,
++    /// This file has writes no sync has pushed.
++    pub pending_writes: bool,
++    /// The remote's commit after the last sync, with a transport that has commits.
++    pub last_commit: Option<String>,
++}
++
++/// A sync that failed: when, and what the transport said (offline, a rejected push, a remote refusing).
++#[derive(Debug, Clone, PartialEq, Eq)]
++#[non_exhaustive]
++pub struct SyncFailure {
++    /// In milliseconds since the epoch.
++    pub time: i64,
++    pub message: String,
++}
++
++/// When a store attached with [`Store::sync_through`](crate::Store::sync_through) syncs.
++///
++/// Due when no sync has run; when the interval has passed since the last attempt; or when a write is pending and its
++/// delay has passed. After failures in a row the interval doubles per failure, up to the cap, and a pending write
++/// waits for it too. Each interval is lengthened by up to 10%, by a fraction derived from the replica's ID and the
++/// attempt's number, so replicas that started together spread out.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct SyncPolicy {
++    every: Duration,
++    after_write: Duration,
++    backoff_cap: Duration,
++}
++
++impl Default for SyncPolicy {
++    /// Every 60 s; 5 s after a write; backing off up to 15 min.
++    fn default() -> Self {
++        Self {
++            every: Duration::from_secs(60),
++            after_write: Duration::from_secs(5),
++            backoff_cap: Duration::from_mins(15),
++        }
++    }
++}
++
++impl SyncPolicy {
++    /// The shortest interval allowed.
++    pub const MIN_INTERVAL: Duration = Duration::from_secs(5);
++
++    /// The interval between syncs: at least [`SyncPolicy::MIN_INTERVAL`].
++    #[must_use]
++    pub fn every(mut self, interval: Duration) -> Self {
++        self.every = interval;
++        self
++    }
++
++    /// How long after a write it syncs, in a store that stays open: at most the interval.
++    #[must_use]
++    pub fn after_write(mut self, delay: Duration) -> Self {
++        self.after_write = delay;
++        self
++    }
++
++    /// The longest interval backing off reaches: at least the interval.
++    #[must_use]
++    pub fn backoff_cap(mut self, cap: Duration) -> Self {
++        self.backoff_cap = cap;
++        self
++    }
++
++    /// Why the policy is invalid, if it is.
++    pub(crate) fn invalid(&self) -> Option<String> {
++        if self.every < Self::MIN_INTERVAL {
++            Some(format!(
++                "an interval of {:?} is under the {:?} allowed",
++                self.every,
++                Self::MIN_INTERVAL
++            ))
++        } else if self.after_write > self.every {
++            Some(format!(
++                "a delay after a write of {:?} is over the interval, {:?}",
++                self.after_write, self.every
++            ))
++        } else if self.backoff_cap < self.every {
++            Some(format!(
++                "a backoff cap of {:?} is under the interval, {:?}",
++                self.backoff_cap, self.every
++            ))
++        } else {
++            None
++        }
++    }
++}
++
++/// What the schedule is computed from, as the store file keeps it; times in milliseconds since the epoch.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub(crate) struct Schedule {
++    pub last_attempt: Option<i64>,
++    /// Every attempt so far: the jitter's input with the replica's ID.
++    pub attempts: u32,
++    pub failures: u32,
++    /// The oldest write no sync has pushed.
++    pub pending_since: Option<i64>,
++}
++
++fn millis(duration: Duration) -> i64 {
++    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
++}
++
++/// A fraction in `[0, 0.1)` derived from the replica and the attempt (splitmix64): the same for both, always.
++pub(crate) fn jitter(replica: ReplicaId, attempt: u32) -> f64 {
++    let bits = replica.as_u128();
++    #[allow(clippy::cast_possible_truncation, reason = "both halves are mixed in")]
++    let mut x = (bits as u64)
++        ^ ((bits >> 64) as u64)
++        ^ u64::from(attempt).wrapping_mul(0x9e37_79b9_7f4a_7c15);
++    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
++    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
++    x ^= x >> 31;
++    // The top 53 bits, as a fraction in [0, 1)
++    #[allow(clippy::cast_precision_loss, reason = "53 bits fit a double exactly")]
++    let fraction = (x >> 11) as f64 / (1_u64 << 53) as f64;
++    fraction * 0.1
++}
++
++/// When the next sync is due, in milliseconds since the epoch. `immediate` is a call with a zero timeout: its pending
++/// write is due at once, still after any backoff.
++pub(crate) fn next_due(
++    policy: &SyncPolicy,
++    schedule: &Schedule,
++    replica: ReplicaId,
++    immediate: bool,
++) -> i64 {
++    let Some(last) = schedule.last_attempt else {
++        return i64::MIN;
++    };
++    let every = millis(policy.every);
++    let interval = if schedule.failures == 0 {
++        every
++    } else {
++        // Doubled per failure, up to the cap
++        let doubled = every.saturating_mul(1_i64 << schedule.failures.min(32));
++        doubled.min(millis(policy.backoff_cap))
++    };
++    #[allow(
++        clippy::cast_possible_truncation,
++        clippy::cast_precision_loss,
++        reason = "a tenth of an interval"
++    )]
++    let lengthened =
++        interval.saturating_add((interval as f64 * jitter(replica, schedule.attempts)) as i64);
++    let regular = last.saturating_add(lengthened);
++    let Some(pending) = schedule.pending_since else {
++        return regular;
++    };
++    let mut write_due = if immediate {
++        pending
++    } else {
++        pending.saturating_add(millis(policy.after_write))
++    };
++    if schedule.failures > 0 {
++        write_due = write_due.max(regular);
++    }
++    write_due.min(regular)
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/src/changes/tests.rs b/src/changes/tests.rs
+new file mode 100644
+index 0000000..bbda9dd
+--- /dev/null
++++ b/src/changes/tests.rs
+@@ -0,0 +1,176 @@
++use std::time::Duration;
++
++use super::*;
++
++const S: i64 = 1_000;
++
++fn replica() -> ReplicaId {
++    "01a27ddc-804f-755b-a4f4-fb8e8a3ca53d".parse().unwrap()
++}
++
++fn schedule(last_attempt: Option<i64>, failures: u32, pending_since: Option<i64>) -> Schedule {
++    Schedule {
++        last_attempt,
++        attempts: 3,
++        failures,
++        pending_since,
++    }
++}
++
++/// The jitter's lengthening of an interval, for the schedule above
++fn lengthened(interval: i64) -> i64 {
++    #[allow(
++        clippy::cast_possible_truncation,
++        clippy::cast_precision_loss,
++        reason = "a tenth of an interval"
++    )]
++    let extra = (interval as f64 * jitter(replica(), 3)) as i64;
++    interval + extra
++}
++
++#[test]
++fn a_cursor_reads_back_what_it_writes_and_other_text_is_refused() {
++    let cursor = Cursor {
++        replica: replica(),
++        seq: 42,
++    };
++    assert_eq!(
++        cursor.to_string(),
++        "01a27ddc-804f-755b-a4f4-fb8e8a3ca53d.42"
++    );
++    assert_eq!(cursor.to_string().parse(), Ok(cursor));
++    for wrong in [
++        "",
++        "42",
++        "01a27ddc-804f-755b-a4f4-fb8e8a3ca53d",
++        "01a27ddc-804f-755b-a4f4-fb8e8a3ca53d.",
++        "01a27ddc-804f-755b-a4f4-fb8e8a3ca53d.-1",
++        "01a27ddc-804f-755b-a4f4-fb8e8a3ca53d.+1",
++        "01a27ddc-804f-755b-a4f4-fb8e8a3ca53d.1x",
++        "01a27ddc-804f-755b-a4f4-fb8e8a3ca53d.99999999999999999999",
++        "not-a-replica.1",
++    ] {
++        assert_eq!(wrong.parse::<Cursor>(), Err(MalformedCursor), "{wrong:?}");
++    }
++}
++
++#[test]
++fn a_change_source_reads_back_its_name() {
++    for source in [
++        ChangeSource::Write,
++        ChangeSource::Pull,
++        ChangeSource::Migration,
++        ChangeSource::Resolve,
++    ] {
++        assert_eq!(ChangeSource::parse(source.as_str()), Some(source));
++    }
++    assert_eq!(ChangeSource::parse("refused"), None);
++}
++
++#[test]
++fn a_policy_out_of_its_bounds_is_invalid_and_one_at_them_is_not() {
++    let secs = Duration::from_secs;
++    assert_eq!(SyncPolicy::default().invalid(), None);
++    let at_bounds = SyncPolicy::default()
++        .every(SyncPolicy::MIN_INTERVAL)
++        .after_write(SyncPolicy::MIN_INTERVAL)
++        .backoff_cap(SyncPolicy::MIN_INTERVAL);
++    assert_eq!(at_bounds.invalid(), None);
++    for (policy, says) in [
++        (SyncPolicy::default().every(secs(4)), "under the 5s allowed"),
++        (
++            SyncPolicy::default().after_write(secs(61)),
++            "over the interval",
++        ),
++        (
++            SyncPolicy::default().backoff_cap(secs(59)),
++            "under the interval",
++        ),
++    ] {
++        let reason = policy.invalid().unwrap();
++        assert!(reason.contains(says), "{reason}");
++    }
++}
++
++#[test]
++fn the_jitter_is_the_same_for_a_replica_and_attempt_and_under_a_tenth() {
++    assert_eq!(jitter(replica(), 7), jitter(replica(), 7));
++    let fractions: Vec<f64> = (0..200).map(|attempt| jitter(replica(), attempt)).collect();
++    assert!(fractions.iter().all(|f| (0.0..0.1).contains(f)));
++    // Spread, not one value: replicas that started together drift apart
++    assert!(fractions.iter().any(|f| *f < 0.03) && fractions.iter().any(|f| *f > 0.07));
++    let other: ReplicaId = "01a27ddc-804f-755b-a4f4-fb8e8a3ca53e".parse().unwrap();
++    assert_ne!(jitter(replica(), 7), jitter(other, 7));
++}
++
++#[test]
++fn a_sync_is_due_by_each_rule() {
++    let policy = SyncPolicy::default();
++    let due = |schedule: Schedule, immediate| next_due(&policy, &schedule, replica(), immediate);
++    // Never synced: due at once
++    assert_eq!(due(schedule(None, 0, None), false), i64::MIN);
++    assert_eq!(due(schedule(None, 3, Some(5)), true), i64::MIN);
++    // The interval since the last attempt, lengthened by the jitter
++    assert_eq!(due(schedule(Some(0), 0, None), false), lengthened(60 * S));
++    assert!(lengthened(60 * S) >= 60 * S && lengthened(60 * S) < 66 * S);
++    // A pending write: its delay after the write, or at once for a zero timeout; never later than the interval
++    assert_eq!(due(schedule(Some(0), 0, Some(10 * S)), false), 15 * S);
++    assert_eq!(due(schedule(Some(0), 0, Some(10 * S)), true), 10 * S);
++    assert_eq!(
++        due(schedule(Some(0), 0, Some(70 * S)), false),
++        lengthened(60 * S)
++    );
++}
++
++#[test]
++fn failures_back_off_doubling_up_to_the_cap_and_a_pending_write_waits_too() {
++    let policy = SyncPolicy::default();
++    let due = |failures, pending: Option<i64>, immediate| {
++        next_due(
++            &policy,
++            &schedule(Some(0), failures, pending),
++            replica(),
++            immediate,
++        )
++    };
++    for (failures, interval) in [
++        (1, 120 * S),
++        (2, 240 * S),
++        (3, 480 * S),
++        (4, 900 * S),
++        (5, 900 * S),
++        (40, 900 * S),
++    ] {
++        assert_eq!(
++            due(failures, None, false),
++            lengthened(interval),
++            "{failures}"
++        );
++        // An offline command doesn't try at every run
++        assert_eq!(
++            due(failures, Some(S), true),
++            lengthened(interval),
++            "{failures}"
++        );
++    }
++}
++
++#[test]
++fn changes_are_empty_only_with_no_item_and_no_refusal() {
++    let mut changes = Changes {
++        cursor: Cursor {
++            replica: replica(),
++            seq: 0,
++        },
++        items: Vec::new(),
++        refused: Vec::new(),
++        complete: true,
++        sync: SyncStatus::default(),
++    };
++    assert!(changes.is_empty());
++    changes.refused.push(RefusedItem {
++        item: "01a27ddc-804f-755b-a4f4-fb8e8a3ca53d".parse().unwrap(),
++        reason: crate::Refusal::Corrupt,
++    });
++    assert!(!changes.is_empty());
++}
+diff --git a/src/derive.rs b/src/derive.rs
+index ea5cebc..fe0afaa 100644
+--- a/src/derive.rs
++++ b/src/derive.rs
+@@ -45,9 +45,10 @@ pub trait Hook: fmt::Debug + Send + Sync {
+     ///
+     /// A step writes only its item (`Change::update(item.id())`): scalar fields, links and the tombstone. Two replicas
+     /// may migrate the same item before they sync, and those writes merge into one, where text, list entries and counter
+-    /// changes would be written twice. Anything else fails the open or the sync with
++    /// changes would be written twice. Anything else fails the open with
+     /// [`Error::MigrationWrite`](crate::Error::MigrationWrite); a change the schema refuses, with
+-    /// [`Error::MigrationStep`](crate::Error::MigrationStep).
++    /// [`Error::MigrationStep`](crate::Error::MigrationStep). In a sync, either refuses only that item
++    /// ([`Refusal::Migration`](crate::Refusal::Migration)), and the other items sync on.
+     fn migrate(&self, item: &Item, to: u32) -> Option<Change> {
+         let _ = (item, to);
+         None
+diff --git a/src/error.rs b/src/error.rs
+index 7228855..dff055e 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -98,6 +98,9 @@ pub enum Error {
+         "the store's file is in format {found}, earlier than this sidedb's {current}: open it with Store::open once to upgrade it"
+     )]
+     OlderStoreFormat { found: i64, current: i64 },
++    /// A [`SyncPolicy`](crate::SyncPolicy) [`Store::sync_through`](crate::Store::sync_through) refused, and why.
++    #[error("invalid sync policy: {0}")]
++    InvalidPolicy(String),
+     /// Writing the export failed.
+     #[error("writing the export: {0}")]
+     Io(#[from] std::io::Error),
+diff --git a/src/item.rs b/src/item.rs
+index 7d82171..bb67fc8 100644
+--- a/src/item.rs
++++ b/src/item.rs
+@@ -63,6 +63,11 @@ macro_rules! uuid_id {
+             pub(crate) fn generate() -> Self {
+                 Self(Uuid::now_v7())
+             }
++
++            #[allow(dead_code, reason = "not every ID needs its bits")]
++            pub(crate) fn as_u128(self) -> u128 {
++                self.0.as_u128()
++            }
+         }
+ 
+         impl fmt::Display for $name {
+diff --git a/src/lib.rs b/src/lib.rs
+index eb41256..d0c2419 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -55,6 +55,33 @@
+ //! - Each store writes as a new random Loro peer each time it opens. Two writers sharing a peer would corrupt a
+ //!   document.
+ //!
++//! # What changed, and when to sync
++//!
++//! [`Store::changes`] says which items changed after a [`Cursor`] (or [`Since::Now`]), and syncs first when the
++//! store's [`SyncPolicy`] says one is due, through the transport [`Store::sync_through`] attached. Every write, merge,
++//! migration and resolve goes in a change log in the store file, so a store learns of another process's writes too.
++//! A short command calls [`Store::sync_if_due`] before it exits: its own write is pushed at once.
++//!
++//! ```
++//! use std::time::Duration;
++//! use sidedb::{Change, FieldType, KindSchema, Schema, Since, Store};
++//!
++//! let schema = Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar));
++//! let mut store = Store::in_memory(schema)?;
++//! let first = store.changes(Since::Now, Duration::ZERO)?;
++//! let id = store.put(Change::create("task").set("title", "Sign-in page"))?;
++//! let changes = store.changes(Since::After(first.cursor), Duration::ZERO)?;
++//! assert_eq!(changes.items[0].id, id);
++//! assert!(changes.sync.pending_writes); // no transport attached: nothing pushes it
++//! # Ok::<(), sidedb::Error>(())
++//! ```
++//!
++//! - The schedule is kept in the store file, so every process on it shares one: due every minute, 5 s after a write
++//!   (at once for a zero timeout), backing off up to 15 minutes while the remote fails.
++//! - A failed sync doesn't fail the call: [`SyncStatus::last_failure`] says what the transport said.
++//! - A cursor from another file, or older than the log's last 10,000 rows, gives `complete: false`: read everything
++//!   again.
++//!
+ //! # Trimming
+ //!
+ //! There's no archive: an item's history is trimmed instead (design §4.2).
+@@ -101,6 +128,7 @@
+ //!   `schema_version` was in 0.1, isn't.
+ 
+ mod change;
++mod changes;
+ mod clock;
+ mod derive;
+ mod encoding;
+@@ -115,6 +143,10 @@ mod sync;
+ mod value;
+ 
+ pub use change::Change;
++pub use changes::{
++    ChangeSource, Changes, Cursor, ItemChange, MalformedCursor, Since, SyncFailure, SyncPolicy,
++    SyncStatus,
++};
+ pub use derive::{DerivedData, Event, EventQuery, Hook, Neighbor};
+ pub use error::{Error, Result};
+ pub use history::{Commit, CommitId, History, MalformedCommitId};
+diff --git a/src/store.rs b/src/store.rs
+index ed76857..f32067c 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -1,10 +1,13 @@
+ //! The store: items read and written through their documents, every write checked against the schema and written in
+ //! one SQLite transaction with the index ([`db`], [`index`]).
+ 
++mod changes;
+ mod db;
+ mod derive;
+ mod index;
+ #[cfg(test)]
++mod memory_transport_tests;
++#[cfg(test)]
+ mod merge_props;
+ mod migrate;
+ mod revert;
+@@ -20,6 +23,7 @@ use loro::{LoroDoc, LoroValue, UpdateOptions};
+ use rusqlite::{Connection, Transaction, TransactionBehavior};
+ 
+ use crate::change::{ChangeTarget, FieldOp};
++use crate::changes::ChangeSource;
+ use crate::clock::{Clock, SystemClock};
+ use crate::item::{
+     self, COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, Link, SCHEMA, TEXT_PREFIX,
+@@ -47,13 +51,17 @@ pub struct Store {
+     read_only: Option<ReadOnlyCause>,
+     /// The time of its commits, and of its syncs' records.
+     clock: Arc<dyn Clock>,
++    /// The transport and policy it syncs through, once [`Store::sync_through`] attached them.
++    remote: Option<changes::SyncTarget>,
+ }
+ 
+-/// Who writes a commit, and when: the store's peer, and the time in seconds Loro keeps.
++/// Who writes a commit, and when: the store's peer, the time in seconds Loro keeps, and in milliseconds for the change
++/// log.
+ #[derive(Debug, Clone, Copy)]
+ struct Committer {
+     peer: u64,
+     seconds: i64,
++    millis: i64,
+ }
+ 
+ #[derive(Debug)]
+@@ -109,6 +117,7 @@ impl Store {
+             trim_requests: BTreeSet::new(),
+             read_only: newer_loro.map(ReadOnlyCause::NewerLoro),
+             clock: Arc::new(SystemClock),
++            remote: None,
+         };
+         // Items below their kind's version, migrated in batches (design §2.6); never in a store it may not write
+         if store.read_only.is_none() {
+@@ -125,9 +134,11 @@ impl Store {
+     }
+ 
+     fn committer(&self) -> Committer {
++        let millis = self.clock.now_millis();
+         Committer {
+             peer: self.peer,
+-            seconds: self.clock.now_millis() / 1000,
++            seconds: millis / 1000,
++            millis,
+         }
+     }
+ 
+@@ -154,6 +165,7 @@ impl Store {
+             trim_requests: BTreeSet::new(),
+             read_only: Some(ReadOnlyCause::Opened),
+             clock: Arc::new(SystemClock),
++            remote: None,
+         })
+     }
+ 
+@@ -253,7 +265,12 @@ impl Store {
+         // Immediate: the items are read and written under the write lock, so another process's write to one can't
+         // land in between and be folded away
+         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+-        let ids = put_in_all(&tx, &self.schema, self.committer(), changes)?;
++        let ids = put_in_all(
++            &tx,
++            &self.schema,
++            (self.committer(), ChangeSource::Write),
++            changes,
++        )?;
+         tx.commit()?;
+         Ok(ids)
+     }
+@@ -405,13 +422,13 @@ impl Store {
+ fn put_in_all(
+     tx: &Transaction<'_>,
+     schema: &Schema,
+-    committer: Committer,
++    by: (Committer, ChangeSource),
+     changes: impl IntoIterator<Item = Change>,
+ ) -> Result<Vec<ItemId>> {
+     let mut touched = BTreeSet::new();
+     let mut ids = Vec::new();
+     for change in changes {
+-        ids.push(put_in(tx, schema, committer, change, &mut touched)?);
++        ids.push(put_in(tx, schema, by, change, &mut touched)?);
+     }
+     derive::refresh(tx, schema, &touched)?;
+     Ok(ids)
+@@ -421,7 +438,7 @@ fn put_in_all(
+ fn put_in(
+     tx: &Transaction<'_>,
+     schema: &Schema,
+-    committer: Committer,
++    (committer, source): (Committer, ChangeSource),
+     change: Change,
+     changed: &mut BTreeSet<ItemId>,
+ ) -> Result<ItemId> {
+@@ -488,6 +505,8 @@ fn put_in(
+             doc: &doc,
+             loaded: loaded.as_ref(),
+             schema: Some(kind_schema),
++            source,
++            time: committer.millis,
+         },
+     )?;
+     changed.insert(id);
+diff --git a/src/store/changes.rs b/src/store/changes.rs
+new file mode 100644
+index 0000000..871cc53
+--- /dev/null
++++ b/src/store/changes.rs
+@@ -0,0 +1,222 @@
++//! What changed in the store, and the sync its policy schedules (design §3.5).
++
++use std::collections::HashMap;
++use std::fmt;
++use std::time::Duration;
++
++use rusqlite::{Transaction, TransactionBehavior};
++
++use super::{Store, db, migrate};
++use crate::changes::{
++    self, Changes, Cursor, ItemChange, Since, SyncFailure, SyncPolicy, SyncStatus,
++};
++use crate::{Error, ItemId, RefusedItem, Result, SyncLimits, SyncReport, Transport};
++
++/// The remote a store syncs with, and when: what [`Store::sync_through`] attached.
++pub(crate) struct SyncTarget {
++    transport: Box<dyn Transport + Send>,
++    policy: SyncPolicy,
++}
++
++impl fmt::Debug for SyncTarget {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("SyncTarget")
++            .field("policy", &self.policy)
++            .finish_non_exhaustive()
++    }
++}
++
++impl Store {
++    /// Attaches the transport the store syncs through, and when: [`Store::changes`] and [`Store::sync_if_due`] then
++    /// sync whenever `policy` says one is due. Every process on the file shares one schedule, kept in it.
++    ///
++    /// # Errors
++    /// [`Error::InvalidPolicy`] for an interval under [`SyncPolicy::MIN_INTERVAL`], a delay after a write over the
++    /// interval, or a backoff cap under it.
++    pub fn sync_through(
++        &mut self,
++        transport: impl Transport + Send + 'static,
++        policy: SyncPolicy,
++    ) -> Result<()> {
++        if let Some(reason) = policy.invalid() {
++            return Err(Error::InvalidPolicy(reason));
++        }
++        self.remote = Some(SyncTarget {
++            transport: Box::new(transport),
++            policy,
++        });
++        Ok(())
++    }
++
++    /// The items changed after `since`, each once, syncing first when a sync is due; and how syncing goes.
++    ///
++    /// With a zero `timeout` it returns at once, and a write this file has that no sync pushed is due at once (still
++    /// after a backoff): a short command calls it, or [`Store::sync_if_due`], before it exits. It first migrates what
++    /// an older application wrote in this file since the open (design §2.6). A failed sync doesn't fail the call:
++    /// [`SyncStatus::last_failure`] says what the transport said.
++    ///
++    /// Waiting for a change, with a timeout above zero, is SDB-36's: until then it returns at once too.
++    ///
++    /// # Errors
++    /// The store's own errors: [`Error::Sqlite`], [`Error::Loro`], [`Error::MalformedDocument`], and a migration step's
++    /// ([`Error::MigrationStep`], [`Error::MigrationWrite`]) on the open's pass.
++    pub fn changes(&mut self, since: Since, timeout: Duration) -> Result<Changes> {
++        let (start, _) = db::log_bounds(&self.conn)?;
++        if self.read_only.is_none() {
++            migrate::migrate_all(&self.conn, &self.schema, self.committer())?;
++            self.sync_when_due(timeout.is_zero())?;
++        }
++        self.changes_after(since, start)
++    }
++
++    /// Syncs when one is due, and returns how syncing goes: the one call a short command makes before it exits. Sugar
++    /// for [`Store::changes`] from [`Since::Now`] with a zero timeout.
++    ///
++    /// # Errors
++    /// As [`Store::changes`].
++    pub fn sync_if_due(&mut self) -> Result<SyncStatus> {
++        Ok(self.changes(Since::Now, Duration::ZERO)?.sync)
++    }
++
++    fn sync_when_due(&mut self, immediate: bool) -> Result<()> {
++        let Some(mut remote) = self.remote.take() else {
++            return Ok(());
++        };
++        let result = self.sync_when_scheduled(&mut remote, immediate);
++        self.remote = Some(remote);
++        result
++    }
++
++    fn sync_when_scheduled(&mut self, remote: &mut SyncTarget, immediate: bool) -> Result<()> {
++        let now = self.clock.now_millis();
++        // Taken under the write lock: two processes finding it due at once make one sync
++        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
++        let schedule = db::schedule(&tx)?;
++        if now < changes::next_due(&remote.policy, &schedule, self.replica, immediate) {
++            return Ok(());
++        }
++        db::record_attempt(&tx, now)?;
++        tx.commit()?;
++        match self.recorded_sync(&mut *remote.transport, SyncLimits::default()) {
++            Ok(_) | Err(Error::Transport(_)) => Ok(()),
++            Err(e) => Err(e),
++        }
++    }
++
++    /// A sync whose outcome goes in the file's schedule: on success, the store's own writes it pushed and the remote's
++    /// commit; on the transport's failure, the failure. The attempt was recorded by the caller.
++    pub(super) fn recorded_sync(
++        &mut self,
++        transport: &mut dyn Transport,
++        limits: SyncLimits,
++    ) -> Result<SyncReport> {
++        let (start, _) = db::log_bounds(&self.conn)?;
++        let result = self.unrecorded_sync(transport, limits);
++        let now = self.clock.now_millis();
++        match &result {
++            Ok(report) => {
++                // Every write before the sync is pushed, unless something was left for the next one; a write another
++                // store made while it ran may not be
++                let pushed_through = if report.deferred.is_empty() {
++                    let (end, _) = db::log_bounds(&self.conn)?;
++                    Some(db::first_write_between(&self.conn, start, end)?.map_or(end, |w| w - 1))
++                } else {
++                    None
++                };
++                let commit = transport.last_commit();
++                db::record_success(&self.conn, now, pushed_through, commit.as_deref())?;
++            }
++            Err(Error::Transport(e)) => db::record_failure(&self.conn, now, &e.to_string())?,
++            Err(_) => {}
++        }
++        result
++    }
++
++    fn changes_after(&self, since: Since, start: i64) -> Result<Changes> {
++        let (end, oldest) = db::log_bounds(&self.conn)?;
++        let (after, complete) = match since {
++            Since::Now => (start, true),
++            Since::After(cursor)
++                if cursor.replica == self.replica
++                    && cursor.seq <= end
++                    && oldest.is_none_or(|oldest| cursor.seq >= oldest - 1) =>
++            {
++                (cursor.seq, true)
++            }
++            // Another file's, one from past this file's end, or older than the log keeps: everything it has
++            Since::After(_) => (0, false),
++        };
++        let mut items: HashMap<ItemId, (i64, ItemChange)> = HashMap::new();
++        let mut refused = Vec::new();
++        let mut item_of = HashMap::new();
++        for row in db::log_after(&self.conn, after)? {
++            match row.source {
++                Ok(source) => {
++                    item_of.insert(row.seq, row.item);
++                    let entry = items.entry(row.item).or_insert_with(|| {
++                        (
++                            row.seq,
++                            ItemChange {
++                                id: row.item,
++                                kind: row.kind.clone(),
++                                schema_version: row.version,
++                                deleted: row.deleted,
++                                sources: Vec::new(),
++                                concurrent_writes: Vec::new(),
++                            },
++                        )
++                    });
++                    entry.0 = row.seq;
++                    entry.1.kind = row.kind;
++                    entry.1.schema_version = row.version;
++                    entry.1.deleted = row.deleted;
++                    // Each source once, latest first
++                    entry.1.sources.retain(|s| *s != source);
++                    entry.1.sources.insert(0, source);
++                }
++                Err(reason) => refused.push(RefusedItem {
++                    item: row.item,
++                    reason,
++                }),
++            }
++        }
++        for (seq, write) in db::conflicts_after(&self.conn, after)? {
++            if let Some((_, change)) = item_of.get(&seq).and_then(|id| items.get_mut(id)) {
++                change.concurrent_writes.push(write);
++            }
++        }
++        let mut items: Vec<(i64, ItemChange)> = items.into_values().collect();
++        items.sort_by_key(|(seq, _)| *seq);
++        Ok(Changes {
++            cursor: Cursor {
++                replica: self.replica,
++                seq: end.max(after),
++            },
++            items: items.into_iter().map(|(_, change)| change).collect(),
++            refused,
++            complete,
++            sync: self.sync_status()?,
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests;
++
++impl Store {
++    fn sync_status(&self) -> Result<SyncStatus> {
++        let (last_success, failure, failures, last_commit) = db::sync_record(&self.conn)?;
++        let schedule = db::schedule(&self.conn)?;
++        let now = self.clock.now_millis();
++        Ok(SyncStatus {
++            last_success,
++            last_failure: failure.map(|(time, message)| SyncFailure { time, message }),
++            failures,
++            next_due: self.remote.as_ref().map(|remote| {
++                changes::next_due(&remote.policy, &schedule, self.replica, false).max(now)
++            }),
++            pending_writes: schedule.pending_since.is_some(),
++            last_commit,
++        })
++    }
++}
+diff --git a/src/store/changes/tests.rs b/src/store/changes/tests.rs
+new file mode 100644
+index 0000000..a628315
+--- /dev/null
++++ b/src/store/changes/tests.rs
+@@ -0,0 +1,646 @@
++use std::path::PathBuf;
++use std::sync::Arc;
++use std::time::Duration;
++
++use rusqlite::Connection;
++
++use crate::changes::{ChangeSource, Since, SyncPolicy};
++use crate::clock::FakeClock;
++use crate::store::memory_transport_tests::SharedTransport;
++use crate::{
++    Change, ConcurrentWrite, DerivedData, Error, FieldType, Hook, Item, KindSchema, Neighbor,
++    Refusal, Scalar, Schema, Store,
++};
++
++const START: u64 = 1_765_000_000_000;
++/// The clock's start, as the status gives a time
++const T0: i64 = 1_765_000_000_000;
++const NOW: Duration = Duration::ZERO;
++/// A timeout above zero: a store that stays open (it doesn't wait yet: SDB-36)
++const STAYS: Duration = Duration::from_secs(30);
++
++fn schema() -> Schema {
++    Schema::new().kind(
++        "task",
++        KindSchema::new()
++            .field("title", FieldType::Scalar)
++            .field("owner", FieldType::Scalar),
++    )
++}
++
++fn store_at(clock: &Arc<FakeClock>) -> Store {
++    Store::in_memory(schema())
++        .unwrap()
++        .with_clock(clock.clone())
++}
++
++fn clock() -> Arc<FakeClock> {
++    Arc::new(FakeClock::at_millis(START))
++}
++
++/// A store at the clock, syncing through the remote by the default policy
++fn attached(clock: &Arc<FakeClock>, remote: &SharedTransport) -> Store {
++    let mut store = store_at(clock);
++    store
++        .sync_through(remote.clone(), SyncPolicy::default())
++        .unwrap();
++    store
++}
++
++fn add(store: &mut Store, title: &str) -> crate::ItemId {
++    store
++        .put(Change::create("task").set("title", title))
++        .unwrap()
++}
++
++fn lists(remote: &SharedTransport) -> usize {
++    remote.with(|t| t.lists)
++}
++
++fn tempdir() -> PathBuf {
++    let dir = std::env::temp_dir().join(format!(
++        "sidedb-changes-{}-{}",
++        std::process::id(),
++        crate::ItemId::generate()
++    ));
++    std::fs::create_dir_all(&dir).unwrap();
++    dir
++}
++
++#[test]
++fn a_store_without_a_transport_reports_its_own_changes_and_syncs_nothing() {
++    let clock = clock();
++    let mut store = store_at(&clock);
++    let first = store.changes(Since::Now, NOW).unwrap();
++    assert!(first.is_empty() && first.complete);
++    assert_eq!(first.sync.next_due, None);
++    assert!(!first.sync.pending_writes);
++    let id = add(&mut store, "One");
++    let changes = store.changes(Since::After(first.cursor), NOW).unwrap();
++    assert_eq!(changes.items.len(), 1);
++    let item = &changes.items[0];
++    assert_eq!(
++        (item.id, item.kind.as_str(), item.schema_version),
++        (id, "task", 0)
++    );
++    assert_eq!(item.sources, [ChangeSource::Write]);
++    assert!(!item.deleted);
++    assert!(changes.sync.pending_writes);
++    // From now: nothing from before
++    assert!(store.changes(Since::Now, NOW).unwrap().is_empty());
++    // Nothing since: the cursor as it was, and passing it again misses nothing
++    let again = store.changes(Since::After(changes.cursor), NOW).unwrap();
++    assert!(again.is_empty());
++    assert_eq!(again.cursor, changes.cursor);
++}
++
++#[test]
++fn each_item_comes_once_by_its_latest_change_with_each_source_once_latest_first() {
++    let clock = clock();
++    let remote = SharedTransport::default();
++    let mut a = attached(&clock, &remote);
++    let mut b = attached(&clock, &remote);
++    let since = b.changes(Since::Now, NOW).unwrap().cursor;
++    let one = add(&mut a, "One");
++    let two = add(&mut a, "Two");
++    a.sync_if_due().unwrap();
++    // b writes one first, then pulls a's: its log has a write, then pulls
++    let mine = add(&mut b, "Mine");
++    b.put(Change::update(mine).set("owner", "ada")).unwrap();
++    b.put(Change::update(mine).delete()).unwrap();
++    let changes = b.changes(Since::After(since), NOW).unwrap();
++    let ids: Vec<_> = changes.items.iter().map(|c| c.id).collect();
++    assert_eq!(ids, [mine, one, two], "in the order of their latest change");
++    assert_eq!(changes.items[0].sources, [ChangeSource::Write]);
++    assert!(changes.items[0].deleted);
++    assert_eq!(changes.items[1].sources, [ChangeSource::Pull]);
++    // b's own edit after the pull: latest first
++    b.put(Change::update(one).set("owner", "cy")).unwrap();
++    let after = b.changes(Since::After(since), NOW).unwrap();
++    let one_change = after.items.iter().find(|c| c.id == one).unwrap();
++    assert_eq!(
++        one_change.sources,
++        [ChangeSource::Write, ChangeSource::Pull]
++    );
++    assert_eq!(after.items.last().unwrap().id, one);
++}
++
++#[test]
++fn a_cursor_from_another_file_past_the_end_or_older_than_the_log_reads_as_incomplete() {
++    let clock = clock();
++    let mut store = store_at(&clock);
++    let start = store.changes(Since::Now, NOW).unwrap().cursor;
++    for n in 0..4 {
++        add(&mut store, &format!("task {n}"));
++    }
++    let current = store.changes(Since::After(start), NOW).unwrap();
++    assert!(current.complete);
++    let other = store_at(&clock).changes(Since::Now, NOW).unwrap().cursor;
++    let mut ahead = current.cursor;
++    ahead.seq += 1;
++    for cursor in [other, ahead] {
++        let changes = store.changes(Since::After(cursor), NOW).unwrap();
++        assert!(!changes.complete, "{cursor}");
++        assert_eq!(changes.items.len(), 4, "everything the log has");
++        assert_eq!(changes.cursor, current.cursor);
++    }
++    // The two oldest rows dropped, as a log past its bound drops them: a cursor before them may have missed some
++    store
++        .conn
++        .execute("DELETE FROM change_log WHERE seq <= 2", [])
++        .unwrap();
++    let missed = store.changes(Since::After(start), NOW).unwrap();
++    assert!(!missed.complete);
++    assert_eq!(missed.items.len(), 2);
++    let mut at_bound = start;
++    at_bound.seq = 2;
++    assert!(store.changes(Since::After(at_bound), NOW).unwrap().complete);
++}
++
++#[test]
++fn the_log_keeps_its_last_rows_and_never_reuses_a_number() {
++    let clock = clock();
++    let mut store = store_at(&clock);
++    let rows = super::db::LOG_ROWS;
++    store
++        .conn
++        .execute(
++            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
++             INSERT INTO change_log (item, kind, version, deleted, source, time)
++             SELECT '01a27ddc-804f-755b-a4f4-fb8e8a3ca53d', 'task', 0, 0, 'write', 0 FROM n",
++            [rows],
++        )
++        .unwrap();
++    add(&mut store, "One more");
++    let (count, oldest, newest): (i64, i64, i64) = store
++        .conn
++        .query_row(
++            "SELECT count(*), min(seq), max(seq) FROM change_log",
++            [],
++            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
++        )
++        .unwrap();
++    assert_eq!((count, oldest, newest), (rows, 2, rows + 1));
++}
++
++#[test]
++fn a_sync_is_taken_by_each_due_rule_and_not_otherwise() {
++    let clock = clock();
++    let remote = SharedTransport::default();
++    let mut store = attached(&clock, &remote);
++    // Never synced: due at once
++    let first = store.changes(Since::Now, STAYS).unwrap();
++    assert_eq!(lists(&remote), 1);
++    assert_eq!(first.sync.last_success, Some(T0));
++    assert!(first.sync.next_due.unwrap() >= T0 + 60_000);
++    store.changes(Since::Now, STAYS).unwrap();
++    assert_eq!(lists(&remote), 1, "nothing due");
++    // A write, in a store that stays: due 5 s after it
++    add(&mut store, "One");
++    assert!(
++        store
++            .changes(Since::Now, STAYS)
++            .unwrap()
++            .sync
++            .pending_writes
++    );
++    assert_eq!(lists(&remote), 1);
++    clock.advance(Duration::from_secs(5));
++    let pushed = store.changes(Since::Now, STAYS).unwrap();
++    assert_eq!(lists(&remote), 2);
++    assert!(!pushed.sync.pending_writes);
++    assert_eq!(remote.with(|t| t.items.len()), 1);
++    // A write in a short command: due at once
++    add(&mut store, "Two");
++    store.sync_if_due().unwrap();
++    assert_eq!(lists(&remote), 3);
++    // The interval, lengthened by up to 10%
++    clock.advance(Duration::from_secs(59));
++    store.changes(Since::Now, STAYS).unwrap();
++    assert_eq!(lists(&remote), 3);
++    clock.advance(Duration::from_secs(7));
++    store.changes(Since::Now, STAYS).unwrap();
++    assert_eq!(lists(&remote), 4);
++}
++
++#[test]
++fn failures_back_off_keep_local_changes_and_a_success_resets_them() {
++    let clock = clock();
++    let remote = SharedTransport::default();
++    remote.with(|t| t.failing = true);
++    let mut store = attached(&clock, &remote);
++    let since = store.changes(Since::Now, NOW).unwrap().cursor;
++    let id = add(&mut store, "Offline");
++    let changes = store.changes(Since::After(since), NOW).unwrap();
++    assert_eq!(changes.items.len(), 1, "local changes all the same");
++    let failure = changes.sync.last_failure.clone().unwrap();
++    assert_eq!(failure.time, T0);
++    assert_eq!(failure.message, "the transport: offline");
++    assert_eq!(changes.sync.failures, 1);
++    assert!(changes.sync.pending_writes);
++    // A pending write waits for the backoff: an offline command doesn't try at every run
++    store.sync_if_due().unwrap();
++    assert_eq!(lists(&remote), 1);
++    clock.advance(Duration::from_secs(133));
++    assert_eq!(store.sync_if_due().unwrap().failures, 2);
++    assert_eq!(lists(&remote), 2);
++    // Back online, after the doubled interval: synced, and the failures forgotten
++    remote.with(|t| t.failing = false);
++    clock.advance(Duration::from_secs(265));
++    let status = store.sync_if_due().unwrap();
++    assert_eq!(lists(&remote), 3);
++    assert_eq!(status.failures, 0);
++    assert_eq!(status.last_success, Some(T0 + 398_000));
++    assert!(status.last_failure.is_some(), "the last failure is kept");
++    assert!(!status.pending_writes);
++    assert!(remote.with(|t| t.items.contains_key(&id)));
++}
++
++#[test]
++fn a_push_left_for_later_or_failing_keeps_the_writes_pending() {
++    let clock = clock();
++    let remote = SharedTransport::default();
++    let mut store = attached(&clock, &remote);
++    let id = add(&mut store, "One");
++    remote.with(|t| t.conflict_on = Some(id));
++    let status = store.sync_if_due().unwrap();
++    assert_eq!(status.failures, 0, "a deferred push isn't a failure");
++    assert!(status.pending_writes);
++    remote.with(|t| {
++        t.conflict_on = None;
++        t.store_fails = true;
++    });
++    clock.advance(Duration::from_secs(70));
++    let status = store.sync_if_due().unwrap();
++    assert_eq!(status.failures, 1);
++    assert_eq!(
++        status.last_failure.unwrap().message,
++        "the transport: disk full"
++    );
++    assert!(status.pending_writes);
++}
++
++#[test]
++fn two_stores_on_one_file_make_one_sync_and_see_each_others_changes() {
++    let dir = tempdir();
++    let path = dir.join("items.sqlite");
++    let clock = clock();
++    let remote = SharedTransport::default();
++    let open = || {
++        let mut store = Store::open(&path, schema())
++            .unwrap()
++            .with_clock(clock.clone());
++        store
++            .sync_through(remote.clone(), SyncPolicy::default())
++            .unwrap();
++        store
++    };
++    let mut waiting = open();
++    let mut author = open();
++    let since = waiting.changes(Since::Now, NOW).unwrap().cursor;
++    assert_eq!(lists(&remote), 1);
++    author.changes(Since::Now, NOW).unwrap();
++    assert_eq!(lists(&remote), 1, "the other store's sync counts for both");
++    let id = add(&mut author, "From the other store");
++    // The store that stays open sees the write, due 5 s after it
++    let changes = waiting.changes(Since::After(since), STAYS).unwrap();
++    assert_eq!(changes.items[0].id, id);
++    assert_eq!(changes.items[0].sources, [ChangeSource::Write]);
++    assert!(changes.sync.pending_writes);
++    assert_eq!(lists(&remote), 1);
++    // And pushes it then, whichever store wrote it
++    clock.advance(Duration::from_secs(5));
++    assert!(
++        !waiting
++            .changes(Since::Now, STAYS)
++            .unwrap()
++            .sync
++            .pending_writes
++    );
++    assert_eq!(lists(&remote), 2);
++    assert!(remote.with(|t| t.items.contains_key(&id)));
++    drop((waiting, author));
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn conflicts_a_merge_found_are_seen_by_another_store_on_the_file() {
++    let dir = tempdir();
++    let path = dir.join("items.sqlite");
++    let clock = clock();
++    let remote = SharedTransport::default();
++    let mut elsewhere = attached(&clock, &remote);
++    let id = add(&mut elsewhere, "Shared");
++    elsewhere.sync_if_due().unwrap();
++    let mut syncing = Store::open(&path, schema())
++        .unwrap()
++        .with_clock(clock.clone());
++    syncing
++        .sync_through(remote.clone(), SyncPolicy::default())
++        .unwrap();
++    syncing.sync_if_due().unwrap();
++    let mut waiting = Store::open(&path, schema()).unwrap();
++    let since = waiting.changes(Since::Now, NOW).unwrap().cursor;
++    // Both write the owner before they sync again
++    elsewhere
++        .put(Change::update(id).set("owner", "ada"))
++        .unwrap();
++    syncing.put(Change::update(id).set("owner", "cy")).unwrap();
++    elsewhere.sync_if_due().unwrap();
++    syncing.sync_if_due().unwrap();
++    let changes = waiting.changes(Since::After(since), NOW).unwrap();
++    let change = changes.items.iter().find(|c| c.id == id).unwrap();
++    assert_eq!(change.sources, [ChangeSource::Pull, ChangeSource::Write]);
++    let [write] = change.concurrent_writes.as_slice() else {
++        panic!("{change:?}")
++    };
++    assert_eq!(write.field, "owner");
++    assert_eq!(write.ours, Some(Scalar::from("cy")));
++    assert_eq!(write.theirs, Some(Scalar::from("ada")));
++    drop((syncing, waiting));
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++/// A hook whose answer to a concurrent write of the owner is "both"
++#[derive(Debug)]
++struct Both;
++
++impl Hook for Both {
++    fn version(&self) -> &'static str {
++        "both"
++    }
++
++    fn derive(&self, _: &Item, _: &[Neighbor]) -> DerivedData {
++        DerivedData::default()
++    }
++
++    fn resolve(&self, writes: &[ConcurrentWrite]) -> Vec<Change> {
++        writes
++            .iter()
++            .map(|w| Change::update(w.item).set("owner", "both"))
++            .collect()
++    }
++}
++
++#[test]
++fn a_resolve_and_a_merges_migration_are_changes_with_their_source() {
++    let clock = clock();
++    let remote = SharedTransport::default();
++    let mut elsewhere = attached(&clock, &remote);
++    let id = add(&mut elsewhere, "Shared");
++    elsewhere.sync_if_due().unwrap();
++    // This store's task is version 1: what it pulls at version 0 is migrated in the merge
++    let mut store = Store::in_memory(
++        Schema::new()
++            .kind(
++                "task",
++                KindSchema::new()
++                    .field("title", FieldType::Scalar)
++                    .field("owner", FieldType::Scalar)
++                    .version(1),
++            )
++            .hook(Both),
++    )
++    .unwrap()
++    .with_clock(clock.clone());
++    store
++        .sync_through(remote.clone(), SyncPolicy::default())
++        .unwrap();
++    let since = store.changes(Since::Now, NOW).unwrap().cursor;
++    let pulled = store.changes(Since::After(since), NOW).unwrap();
++    assert!(
++        pulled.is_empty(),
++        "the first call's sync is before `since`'s cursor"
++    );
++    let first = store.changes(Since::After(since), NOW).unwrap();
++    assert!(first.is_empty());
++    let all = store
++        .changes(Since::After(crate::Cursor { seq: 0, ..since }), NOW)
++        .unwrap();
++    assert_eq!(
++        all.items[0].sources,
++        [ChangeSource::Migration, ChangeSource::Pull]
++    );
++    assert_eq!(all.items[0].schema_version, 1);
++    // Both write the owner; the hook's answer is this store's own change
++    let since = all.cursor;
++    elsewhere
++        .put(Change::update(id).set("owner", "ada"))
++        .unwrap();
++    store.put(Change::update(id).set("owner", "cy")).unwrap();
++    elsewhere.sync_if_due().unwrap();
++    store.sync_if_due().unwrap();
++    let resolved = store.changes(Since::After(since), NOW).unwrap();
++    assert_eq!(resolved.items[0].sources[0], ChangeSource::Resolve);
++    assert_eq!(
++        store.get(id).unwrap().unwrap().field("owner"),
++        Some(&crate::Value::Scalar("both".into()))
++    );
++}
++
++#[test]
++fn what_a_sync_refused_is_reported_and_a_failing_step_refuses_only_its_item() {
++    let clock = clock();
++    let remote = SharedTransport::default();
++    let mut elsewhere = attached(&clock, &remote);
++    let good = add(&mut elsewhere, "Good");
++    elsewhere.sync_if_due().unwrap();
++    let broken = crate::ItemId::generate();
++    remote.with(|t| t.plant(broken, b"not a document".to_vec()));
++    let mut store = attached(&clock, &remote);
++    let changes = store.changes(Since::Now, NOW).unwrap();
++    assert_eq!(
++        changes.items.iter().map(|c| c.id).collect::<Vec<_>>(),
++        [good]
++    );
++    assert_eq!(changes.refused.len(), 1);
++    assert_eq!(changes.refused[0].item, broken);
++    assert_eq!(changes.refused[0].reason, Refusal::Corrupt);
++    assert!(!changes.is_empty());
++}
++
++#[derive(Debug)]
++struct FailingStep;
++
++impl Hook for FailingStep {
++    fn version(&self) -> &'static str {
++        "failing"
++    }
++
++    fn derive(&self, _: &Item, _: &[Neighbor]) -> DerivedData {
++        DerivedData::default()
++    }
++
++    fn migrate(&self, item: &Item, _: u32) -> Option<Change> {
++        // Only the item titled "Bad" trips the step: a field the kind lacks
++        (item.field("title") == Some(&crate::Value::Scalar("Bad".into())))
++            .then(|| Change::update(item.id()).set("nowhere", 1))
++    }
++}
++
++#[test]
++fn a_step_failing_in_a_sync_refuses_its_item_and_the_others_merge() {
++    let clock = clock();
++    let remote = SharedTransport::default();
++    let mut elsewhere = attached(&clock, &remote);
++    let good = add(&mut elsewhere, "Good");
++    let bad = add(&mut elsewhere, "Bad");
++    elsewhere.sync_if_due().unwrap();
++    let mut store = Store::in_memory(
++        Schema::new()
++            .kind(
++                "task",
++                KindSchema::new()
++                    .field("title", FieldType::Scalar)
++                    .field("owner", FieldType::Scalar)
++                    .version(1),
++            )
++            .hook(FailingStep),
++    )
++    .unwrap()
++    .with_clock(clock.clone());
++    store
++        .sync_through(remote.clone(), SyncPolicy::default())
++        .unwrap();
++    let changes = store.changes(Since::Now, NOW).unwrap();
++    assert_eq!(
++        changes.items.iter().map(|c| c.id).collect::<Vec<_>>(),
++        [good]
++    );
++    let [refused] = changes.refused.as_slice() else {
++        panic!("{changes:?}")
++    };
++    assert_eq!(refused.item, bad);
++    assert!(
++        matches!(&refused.reason, Refusal::Migration { step: 1, error } if error.contains("nowhere")),
++        "{refused:?}"
++    );
++    assert_eq!(changes.sync.failures, 0, "the sync went on");
++    assert!(store.get(bad).unwrap().is_none());
++}
++
++/// A hook whose answer to a concurrent write is a change the schema refuses: the application's bug
++#[derive(Debug)]
++struct WrongAnswer;
++
++impl Hook for WrongAnswer {
++    fn version(&self) -> &'static str {
++        "wrong"
++    }
++
++    fn derive(&self, _: &Item, _: &[Neighbor]) -> DerivedData {
++        DerivedData::default()
++    }
++
++    fn resolve(&self, writes: &[ConcurrentWrite]) -> Vec<Change> {
++        writes
++            .iter()
++            .map(|w| Change::update(w.item).set("nowhere", 1))
++            .collect()
++    }
++}
++
++#[test]
++fn the_stores_own_error_in_a_scheduled_sync_fails_the_call_and_is_no_remote_failure() {
++    let clock = clock();
++    let remote = SharedTransport::default();
++    let mut elsewhere = attached(&clock, &remote);
++    let id = add(&mut elsewhere, "Shared");
++    elsewhere.sync_if_due().unwrap();
++    let mut store = Store::in_memory(schema().hook(WrongAnswer))
++        .unwrap()
++        .with_clock(clock.clone());
++    store
++        .sync_through(remote.clone(), SyncPolicy::default())
++        .unwrap();
++    store.sync_if_due().unwrap();
++    elsewhere
++        .put(Change::update(id).set("owner", "ada"))
++        .unwrap();
++    store.put(Change::update(id).set("owner", "cy")).unwrap();
++    elsewhere.sync_if_due().unwrap();
++    let error = store.sync_if_due().unwrap_err();
++    assert!(matches!(error, Error::UnknownField { .. }), "{error:?}");
++    let status = store.changes(Since::Now, STAYS).unwrap().sync;
++    assert_eq!((status.failures, status.last_failure), (0, None));
++}
++
++#[test]
++fn a_stores_debug_names_its_policy_and_not_its_transport() {
++    let clock = clock();
++    let store = attached(&clock, &SharedTransport::default());
++    let shown = format!("{store:?}");
++    assert!(
++        shown.contains("SyncTarget { policy: SyncPolicy {"),
++        "{shown}"
++    );
++    assert!(!shown.contains("SharedTransport"), "{shown}");
++}
++
++#[test]
++fn an_invalid_policy_is_refused_when_attached() {
++    let mut store = Store::in_memory(schema()).unwrap();
++    let error = store
++        .sync_through(
++            SharedTransport::default(),
++            SyncPolicy::default().every(Duration::from_secs(1)),
++        )
++        .unwrap_err();
++    assert!(matches!(error, Error::InvalidPolicy(_)));
++    assert!(
++        error
++            .to_string()
++            .starts_with("invalid sync policy: an interval of 1s"),
++        "{error}"
++    );
++}
++
++#[test]
++fn a_sync_by_hand_counts_as_one_and_the_status_names_the_remotes_commit() {
++    let clock = clock();
++    let remote = SharedTransport::default();
++    remote.with(|t| t.commit = Some("abc123".to_owned()));
++    let mut store = attached(&clock, &remote);
++    add(&mut store, "One");
++    store.sync(&mut remote.clone()).unwrap();
++    let status = store.changes(Since::Now, STAYS).unwrap().sync;
++    assert_eq!(lists(&remote), 1, "not due again");
++    assert!(!status.pending_writes);
++    assert_eq!(status.last_commit.as_deref(), Some("abc123"));
++    // A sync by hand that fails is recorded too, and still fails
++    remote.with(|t| t.failing = true);
++    assert!(store.sync(&mut remote.clone()).is_err());
++    assert_eq!(store.changes(Since::Now, STAYS).unwrap().sync.failures, 1);
++}
++
++#[test]
++fn a_store_opened_read_only_reports_changes_and_never_syncs() {
++    let dir = tempdir();
++    let path = dir.join("items.sqlite");
++    let id = {
++        let mut store = Store::open(&path, schema()).unwrap();
++        add(&mut store, "One")
++    };
++    let mut reader = Store::open_read_only(&path).unwrap();
++    let all = reader
++        .changes(
++            Since::After(crate::Cursor {
++                replica: reader.replica(),
++                seq: 0,
++            }),
++            NOW,
++        )
++        .unwrap();
++    assert_eq!(all.items[0].id, id);
++    assert!(all.sync.pending_writes);
++    assert_eq!(all.sync.next_due, None);
++    drop(reader);
++    // Nothing was written: the file reads the same
++    let conn = Connection::open(&path).unwrap();
++    let attempts: i64 = conn
++        .query_row("SELECT attempts FROM sync_state", [], |r| r.get(0))
++        .unwrap();
++    assert_eq!(attempts, 0);
++    drop(conn);
++    std::fs::remove_dir_all(dir).unwrap();
++}
+diff --git a/src/store/db.rs b/src/store/db.rs
+index 616a13e..6801343 100644
+--- a/src/store/db.rs
++++ b/src/store/db.rs
+@@ -6,18 +6,29 @@
+ //!   snapshot, and every `FOLD_AT` of them are folded into a new snapshot;
+ //! - `meta`: what the store keeps about itself (its replica's ID, the Loro that last wrote it);
+ //! - `remigrate`: items an older application wrote, for the newer one's steps to run on again (design §2.6);
++//! - `change_log`, `change_conflicts` and `sync_state`: what changed, by whom, and the sync schedule every process on
++//!   the file shares (design §3.5);
+ //! - the index's tables ([`index`](super::index)), derived from the documents and rebuilt from them at will.
+ 
+ use loro::{ExportMode, LoroDoc, VersionVector};
+ use rusqlite::{Connection, OptionalExtension, Transaction, params};
+ 
+ use super::index;
++use crate::changes::{ChangeSource, Schedule};
+ use crate::encoding::{LORO_VERSION, is_newer_loro};
+-use crate::{Error, Item, ItemId, Kind, KindSchema, ReplicaId, Result};
++use crate::{
++    ConcurrentWrite, Error, Item, ItemId, Kind, KindSchema, Refusal, ReplicaId, Result, Scalar,
++};
+ 
+ /// The file's format, in SQLite's `user_version`; a later sidedb that changes it migrates from every earlier one.
+-/// 2 added `meta`, with the replica's ID; 3 added `remigrate`.
+-pub(crate) const FORMAT: i64 = 3;
++/// 2 added `meta`, with the replica's ID; 3 added `remigrate`; 4 added the change log and the sync schedule.
++pub(crate) const FORMAT: i64 = 4;
++
++/// The most rows the change log keeps: a write past it drops the oldest.
++pub(crate) const LOG_ROWS: i64 = 10_000;
++
++/// The source a refusal's log row has.
++const REFUSED: &str = "refused";
+ 
+ /// How many pending updates an item may have before a write folds them into its snapshot.
+ pub(crate) const FOLD_AT: i64 = 32;
+@@ -50,6 +61,42 @@ const REMIGRATE: &str = "
+     ) STRICT;
+ ";
+ 
++/// Format 4's addition (design §3.5): a row per item a write, a merge, a migration or a resolve wrote, and per item a
++/// sync refused (its `reason`); the concurrent writes a merge found, against its row; and the sync schedule, one row.
++/// `AUTOINCREMENT`, so a number is never used twice, also after rows are dropped.
++const CHANGES: &str = "
++    CREATE TABLE change_log (
++        seq INTEGER PRIMARY KEY AUTOINCREMENT,
++        item TEXT NOT NULL,
++        kind TEXT NOT NULL,
++        version INTEGER NOT NULL,
++        deleted INTEGER NOT NULL,
++        source TEXT NOT NULL,
++        reason TEXT,
++        time INTEGER NOT NULL
++    ) STRICT;
++    CREATE TABLE change_conflicts (
++        seq INTEGER NOT NULL REFERENCES change_log (seq) ON DELETE CASCADE,
++        field TEXT NOT NULL,
++        ours BLOB,
++        theirs BLOB,
++        kept BLOB
++    ) STRICT;
++    CREATE INDEX change_conflicts_seq ON change_conflicts (seq);
++    CREATE TABLE sync_state (
++        id INTEGER PRIMARY KEY CHECK (id = 1),
++        last_attempt INTEGER,
++        attempts INTEGER NOT NULL DEFAULT 0,
++        last_success INTEGER,
++        failures INTEGER NOT NULL DEFAULT 0,
++        failure_time INTEGER,
++        failure_message TEXT,
++        pushed_through INTEGER NOT NULL DEFAULT 0,
++        last_commit TEXT
++    ) STRICT;
++    INSERT INTO sync_state (id) VALUES (1);
++";
++
+ /// Opens the connection's database, creating the tables in an empty one.
+ pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
+     conn.busy_timeout(std::time::Duration::from_secs(5))?;
+@@ -61,16 +108,14 @@ pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
+     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+     let found: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+     match found {
+-        0 => {
+-            tx.execute_batch(SCHEMA)?;
+-            tx.execute_batch(META)?;
+-            tx.execute_batch(REMIGRATE)?;
++        0..=3 => {
++            // Each format's additions, from the file's on
++            let additions = [SCHEMA, META, REMIGRATE, CHANGES];
++            let from = usize::try_from(found).unwrap_or(0);
++            for sql in &additions[from..] {
++                tx.execute_batch(sql)?;
++            }
+         }
+-        1 => {
+-            tx.execute_batch(META)?;
+-            tx.execute_batch(REMIGRATE)?;
+-        }
+-        2 => tx.execute_batch(REMIGRATE)?,
+         FORMAT => {}
+         newer => {
+             return Err(Error::NewerStoreFormat {
+@@ -277,11 +322,17 @@ pub(crate) struct ItemRow<'a> {
+     pub loaded: Option<&'a VersionVector>,
+     /// The item's kind's schema; `None` for a kind the application doesn't know.
+     pub schema: Option<&'a KindSchema>,
++    /// Where the write came from, for its change log row.
++    pub source: ChangeSource,
++    /// When it was written, in milliseconds since the epoch, by the store's clock.
++    pub time: i64,
+ }
+ 
+-/// Writes the item's document and its index rows: the changes since it was loaded as one pending update, or a new
+-/// snapshot when the item is new or has `FOLD_AT` pending updates. Returns the items it linked to before the write.
++/// Writes the item's document, its index rows and its change log row: the changes since it was loaded as one pending
++/// update, or a new snapshot when the item is new or has `FOLD_AT` pending updates. Returns the items it linked to
++/// before the write.
+ pub(crate) fn write(tx: &Transaction<'_>, row: &ItemRow<'_>) -> Result<Vec<ItemId>> {
++    log_change(tx, row.item, row.source, row.time)?;
+     let key = row.item.id().to_string();
+     let version = row.doc.oplog_vv().encode();
+     let pending: i64 = tx.query_row(
+@@ -314,6 +365,293 @@ pub(crate) fn write(tx: &Transaction<'_>, row: &ItemRow<'_>) -> Result<Vec<ItemI
+     index::write(tx, row.item, row.schema)
+ }
+ 
++/// Adds a change log row for the item as it now is, dropping the oldest past [`LOG_ROWS`]; its sequence number.
++pub(crate) fn log_change(
++    tx: &Transaction<'_>,
++    item: &Item,
++    source: ChangeSource,
++    time: i64,
++) -> Result<i64> {
++    // Cached: every write runs it
++    let seq = tx
++        .prepare_cached(
++            "INSERT INTO change_log (item, kind, version, deleted, source, time) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
++        )?
++        .insert(params![
++            item.id().to_string(),
++            item.kind().as_str(),
++            item.schema_version(),
++            item.is_deleted(),
++            source.as_str(),
++            time
++        ])?;
++    trim_log(tx, seq)?;
++    Ok(seq)
++}
++
++/// Adds a row for an item a sync refused, with why; `kind` is the store's own copy's, or empty for an item it lacks.
++pub(crate) fn log_refusal(
++    tx: &Transaction<'_>,
++    id: ItemId,
++    kind: Option<&Kind>,
++    reason: &Refusal,
++    time: i64,
++) -> Result<()> {
++    tx.execute(
++        "INSERT INTO change_log (item, kind, version, deleted, source, reason, time) VALUES (?1, ?2, 0, 0, ?3, ?4, ?5)",
++        params![
++            id.to_string(),
++            kind.map_or("", Kind::as_str),
++            REFUSED,
++            reason.encode(),
++            time
++        ],
++    )?;
++    trim_log(tx, tx.last_insert_rowid())
++}
++
++fn trim_log(tx: &Transaction<'_>, newest: i64) -> Result<()> {
++    tx.prepare_cached("DELETE FROM change_log WHERE seq <= ?1")?
++        .execute([newest - LOG_ROWS])?;
++    Ok(())
++}
++
++/// Records the concurrent writes a merge found, against the item's latest log row: the merge's own.
++pub(crate) fn log_conflicts(
++    tx: &Transaction<'_>,
++    id: ItemId,
++    writes: &[ConcurrentWrite],
++) -> Result<()> {
++    if writes.is_empty() {
++        return Ok(());
++    }
++    let seq: i64 = one(
++        tx,
++        "SELECT max(seq) FROM change_log WHERE item = ?1",
++        [id.to_string()],
++        |r| r.get(0),
++    )?;
++    let encode = |value: &Option<Scalar>| value.as_ref().map(Scalar::encode);
++    for write in writes {
++        tx.execute(
++            "INSERT INTO change_conflicts (seq, field, ours, theirs, kept) VALUES (?1, ?2, ?3, ?4, ?5)",
++            params![
++                seq,
++                write.field,
++                encode(&write.ours),
++                encode(&write.theirs),
++                encode(&write.kept)
++            ],
++        )?;
++    }
++    Ok(())
++}
++
++/// The newest sequence number in the log, 0 when it's empty; and the oldest kept, `None` when it's empty.
++pub(crate) fn log_bounds(conn: &Connection) -> Result<(i64, Option<i64>)> {
++    one(
++        conn,
++        "SELECT coalesce(max(seq), 0), min(seq) FROM change_log",
++        [],
++        |r| Ok((r.get(0)?, r.get(1)?)),
++    )
++}
++
++/// The one row a query returns.
++fn one<T>(
++    conn: &Connection,
++    sql: &str,
++    params: impl rusqlite::Params,
++    read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
++) -> Result<T> {
++    Ok(conn.query_row(sql, params, read)?)
++}
++
++/// Runs a statement that returns no rows.
++fn run(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<()> {
++    conn.execute(sql, params)?;
++    Ok(())
++}
++
++/// A change log row.
++#[derive(Debug)]
++pub(crate) struct LogRow {
++    pub seq: i64,
++    pub item: ItemId,
++    pub kind: Kind,
++    pub version: u32,
++    pub deleted: bool,
++    /// What changed it; `Err` with the refusal for a row of an item a sync refused.
++    pub source: std::result::Result<ChangeSource, Refusal>,
++}
++
++/// The log's rows after `after`, oldest first. A row sidedb can't read back (an item ID that doesn't parse, a source
++/// or a reason it doesn't know) is left out.
++pub(crate) fn log_after(conn: &Connection, after: i64) -> Result<Vec<LogRow>> {
++    let mut stmt = conn.prepare_cached(
++        "SELECT seq, item, kind, version, deleted, source, reason FROM change_log WHERE seq > ?1 ORDER BY seq",
++    )?;
++    let rows = stmt.query_map([after], |r| {
++        Ok((
++            r.get::<_, i64>(0)?,
++            r.get::<_, String>(1)?,
++            r.get::<_, String>(2)?,
++            r.get::<_, u32>(3)?,
++            r.get::<_, bool>(4)?,
++            r.get::<_, String>(5)?,
++            r.get::<_, Option<String>>(6)?,
++        ))
++    })?;
++    let mut found = Vec::new();
++    for row in rows {
++        let (seq, item, kind, version, deleted, source, reason) = row?;
++        let source = if source == REFUSED {
++            reason.as_deref().and_then(Refusal::decode).map(Err)
++        } else {
++            ChangeSource::parse(&source).map(Ok)
++        };
++        if let (Ok(item), Some(source)) = (item.parse(), source) {
++            found.push(LogRow {
++                seq,
++                item,
++                kind: Kind::new(kind),
++                version,
++                deleted,
++                source,
++            });
++        }
++    }
++    Ok(found)
++}
++
++/// The concurrent writes recorded against rows after `after`: each with its row's sequence number.
++pub(crate) fn conflicts_after(
++    conn: &Connection,
++    after: i64,
++) -> Result<Vec<(i64, ConcurrentWrite)>> {
++    let mut stmt = conn.prepare_cached(
++        "SELECT c.seq, l.item, c.field, c.ours, c.theirs, c.kept FROM change_conflicts c
++         JOIN change_log l ON l.seq = c.seq WHERE c.seq > ?1 ORDER BY c.rowid",
++    )?;
++    let rows = stmt.query_map([after], |r| {
++        Ok((
++            r.get::<_, i64>(0)?,
++            r.get::<_, String>(1)?,
++            r.get::<_, String>(2)?,
++            r.get::<_, Option<Vec<u8>>>(3)?,
++            r.get::<_, Option<Vec<u8>>>(4)?,
++            r.get::<_, Option<Vec<u8>>>(5)?,
++        ))
++    })?;
++    let decode = |bytes: Option<Vec<u8>>| bytes.and_then(|b| Scalar::decode(&b));
++    let mut found = Vec::new();
++    for row in rows {
++        let (seq, item, field, ours, theirs, kept) = row?;
++        if let Ok(item) = item.parse() {
++            found.push((
++                seq,
++                ConcurrentWrite {
++                    item,
++                    field,
++                    ours: decode(ours),
++                    theirs: decode(theirs),
++                    kept: decode(kept),
++                },
++            ));
++        }
++    }
++    Ok(found)
++}
++
++/// Sources of a store's own commits, which a sync pushes.
++const LOCAL_SOURCES: &str = "('write', 'migration', 'resolve')";
++
++/// The sync schedule as the file keeps it, with the oldest write no sync has pushed.
++pub(crate) fn schedule(conn: &Connection) -> Result<Schedule> {
++    let (last_attempt, attempts, failures, pushed_through): (Option<i64>, u32, u32, i64) = one(
++        conn,
++        "SELECT last_attempt, attempts, failures, pushed_through FROM sync_state",
++        [],
++        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
++    )?;
++    let pending_since = one(
++        conn,
++        &format!("SELECT min(time) FROM change_log WHERE seq > ?1 AND source IN {LOCAL_SOURCES}"),
++        [pushed_through],
++        |r| r.get(0),
++    )?;
++    Ok(Schedule {
++        last_attempt,
++        attempts,
++        failures,
++        pending_since,
++    })
++}
++
++/// What the file says of its last syncs: (last success, last failure's time and message, failures in a row, last
++/// commit).
++pub(crate) type SyncRecord = (Option<i64>, Option<(i64, String)>, u32, Option<String>);
++
++pub(crate) fn sync_record(conn: &Connection) -> Result<SyncRecord> {
++    one(
++        conn,
++        "SELECT last_success, failure_time, failure_message, failures, last_commit FROM sync_state",
++        [],
++        |r| {
++            let failure = match (r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?) {
++                (Some(time), Some(message)) => Some((time, message)),
++                _ => None,
++            };
++            Ok((r.get(0)?, failure, r.get(3)?, r.get(4)?))
++        },
++    )
++}
++
++/// Records that a sync starts now.
++pub(crate) fn record_attempt(conn: &Connection, now: i64) -> Result<()> {
++    run(
++        conn,
++        "UPDATE sync_state SET last_attempt = ?1, attempts = attempts + 1",
++        [now],
++    )
++}
++
++/// Records a sync that succeeded: the store's own writes through `pushed_through` are pushed.
++pub(crate) fn record_success(
++    conn: &Connection,
++    now: i64,
++    pushed_through: Option<i64>,
++    last_commit: Option<&str>,
++) -> Result<()> {
++    run(
++        conn,
++        "UPDATE sync_state SET last_success = ?1, failures = 0,
++         pushed_through = max(pushed_through, coalesce(?2, pushed_through)),
++         last_commit = coalesce(?3, last_commit)",
++        params![now, pushed_through, last_commit],
++    )
++}
++
++/// Records a sync the transport failed.
++pub(crate) fn record_failure(conn: &Connection, now: i64, message: &str) -> Result<()> {
++    run(
++        conn,
++        "UPDATE sync_state SET failures = failures + 1, failure_time = ?1, failure_message = ?2",
++        params![now, message],
++    )
++}
++
++/// The first `write` row in `(start, end]`, a write some store on the file made while a sync ran: the sync may not
++/// have pushed it.
++pub(crate) fn first_write_between(conn: &Connection, start: i64, end: i64) -> Result<Option<i64>> {
++    one(
++        conn,
++        "SELECT min(seq) FROM change_log WHERE seq > ?1 AND seq <= ?2 AND source = 'write'",
++        [start, end],
++        |r| r.get(0),
++    )
++}
++
+ #[cfg(test)]
+ pub(crate) fn pending_updates(conn: &Connection, id: ItemId) -> i64 {
+     conn.query_row(
+diff --git a/src/store/memory_transport_tests.rs b/src/store/memory_transport_tests.rs
+new file mode 100644
+index 0000000..a313795
+--- /dev/null
++++ b/src/store/memory_transport_tests.rs
+@@ -0,0 +1,146 @@
++//! A transport in memory for the store's unit tests: it fails, conflicts and records on cue.
++
++use std::collections::{BTreeMap, VecDeque};
++use std::sync::{Arc, Mutex};
++
++use loro::LoroDoc;
++
++use crate::sync::RemoteItem;
++use crate::{ItemId, ReplicaId, ReplicaRecord, Transport, TransportError, Version};
++
++/// A transport in memory, counting what it's asked for
++#[derive(Default)]
++pub(crate) struct MemoryTransport {
++    pub items: BTreeMap<ItemId, (Vec<u8>, Version)>,
++    pub lists: usize,
++    pub fetches: usize,
++    pub stores: usize,
++    /// Items another replica "stores" between this one's list and store
++    pub conflict_on: Option<ItemId>,
++    pub failing: bool,
++    pub staged: Vec<(ItemId, Vec<u8>, Version)>,
++    /// Every record a sync finished with
++    pub records: Vec<ReplicaRecord>,
++    /// What `finish` answers, in turn; then that it dropped no replica
++    pub finishes: VecDeque<Result<Vec<ReplicaId>, TransportError>>,
++    /// The version every recorded replica holds, by item: how far an item may be trimmed
++    pub floors: BTreeMap<ItemId, Version>,
++    /// A store fails as a disk or a network can
++    pub store_fails: bool,
++    /// What `last_commit` answers
++    pub commit: Option<String>,
++}
++
++impl Transport for MemoryTransport {
++    fn list(&mut self) -> Result<Vec<RemoteItem>, TransportError> {
++        self.lists += 1;
++        if self.failing {
++            return Err(std::io::Error::other("offline").into());
++        }
++        Ok(self
++            .items
++            .iter()
++            .map(|(id, (_, version))| RemoteItem {
++                id: *id,
++                version: version.clone(),
++            })
++            .collect())
++    }
++
++    fn fetch(&mut self, id: ItemId) -> Result<Vec<u8>, TransportError> {
++        self.fetches += 1;
++        Ok(self.items[&id].0.clone())
++    }
++
++    fn store(
++        &mut self,
++        id: ItemId,
++        document: &[u8],
++        version: &Version,
++        expected: Option<&Version>,
++    ) -> Result<(), TransportError> {
++        if self.store_fails {
++            return Err(std::io::Error::other("disk full").into());
++        }
++        if self.conflict_on == Some(id) || self.items.get(&id).map(|(_, v)| v) != expected {
++            return Err(TransportError::Conflict);
++        }
++        self.stores += 1;
++        self.staged.push((id, document.to_vec(), version.clone()));
++        Ok(())
++    }
++
++    /// The stores since the list land only when the finish does, as a git push's
++    fn finish(&mut self, record: &ReplicaRecord) -> Result<Vec<ReplicaId>, TransportError> {
++        self.records.push(record.clone());
++        let staged = std::mem::take(&mut self.staged);
++        let answer = self.finishes.pop_front().unwrap_or(Ok(Vec::new()));
++        if answer.is_ok() {
++            for (id, document, version) in staged {
++                self.items.insert(id, (document, version));
++            }
++        }
++        answer
++    }
++
++    fn last_commit(&self) -> Option<String> {
++        self.commit.clone()
++    }
++
++    fn trim_floor(
++        &mut self,
++        id: ItemId,
++        _forget_before: i64,
++    ) -> Result<Option<Version>, TransportError> {
++        Ok(self.floors.get(&id).cloned())
++    }
++}
++
++impl MemoryTransport {
++    /// Puts raw bytes in the item's place, as a hostile or broken replica could, with a version that claims news
++    pub fn plant(&mut self, id: ItemId, bytes: Vec<u8>) {
++        let doc = LoroDoc::new();
++        doc.set_peer_id(0x5ad).unwrap();
++        doc.get_map("x").insert("y", 1).unwrap();
++        doc.commit();
++        self.items.insert(id, (bytes, Version(doc.oplog_vv())));
++    }
++}
++
++/// One memory transport several stores, or a store and its test, hold: a remote they share.
++#[derive(Clone, Default)]
++pub(crate) struct SharedTransport(pub Arc<Mutex<MemoryTransport>>);
++
++impl SharedTransport {
++    pub fn with<T>(&self, f: impl FnOnce(&mut MemoryTransport) -> T) -> T {
++        f(&mut self.0.lock().unwrap())
++    }
++}
++
++impl Transport for SharedTransport {
++    fn list(&mut self) -> Result<Vec<RemoteItem>, TransportError> {
++        self.with(MemoryTransport::list)
++    }
++
++    fn fetch(&mut self, id: ItemId) -> Result<Vec<u8>, TransportError> {
++        self.with(|t| t.fetch(id))
++    }
++
++    fn store(
++        &mut self,
++        id: ItemId,
++        document: &[u8],
++        version: &Version,
++        expected: Option<&Version>,
++    ) -> Result<(), TransportError> {
++        self.with(|t| t.store(id, document, version, expected))
++    }
++
++    fn finish(&mut self, record: &ReplicaRecord) -> Result<Vec<ReplicaId>, TransportError> {
++        self.with(|t| t.finish(record))
++    }
++
++    fn last_commit(&self) -> Option<String> {
++        self.with(|t| t.last_commit())
++    }
++}
+diff --git a/src/store/migrate.rs b/src/store/migrate.rs
+index 8b2232c..a61f02a 100644
+--- a/src/store/migrate.rs
++++ b/src/store/migrate.rs
+@@ -13,7 +13,12 @@ use crate::item::{self, SCHEMA};
+ use crate::{Change, Error, Item, ItemId, KindSchema, LinkId, Result, Schema};
+ 
+ /// How many items an open migrates in one transaction: a crash leaves each batch whole or not begun.
++#[cfg(not(test))]
+ pub(crate) const BATCH: usize = 256;
++/// Smaller in the unit tests, which cross a batch's edge: what they check doesn't depend on its size, and 257 items
++/// written several times over are among the suite's slowest cases.
++#[cfg(test)]
++pub(crate) const BATCH: usize = 16;
+ 
+ /// Brings the item in `doc` to its kind's version, `kind_schema`'s: runs the steps after `from` (the item's version,
+ /// or lower to run again the steps an older writer's edit missed), then records the versions it reached. One commit by
+@@ -245,6 +250,8 @@ fn migrate_batch(
+                 doc: &doc,
+                 loaded: Some(&loaded),
+                 schema: Some(kind_schema),
++                source: crate::ChangeSource::Migration,
++                time: committer.millis,
+             },
+         )?);
+         changed.insert(id);
+diff --git a/src/store/migrate/tests.rs b/src/store/migrate/tests.rs
+index a6d1d54..91dfbef 100644
+--- a/src/store/migrate/tests.rs
++++ b/src/store/migrate/tests.rs
+@@ -405,14 +405,21 @@ fn a_step_may_write_only_scalars_links_and_the_tombstone_of_its_own_item() {
+     for (step, write) in refused {
+         let (schema, _) = new(2, None, step);
+         let mut store = memory(schema);
+-        let error = store.merge(id, &old_store.snapshot(id)).unwrap_err();
+-        assert!(
+-            matches!(&error, Error::MigrationWrite { item, step: 2, write: w, .. } if *item == id && *w == write),
+-            "{error:?}"
++        // In a merge the item is refused, and the sync goes on (design §3.5)
++        let refusal = store
++            .merge(id, &old_store.snapshot(id))
++            .unwrap()
++            .unwrap_err();
++        assert_eq!(
++            refusal,
++            crate::Refusal::Migration {
++                step: 2,
++                error: format!("a step may not write {write}")
++            }
+         );
+         assert_eq!(
+-            error.to_string(),
+-            format!("migrating item {id}, a task, to version 2: a step may not write {write}")
++            refusal.to_string(),
++            format!("the migration to version 2 failed: a step may not write {write}")
+         );
+         assert!(store.get(id).unwrap().is_none(), "nothing written");
+     }
+@@ -561,14 +568,14 @@ fn a_merge_leaves_an_item_at_or_above_its_kinds_version_alone() {
+ }
+ 
+ #[test]
+-fn a_migration_failing_in_a_merge_fails_it_and_writes_nothing() {
++fn a_migration_failing_in_a_merge_refuses_the_item_and_writes_nothing() {
+     let mut old_store = memory(old());
+     let id = old_store.put(Change::create("task")).unwrap();
+     let (schema, _) = new(2, None, unknown_field);
+     let mut store = memory(schema);
+     assert!(matches!(
+         store.merge(id, &old_store.snapshot(id)),
+-        Err(Error::MigrationStep { item, step: 2, .. }) if item == id
++        Ok(Err(crate::Refusal::Migration { step: 2, error })) if error.contains("has no field")
+     ));
+     assert!(store.get(id).unwrap().is_none());
+     assert_eq!(
+diff --git a/src/store/revert.rs b/src/store/revert.rs
+index 19be152..0120677 100644
+--- a/src/store/revert.rs
++++ b/src/store/revert.rs
+@@ -154,7 +154,13 @@ pub(super) fn revert(
+             ops,
+             message: Some(message.to_owned()),
+         };
+-        put_in(tx, schema, committer, change, &mut touched)?;
++        put_in(
++            tx,
++            schema,
++            (committer, crate::ChangeSource::Write),
++            change,
++            &mut touched,
++        )?;
+         if created_since {
+             report.deleted.push(id);
+         } else {
+diff --git a/src/store/sync.rs b/src/store/sync.rs
+index e533ee6..ea51d01 100644
+--- a/src/store/sync.rs
++++ b/src/store/sync.rs
+@@ -8,12 +8,13 @@ use loro::{
+ use rusqlite::{Transaction, TransactionBehavior};
+ 
+ use super::{Committer, Store, db, derive, migrate, put_in_all};
++use crate::changes::ChangeSource;
+ use crate::item::FIELDS;
+ use crate::sync::{
+     ConcurrentWrite, Refusal, RefusedItem, ReplicaRecord, SyncLimits, SyncReport, Transport,
+     TransportError, Version,
+ };
+-use crate::{Item, ItemId, Result, Scalar, Schema, Value};
++use crate::{Error, Item, ItemId, Result, Scalar, Schema, Value};
+ 
+ /// How many times a sync pulls and pushes again when another replica's push beats its own.
+ const PUSH_ATTEMPTS: u32 = 3;
+@@ -46,6 +47,32 @@ impl Store {
+     ) -> Result<SyncReport> {
+         // A merge writes to the store as much as a put does
+         self.writable()?;
++        // It counts as the schedule's attempt (design §3.5), and its outcome goes in the file
++        db::record_attempt(&self.conn, self.clock.now_millis())?;
++        self.recorded_sync(transport, limits)
++    }
++
++    /// Puts what a sync refused in the change log, so a store waiting on the file hears of it too (design §3.5).
++    fn log_refusals(&self, refused: &[RefusedItem]) -> Result<()> {
++        if refused.is_empty() {
++            return Ok(());
++        }
++        let time = self.clock.now_millis();
++        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
++        for refused in refused {
++            let kind = db::kind_of(&tx, refused.item)?;
++            db::log_refusal(&tx, refused.item, kind.as_ref(), &refused.reason, time)?;
++        }
++        tx.commit()?;
++        Ok(())
++    }
++
++    /// The sync itself, its outcome left to the caller to record.
++    pub(super) fn unrecorded_sync(
++        &mut self,
++        transport: &mut dyn Transport,
++        limits: SyncLimits,
++    ) -> Result<SyncReport> {
+         let mut report = SyncReport::default();
+         let now = self.clock.now_millis();
+         let ttl = i64::try_from(limits.replica_ttl.as_millis()).unwrap_or(i64::MAX);
+@@ -139,6 +166,8 @@ impl Store {
+             }
+         }
+ 
++        self.log_refusals(&report.refused)?;
++
+         // The application's answer to the concurrent writes, written as this store's own changes and pushed below
+         if let Some(hook) = self.schema.derive_hook()
+             && !report.concurrent_writes.is_empty()
+@@ -146,7 +175,12 @@ impl Store {
+             let resolutions = hook.resolve(&report.concurrent_writes);
+             if !resolutions.is_empty() {
+                 let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+-                put_in_all(&tx, &self.schema, self.committer(), resolutions)?;
++                put_in_all(
++                    &tx,
++                    &self.schema,
++                    (self.committer(), ChangeSource::Resolve),
++                    resolutions,
++                )?;
+                 tx.commit()?;
+             }
+         }
+@@ -271,12 +305,30 @@ pub(crate) fn merge_document(
+     }
+     let pulled = Item::read(id, &doc)?;
+     let version = pulled.schema_version();
++    let mut migrated = false;
+     if let Some(kind_schema) = schema.get(pulled.kind())
+         && version <= kind_schema.schema_version()
+     {
+         let from = migrate::lowest_stamp(&doc, before.as_ref())
+             .map_or(version, |lowest| lowest.min(version));
+-        migrate::migrate(tx, &doc, id, (schema, kind_schema), from, committer)?;
++        // A step failing is the application's bug: that item is refused, and the sync goes on (design §3.5). The steps
++        // ran on the document in memory, so nothing of it is written
++        migrated = match migrate::migrate(tx, &doc, id, (schema, kind_schema), from, committer) {
++            Ok(migrated) => migrated,
++            Err(Error::MigrationStep { step, cause, .. }) => {
++                return Ok(Err(Refusal::Migration {
++                    step,
++                    error: cause.to_string(),
++                }));
++            }
++            Err(Error::MigrationWrite { step, write, .. }) => {
++                return Ok(Err(Refusal::Migration {
++                    step,
++                    error: format!("a step may not write {write}"),
++                }));
++            }
++            Err(e) => return Err(e),
++        };
+     }
+     let item = Item::read(id, &doc)?;
+     let writes = match &before {
+@@ -292,8 +344,14 @@ pub(crate) fn merge_document(
+             doc: &doc,
+             loaded,
+             schema: schema.get(item.kind()),
++            source: ChangeSource::Pull,
++            time: committer.millis,
+         },
+     )?;
++    db::log_conflicts(tx, id, &writes)?;
++    if migrated {
++        db::log_change(tx, &item, ChangeSource::Migration, committer.millis)?;
++    }
+     let mut changed: BTreeSet<ItemId> = former_targets.into_iter().collect();
+     changed.insert(id);
+     derive::refresh(tx, schema, &changed)?;
+diff --git a/src/store/sync/tests.rs b/src/store/sync/tests.rs
+index 53ec80a..4fce295 100644
+--- a/src/store/sync/tests.rs
++++ b/src/store/sync/tests.rs
+@@ -1,4 +1,4 @@
+-use std::collections::{BTreeMap, VecDeque};
++use std::collections::VecDeque;
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
+@@ -6,103 +6,12 @@ use loro::LoroDoc;
+ 
+ use super::PUSH_ATTEMPTS;
+ use crate::clock::FakeClock;
+-use crate::sync::RemoteItem;
++use crate::store::memory_transport_tests::MemoryTransport;
+ use crate::{
+-    Change, Error, FieldType, ItemId, KindSchema, Refusal, RefusedItem, ReplicaId, ReplicaRecord,
+-    Scalar, Schema, Store, SyncLimits, Transport, TransportError, Value, Version,
++    Change, Error, FieldType, ItemId, KindSchema, Refusal, RefusedItem, ReplicaId, Scalar, Schema,
++    Store, SyncLimits, TransportError, Value, Version,
+ };
+ 
+-/// A transport in memory, counting what it's asked for
+-#[derive(Default)]
+-struct MemoryTransport {
+-    items: BTreeMap<ItemId, (Vec<u8>, Version)>,
+-    fetches: usize,
+-    stores: usize,
+-    /// Items another replica "stores" between this one's list and store
+-    conflict_on: Option<ItemId>,
+-    failing: bool,
+-    staged: Vec<(ItemId, Vec<u8>, Version)>,
+-    /// Every record a sync finished with
+-    records: Vec<ReplicaRecord>,
+-    /// What `finish` answers, in turn; then that it dropped no replica
+-    finishes: VecDeque<Result<Vec<ReplicaId>, TransportError>>,
+-    /// The version every recorded replica holds, by item: how far an item may be trimmed
+-    floors: BTreeMap<ItemId, Version>,
+-    /// A store fails as a disk or a network can
+-    store_fails: bool,
+-}
+-
+-impl Transport for MemoryTransport {
+-    fn list(&mut self) -> Result<Vec<RemoteItem>, TransportError> {
+-        if self.failing {
+-            return Err(std::io::Error::other("offline").into());
+-        }
+-        Ok(self
+-            .items
+-            .iter()
+-            .map(|(id, (_, version))| RemoteItem {
+-                id: *id,
+-                version: version.clone(),
+-            })
+-            .collect())
+-    }
+-
+-    fn fetch(&mut self, id: ItemId) -> Result<Vec<u8>, TransportError> {
+-        self.fetches += 1;
+-        Ok(self.items[&id].0.clone())
+-    }
+-
+-    fn store(
+-        &mut self,
+-        id: ItemId,
+-        document: &[u8],
+-        version: &Version,
+-        expected: Option<&Version>,
+-    ) -> Result<(), TransportError> {
+-        if self.store_fails {
+-            return Err(std::io::Error::other("disk full").into());
+-        }
+-        if self.conflict_on == Some(id) || self.items.get(&id).map(|(_, v)| v) != expected {
+-            return Err(TransportError::Conflict);
+-        }
+-        self.stores += 1;
+-        self.staged.push((id, document.to_vec(), version.clone()));
+-        Ok(())
+-    }
+-
+-    /// The stores since the list land only when the finish does, as a git push's
+-    fn finish(&mut self, record: &ReplicaRecord) -> Result<Vec<ReplicaId>, TransportError> {
+-        self.records.push(record.clone());
+-        let staged = std::mem::take(&mut self.staged);
+-        let answer = self.finishes.pop_front().unwrap_or(Ok(Vec::new()));
+-        if answer.is_ok() {
+-            for (id, document, version) in staged {
+-                self.items.insert(id, (document, version));
+-            }
+-        }
+-        answer
+-    }
+-
+-    fn trim_floor(
+-        &mut self,
+-        id: ItemId,
+-        _forget_before: i64,
+-    ) -> Result<Option<Version>, TransportError> {
+-        Ok(self.floors.get(&id).cloned())
+-    }
+-}
+-
+-impl MemoryTransport {
+-    /// Puts raw bytes in the item's place, as a hostile or broken replica could, with a version that claims news
+-    fn plant(&mut self, id: ItemId, bytes: Vec<u8>) {
+-        let doc = LoroDoc::new();
+-        doc.set_peer_id(0x5ad).unwrap();
+-        doc.get_map("x").insert("y", 1).unwrap();
+-        doc.commit();
+-        self.items.insert(id, (bytes, Version(doc.oplog_vv())));
+-    }
+-}
+-
+ fn schema() -> Schema {
+     Schema::new().kind(
+         "task",
+diff --git a/src/store/tests.rs b/src/store/tests.rs
+index 3680040..ab29de6 100644
+--- a/src/store/tests.rs
++++ b/src/store/tests.rs
+@@ -378,13 +378,19 @@ fn a_store_keeps_its_replica_across_opens_and_each_file_has_its_own() {
+ 
+ #[test]
+ fn a_store_of_an_earlier_format_is_migrated() {
+-    // What each format lacked: 1 had no meta table, 2 no remigrate table
++    // What each format lacked: 1 had no meta table, 2 no remigrate table, 3 no change log or sync schedule
++    const CHANGES: &str =
++        "DROP TABLE change_conflicts; DROP TABLE change_log; DROP TABLE sync_state;";
+     let earlier = [
+         (
+             1,
+-            "DROP TABLE remigrate; DROP TABLE meta; PRAGMA user_version = 1;",
++            format!("{CHANGES} DROP TABLE remigrate; DROP TABLE meta; PRAGMA user_version = 1;"),
+         ),
+-        (2, "DROP TABLE remigrate; PRAGMA user_version = 2;"),
++        (
++            2,
++            format!("{CHANGES} DROP TABLE remigrate; PRAGMA user_version = 2;"),
++        ),
++        (3, format!("{CHANGES} PRAGMA user_version = 3;")),
+     ];
+     for (format, undo) in earlier {
+         let dir = tempdir();
+@@ -394,7 +400,7 @@ fn a_store_of_an_earlier_format_is_migrated() {
+             task(&mut store, "Sign-in page", "From an earlier format.")
+         };
+         let conn = Connection::open(&path).unwrap();
+-        conn.execute_batch(undo).unwrap();
++        conn.execute_batch(&undo).unwrap();
+         drop(conn);
+         let store = Store::open(&path, schema()).unwrap();
+         assert_eq!(
+@@ -413,6 +419,15 @@ fn a_store_of_an_earlier_format_is_migrated() {
+             .query_row("SELECT count(*) FROM remigrate", [], |r| r.get(0))
+             .unwrap();
+         assert_eq!(marks, 0, "format {format}");
++        // The log starts empty, and the schedule with no sync yet
++        let (logged, attempt): (i64, Option<i64>) = conn
++            .query_row(
++                "SELECT (SELECT count(*) FROM change_log), last_attempt FROM sync_state",
++                [],
++                |r| Ok((r.get(0)?, r.get(1)?)),
++            )
++            .unwrap();
++        assert_eq!((logged, attempt), (0, None), "format {format}");
+         drop(conn);
+         assert_eq!(Store::open(&path, schema()).unwrap().replica(), replica);
+         std::fs::remove_dir_all(dir).unwrap();
+diff --git a/src/sync.rs b/src/sync.rs
+index e8c7cd8..91f6f61 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -6,6 +6,8 @@
+ 
+ mod folder;
+ mod git;
++#[cfg(test)]
++mod tests;
+ 
+ use std::fmt;
+ use std::time::Duration;
+@@ -106,6 +108,12 @@ pub trait Transport {
+         Ok(Vec::new())
+     }
+ 
++    /// The remote's commit after the last sync, for a transport that has commits: what
++    /// [`SyncStatus::last_commit`](crate::SyncStatus::last_commit) shows. `None` by default.
++    fn last_commit(&self) -> Option<String> {
++        None
++    }
++
+     /// The version of the item that every replica it has recorded since `forget_before` holds, as of their last
+     /// record: an item's history may be trimmed up to it (design §4.2). `None` when it can't tell, as a transport that
+     /// keeps no history can't: its items are never trimmed.
+@@ -264,4 +272,60 @@ pub enum Refusal {
+     /// from the transport's record or never recorded, made changes before the trim. Neither copy is changed and
+     /// nothing is lost: this store keeps its own, and doesn't push it over the transport's.
+     TooFarBehind,
++    /// The application's migration step (design §2.6) failed on the item: a bug in the application, not in the data.
++    /// The item stays as it was here, and isn't pushed over the transport's; the other items sync on.
++    Migration { step: u32, error: String },
++}
++
++impl fmt::Display for Refusal {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::TooLarge { bytes, limit } => {
++                write!(
++                    f,
++                    "its document is {bytes} bytes, over the limit of {limit}"
++                )
++            }
++            Self::Corrupt => f.write_str("its document is corrupt"),
++            Self::WrongItem => f.write_str("its document holds another item"),
++            Self::TooFarBehind => {
++                f.write_str("one side's history was trimmed past the other's changes")
++            }
++            Self::Migration { step, error } => {
++                write!(f, "the migration to version {step} failed: {error}")
++            }
++        }
++    }
++}
++
++impl Refusal {
++    /// The refusal as text, as the change log keeps it.
++    pub(crate) fn encode(&self) -> String {
++        match self {
++            Self::TooLarge { bytes, limit } => format!("too_large:{bytes}:{limit}"),
++            Self::Corrupt => "corrupt".to_owned(),
++            Self::WrongItem => "wrong_item".to_owned(),
++            Self::TooFarBehind => "too_far_behind".to_owned(),
++            Self::Migration { step, error } => format!("migration:{step}:{error}"),
++        }
++    }
++
++    /// The refusal [`Refusal::encode`] wrote; `None` for text it didn't write.
++    pub(crate) fn decode(text: &str) -> Option<Self> {
++        let mut parts = text.splitn(3, ':');
++        Some(match (parts.next()?, parts.next(), parts.next()) {
++            ("too_large", Some(bytes), Some(limit)) => Self::TooLarge {
++                bytes: bytes.parse().ok()?,
++                limit: limit.parse().ok()?,
++            },
++            ("corrupt", None, None) => Self::Corrupt,
++            ("wrong_item", None, None) => Self::WrongItem,
++            ("too_far_behind", None, None) => Self::TooFarBehind,
++            ("migration", Some(step), Some(error)) => Self::Migration {
++                step: step.parse().ok()?,
++                error: error.to_owned(),
++            },
++            _ => return None,
++        })
++    }
+ }
+diff --git a/src/sync/folder.rs b/src/sync/folder.rs
+index ba1bb07..ce11981 100644
+--- a/src/sync/folder.rs
++++ b/src/sync/folder.rs
+@@ -226,7 +226,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn a_folder_keeps_no_record_of_replicas_and_names_no_trim_floor() {
++    fn a_folder_keeps_no_record_of_replicas_and_names_no_trim_floor_nor_commit() {
+         let mut transport = FolderTransport::new(folder());
+         let record = crate::ReplicaRecord {
+             replica: crate::ReplicaId::generate(),
+@@ -236,6 +236,7 @@ mod tests {
+         };
+         assert_eq!(transport.finish(&record).unwrap(), []);
+         assert_eq!(transport.trim_floor(ItemId::generate(), 0).unwrap(), None);
++        assert_eq!(transport.last_commit(), None);
+     }
+ 
+     #[test]
+diff --git a/src/sync/git.rs b/src/sync/git.rs
+index c3f8b93..4257dd3 100644
+--- a/src/sync/git.rs
++++ b/src/sync/git.rs
+@@ -66,6 +66,8 @@ pub struct GitTransport {
+     versions_changed: bool,
+     /// The tree as the last `list` saw it: the tracking commit, and each item's blob and version.
+     listed_commit: Option<String>,
++    /// The remote's commit as this transport last knew it: listed, or pushed.
++    remote_commit: Option<String>,
+     listed: BTreeMap<ItemId, (String, Version)>,
+     /// Blobs read while listing, kept for the `fetch` that follows.
+     read: HashMap<String, Vec<u8>>,
+@@ -129,6 +131,7 @@ impl GitTransport {
+             versions: HashMap::new(),
+             versions_changed: false,
+             listed_commit: None,
++            remote_commit: None,
+             listed: BTreeMap::new(),
+             read: HashMap::new(),
+             pending: Vec::new(),
+@@ -272,6 +275,7 @@ impl Transport for GitTransport {
+             }
+             _ => {}
+         }
++        self.remote_commit.clone_from(&remote);
+         self.listed_commit = remote;
+         self.listed.clear();
+         let Some(commit) = self.listed_commit.clone() else {
+@@ -424,6 +428,10 @@ impl Transport for GitTransport {
+         }
+     }
+ 
++    fn last_commit(&self) -> Option<String> {
++        self.remote_commit.clone()
++    }
++
+     fn trim_floor(
+         &mut self,
+         id: ItemId,
+@@ -668,6 +676,7 @@ impl GitTransport {
+             .clone()
+             .unwrap_or_else(|| ZERO_OID.to_owned());
+         let _ = self.git(&["update-ref", &self.tracking_ref, &commit, &old]);
++        self.remote_commit = Some(commit);
+         Ok(())
+     }
+ }
+diff --git a/src/sync/git/transport_tests.rs b/src/sync/git/transport_tests.rs
+index 7b7ca7f..9808a89 100644
+--- a/src/sync/git/transport_tests.rs
++++ b/src/sync/git/transport_tests.rs
+@@ -523,6 +523,8 @@ fn a_finish_commits_the_stores_on_the_listed_commit_and_pushes_without_force() {
+     let mut t = t
+         .with_author("Ada", "ada@example.com")
+         .with_message("atm sync");
++    // The remote's commit, as listed, then as pushed
++    assert_eq!(t.last_commit().as_deref(), Some(C1));
+     let id = ItemId::generate();
+     let doc = document(1, 2);
+     t.store(id, &doc, &version_of_blob(&doc), None).unwrap();
+@@ -531,6 +533,7 @@ fn a_finish_commits_the_stores_on_the_listed_commit_and_pushes_without_force() {
+     git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+     assert_eq!(t.finish(&record(replica, true)).unwrap(), NO_REPLICA);
+     git.assert_done();
++    assert_eq!(t.last_commit().as_deref(), Some(C2));
+ 
+     // The tree: this sidedb's store.json, the record of replicas with this sync, and the item
+     let entries = input_text(&git.last("update-index"));
+diff --git a/src/sync/tests.rs b/src/sync/tests.rs
+new file mode 100644
+index 0000000..783ace1
+--- /dev/null
++++ b/src/sync/tests.rs
+@@ -0,0 +1,71 @@
++use super::Refusal;
++
++#[test]
++fn a_refusal_reads_back_its_text_and_other_text_reads_as_none() {
++    let refusals = [
++        Refusal::TooLarge {
++            bytes: 9_000_000,
++            limit: 8_388_608,
++        },
++        Refusal::Corrupt,
++        Refusal::WrongItem,
++        Refusal::TooFarBehind,
++        Refusal::Migration {
++            step: 3,
++            error: "no field: owner: the kind task has none".to_owned(),
++        },
++        Refusal::Migration {
++            step: 1,
++            error: String::new(),
++        },
++    ];
++    for refusal in refusals {
++        assert_eq!(
++            Refusal::decode(&refusal.encode()),
++            Some(refusal.clone()),
++            "{refusal:?}"
++        );
++    }
++    for wrong in [
++        "",
++        "unknown",
++        "corrupt:1",
++        "too_large",
++        "too_large:1",
++        "too_large:x:1",
++        "too_large:1:-1",
++        "migration",
++        "migration:1",
++        "migration:x:error",
++    ] {
++        assert_eq!(Refusal::decode(wrong), None, "{wrong:?}");
++    }
++}
++
++#[test]
++fn a_refusal_says_why_in_words() {
++    for (refusal, says) in [
++        (
++            Refusal::TooLarge {
++                bytes: 10,
++                limit: 8,
++            },
++            "its document is 10 bytes, over the limit of 8",
++        ),
++        (Refusal::Corrupt, "its document is corrupt"),
++        (Refusal::WrongItem, "its document holds another item"),
++        (
++            Refusal::TooFarBehind,
++            "one side's history was trimmed past the other's changes",
++        ),
++        (
++            Refusal::Migration {
++                step: 2,
++                error: "boom".to_owned(),
++            },
++            "the migration to version 2 failed: boom",
++        ),
++    ] {
++        assert_eq!(refusal.to_string(), says);
++    }
++}
+diff --git a/src/value.rs b/src/value.rs
+index 7846ef2..de8099a 100644
+--- a/src/value.rs
++++ b/src/value.rs
+@@ -101,6 +101,115 @@ impl Scalar {
+             LoroValue::Binary(_) | LoroValue::Container(_) => return None,
+         })
+     }
++
++    /// The scalar as bytes, as the store's change log keeps a concurrent write's values: a tag, then the value's
++    /// bytes (little-endian numbers; a string, a list and a map prefixed with their length).
++    pub(crate) fn encode(&self) -> Vec<u8> {
++        let mut out = Vec::new();
++        self.encode_into(&mut out);
++        out
++    }
++
++    fn encode_into(&self, out: &mut Vec<u8>) {
++        let len = |out: &mut Vec<u8>, n: usize| {
++            out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
++        };
++        match self {
++            Self::Null => out.push(0),
++            Self::Bool(false) => out.push(1),
++            Self::Bool(true) => out.push(2),
++            Self::Int(i) => {
++                out.push(3);
++                out.extend_from_slice(&i.to_le_bytes());
++            }
++            Self::Float(f) => {
++                out.push(4);
++                out.extend_from_slice(&f.to_bits().to_le_bytes());
++            }
++            Self::String(s) => {
++                out.push(5);
++                len(out, s.len());
++                out.extend_from_slice(s.as_bytes());
++            }
++            Self::List(items) => {
++                out.push(6);
++                len(out, items.len());
++                for item in items {
++                    item.encode_into(out);
++                }
++            }
++            Self::Map(entries) => {
++                out.push(7);
++                len(out, entries.len());
++                for (key, value) in entries {
++                    len(out, key.len());
++                    out.extend_from_slice(key.as_bytes());
++                    value.encode_into(out);
++                }
++            }
++        }
++    }
++
++    /// The scalar [`Scalar::encode`] wrote; `None` for bytes it didn't write.
++    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
++        let mut at = 0;
++        let scalar = Self::decode_at(bytes, &mut at, 0)?;
++        (at == bytes.len()).then_some(scalar)
++    }
++
++    fn decode_at(bytes: &[u8], at: &mut usize, depth: usize) -> Option<Self> {
++        // Deeper than any value a document holds
++        const MAX_DEPTH: usize = 64;
++        let take = |at: &mut usize, n: usize| -> Option<&[u8]> {
++            let slice = bytes.get(*at..at.checked_add(n)?)?;
++            *at += n;
++            Some(slice)
++        };
++        let eight = |at: &mut usize| -> Option<[u8; 8]> { take(at, 8)?.try_into().ok() };
++        let len = |at: &mut usize| -> Option<usize> {
++            Some(u32::from_le_bytes(take(at, 4)?.try_into().ok()?) as usize)
++        };
++        let string = |at: &mut usize| -> Option<String> {
++            let n = len(at)?;
++            String::from_utf8(take(at, n)?.to_vec()).ok()
++        };
++        if depth > MAX_DEPTH {
++            return None;
++        }
++        Some(match take(at, 1)?[0] {
++            0 => Self::Null,
++            1 => Self::Bool(false),
++            2 => Self::Bool(true),
++            3 => Self::Int(i64::from_le_bytes(eight(at)?)),
++            4 => Self::Float(f64::from_bits(u64::from_le_bytes(eight(at)?))),
++            5 => Self::String(string(at)?),
++            6 => {
++                let n = len(at)?;
++                // Each item takes a byte at least: a length past what's left is malformed
++                if n > bytes.len() - *at {
++                    return None;
++                }
++                Self::List(
++                    (0..n)
++                        .map(|_| Self::decode_at(bytes, at, depth + 1))
++                        .collect::<Option<_>>()?,
++                )
++            }
++            7 => {
++                let n = len(at)?;
++                if n > bytes.len() - *at {
++                    return None;
++                }
++                let mut entries = BTreeMap::new();
++                for _ in 0..n {
++                    let key = string(at)?;
++                    entries.insert(key, Self::decode_at(bytes, at, depth + 1)?);
++                }
++                Self::Map(entries)
++            }
++            _ => return None,
++        })
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -132,6 +241,53 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn every_scalar_survives_its_encoding_and_other_bytes_decode_to_none() {
++        let nested = Scalar::Map(BTreeMap::from([
++            ("n".to_owned(), Scalar::Int(-3)),
++            (
++                "tags".to_owned(),
++                Scalar::List(vec!["a".into(), Scalar::Null, Scalar::Float(0.5)]),
++            ),
++        ]));
++        for scalar in [
++            Scalar::Null,
++            Scalar::Bool(false),
++            Scalar::Bool(true),
++            Scalar::Int(i64::MIN),
++            Scalar::Float(-1.25),
++            Scalar::String(String::new()),
++            Scalar::String("é ✓".into()),
++            Scalar::List(vec![]),
++            Scalar::Map(BTreeMap::new()),
++            nested,
++        ] {
++            assert_eq!(Scalar::decode(&scalar.encode()), Some(scalar.clone()));
++        }
++        let mut too_deep = [6, 1, 0, 0, 0].repeat(70);
++        too_deep.push(0);
++        let mut at_limit = [6, 1, 0, 0, 0].repeat(64);
++        at_limit.push(0);
++        assert!(Scalar::decode(&at_limit).is_some());
++        for wrong in [
++            &[][..],
++            &[8],
++            &[3, 1, 2],
++            &[4, 0],
++            &[5, 2, 0, 0, 0, b'a'],
++            &[5, 1, 0, 0, 0, 0xff],
++            &[5, 0, 0],
++            &[6, 2, 0, 0, 0, 0],
++            &[6, 0xff, 0xff, 0xff, 0xff],
++            &[7, 1, 0, 0, 0, 1, 0, 0, 0, b'k'],
++            &[7, 0xff, 0xff, 0xff, 0xff],
++            &[0, 0],
++            &too_deep,
++        ] {
++            assert_eq!(Scalar::decode(wrong), None, "{wrong:?}");
++        }
++    }
++
+     #[test]
+     fn binary_is_no_scalar() {
+         assert_eq!(Scalar::from_loro(&LoroValue::from(vec![1u8, 2])), None);
+diff --git a/tests/example_tasks.rs b/tests/example_tasks.rs
+index 73eceab..23bd699 100644
+--- a/tests/example_tasks.rs
++++ b/tests/example_tasks.rs
+@@ -265,4 +265,24 @@ fn syncs(a: &Session, b: &Session, shared: &Path, Tasks { rent, .. }: &Tasks) {
+     let listing = a.run(&["list"]);
+     assert!(!listing.contains("Pay rent"), "{listing}");
+     assert!(listing.contains(&new), "{listing}");
++
++    // With a remote configured, a command that writes pushes it before it exits
++    let folder = ["--sync-folder", shared.to_str().unwrap()];
++    let pushed = a.add(&[&["Water the plants"], folder.as_slice()].concat());
++    let pulled = b.run(&["sync", "--folder", shared.to_str().unwrap()]);
++    assert!(pulled.starts_with("pulled 1,"), "{pulled}");
++    assert!(b.run(&["list"]).contains(&pushed));
++    // A remote it can't reach: the change is kept, and the command still succeeds
++    let not_a_folder = shared.with_file_name("not-a-folder");
++    std::fs::write(&not_a_folder, "a file").unwrap();
++    let output = a.output(&[
++        "add",
++        "Offline",
++        "--sync-folder",
++        not_a_folder.to_str().unwrap(),
++    ]);
++    assert!(output.status.success(), "{output:?}");
++    let said = String::from_utf8(output.stderr).unwrap();
++    assert!(said.starts_with("not synced (1 in a row): "), "{said}");
++    assert!(a.run(&["find", "Offline"]).contains("Offline"));
+ }
