@@ -1,0 +1,83 @@
+diff --git a/README.md b/README.md
+index 95aa1bf..2cc6942 100644
+--- a/README.md
++++ b/README.md
+@@ -39,7 +39,7 @@ An application that keeps its data next to a repository (tasks, reviews, notes)
+ - **Every push is a commit holding the whole database,** so the ref's history is the database's: `sidedb log` lists
+   it, `sidedb export --at <commit or tag>` reads any point, and `Store::revert_to` sets the data back to one with a
+   forward change that syncs like any edit (moving the ref back wouldn't: every replica would merge its newer changes
+-  over it).
++  over it). One item goes back to any of its own commits, write by write, with `Store::revert_item`.
+ 
+ ## Use
+ 
+diff --git a/docs/design.md b/docs/design.md
+index 52f81ae..74b806d 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -585,8 +585,8 @@ the whole database then: a full snapshot per item, readable alone. Trimming (§4
+ the old commits keep their old blobs: git's history is a backup Loro's trimming never touches. A git tag on a commit
+ names a point and keeps it alive (a forced rewrite of the remote ref would otherwise leave it to the server's gc).
+ - *Granularity:* a push, not a write. Unpushed edits aren't in git. Within one item, Loro's own history has every
+-  write back to the last trim (`Store::history`); setting one item back to a point in its own history uses the same
+-  revert as below, with the past state from `LoroDoc::fork_at`, and is left for later.
++  write back to the last trim (`Store::history`), and one item can be set back to any of them (*One item, to one of
++  its commits*, below).
+ 
+ #### Reading a past state
+ 
+@@ -647,8 +647,34 @@ both sides wrote is a concurrent write, reported (§3.3).
+ `RevertReport`: the items changed, those deleted (created since), those unchanged, those left alone as newer, and those
+ whose unknown fields were kept.
+ 
++#### One item, to one of its commits
++
++The ref's history goes back by push; an item's own history goes back by write, the undo a person expects ("put this
++task back as it was before my last two edits"), and works without git, on the folder transport too.
++
++```rust
++impl Store {
++    /// Sets the item back to what it was right after `commit`, one of its history's commits.
++    pub fn revert_item(&mut self, id: ItemId, commit: CommitId) -> Result<RevertReport>;
++}
++```
++
++- **`Commit::id`** (a `CommitId`: its peer and its last operation's counter) names a commit in `Store::history`, so
++  an application lists an item's commits and reverts to one.
++- **The past item** is `LoroDoc::fork_at` the commit's frontier: the document with that commit and everything it
++  depended on, and nothing after. Read from that fork, it's compared with the current item exactly as above: the same
++  rules for every value type, the tombstone, the version and its steps, unknown fields and the floor. One commit,
++  `revert to <peer>:<counter>`.
++- **A commit a trim dropped** isn't in the history (§4.2), so it can't be named; a `CommitId` the document doesn't hold
++  is `Error::UnknownCommit`.
++- **Concurrent commits:** the frontier of a commit is that commit and its causal past. An edit another replica made
++  concurrently with it isn't in that state, so the revert undoes it too; the application shows the commits in order
++  (by Lamport time) so a person sees what they go back past.
++
+ **Not in the command:** `sidedb` writes nothing (§4.4), and a revert needs the application's schema and hook. The
+-application offers it (the task manager example: `tasks revert --git <clone> --to <commit or tag>`).
++application offers it (the task manager example: `tasks revert --git <clone> --to <commit or tag>`, and
++`tasks undo <task> [--to <commit>]`, which sets a task back to its commit before the last, or to the one named from
++`tasks history`).
+ 
+ **Before a contract step** (§2.6), tag the data ref: the tag is a readable backup, and `revert_to` it undoes a bad step
+ in data, which the next version's step can then redo correctly.
+@@ -660,7 +686,8 @@ they claim to be. A `rev` from the user reaches git after `--end-of-options`, re
+ 
+ **Tests** (SDB-32, SDB-33): unit tests with the scripted git for `log`, `database_at` (a commit in the history, one
+ outside it, a tag, a tag without `store.json`, a malformed `rev`) and `past_state`; `revert_to` for each value type,
+-each case above, and a revert undone; integration on real git: a revert synced to a second replica that edited
++each case above, and a revert undone; `revert_item` to each commit of an item's history, to its first, to its last
++(nothing changes), to one a trim dropped (refused), past a concurrent commit, and on a store without git; integration on real git: a revert synced to a second replica that edited
+ concurrently, both converging, and `sidedb log` and `export --at` on a real clone.
+ 
+ ## 5. Security
+@@ -728,7 +755,7 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
+   `GitRepository` with `databases` and `export`, which read a git ref's database without a store (§4.4). And
+   (SDB-28, SDB-29) `KindSchema::version` and `writable_from`, `Hook::migrate`, `Item::schema_version`, `Commit::schema_version`, and the
+   errors `NewerItem` and `MigrationWrite` (§2.6). And (SDB-32, SDB-33) `GitRepository::log`, `database_at` and
+-  `past_state`, and `Store::revert_to` (§4.5).
++  `past_state`, `Store::revert_to` and `revert_item`, and `Commit::id` (§4.5).
+ - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
+ 
+ ## 7. Implementation, in order

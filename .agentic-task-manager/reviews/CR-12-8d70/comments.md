@@ -210,3 +210,15 @@
           - a property test: a revert to any point converges.
 
         One choice to check: **per-item undo from Loro's own history** (one item, back to any single write, not just to a push) would reuse the same revert with `LoroDoc::fork_at`. I've left it for later, as §4.5 says. Tell me if you want it in too.
+        - **claude:dfa9ff76** · 2026-12-16T06:47:27Z · c11
+          Round 4 (commit 1a35168) adds per-item undo, as you asked in chat: §4.5, *One item, to one of its commits*.
+
+          - `Store::revert_item(id, commit)`: one item back to what it was right after one of its own commits, write by write. It works without git, so on the folder transport too.
+          - `Commit::id` (peer and counter) names a commit in `Store::history`.
+          - The past item comes from `LoroDoc::fork_at` the commit, and is written by the same comparison as `revert_to`: the same rules for every value type, the version and its migration steps, unknown fields and the floor.
+          - A commit a trim dropped can't be named: `Error::UnknownCommit`.
+          - **Concurrent commits:** going back to a commit also undoes another replica's edit made concurrently with it, since that edit isn't in the commit's past. The application shows the commits in order, so a person sees what they go back past.
+          - The task manager example gets `tasks undo <task> [--to <commit>]`.
+          - The README's "How" mentions it.
+
+          SDB-33 now covers it, with its tests (each commit, the first, the last, a trimmed one, past a concurrent commit, without git) and the property test.
