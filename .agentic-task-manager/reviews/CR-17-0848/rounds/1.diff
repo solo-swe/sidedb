@@ -1,0 +1,730 @@
+diff --git a/fuzz/src/lib.rs b/fuzz/src/lib.rs
+index 991e245..d99a103 100644
+--- a/fuzz/src/lib.rs
++++ b/fuzz/src/lib.rs
+@@ -8,8 +8,8 @@ use std::collections::HashMap;
+ 
+ use loro::{LoroDoc, LoroValue};
+ use sidedb::{
+-    FieldType, ItemId, KindSchema, Query, RemoteItem, Schema, Store, SyncLimits, Transport,
+-    TransportError, Version,
++    Change, DerivedData, FieldType, Hook, Item, ItemId, KindSchema, Neighbor, Query, RemoteItem,
++    Scalar, Schema, Store, SyncLimits, Transport, TransportError, Value, Version,
+ };
+ 
+ /// The fixtures written by the pinned Loro (S8): real documents a store already holds before the fuzzed ones arrive,
+@@ -40,8 +40,35 @@ pub fn schema() -> Schema {
+             .index("status")
+             .index("estimate")
+             .search("description")
+-            .version(1),
++            .version(2)
++            .writable_from(1),
+     )
++    .hook(Steps)
++}
++
++/// Version 2's step (design §2.6), run on every fuzzed item below it and on every one bringing commits stamped below
++/// it: whatever a document holds, it reads it as data and writes only what the schema takes, so a step never fails
++/// the sync. `status` follows a string `title`.
++#[derive(Debug)]
++pub struct Steps;
++
++impl Hook for Steps {
++    fn version(&self) -> &'static str {
++        "1"
++    }
++
++    fn derive(&self, _: &Item, _: &[Neighbor]) -> DerivedData {
++        DerivedData::new()
++    }
++
++    fn migrate(&self, item: &Item, to: u32) -> Option<Change> {
++        let title = item.field("title")?;
++        let Value::Scalar(scalar @ Scalar::String(_)) = title else {
++            return None;
++        };
++        (to == 2 && item.field("status") != Some(title))
++            .then(|| Change::update(item.id()).set("status", scalar.clone()))
++    }
+ }
+ 
+ /// One document a transport lists: under an ID and a version it chose, neither of which need be true.
+diff --git a/proptest-regressions/store/merge_props.txt b/proptest-regressions/store/merge_props.txt
+new file mode 100644
+index 0000000..72b29fb
+--- /dev/null
++++ b/proptest-regressions/store/merge_props.txt
+@@ -0,0 +1,7 @@
++# Seeds for failure cases proptest has generated in the past. It is
++# automatically read and these particular cases re-run before any
++# novel cases are generated.
++#
++# It is recommended to check this file in to source control so that
++# everyone who runs the test benefits from these saved cases.
++cc 38c2bef43369f07d8f4df44290e62f6a80b4b69f57d8c7306fce9f8880667e1b # shrinks to (actions, writable) = ([Edit(0, Owner(2)), Edit(0, Priority(0)), Merge { into: 0, from: 0 }, Merge { into: 0, from: 1 }], false)
+diff --git a/src/derive.rs b/src/derive.rs
+index 0f61bea..ea5cebc 100644
+--- a/src/derive.rs
++++ b/src/derive.rs
+@@ -38,6 +38,11 @@ pub trait Hook: fmt::Debug + Send + Sync {
+     /// what is still in the old shape and returns `None` once nothing is. Like [`Hook::derive`], a function of the item
+     /// alone.
+     ///
++    /// While any replica may still run the older version, a step copies the old field into the new one and leaves the
++    /// old field set: an older replica's edit to it, made before that replica saw the migration, is concurrent with an
++    /// unset, and when the unset wins the merge, the edit is gone before a step can move it. Unset old fields in a
++    /// later version, once nobody runs the older one.
++    ///
+     /// A step writes only its item (`Change::update(item.id())`): scalar fields, links and the tombstone. Two replicas
+     /// may migrate the same item before they sync, and those writes merge into one, where text, list entries and counter
+     /// changes would be written twice. Anything else fails the open or the sync with
+diff --git a/src/store/merge_props.rs b/src/store/merge_props.rs
+index bdf1bdd..9e1ec42 100644
+--- a/src/store/merge_props.rs
++++ b/src/store/merge_props.rs
+@@ -242,4 +242,211 @@ proptest! {
+             assert_index_agrees(store, id, &targets);
+         }
+     }
++
++    #[test]
++    fn replicas_at_two_versions_converge_and_lose_no_edit((actions, writable) in versions_case()) {
++        replicas_at_two_versions(&actions, writable)?;
++    }
++}
++
++// Migrations (design §2.6): one replica keeps version 1 of the application, where a task has an `owner`; two run
++// version 2, which adds `assignee` (its step copies `owner` into it: expand, the old field kept) and `priority`. They
++// edit and merge in any order, then go on exchanging documents until no merge changes anything.
++
++const OWNERS: [&str; 3] = ["ada", "bob", "cy"];
++
++fn task_at(version: u32) -> KindSchema {
++    let kind = KindSchema::new()
++        .field("title", FieldType::Scalar)
++        .field("owner", FieldType::Scalar)
++        .field("description", FieldType::Text)
++        .index("owner")
++        .version(version);
++    if version < 2 {
++        return kind;
++    }
++    kind.field("assignee", FieldType::Scalar)
++        .field("priority", FieldType::Scalar)
++        .index("assignee")
++}
++
++/// Version 2's step: `assignee` follows `owner`. It copies, never unsets `owner`: an old replica's concurrent write to
++/// `owner` could lose to the unset by Lamport time, and the step would never see it
++#[derive(Debug)]
++struct OwnerToAssignee;
++
++impl crate::Hook for OwnerToAssignee {
++    fn version(&self) -> &'static str {
++        "1"
++    }
++
++    fn derive(&self, _: &Item, _: &[crate::derive::Neighbor]) -> crate::DerivedData {
++        crate::DerivedData::new()
++    }
++
++    fn migrate(&self, item: &Item, to: u32) -> Option<Change> {
++        let Some(Value::Scalar(owner)) = item.field("owner") else {
++            return None;
++        };
++        let current = item.field("assignee");
++        (to == 2 && current != item.field("owner"))
++            .then(|| Change::update(item.id()).set("assignee", owner.clone()))
++    }
++}
++
++fn old_schema() -> Schema {
++    Schema::new().kind("task", task_at(1))
++}
++
++fn new_schema(writable_from_old: bool) -> Schema {
++    let kind = task_at(2);
++    let kind = if writable_from_old {
++        kind.writable_from(1)
++    } else {
++        kind
++    };
++    Schema::new().kind("task", kind).hook(OwnerToAssignee)
++}
++
++/// An edit at either version: the old replica writes `owner`, the new ones `priority` (replica 1 only, so its last
++/// value is known), all of them the title and the text. No edit unsets `owner`: the step copies what `owner` holds when
++/// it runs, so an unset after a set it hasn't seen yet would leave `assignee` at an earlier value, as designed
++#[derive(Debug, Clone)]
++enum VersionedEdit {
++    Owner(usize),
++    Priority(usize),
++    Title(usize),
++    Text(String),
++}
++
++fn versioned_edit() -> impl Strategy<Value = VersionedEdit> {
++    prop_oneof![
++        (0..OWNERS.len()).prop_map(VersionedEdit::Owner),
++        (0..3_usize).prop_map(VersionedEdit::Priority),
++        (0..3_usize).prop_map(VersionedEdit::Title),
++        "[a-z]{1,3}".prop_map(VersionedEdit::Text),
++    ]
++}
++
++/// What one replica does next: edit the item (0 is the old replica), or merge another's document into its own
++#[derive(Debug, Clone)]
++enum Action {
++    Edit(usize, VersionedEdit),
++    Merge { into: usize, from: usize },
++}
++
++/// Actions in any order, and whether version 2 is writable from 1
++fn versions_case() -> impl Strategy<Value = (Vec<Action>, bool)> {
++    let action = prop_oneof![
++        (0..3_usize, versioned_edit()).prop_map(|(n, edit)| Action::Edit(n, edit)),
++        (0..3_usize, 0..3_usize).prop_map(|(into, from)| Action::Merge { into, from }),
++    ];
++    (prop::collection::vec(action, 0..16), any::<bool>())
++}
++
++/// Applies `edit` as replica `n` may: only an edit its version knows, and `priority` only on replica 1. Whether it was
++/// written: the old replica's write to a migrated item is refused unless version 2 is writable from 1.
++fn apply_versioned(store: &mut Store, n: usize, id: ItemId, edit: &VersionedEdit) -> bool {
++    let change = Change::update(id);
++    let change = match (n, edit) {
++        (0, VersionedEdit::Owner(owner)) => change.set("owner", OWNERS[*owner]),
++        (1, VersionedEdit::Priority(p)) => change.set("priority", i64::try_from(*p).unwrap()),
++        (_, VersionedEdit::Title(t)) => change.set("title", STATUSES[*t]),
++        (_, VersionedEdit::Text(text)) => change.insert_text("description", 0, text.clone()),
++        _ => return false,
++    };
++    match store.put(change) {
++        Ok(_) => true,
++        Err(crate::Error::NewerItem { .. }) if n == 0 => false,
++        Err(e) => panic!("{e}"),
++    }
++}
++
++fn replicas_at_two_versions(actions: &[Action], writable: bool) -> Result<(), TestCaseError> {
++    let mut old = Store::in_memory(old_schema()).unwrap();
++    let id = old
++        .put(
++            Change::create("task")
++                .set("owner", OWNERS[0])
++                .set_text("description", "d"),
++        )
++        .unwrap();
++    let mut stores = vec![old];
++    for _ in 1..3 {
++        let mut store = Store::in_memory(new_schema(writable)).unwrap();
++        store.merge(id, &stores[0].snapshot(id)).unwrap().unwrap();
++        stores.push(store);
++    }
++    // What each property expects: the old replica's last owner, and replica 1's last priority
++    let mut owner = OWNERS[0];
++    let mut priority = None;
++    for action in actions {
++        match action {
++            Action::Edit(n, edit) => {
++                if !apply_versioned(&mut stores[*n], *n, id, edit) {
++                    continue;
++                }
++                match (n, edit) {
++                    (0, VersionedEdit::Owner(o)) => owner = OWNERS[*o],
++                    (1, VersionedEdit::Priority(p)) => priority = Some(i64::try_from(*p).unwrap()),
++                    _ => {}
++                }
++            }
++            Action::Merge { into, from } if into != from => {
++                let document = stores[*from].snapshot(id);
++                stores[*into].merge(id, &document).unwrap().unwrap();
++            }
++            Action::Merge { .. } => {}
++        }
++    }
++    // Then every replica merges every other's document until nothing changes: a merge may migrate, which is a change
++    // the others don't have yet
++    for round in 0.. {
++        prop_assert!(round < 5, "still changing after {} rounds", round);
++        for into in 0..3 {
++            for from in (0..3).filter(|from| *from != into) {
++                let document = stores[from].snapshot(id);
++                stores[into].merge(id, &document).unwrap().unwrap();
++            }
++        }
++        let versions: Vec<_> = stores
++            .iter()
++            .map(|s| {
++                crate::sync::checked_document(id, &s.snapshot(id))
++                    .unwrap()
++                    .0
++                    .oplog_vv()
++            })
++            .collect();
++        // Every replica holds the same changes: merging again brings nothing, so nothing migrates
++        if versions.windows(2).all(|pair| pair[0] == pair[1]) {
++            break;
++        }
++    }
++
++    // They converge
++    let item = stores[0].get(id).unwrap().unwrap();
++    for store in &stores[1..] {
++        prop_assert_eq!(&store.get(id).unwrap().unwrap(), &item);
++    }
++    prop_assert_eq!(
++        (item.schema_version(), item.writable_from()),
++        (2, if writable { 1 } else { 2 })
++    );
++    // No edit the old replica made is lost: its last owner is the assignee, in the new shape
++    let scalar = |field: &str| match item.field(field) {
++        Some(Value::Scalar(scalar)) => Some(scalar.clone()),
++        _ => None,
++    };
++    prop_assert_eq!(scalar("owner"), Some(Scalar::from(owner)));
++    prop_assert_eq!(scalar("assignee"), Some(Scalar::from(owner)));
++    // Every field a new replica wrote is still there, whatever the old one did
++    prop_assert_eq!(scalar("priority"), priority.map(Scalar::from));
++    // The old application writes the migrated item only when version 2 is writable from 1
++    let refused = matches!(
++        stores[0].put(Change::update(id).set("title", "x")),
++        Err(crate::Error::NewerItem { .. })
++    );
++    prop_assert_eq!(refused, !writable);
++    Ok(())
+ }
+diff --git a/tests/compose.rs b/tests/compose.rs
+index 676915a..09d9224 100644
+--- a/tests/compose.rs
++++ b/tests/compose.rs
+@@ -304,3 +304,98 @@ fn the_server_going_down_during_a_push_is_recovered_by_the_next_sync() {
+     assert_converged(case);
+     assert_eq!(ok("b", case, &["get", &id, "status"]), "String(\"doing\")");
+ }
++
++/// Runs the replica program at an application version (the migration case's schemas)
++fn at(replica: &str, case: &str, version: u32, args: &[&str]) -> Result<String, String> {
++    let version = version.to_string();
++    let mut all = vec!["--schema-version", &version];
++    all.extend_from_slice(args);
++    run(replica, case, &all)
++}
++
++fn ok_at(replica: &str, case: &str, version: u32, args: &[&str]) -> String {
++    at(replica, case, version, args)
++        .unwrap_or_else(|e| panic!("{replica} at {version} {args:?}: {e}"))
++}
++
++/// `settle`, each replica at its version
++fn settle_at(case: &str, versions: [(&str, u32); 3], rounds: usize) {
++    for _ in 0..rounds {
++        let mut quiet = true;
++        for (replica, version) in versions {
++            quiet &= SyncLines::parse(&ok_at(replica, case, version, &["sync"])).quiet();
++        }
++        if quiet {
++            return;
++        }
++    }
++    panic!("{case}: still syncing after {rounds} rounds");
++}
++
++#[test]
++#[ignore = "run by cargo make compose-test"]
++fn replicas_at_three_versions_converge_and_the_old_ones_edits_survive() {
++    let case = "migration";
++    // All three at version 1, sharing a task owned by ada
++    let id = ok_at("a", case, 1, &["create", "todo"]);
++    ok_at("a", case, 1, &["set", &id, "owner", "ada"]);
++    for replica in ["a", "b", "c"] {
++        ok_at(replica, case, 1, &["sync"]);
++    }
++
++    // b and c upgrade to version 2 (expand, writable from 1): opening migrates; meanwhile a, still at 1 and not
++    // synced, reassigns the task, and b edits it too
++    ok_at("b", case, 2, &["sync"]);
++    ok_at("c", case, 2, &["sync"]);
++    ok_at("a", case, 1, &["set", &id, "owner", "bob"]);
++    ok_at("b", case, 2, &["set", &id, "title", "from b"]);
++    let expand = [("a", 1), ("b", 2), ("c", 2)];
++    settle_at(case, expand, 4);
++    let dump = assert_converged(case);
++    assert!(dump.contains("\"schema_version\":2"), "{dump}");
++    for replica in ["a", "b", "c"] {
++        assert_eq!(
++            ok_at(replica, case, 2, &["get", &id, "assignee"]),
++            "String(\"bob\")",
++            "{replica}"
++        );
++    }
++    assert_eq!(
++        ok_at("c", case, 2, &["get", &id, "title"]),
++        "String(\"from b\")"
++    );
++
++    // a writes the migrated task, as version 2 allows: its edit, in the old shape, reaches the new one
++    ok_at("a", case, 1, &["set", &id, "owner", "cy"]);
++    settle_at(case, expand, 4);
++    assert_converged(case);
++    assert_eq!(
++        ok_at("c", case, 2, &["get", &id, "assignee"]),
++        "String(\"cy\")"
++    );
++
++    // b and c contract to version 3, without `writable_from`: owner is dropped, and a is refused from then on
++    ok_at("b", case, 3, &["sync"]);
++    ok_at("c", case, 3, &["sync"]);
++    let contract = [("a", 1), ("b", 3), ("c", 3)];
++    settle_at(case, contract, 4);
++    let refused = at("a", case, 1, &["set", &id, "owner", "dee"]).unwrap_err();
++    assert!(
++        refused.contains("upgrade it to change the item"),
++        "{refused}"
++    );
++    let dump = assert_converged(case);
++    assert!(dump.contains("\"schema_version\":3"), "{dump}");
++    for replica in ["a", "b", "c"] {
++        assert_eq!(
++            ok_at(replica, case, 1, &["get", &id, "owner"]),
++            "none",
++            "{replica}"
++        );
++        assert_eq!(
++            ok_at(replica, case, 3, &["get", &id, "assignee"]),
++            "String(\"cy\")",
++            "{replica}"
++        );
++    }
++}
+diff --git a/tests/compose/README.md b/tests/compose/README.md
+index 34f9824..8e6d005 100644
+--- a/tests/compose/README.md
++++ b/tests/compose/README.md
+@@ -15,4 +15,5 @@ Git push, pull and merge between replicas on separate machines, through a git se
+ 
+ The cases: simultaneous pushes from all three replicas; offline edits merged when a replica comes back; the remote
+ ref deleted or rewound; a trim past a replica that stayed away, refusing its old edit; a push the server refuses; the
+-server going down during a push. Each case has its own data ref and stores, so none depends on another.
++server going down during a push; replicas at three schema versions (`--schema-version`: one staying at 1, two
++expanding to 2 and contracting to 3), the old one's edits surviving the expand and refused after the contract. Each case has its own data ref and stores, so none depends on another.
+diff --git a/tests/compose/replica/src/main.rs b/tests/compose/replica/src/main.rs
+index a910e13..525ddb1 100644
+--- a/tests/compose/replica/src/main.rs
++++ b/tests/compose/replica/src/main.rs
+@@ -9,7 +9,8 @@ use std::time::Duration;
+ use anyhow::{Context, bail};
+ use clap::{Parser, Subcommand};
+ use sidedb::{
+-    Change, FieldType, GitTransport, ItemId, KindSchema, Schema, Store, SyncLimits, Value,
++    Change, DerivedData, FieldType, GitTransport, Hook, Item, ItemId, KindSchema, Neighbor, Schema,
++    Store, SyncLimits, Value,
+ };
+ 
+ #[derive(Parser)]
+@@ -21,6 +22,10 @@ struct Cli {
+     /// The git server's address
+     #[arg(long, default_value = "git://git/data.git")]
+     remote: String,
++    /// The application's version, for the migration case: 0, the other cases' schema; 1 to 3, a task with an owner,
++    /// then an assignee copied from it (2, writable from 1), then the owner dropped (3)
++    #[arg(long, default_value_t = 0)]
++    schema_version: u32,
+     #[command(subcommand)]
+     command: Action,
+ }
+@@ -53,14 +58,67 @@ enum Action {
+     Dump,
+ }
+ 
+-fn schema() -> Schema {
+-    Schema::new().kind(
+-        "task",
+-        KindSchema::new()
+-            .field("title", FieldType::Scalar)
+-            .field("status", FieldType::Scalar)
+-            .index("status"),
+-    )
++fn schema(version: u32) -> Schema {
++    let task = KindSchema::new()
++        .field("title", FieldType::Scalar)
++        .field("status", FieldType::Scalar)
++        .index("status");
++    match version {
++        0 => Schema::new().kind("task", task),
++        1 => Schema::new().kind("task", task.field("owner", FieldType::Scalar).version(1)),
++        2 => Schema::new()
++            .kind(
++                "task",
++                task.field("owner", FieldType::Scalar)
++                    .field("assignee", FieldType::Scalar)
++                    .version(2)
++                    .writable_from(1),
++            )
++            .hook(Steps),
++        _ => Schema::new()
++            .kind(
++                "task",
++                task.field("owner", FieldType::Scalar)
++                    .field("assignee", FieldType::Scalar)
++                    .version(3),
++            )
++            .hook(Steps),
++    }
++}
++
++/// The migration case's steps. 2, expand: `assignee` follows `owner`, which stays (version 1 may still write it).
++/// 3, contract: `owner` is moved into `assignee` a last time and unset.
++#[derive(Debug)]
++struct Steps;
++
++impl Hook for Steps {
++    fn version(&self) -> &'static str {
++        "1"
++    }
++
++    fn derive(&self, _: &Item, _: &[Neighbor]) -> DerivedData {
++        DerivedData::new()
++    }
++
++    fn migrate(&self, item: &Item, to: u32) -> Option<Change> {
++        let owner = item.field("owner")?;
++        let Value::Scalar(scalar) = owner else {
++            return None;
++        };
++        let change = Change::update(item.id());
++        let change = if item.field("assignee") == Some(owner) {
++            change
++        } else {
++            change.set("assignee", scalar.clone())
++        };
++        match to {
++            2 if item.field("assignee") != Some(owner) => {
++                Some(change.message("assignee follows owner"))
++            }
++            3 => Some(change.unset("owner").message("owner dropped")),
++            _ => None,
++        }
++    }
+ }
+ 
+ fn main() -> anyhow::Result<()> {
+@@ -78,7 +136,8 @@ fn main() -> anyhow::Result<()> {
+             bail!("git init: {status}");
+         }
+     }
+-    let mut store = Store::open(dir.join("store.sqlite"), schema()).context("opening the store")?;
++    let mut store = Store::open(dir.join("store.sqlite"), schema(cli.schema_version))
++        .context("opening the store")?;
+     match cli.command {
+         Action::Create { status } => {
+             let id = store.put(Change::create("task").set("status", status))?;
+diff --git a/tests/migration.rs b/tests/migration.rs
+new file mode 100644
+index 0000000..cdd3910
+--- /dev/null
++++ b/tests/migration.rs
+@@ -0,0 +1,202 @@
++//! Schema versions on a real store file (design §2.6): a file written by version 1 of an application, opened by
++//! version 2, is migrated once; and a version 1 process on the same file as a version 2 one writes a migrated item only
++//! when version 2 is writable from 1.
++//!
++//! The second test runs its own binary again as the version 1 process, which reports what its write did on stdout.
++
++use std::path::{Path, PathBuf};
++use std::process::Command;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++use sidedb::{
++    Change, DerivedData, FieldType, Hook, Item, ItemId, KindSchema, Neighbor, Query, Schema, Store,
++    Value,
++};
++
++const WRITER_ENV: &str = "SIDEDB_MIGRATION_WRITER";
++const ITEM_ENV: &str = "SIDEDB_MIGRATION_ITEM";
++const ITEMS: usize = 300;
++
++fn task(version: u32) -> KindSchema {
++    let kind = KindSchema::new()
++        .field("title", FieldType::Scalar)
++        .field("owner", FieldType::Scalar)
++        .index("owner")
++        .version(version);
++    if version < 2 {
++        kind
++    } else {
++        kind.field("assignee", FieldType::Scalar).index("assignee")
++    }
++}
++
++/// Version 2's step: `assignee` follows `owner` (it copies: version 1 may still be running)
++#[derive(Debug)]
++struct CopyOwner {
++    calls: Arc<AtomicUsize>,
++}
++
++impl Hook for CopyOwner {
++    fn version(&self) -> &'static str {
++        "1"
++    }
++
++    fn derive(&self, _: &Item, _: &[Neighbor]) -> DerivedData {
++        DerivedData::new()
++    }
++
++    fn migrate(&self, item: &Item, to: u32) -> Option<Change> {
++        self.calls.fetch_add(1, Ordering::SeqCst);
++        let owner = item.field("owner")?;
++        let Value::Scalar(scalar) = owner else {
++            return None;
++        };
++        (to == 2 && item.field("assignee") != Some(owner))
++            .then(|| Change::update(item.id()).set("assignee", scalar.clone()))
++    }
++}
++
++fn version_1() -> Schema {
++    Schema::new().kind("task", task(1))
++}
++
++/// Version 2, writable from 1 or not; and the count of its step's calls
++fn version_2(writable_from_1: bool) -> (Schema, Arc<AtomicUsize>) {
++    let calls = Arc::new(AtomicUsize::new(0));
++    let kind = if writable_from_1 {
++        task(2).writable_from(1)
++    } else {
++        task(2)
++    };
++    let hook = CopyOwner {
++        calls: Arc::clone(&calls),
++    };
++    (Schema::new().kind("task", kind).hook(hook), calls)
++}
++
++fn scratch(name: &str) -> PathBuf {
++    let dir = std::env::temp_dir().join(format!("sidedb-migration-{name}-{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    dir
++}
++
++fn index_versions(path: &Path) -> Vec<i64> {
++    let conn = rusqlite::Connection::open(path).unwrap();
++    let mut statement = conn.prepare("SELECT version FROM item_index").unwrap();
++    statement
++        .query_map([], |r| r.get(0))
++        .unwrap()
++        .collect::<rusqlite::Result<_>>()
++        .unwrap()
++}
++
++#[test]
++fn a_file_version_1_wrote_is_migrated_once_when_version_2_opens_it() {
++    let dir = scratch("open");
++    let path = dir.join("items.sqlite");
++    {
++        let mut store = Store::open(&path, version_1()).unwrap();
++        store
++            .put_all((0..ITEMS).map(|n| {
++                Change::create("task")
++                    .set("title", format!("task {n}"))
++                    .set("owner", ["ada", "bob"][n % 2])
++            }))
++            .unwrap();
++    }
++    assert!(index_versions(&path).iter().all(|v| *v == 1));
++
++    let (schema, calls) = version_2(false);
++    let store = Store::open(&path, schema).unwrap();
++    assert_eq!(calls.load(Ordering::SeqCst), ITEMS);
++    // Every item at version 2, in the new shape, and found through the new index
++    let ada = store
++        .query(&Query::kind("task").eq("assignee", "ada"))
++        .unwrap();
++    assert_eq!(ada.len(), ITEMS / 2);
++    for id in store.query(&Query::kind("task")).unwrap() {
++        let item = store.get(id).unwrap().unwrap();
++        assert_eq!(item.schema_version(), 2);
++        assert_eq!(item.field("assignee"), item.field("owner"));
++    }
++    drop(store);
++    assert!(index_versions(&path).iter().all(|v| *v == 2));
++
++    // A second open finds nothing to do
++    let (schema, calls) = version_2(false);
++    drop(Store::open(&path, schema).unwrap());
++    assert_eq!(calls.load(Ordering::SeqCst), 0);
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++/// The version 1 process: runs only when the test below starts it; writes the item and prints what happened
++#[test]
++#[ignore = "run by two_processes_at_two_versions_share_one_file, never alone"]
++fn version_1_writer() {
++    let (Ok(path), Ok(id)) = (std::env::var(WRITER_ENV), std::env::var(ITEM_ENV)) else {
++        return;
++    };
++    let id: ItemId = id.parse().unwrap();
++    let mut store = Store::open(&path, version_1()).unwrap();
++    // It reads the migrated item, whatever it may write
++    assert_eq!(store.get(id).unwrap().unwrap().schema_version(), 2);
++    match store.put(Change::update(id).set("owner", "cy")) {
++        Ok(_) => println!("written"),
++        Err(e) => println!("refused: {e}"),
++    }
++}
++
++/// Starts the version 1 process on `path`, writing `id`; what it printed
++fn run_version_1(path: &Path, id: ItemId) -> String {
++    let output = Command::new(std::env::current_exe().unwrap())
++        .args([
++            "version_1_writer",
++            "--exact",
++            "--ignored",
++            "--nocapture",
++            "-q",
++        ])
++        .env(WRITER_ENV, path)
++        .env(ITEM_ENV, id.to_string())
++        .output()
++        .unwrap();
++    assert!(output.status.success(), "{output:?}");
++    String::from_utf8(output.stdout).unwrap()
++}
++
++#[test]
++fn two_processes_at_two_versions_share_one_file() {
++    for writable in [false, true] {
++        let dir = scratch(if writable { "writable" } else { "refused" });
++        let path = dir.join("items.sqlite");
++        let id = {
++            let mut store = Store::open(&path, version_1()).unwrap();
++            store
++                .put(Change::create("task").set("owner", "ada"))
++                .unwrap()
++        };
++        // Version 2 opens the file, migrates it, and stays open while version 1 writes
++        let (schema, _) = version_2(writable);
++        let store = Store::open(&path, schema).unwrap();
++        let printed = run_version_1(&path, id);
++        let item = store.get(id).unwrap().unwrap();
++        if writable {
++            assert!(printed.contains("written"), "{printed}");
++            assert_eq!(item.field("owner"), Some(&Value::Scalar("cy".into())));
++            // Not migrated again: a write on the same file is no merge, so no step sees it, and a later merge only
++            // reads the commits it brings (design §2.6, SDB-30's gap, for the user to decide)
++            assert_eq!(item.field("assignee"), Some(&Value::Scalar("ada".into())));
++        } else {
++            assert!(
++                printed.contains(&format!(
++                    "refused: item {id} is a task at version 2, writable from version 2: this application's task is version 1; upgrade it to change the item"
++                )),
++                "{printed}"
++            );
++            assert_eq!(item.field("owner"), Some(&Value::Scalar("ada".into())));
++        }
++        drop(store);
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++}

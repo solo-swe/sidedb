@@ -1,0 +1,52 @@
+{
+  "number": 1,
+  "kind": {
+    "kind": "range",
+    "base": "fc829a5a88056f57b658bf13dfa387b5138f176c",
+    "head": "12bff72d8f8a8e9485d331f6f9c1a589114fde82"
+  },
+  "files": [
+    {
+      "path": "fuzz/src/lib.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "proptest-regressions/store/merge_props.txt",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/derive.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/merge_props.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/compose.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/replica/src/main.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/migration.rs",
+      "status": "added",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T08:45:58Z"
+}
