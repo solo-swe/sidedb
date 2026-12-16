@@ -1,5 +1,5 @@
 ## (the review) · round 1 · t1
-- [ ] **Hakan Serce** · 2026-12-16T05:39:44Z · c1
+- [x] **Hakan Serce** · 2026-12-16T05:39:44Z · c1
   Give me some real life scenarios for migration, like upgarade of a single app, upgrade on one side where multiple apps on multiple machines access data, etc. And show me how the design handles the application.
   - **claude:dfa9ff76** · 2026-12-16T05:40:41Z · c2
     Below are seven scenarios, all using the task manager example.
@@ -144,3 +144,34 @@
             **Tasks.** SDB-28 (the version and the floor) and SDB-30 (property tests for unknown fields surviving older writers, and expand then contract over git) now include all of this.
 
             The README's example uses the API SDB-28 and SDB-29 will add, and the README isn't compiled as a doctest. SDB-31 puts the same migration into the task manager example, where it is compiled and tested.
+
+## (the review) · round 2 · t2
+- [ ] **Hakan Serce** · 2026-12-16T06:09:19Z · c7
+  Can we use git tagging or commit history to go back in time with the db or is it not possible with refs?
+  - **claude:dfa9ff76** · 2026-12-16T06:09:52Z · c8
+    Yes, the data is there. Reading it is half built, and going back has to be done as a forward change, never by moving the ref.
+
+    **What the ref's history already holds**
+    - Every sync that pushes adds one commit to the data ref (`refs/tasks/data`), whose parent is the commit it fetched (§3.2). So `git log refs/tasks/data` is the database's history, one entry per push, with the author the app named (`with_author`).
+    - **Each commit's tree is the whole database at that moment:** one blob per item, each a full Loro snapshot. Any past commit can be read on its own, without the commits around it.
+    - **Trimming doesn't erase it.** Trimming (§4.2) only shortens what newer blobs hold. The old commits keep their old blobs, so git's history is a backup that Loro's trimming never touches.
+    - **Tags work.** `git tag tasks-before-v2 refs/tasks/data` names a commit, and `git push origin tasks-before-v2` shares it. sidedb never syncs to `refs/tags/` (it refuses a data ref there), but reading one is fine.
+
+    **The limits**
+    - **Granularity is one sync,** not one write. Edits that haven't been pushed yet aren't in git. Within one item, Loro's own history has every write (`Store::history`; `LoroDoc::checkout` can rebuild any version), back to the last trim.
+    - **A forced rewrite of the remote ref** can orphan old commits, and the server's gc can then remove them. A tag keeps the commit alive.
+
+    **What's missing to use it**
+    - **Reading a past state.** `sidedb export` and `GitRepository::export` take a ref name today, not a commit or a tag. Adding `--at <commit or tag>` is small: the code already reads a commit's tree (`ls-tree` on the commit). A `sidedb log` would list the ref's commits: time, author, items changed.
+    - **Going back.** Pointing the ref at an old commit (`git push --force`) doesn't work, and §5 says why: every replica still holds the newer changes, and its next sync merges them over the old state and pushes them back. Loro never loses a change it has seen. Going back has to be **a new change that sets every item back** to its state at that commit. That would be a `Store::revert_to(commit)`: one commit per item changed, so the revert syncs like any edit, appears in history, and can itself be undone. Items created since then get a tombstone, so they can be restored.
+      - It runs into the same limit as migrations: text, lists and counters can't be set back exactly by a forward write. A text field goes back by deleting and inserting text, which merges with a concurrent edit; a list or counter goes back by its difference. That's part of designing it.
+
+    **How it ties into migrations.** It's the safety net for a contract step: tag the ref before version 3 drops the old field, and if the step was wrong, read the tag to repair the data (the "bad step" scenario in §2.6). No new mechanism is needed for that beyond reading at a commit.
+
+    **Proposal**
+    - Not part of SDB-27. Two tasks for the backlog, after 0.1:
+      1. Reading at a point in time: `--at` in `sidedb export` and `GitRepository::export`, plus `sidedb log`.
+      2. `Store::revert_to`, designed first, given the text, list and counter question.
+    - One line in §2.6 now: "Before a contract step, tag the data ref; the tag is a readable backup."
+
+    Should I add the two backlog tasks and the line? Or do you want reading at a point in time in 0.1? It's the smaller of the two.
