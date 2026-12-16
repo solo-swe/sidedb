@@ -1,0 +1,31 @@
+{
+  "number": 2,
+  "kind": {
+    "kind": "commits",
+    "base": "0c4c2d35a82900c4201e74608391c7f24b02f512",
+    "head": "ba6a4b2ada533e3f13f76d840dad31317cccbac0",
+    "commits": [
+      "b1e6e155d96a0c9cf758c1b686f5bac83af05693",
+      "ba6a4b2ada533e3f13f76d840dad31317cccbac0"
+    ]
+  },
+  "files": [
+    {
+      "path": ".gitignore",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/seed.sh",
+      "status": "modified",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T19:16:16Z"
+}

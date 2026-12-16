@@ -2,12 +2,12 @@
 id = "01a27fdf-fe90-76f6-9a52-a17290aa55ed"
 number = 26
 title = "The long poll and Store::watch"
-status = "open"
+status = "approved"
 tasks = ["SDB-36"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T17:21:55Z
-updated = 2026-12-16T17:21:55Z
+updated = 2026-12-16T18:16:47Z
 +++
 
 ## What changed
