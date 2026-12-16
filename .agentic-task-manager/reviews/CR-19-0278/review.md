@@ -2,12 +2,12 @@
 id = "01a27e1d-472e-7409-afbb-0384f4f40278"
 number = 19
 title = "Re-migrate an item an older app wrote in the same file"
-status = "open"
+status = "approved"
 tasks = ["SDB-37"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T09:09:37Z
-updated = 2026-12-16T09:09:37Z
+updated = 2026-12-16T09:12:17Z
 +++
 
 # SDB-37: re-migrate an item an older app wrote in the same file
