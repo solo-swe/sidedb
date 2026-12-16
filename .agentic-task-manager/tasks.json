@@ -1418,7 +1418,7 @@
       "description": "From the review of the sprint (CR-1, c9 and c10, and the user's answer on c9). The command runs in a git working folder and finds its data through the refs, never a store file's path.\n\n## A database\nA ref whose tree holds sidedb's `store.json` at its root (design §3.2). sidedb doesn't fix the ref's name: the application picks it (atm might use `refs/atm/items`).\n\n## Commands\n- `sidedb listdbs`: finds and prints every database among the refs: its ref, how many items it holds, its format and the Loro version that wrote it.\n- Every command that reads a database takes `--db <ref>`. Without it:\n  - no database: say there is none, exit 1;\n  - one: use it;\n  - several: fail, listing them, saying `--db` is needed.\n- `sidedb export --json [--db <ref>] [ID ...]`: every item without IDs; the items named, one or several, with IDs. An ID the database doesn't hold fails, naming it.\n\n## Reading\n- What is read goes through the checks a sync uses (sizes, headers, the item a document claims to be): a ref is untrusted (design §5).\n- Reading never writes: no push, no replica record, no store file.\n- Where the refs are read from (the remote, by default `origin`, or the clone's own copy as of its last sync) is decided in the change and written in design §4.4, with the cost of each.\n\n## Tests\n- Unit tests with the git runner mocked (SDB-15's trait): no database, one, several, `--db` naming one that isn't, IDs missing, a malformed `store.json`.\n- Integration tests on real git, within SDB-20's budget.\n\n## Done when\nThe commands work as above in a clone, the crate docs, `crates/sidedb-cli/README.md` and design §4.4 say how, and the CLI follows the Rust guide (clap, anyhow).",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [
         "01a27c42-3574-7555-8048-91ad08165ea0"
       ],
@@ -1428,7 +1428,7 @@
         "docs/design.md"
       ],
       "created_at": "2026-12-16T00:52:26Z",
-      "updated_at": "2026-12-16T04:15:34Z",
+      "updated_at": "2026-12-16T04:28:18Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1445,7 +1445,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "0269538f8183273ad12f27d491bb2d8db1052990",
+      "code_reviews": [
+        {
+          "id": "01a27d1b-b79f-7331-9bca-eac368c3d09c",
+          "ref": "CR-10"
+        }
+      ],
+      "review_requested_at": "2026-12-16T04:28:18Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-16T04:28:18Z",
+          "kind": "review",
+          "text": "CR-10: The sidedb command reads databases from git refs: listdbs, --db, export of all or some items",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     }
   ]
 }

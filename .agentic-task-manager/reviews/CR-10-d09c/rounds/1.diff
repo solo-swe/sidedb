@@ -1,0 +1,2487 @@
+diff --git a/Makefile.toml b/Makefile.toml
+index 7bf8f9d..a7b312e 100644
+--- a/Makefile.toml
++++ b/Makefile.toml
+@@ -92,7 +92,7 @@ args = [
+     "--lib",
+     "--quiet",
+     "--ignore-filename-regex",
+-    "(command_line|merge_props|plan_tests|transport_tests|tests)\\.rs$",
++    "(command_line|merge_props|plan_tests|transport_tests|scripted|tests)\\.rs$",
+     "--show-missing-lines",
+     "--fail-under-lines",
+     "${COVERAGE_MIN_LINES}",
+diff --git a/README.md b/README.md
+index 6386ae5..774d2c0 100644
+--- a/README.md
++++ b/README.md
+@@ -35,7 +35,8 @@ let report = store.sync(&mut GitTransport::new(".", "origin", "refs/sidedb/items
+ ```
+ 
+ The model, the merge, trimming and the encoding caveat are in the [crate's docs](https://docs.rs/sidedb).
+-`sidedb export --json <store file>` (`cargo install sidedb-cli`) prints a store's items as JSON, without changing it.
++The `sidedb` command (`cargo install sidedb-cli`) lists the databases among a clone's git refs (`sidedb listdbs`) and
++prints their items as JSON (`sidedb export --json`), writing nothing.
+ 
+ ## Read more
+ 
+diff --git a/crates/sidedb-cli/Cargo.toml b/crates/sidedb-cli/Cargo.toml
+index 232c9e7..50be6ad 100644
+--- a/crates/sidedb-cli/Cargo.toml
++++ b/crates/sidedb-cli/Cargo.toml
+@@ -3,7 +3,7 @@ name = "sidedb-cli"
+ version.workspace = true
+ edition.workspace = true
+ rust-version.workspace = true
+-description = "The sidedb command: a store's items as JSON, read without changing the store"
++description = "The sidedb command: the databases in a clone's git refs, listed and exported as JSON, without writing"
+ license.workspace = true
+ repository.workspace = true
+ readme = "README.md"
+diff --git a/crates/sidedb-cli/README.md b/crates/sidedb-cli/README.md
+index 863cb96..b65e616 100644
+--- a/crates/sidedb-cli/README.md
++++ b/crates/sidedb-cli/README.md
+@@ -1,13 +1,29 @@
+ # sidedb-cli
+ 
+-The `sidedb` command, for stores written by the [sidedb](https://crates.io/crates/sidedb) library.
++The `sidedb` command, for databases written by the [sidedb](https://crates.io/crates/sidedb) library and synced over
++git refs.
+ 
+ ```sh
+ cargo install sidedb-cli
+-sidedb export --json items.sqlite > items.json
++cd my-clone
++sidedb listdbs                                  # refs/app/items	42 items	format 1	Loro 1.21.1
++sidedb export --json > items.json               # every item of the only database
++sidedb export --json --db refs/app/items <ID>   # one item, or several IDs
+ ```
+ 
+-`sidedb export --json` prints every item of a store as JSON: its fields, links and a summary of its history. It opens
+-the file read-only and changes nothing in it. The format is in [sidedb's docs](https://docs.rs/sidedb).
++It runs in a git clone and finds its data through the refs, never a file's path:
++
++- **A database** is a ref whose tree holds sidedb's `store.json` at its root. The application names the ref.
++- `sidedb listdbs` prints each database's ref, item count, format and the Loro version that wrote it.
++- `sidedb export --json [--db <ref>] [ID ...]` prints the items as JSON: their fields, links and a summary of their
++  history, deleted ones too, every item without IDs. The format is in [sidedb's docs](https://docs.rs/sidedb).
++  - Without `--db`, the only database is read. If there are none or several, it fails and says so.
++  - An ID the database doesn't hold fails, naming it, before anything is printed.
++- **Where it reads:** by default, the remote as it is now (`--remote <name or URL>`, `origin` by default): one
++  `git ls-remote` and one `git fetch`, which adds objects to the clone and writes no ref. `--offline` reads, without
++  the network, the copies the clone's last sync left.
++- **It writes nothing:** no push, no ref, no file. Every document is checked as a sync checks it. One that fails is
++  left out, named on stderr, and the command exits with 1.
++- `-C <folder>` runs it in another folder, as git's `-C` does.
+ 
+ Apache-2.0.
+diff --git a/crates/sidedb-cli/src/main.rs b/crates/sidedb-cli/src/main.rs
+index 415ffa4..32713ce 100644
+--- a/crates/sidedb-cli/src/main.rs
++++ b/crates/sidedb-cli/src/main.rs
+@@ -1,43 +1,164 @@
+-//! The `sidedb` command: `sidedb export --json <store file>` prints every item of a store as JSON on stdout (design
+-//! §4.4), read without its application's schema and without changing the file.
++//! The `sidedb` command (design §4.4): reads the databases among a git repository's refs, without writing anything.
++//! `sidedb listdbs` lists them; `sidedb export --json [--db <ref>] [ID ...]` prints a database's items as JSON.
+ 
+ use std::io::Write;
+ use std::path::PathBuf;
++use std::process::ExitCode;
+ 
+-use anyhow::Context;
++use anyhow::{Context, bail};
+ use clap::{Parser, Subcommand};
++use sidedb::{GitDatabase, GitRepository, ItemId, RefSource};
+ 
+-#[derive(Parser)]
++#[derive(Debug, Parser)]
+ #[command(
+     name = "sidedb",
+     version,
+-    about = "Read sidedb stores without changing them"
++    about = "Read the sidedb databases in a git repository's refs, without writing anything"
+ )]
+ struct Cli {
++    /// Run in this folder, as git's -C: any folder in the clone
++    #[arg(short = 'C', value_name = "FOLDER", default_value = ".", global = true)]
++    folder: PathBuf,
++    /// The remote whose refs are read, by name or URL
++    #[arg(long, value_name = "REMOTE", default_value = "origin", global = true)]
++    remote: String,
++    /// Read the clone's copy of the remote's refs as its last sync left them, without the network
++    #[arg(long, global = true)]
++    offline: bool,
+     #[command(subcommand)]
+     command: Command,
+ }
+ 
+-#[derive(Subcommand)]
++#[derive(Debug, Subcommand)]
+ enum Command {
+-    /// Print every item of a store, deleted ones too: its fields, links and a summary of its history
++    /// List the databases among the refs: each ref, its item count, its format and the Loro version that wrote it
++    Listdbs,
++    /// Print a database's items as JSON, deleted ones too: their fields, links and a summary of their history
+     Export {
+         /// Print JSON, the format the crate's docs describe (the only format for now)
+         #[arg(long, required = true)]
+         json: bool,
+-        /// The store's SQLite file; opened read-only, never changed
+-        store: PathBuf,
++        /// The database's ref (`listdbs` lists them); needed only when there are several
++        #[arg(long, value_name = "REF")]
++        db: Option<String>,
++        /// The items to print, by ID; every item without one
++        #[arg(value_name = "ID")]
++        ids: Vec<ItemId>,
+     },
+ }
+ 
+-fn main() -> anyhow::Result<()> {
+-    let Command::Export { json: _, store } = Cli::parse().command;
+-    let opened = sidedb::Store::open_read_only(&store)
+-        .with_context(|| format!("opening {}", store.display()))?;
++fn main() -> ExitCode {
++    let cli = Cli::parse();
++    let source = if cli.offline {
++        RefSource::LastSync(cli.remote)
++    } else {
++        RefSource::Remote(cli.remote)
++    };
++    let repository = GitRepository::new(cli.folder, source);
+     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+-    opened
+-        .export(&mut out)
+-        .with_context(|| format!("exporting {}", store.display()))?;
+-    out.flush().context("writing to stdout")?;
+-    Ok(())
++    let result = run(&repository, cli.command, &mut out).and_then(|code| {
++        out.flush().context("writing to stdout")?;
++        Ok(code)
++    });
++    match result {
++        Ok(code) => code,
++        Err(error) => {
++            eprintln!("Error: {error:#}");
++            ExitCode::FAILURE
++        }
++    }
+ }
++
++fn run(
++    repository: &GitRepository,
++    command: Command,
++    out: &mut dyn Write,
++) -> anyhow::Result<ExitCode> {
++    let databases = repository
++        .databases()
++        .with_context(|| format!("reading {}", describe(repository.source())))?;
++    match command {
++        Command::Listdbs => {
++            if databases.is_empty() {
++                eprintln!("{}", none_found(repository.source()));
++            }
++            for database in &databases {
++                let line = listing(
++                    database.data_ref(),
++                    database.items(),
++                    database.format(),
++                    database.loro(),
++                );
++                writeln!(out, "{line}").context("writing to stdout")?;
++            }
++            Ok(ExitCode::SUCCESS)
++        }
++        Command::Export { json: _, db, ids } => {
++            let names: Vec<&str> = databases.iter().map(GitDatabase::data_ref).collect();
++            let database = &databases[choose(&names, db.as_deref(), repository.source())?];
++            let refused = repository
++                .export(database, &ids, out)
++                .with_context(|| format!("exporting {}", database.data_ref()))?;
++            for item in &refused {
++                eprintln!("left out {}: {:?}", item.item, item.reason);
++            }
++            Ok(if refused.is_empty() {
++                ExitCode::SUCCESS
++            } else {
++                ExitCode::FAILURE
++            })
++        }
++    }
++}
++
++/// Which of the databases, by their refs' `names`, a command reads: the one `--db` names, else the only one there is.
++fn choose(names: &[&str], db: Option<&str>, source: &RefSource) -> anyhow::Result<usize> {
++    match (db, names) {
++        (Some(name), _) => match names.iter().position(|n| *n == name) {
++            Some(at) => Ok(at),
++            None if names.is_empty() => bail!("no database {name}: {}", none_found(source)),
++            None => bail!(
++                "no database {name} among {}: there are {}",
++                describe(source),
++                names.join(", ")
++            ),
++        },
++        (None, []) => bail!("{}", none_found(source)),
++        (None, [_]) => Ok(0),
++        (None, _) => bail!(
++            "{} hold several databases, {}: name one with --db",
++            describe(source),
++            names.join(", ")
++        ),
++    }
++}
++
++/// Where the refs come from, for a message.
++fn describe(source: &RefSource) -> String {
++    match source {
++        RefSource::LastSync(remote) => {
++            format!("the clone's copy of {remote}'s refs, as its last sync left them")
++        }
++        RefSource::Remote(remote) => format!("the refs of {remote}"),
++    }
++}
++
++fn none_found(source: &RefSource) -> String {
++    let hint = match source {
++        RefSource::LastSync(_) => " (without --offline, the remote is read)",
++        RefSource::Remote(_) => "",
++    };
++    format!("no database among {}{hint}", describe(source))
++}
++
++/// One line of `listdbs`: the ref, its items, its format and its Loro, separated by tabs.
++fn listing(data_ref: &str, items: usize, format: u64, loro: Option<&str>) -> String {
++    format!(
++        "{data_ref}\t{items} item{}\tformat {format}\tLoro {}",
++        if items == 1 { "" } else { "s" },
++        loro.unwrap_or("unknown")
++    )
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/sidedb-cli/src/tests.rs b/crates/sidedb-cli/src/tests.rs
+new file mode 100644
+index 0000000..b0615e2
+--- /dev/null
++++ b/crates/sidedb-cli/src/tests.rs
+@@ -0,0 +1,139 @@
++//! The command's own logic: its arguments, which database it reads, and what it says. Reading the refs is the
++//! library's, unit-tested there against a scripted git; the binary on real git is in `tests/`.
++
++use super::*;
++
++fn remote() -> RefSource {
++    RefSource::Remote("origin".into())
++}
++
++fn offline() -> RefSource {
++    RefSource::LastSync("origin".into())
++}
++
++fn message(result: anyhow::Result<usize>) -> String {
++    format!("{:#}", result.unwrap_err())
++}
++
++#[test]
++fn without_db_the_only_database_is_read() {
++    assert_eq!(choose(&["refs/app/data"], None, &remote()).unwrap(), 0);
++}
++
++#[test]
++fn without_db_no_database_or_several_fail_saying_so() {
++    assert_eq!(
++        message(choose(&[], None, &remote())),
++        "no database among the refs of origin"
++    );
++    assert_eq!(
++        message(choose(&[], None, &offline())),
++        "no database among the clone's copy of origin's refs, as its last sync left them (without --offline, the remote is read)"
++    );
++    assert_eq!(
++        message(choose(&["refs/a/data", "refs/b/data"], None, &remote())),
++        "the refs of origin hold several databases, refs/a/data, refs/b/data: name one with --db"
++    );
++}
++
++#[test]
++fn db_names_the_database_read() {
++    let names = ["refs/a/data", "refs/b/data"];
++    for (at, name) in names.iter().enumerate() {
++        assert_eq!(choose(&names, Some(name), &remote()).unwrap(), at);
++    }
++}
++
++#[test]
++fn db_naming_a_ref_that_holds_none_fails_listing_those_that_do() {
++    assert_eq!(
++        message(choose(
++            &["refs/a/data", "refs/b/data"],
++            Some("refs/c/data"),
++            &remote()
++        )),
++        "no database refs/c/data among the refs of origin: there are refs/a/data, refs/b/data"
++    );
++    // The ref's name exactly: no prefix, no short form
++    assert!(choose(&["refs/a/data"], Some("a/data"), &remote()).is_err());
++    assert!(choose(&["refs/a/data"], Some("refs/a"), &remote()).is_err());
++    assert_eq!(
++        message(choose(&[], Some("refs/c/data"), &remote())),
++        "no database refs/c/data: no database among the refs of origin"
++    );
++}
++
++#[test]
++fn a_listing_line_is_the_ref_items_format_and_loro() {
++    let cases = [
++        (
++            ("refs/a/data", 0, 1, Some("1.21.1")),
++            "refs/a/data\t0 items\tformat 1\tLoro 1.21.1",
++        ),
++        (
++            ("refs/a/data", 1, 1, Some("1.21.1")),
++            "refs/a/data\t1 item\tformat 1\tLoro 1.21.1",
++        ),
++        (
++            ("refs/b", 1200, 2, None),
++            "refs/b\t1200 items\tformat 2\tLoro unknown",
++        ),
++    ];
++    for ((data_ref, items, format, loro), want) in cases {
++        assert_eq!(listing(data_ref, items, format, loro), want);
++    }
++}
++
++#[test]
++fn the_arguments_parse_with_their_defaults() {
++    let cli = Cli::try_parse_from(["sidedb", "listdbs"]).unwrap();
++    assert_eq!(
++        (cli.folder, cli.remote.as_str(), cli.offline),
++        (PathBuf::from("."), "origin", false)
++    );
++    assert!(matches!(cli.command, Command::Listdbs));
++
++    let id: ItemId = "0190f0e0-1111-7000-8000-000000000001".parse().unwrap();
++    let other: ItemId = "0190f0e0-1111-7000-8000-000000000002".parse().unwrap();
++    let cli = Cli::try_parse_from([
++        "sidedb",
++        "export",
++        "--json",
++        "--db",
++        "refs/app/data",
++        &id.to_string(),
++        &other.to_string(),
++        "-C",
++        "clone",
++        "--remote",
++        "upstream",
++        "--offline",
++    ])
++    .unwrap();
++    assert_eq!(
++        (cli.folder, cli.remote.as_str(), cli.offline),
++        (PathBuf::from("clone"), "upstream", true)
++    );
++    let Command::Export { json, db, ids } = cli.command else {
++        panic!("not an export");
++    };
++    assert!(json);
++    assert_eq!(db.as_deref(), Some("refs/app/data"));
++    assert_eq!(ids, [id, other]);
++}
++
++#[test]
++fn wrong_arguments_are_refused() {
++    let cases: [&[&str]; 7] = [
++        &["sidedb"],
++        &["sidedb", "export"],
++        &["sidedb", "export", "--yaml"],
++        &["sidedb", "export", "--json", "not-an-id"],
++        &["sidedb", "export", "--json", "--db"],
++        &["sidedb", "import", "--json"],
++        &["sidedb", "listdbs", "extra"],
++    ];
++    for args in cases {
++        assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
++    }
++}
+diff --git a/crates/sidedb-cli/tests/command.rs b/crates/sidedb-cli/tests/command.rs
+new file mode 100644
+index 0000000..a30e634
+--- /dev/null
++++ b/crates/sidedb-cli/tests/command.rs
+@@ -0,0 +1,384 @@
++//! The `sidedb` binary on real git, run as a user runs it (design §4.4): databases synced to a bare remote by
++//! `GitTransport`, then listed and exported from clones, one of which never synced.
++
++use std::path::{Path, PathBuf};
++use std::process::{Command, Output};
++
++use sidedb::{Change, FieldType, GitTransport, ItemId, KindSchema, Schema, Store};
++
++const DATA_REF: &str = "refs/app/data";
++
++fn sidedb(dir: &Path, args: &[&str]) -> Output {
++    Command::new(env!("CARGO_BIN_EXE_sidedb"))
++        .current_dir(dir)
++        .args(args)
++        .output()
++        .unwrap()
++}
++
++fn stdout(output: &Output) -> String {
++    String::from_utf8(output.stdout.clone()).unwrap()
++}
++
++fn stderr(output: &Output) -> String {
++    String::from_utf8_lossy(&output.stderr).into_owned()
++}
++
++/// Runs git in `dir`, panicking with its stderr when it fails; returns its stdout.
++fn git(dir: &Path, args: &[&str]) -> String {
++    let output = Command::new("git")
++        .current_dir(dir)
++        .args(args)
++        .output()
++        .unwrap();
++    assert!(
++        output.status.success(),
++        "git {args:?}: {}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++    String::from_utf8_lossy(&output.stdout).trim().to_owned()
++}
++
++/// A folder of the test's own, removed when dropped: a bare remote and the clones of it.
++struct Scratch(PathBuf);
++
++impl Scratch {
++    fn new(name: &str) -> Self {
++        let nanos = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .unwrap()
++            .as_nanos();
++        let dir =
++            std::env::temp_dir().join(format!("sidedb-cli-{name}-{}-{nanos}", std::process::id()));
++        std::fs::create_dir_all(dir.join("remote.git")).unwrap();
++        git(&dir.join("remote.git"), &["init", "--bare", "--quiet"]);
++        Self(dir)
++    }
++
++    fn remote(&self) -> PathBuf {
++        self.0.join("remote.git")
++    }
++
++    /// A clone with the remote as `origin`.
++    fn clone_dir(&self, name: &str) -> PathBuf {
++        let path = self.0.join(name);
++        std::fs::create_dir_all(&path).unwrap();
++        git(&path, &["init", "--quiet"]);
++        git(
++            &path,
++            &["remote", "add", "origin", self.remote().to_str().unwrap()],
++        );
++        path
++    }
++
++    /// Syncs items with these titles to `data_ref` through a clone of its own; their IDs.
++    fn database(&self, data_ref: &str, titles: &[&str]) -> Vec<ItemId> {
++        let name = data_ref.replace('/', "-");
++        let clone = self.clone_dir(&format!("writer-{name}"));
++        let schema =
++            Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar));
++        let mut store = Store::in_memory(schema).unwrap();
++        let ids = titles
++            .iter()
++            .map(|title| {
++                store
++                    .put(Change::create("task").set("title", *title))
++                    .unwrap()
++            })
++            .collect();
++        let mut transport = GitTransport::new(&clone, "origin", data_ref)
++            .unwrap()
++            .with_author("sidedb test", "test@example.invalid");
++        store.sync(&mut transport).unwrap();
++        ids
++    }
++}
++
++impl Drop for Scratch {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++/// The IDs in an export, in its order.
++fn exported(json: &str) -> Vec<ItemId> {
++    json.lines()
++        .filter_map(|line| line.strip_prefix("{\"id\":\"")?.get(..36)?.parse().ok())
++        .collect()
++}
++
++#[test]
++fn a_clone_that_never_synced_lists_and_exports_the_remotes_database_and_writes_no_ref() {
++    let scratch = Scratch::new("one");
++    let ids = scratch.database(DATA_REF, &["First", "Second"]);
++    let clone = scratch.clone_dir("reader");
++
++    let listed = sidedb(&clone, &["listdbs"]);
++    assert!(listed.status.success(), "{}", stderr(&listed));
++    let line = stdout(&listed);
++    assert!(
++        line.starts_with("refs/app/data\t2 items\tformat 1\tLoro 1."),
++        "{line}"
++    );
++    assert_eq!(line.lines().count(), 1);
++
++    // Every item, without --db: the only database
++    let all = sidedb(&clone, &["export", "--json"]);
++    assert!(all.status.success(), "{}", stderr(&all));
++    let json = stdout(&all);
++    assert_eq!(exported(&json), ids);
++    assert!(
++        json.starts_with("{\"sidedb_export\":1,\"items\":["),
++        "{json}"
++    );
++    assert!(json.contains("\"fields\":{\"title\":\"Second\"}"), "{json}");
++    assert!(json.ends_with("]}\n"), "{json}");
++
++    // One item, then both named, with --db
++    let one = sidedb(&clone, &["export", "--json", &ids[1].to_string()]);
++    assert_eq!(exported(&stdout(&one)), [ids[1]]);
++    let both = sidedb(
++        &clone,
++        &[
++            "export",
++            "--json",
++            "--db",
++            DATA_REF,
++            &ids[1].to_string(),
++            &ids[0].to_string(),
++        ],
++    );
++    assert_eq!(exported(&stdout(&both)), ids);
++
++    // Read and never written: no ref, no sidedb folder
++    assert_eq!(git(&clone, &["for-each-ref"]), "");
++    assert!(!clone.join(".git/sidedb").exists());
++}
++
++#[test]
++fn an_id_the_database_doesnt_hold_fails_naming_it_and_prints_nothing() {
++    let scratch = Scratch::new("missing");
++    let ids = scratch.database(DATA_REF, &["First"]);
++    let clone = scratch.clone_dir("reader");
++    let missing = "0190f0e0-1111-7000-8000-000000000001";
++    let output = sidedb(&clone, &["export", "--json", &ids[0].to_string(), missing]);
++    assert_eq!(output.status.code(), Some(1));
++    assert_eq!(
++        stderr(&output),
++        format!("Error: exporting refs/app/data: no item {missing}\n")
++    );
++    assert_eq!(stdout(&output), "");
++}
++
++#[test]
++fn offline_the_clones_copy_from_its_last_sync_is_read() {
++    let scratch = Scratch::new("offline");
++    scratch.database(DATA_REF, &["First"]);
++    let clone = scratch.clone_dir("reader");
++    // Never synced: no copy
++    let output = sidedb(&clone, &["--offline", "listdbs"]);
++    assert!(output.status.success());
++    assert_eq!(stdout(&output), "");
++    assert_eq!(
++        stderr(&output),
++        "no database among the clone's copy of origin's refs, as its last sync left them (without --offline, the remote is read)\n"
++    );
++    // The writer's clone synced: its copy is read, under the remote's name for the ref
++    let writer = scratch.0.join("writer-refs-app-data");
++    let output = sidedb(&writer, &["--offline", "listdbs"]);
++    assert!(
++        stdout(&output).starts_with("refs/app/data\t1 item\t"),
++        "{}{}",
++        stdout(&output),
++        stderr(&output)
++    );
++    let output = sidedb(&writer, &["export", "--json", "--offline"]);
++    assert_eq!(exported(&stdout(&output)).len(), 1);
++}
++
++#[test]
++fn several_databases_need_db_and_other_refs_are_no_databases() {
++    let scratch = Scratch::new("several");
++    let first = scratch.database(DATA_REF, &["A"]);
++    let second = scratch.database("refs/other/data", &["B", "C"]);
++    // A branch, and a ref of another tree: no database
++    let work = scratch.clone_dir("work");
++    git(
++        &work,
++        &[
++            "-c",
++            "user.name=t",
++            "-c",
++            "user.email=t@example.invalid",
++            "commit",
++            "--allow-empty",
++            "--quiet",
++            "-m",
++            "x",
++        ],
++    );
++    git(
++        &work,
++        &[
++            "push",
++            "--quiet",
++            "origin",
++            "HEAD:refs/heads/main",
++            "HEAD:refs/misc/notes",
++        ],
++    );
++    let clone = scratch.clone_dir("reader");
++
++    let listed = stdout(&sidedb(&clone, &["listdbs"]));
++    let refs: Vec<&str> = listed
++        .lines()
++        .map(|line| line.split('\t').next().unwrap())
++        .collect();
++    assert_eq!(refs, ["refs/app/data", "refs/other/data"], "{listed}");
++
++    let output = sidedb(&clone, &["export", "--json"]);
++    assert_eq!(output.status.code(), Some(1));
++    assert_eq!(
++        stderr(&output),
++        "Error: the refs of origin hold several databases, refs/app/data, refs/other/data: name one with --db\n"
++    );
++    assert_eq!(stdout(&output), "");
++
++    for (data_ref, ids) in [(DATA_REF, &first), ("refs/other/data", &second)] {
++        let output = sidedb(&clone, &["export", "--json", "--db", data_ref]);
++        assert!(output.status.success(), "{}", stderr(&output));
++        assert_eq!(&exported(&stdout(&output)), ids);
++    }
++
++    let output = sidedb(&clone, &["export", "--json", "--db", "refs/misc/notes"]);
++    assert_eq!(output.status.code(), Some(1));
++    assert_eq!(
++        stderr(&output),
++        "Error: no database refs/misc/notes among the refs of origin: there are refs/app/data, refs/other/data\n"
++    );
++}
++
++#[test]
++fn a_remote_without_a_database_says_so() {
++    let scratch = Scratch::new("none");
++    let clone = scratch.clone_dir("reader");
++    let listed = sidedb(&clone, &["listdbs"]);
++    assert!(listed.status.success());
++    assert_eq!(stdout(&listed), "");
++    assert_eq!(stderr(&listed), "no database among the refs of origin\n");
++    let output = sidedb(&clone, &["export", "--json"]);
++    assert_eq!(output.status.code(), Some(1));
++    assert_eq!(
++        stderr(&output),
++        "Error: no database among the refs of origin\n"
++    );
++}
++
++#[test]
++fn another_folder_and_another_remote_are_named_by_argument() {
++    let scratch = Scratch::new("args");
++    scratch.database(DATA_REF, &["First"]);
++    let clone = scratch.clone_dir("reader");
++    git(&clone, &["remote", "rename", "origin", "upstream"]);
++    // Run from elsewhere, with -C; the remote named by --remote
++    let output = sidedb(
++        &scratch.0,
++        &[
++            "-C",
++            clone.to_str().unwrap(),
++            "--remote",
++            "upstream",
++            "listdbs",
++        ],
++    );
++    assert!(
++        stdout(&output).starts_with("refs/app/data\t1 item\t"),
++        "{}",
++        stderr(&output)
++    );
++    // A remote by URL works the same
++    let url = scratch.remote();
++    let output = sidedb(&clone, &["--remote", url.to_str().unwrap(), "listdbs"]);
++    assert!(
++        stdout(&output).starts_with("refs/app/data\t1 item\t"),
++        "{}",
++        stderr(&output)
++    );
++}
++
++#[test]
++fn a_folder_that_isnt_a_clone_or_a_remote_that_isnt_there_fails_with_gits_message() {
++    let scratch = Scratch::new("fails");
++    let clone = scratch.clone_dir("reader");
++    git(
++        &clone,
++        &[
++            "remote",
++            "set-url",
++            "origin",
++            scratch.0.join("gone.git").to_str().unwrap(),
++        ],
++    );
++    let output = sidedb(&clone, &["listdbs"]);
++    assert_eq!(output.status.code(), Some(1));
++    assert!(
++        stderr(&output).starts_with("Error: reading the refs of origin: git ls-remote: "),
++        "{}",
++        stderr(&output)
++    );
++    let output = sidedb(&scratch.0, &["--offline", "listdbs"]);
++    assert_eq!(output.status.code(), Some(1));
++    assert!(
++        stderr(&output).starts_with("Error: reading the clone's copy of origin's refs"),
++        "{}",
++        stderr(&output)
++    );
++}
++
++#[test]
++fn wrong_arguments_print_the_usage() {
++    let cases: [&[&str]; 5] = [
++        &[],
++        &["export"],
++        &["export", "--yaml"],
++        &["export", "--json", "not-an-id"],
++        &["import", "--json"],
++    ];
++    for args in cases {
++        let output = sidedb(Path::new("."), args);
++        assert_eq!(output.status.code(), Some(2), "{args:?}");
++        // clap's error, then the usage or a pointer to --help
++        let said = stderr(&output);
++        assert!(
++            said.starts_with("error: ") || said.starts_with("Read the sidedb"),
++            "{args:?}: {said}"
++        );
++        assert!(
++            said.contains("Usage: sidedb") || said.contains("--help"),
++            "{args:?}: {said}"
++        );
++        assert_eq!(output.stdout.len(), 0, "{args:?}");
++    }
++}
++
++#[test]
++fn help_and_version_are_printed() {
++    let help = stdout(&sidedb(Path::new("."), &["export", "--help"]));
++    for flag in [
++        "--json",
++        "--db <REF>",
++        "[ID]...",
++        "--offline",
++        "--remote <REMOTE>",
++        "-C <FOLDER>",
++    ] {
++        assert!(help.contains(flag), "{flag}: {help}");
++    }
++    assert!(stdout(&sidedb(Path::new("."), &["--help"])).contains("listdbs"));
++    let version = sidedb(Path::new("."), &["--version"]);
++    assert!(version.status.success());
++    assert_eq!(
++        stdout(&version),
++        format!("sidedb {}\n", env!("CARGO_PKG_VERSION"))
++    );
++}
+diff --git a/crates/sidedb-cli/tests/export.rs b/crates/sidedb-cli/tests/export.rs
+deleted file mode 100644
+index d548c9c..0000000
+--- a/crates/sidedb-cli/tests/export.rs
++++ /dev/null
+@@ -1,104 +0,0 @@
+-//! `sidedb export --json` (design §4.4): the binary, run as a user runs it.
+-
+-use std::process::Command;
+-
+-use sidedb::{Change, FieldType, KindSchema, Schema, Store};
+-
+-fn sidedb(args: &[&str]) -> std::process::Output {
+-    Command::new(env!("CARGO_BIN_EXE_sidedb"))
+-        .args(args)
+-        .output()
+-        .unwrap()
+-}
+-
+-fn scratch() -> std::path::PathBuf {
+-    let nanos = std::time::SystemTime::now()
+-        .duration_since(std::time::UNIX_EPOCH)
+-        .unwrap()
+-        .as_nanos();
+-    let dir = std::env::temp_dir().join(format!("sidedb-cli-{}-{nanos}", std::process::id()));
+-    std::fs::create_dir_all(&dir).unwrap();
+-    dir
+-}
+-
+-#[test]
+-fn a_store_is_exported_as_json_on_stdout() {
+-    let dir = scratch();
+-    let path = dir.join("items.sqlite");
+-    let id = {
+-        let schema =
+-            Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar));
+-        let mut store = Store::open(&path, schema).unwrap();
+-        store
+-            .put(Change::create("task").set("title", "Exported"))
+-            .unwrap()
+-    };
+-    let output = sidedb(&["export", "--json", path.to_str().unwrap()]);
+-    assert!(output.status.success(), "{output:?}");
+-    let json = String::from_utf8(output.stdout).unwrap();
+-    assert!(
+-        json.starts_with("{\"sidedb_export\":1,\"items\":["),
+-        "{json}"
+-    );
+-    assert!(
+-        json.contains(&format!("{{\"id\":\"{id}\",\"kind\":\"task\",\"deleted\":false,\"fields\":{{\"title\":\"Exported\"}}")),
+-        "{json}"
+-    );
+-    assert!(json.ends_with("]}\n"), "{json}");
+-    std::fs::remove_dir_all(dir).unwrap();
+-}
+-
+-#[test]
+-fn wrong_arguments_print_the_usage() {
+-    let cases: [&[&str]; 6] = [
+-        &[],
+-        &["export"],
+-        &["export", "items.sqlite"],
+-        &["export", "--json"],
+-        &["export", "--yaml", "items.sqlite"],
+-        &["import", "--json", "items.sqlite"],
+-    ];
+-    for args in cases {
+-        let output = sidedb(args);
+-        assert_eq!(output.status.code(), Some(2), "{args:?}");
+-        assert!(
+-            String::from_utf8_lossy(&output.stderr).contains("Usage: sidedb"),
+-            "{args:?}: {}",
+-            String::from_utf8_lossy(&output.stderr)
+-        );
+-        assert_eq!(output.stdout.len(), 0, "{args:?}");
+-    }
+-}
+-
+-#[test]
+-fn help_and_version_are_printed() {
+-    let help = sidedb(&["export", "--help"]);
+-    assert!(help.status.success());
+-    let help = String::from_utf8(help.stdout).unwrap();
+-    assert!(
+-        help.contains("--json") && help.contains("<STORE>"),
+-        "{help}"
+-    );
+-    let version = sidedb(&["--version"]);
+-    assert!(version.status.success());
+-    assert_eq!(
+-        String::from_utf8(version.stdout).unwrap(),
+-        format!("sidedb {}\n", env!("CARGO_PKG_VERSION"))
+-    );
+-}
+-
+-#[test]
+-fn a_file_it_cant_read_fails_and_isnt_created() {
+-    let dir = scratch();
+-    let missing = dir.join("missing.sqlite");
+-    let output = sidedb(&["export", "--json", missing.to_str().unwrap()]);
+-    assert_eq!(output.status.code(), Some(1));
+-    let stderr = String::from_utf8_lossy(&output.stderr);
+-    assert!(
+-        stderr.starts_with(&format!("Error: opening {}", missing.display())),
+-        "{stderr}"
+-    );
+-    assert_eq!(output.stdout.len(), 0);
+-    assert!(!missing.exists());
+-    std::fs::remove_dir_all(dir).unwrap();
+-}
+diff --git a/docs/design.md b/docs/design.md
+index 6528774..b5dd075 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -354,14 +354,38 @@ for debugging, and what an application's checks read against its schema.
+ **As built (S11):**
+ - `Store::export(out)` writes the JSON, item by item in creation order, deleted ones included. The format is in the
+   crate's docs and is numbered (`sidedb_export: 1`).
+-- The command `sidedb export --json <file>`, in its own crate (`crates/sidedb-cli`, with clap), opens the file with
+-  `Store::open_read_only`. That needs no schema, never
+-  rebuilds the index and changes nothing in the file. Writes and syncs are refused with `Error::ReadOnly`.
++- `Store::open_read_only` opens a store's file without a schema, never rebuilds the index and changes nothing in it.
++  Writes and syncs are refused with `Error::ReadOnly`.
+ - `Store::history(id)` lists the item's commits from Loro's change metadata: peer, Lamport time, time, message,
+   operation count, and whether the document was trimmed.
+   - A write records its time from 0.1, to the second. Documents written before that have none.
+   - Loro may fold a peer's consecutive commits without a message into one.
+ 
++**The command, on git refs (SDB-21):** `sidedb`, in its own crate (`crates/sidedb-cli`, clap and anyhow), runs in a
++clone and finds its data through the refs, never a store file's path.
++- **A database** is a ref whose tree holds `store.json` at its root (§3.2). sidedb doesn't fix the ref's name: the
++  application picks it.
++- `sidedb listdbs` prints each database: its ref, its item count, its format and the Loro version that wrote it.
++- `sidedb export --json [--db <ref>] [ID ...]` prints a database's items, every one without IDs, in the format of
++  `Store::export`. `--db` names the database; without it the only one is read, and none or several fail, saying so.
++  An ID the database doesn't hold fails, naming it, before anything is printed.
++- **Reading never writes:** no push, no replica record, no store file, no ref. Each document gets the checks a sync
++  gives it (§5): one that fails is left out of the export and named on stderr, and the command exits with 1.
++- In the library, `GitRepository::databases` and `GitRepository::export` do the reading, so an application can too.
++- **Where the refs are read from,** and what each costs:
++
++  | Source | How | Cost | Sees |
++  |---|---|---|---|
++  | The remote (the default; `--remote` names it, `origin` by default, or a URL) | `git ls-remote`, then one `git fetch` of the refs that may hold a database, with no destination ref | two round trips, and the objects the clone lacks; the fetch adds objects to the clone (pruned by git's gc while no ref holds them) and writes no ref, not even `FETCH_HEAD` | the remote as it is now, also from a clone that never synced |
++  | The last sync (`--offline`) | `git for-each-ref` on the refs a `GitTransport` fetched (`refs/sidedb/<the remote's hash>/<ref>`), named back as the remote names them | no network, nothing written | the remote as the clone's last sync left it; nothing in a clone that never synced |
++
++  The remote is the default because the command is for looking at what the replicas share: a clone that hasn't
++  synced, or synced long ago, would show a stale or empty answer without saying so. `--offline` is for no network, or
++  to see what this clone last merged.
++- A remote's refs that may hold a database are those under `refs/`, outside `refs/heads/`, `refs/tags/` and the refs
++  hosts keep for reviews and builds (GitHub's `refs/pull/`; GitLab's `refs/merge-requests/`, `refs/keep-around/`,
++  `refs/pipelines/`, `refs/environments/`; Gerrit's `refs/changes/`). Each is read with one `git ls-tree`.
++
+ ## 5. Security
+ 
+ - **A new place data comes from:** the remote's ref, written by anyone with push rights, without a pull request anyone
+@@ -377,6 +401,13 @@ for debugging, and what an application's checks read against its schema.
+ - **git runs with fixed arguments,** never with item text: an item ID, a blob ID or a ref name the application gave
+   (checked with `git check-ref-format`, and refused under `refs/heads/` or `refs/tags/`), always after `--` where git
+   takes one. Its errors carry git's stderr, never item text.
++- **The `sidedb` command** (SDB-21) reads the remote's refs, all of them, not only an application's own. A ref name
++  from `git ls-remote` is the remote's: one that isn't under `refs/` with only letters, digits, `-`, `_`, `.` and `/`
++  (no `..`, `//`, or trailing `/` or `.lock`) is ignored, and the names kept reach git on stdin, never as arguments.
++  A ref's tree is read whatever it holds: without `store.json` it isn't a database. Each exported document is checked
++  as a sync checks it (its size, its header, the item it claims to be), and one that fails is left out and named.
++  Blobs are read 16 at a time, at most 256 MiB with every one at the document limit; as in a sync, a blob is read
++  whole before its size is checked. The command writes nothing: no ref, no store file, no push.
+ - **The folder transport** (S5): a folder replicas share, written by anyone who can write to it. Its documents and
+   version files get the same checks as the ref's; a file not named after an item ID is ignored.
+ - **Malformed input:** a corrupt or hostile document must fail to import with an error, never crash the application or
+@@ -406,7 +437,8 @@ for debugging, and what an application's checks read against its schema.
+   their own kinds.
+ - **Its API, in one breath:** `Store::open(path, schema)`, `get`, `put` (a change: fields, links, a message),
+   `query`, `links_of`, `search`, `history`, `sync(transport)`, `export`. Plus the `Transport` trait and the hooks.
+-  As built (S11), also `Store::open_read_only`, `derived`, `events`, `event_counts` and `trim`.
++  As built (S11), also `Store::open_read_only`, `derived`, `events`, `event_counts` and `trim`; and (SDB-21)
++  `GitRepository` with `databases` and `export`, which read a git ref's database without a store (§4.4).
+ - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
+ 
+ ## 7. Implementation, in order
+diff --git a/src/lib.rs b/src/lib.rs
+index 3223aa5..76df6fc 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -77,9 +77,11 @@
+ //!
+ //! # Reading without Loro
+ //!
+-//! [`Store::export`] writes every item as JSON: its fields, links and a summary of its history. The same comes out of
+-//! the `sidedb export --json <store file>` command (the `sidedb-cli` crate), which opens the file with
+-//! [`Store::open_read_only`] and changes nothing in it. The format:
++//! [`Store::export`] writes every item as JSON: its fields, links and a summary of its history. [`GitRepository`]
++//! writes the same from a git ref, without a store: [`GitRepository::databases`] finds the refs that hold a database
++//! (a `store.json` at their tree's root), and [`GitRepository::export`] reads one, checking each document as a sync
++//! does. It writes nothing. The `sidedb` command (the `sidedb-cli` crate) runs them in a clone: `sidedb listdbs`, and
++//! `sidedb export --json [--db <ref>] [ID ...]`. The format:
+ //!
+ //! ```json
+ //! {"sidedb_export":1,"items":[
+@@ -116,8 +118,9 @@ pub use query::{Direction, Edge, Query};
+ pub use schema::{FieldType, Kind, KindSchema, Schema};
+ pub use store::Store;
+ pub use sync::{
+-    ConcurrentWrite, FolderTransport, GitTransport, Refusal, RefusedItem, RemoteItem,
+-    ReplicaRecord, SyncLimits, SyncReport, Transport, TransportError, Version,
++    ConcurrentWrite, FolderTransport, GitDatabase, GitRepository, GitTransport, RefSource, Refusal,
++    RefusedItem, RemoteItem, ReplicaRecord, SyncLimits, SyncReport, Transport, TransportError,
++    Version,
+ };
+ pub use value::{Scalar, Value};
+ 
+diff --git a/src/store/sync.rs b/src/store/sync.rs
+index 4c43bf7..f6c4eb4 100644
+--- a/src/store/sync.rs
++++ b/src/store/sync.rs
+@@ -236,17 +236,10 @@ pub(crate) fn merge_document(
+     id: ItemId,
+     bytes: &[u8],
+ ) -> Result<Result<Vec<ConcurrentWrite>, Refusal>> {
+-    if LoroDoc::decode_import_blob_meta(bytes, true).is_err() {
+-        return Ok(Err(Refusal::Corrupt));
+-    }
+-    // Read alone first: merged into ours, another item's `id` would be a concurrent write ours could win, unseen
+-    let incoming = LoroDoc::new();
+-    if incoming.import(bytes).is_err() {
+-        return Ok(Err(Refusal::Corrupt));
+-    }
+-    if Item::read(id, &incoming).is_err() {
+-        return Ok(Err(Refusal::WrongItem));
+-    }
++    let incoming = match crate::sync::checked_document(id, bytes) {
++        Ok((incoming, _)) => incoming,
++        Err(refusal) => return Ok(Err(refusal)),
++    };
+     let theirs = incoming.oplog_vv();
+ 
+     let ours = db::load(tx, id)?;
+diff --git a/src/sync.rs b/src/sync.rs
+index def727a..65567a7 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -10,12 +10,27 @@ mod git;
+ use std::fmt;
+ use std::time::Duration;
+ 
+-use loro::VersionVector;
++use loro::{LoroDoc, VersionVector};
+ 
+-use crate::{ItemId, ReplicaId, Scalar};
++use crate::{Item, ItemId, ReplicaId, Scalar};
+ 
+ pub use folder::FolderTransport;
+-pub use git::GitTransport;
++pub use git::{GitDatabase, GitRepository, GitTransport, RefSource};
++
++/// The document `bytes` hold, read on its own, and its item: every document from a transport is checked so before it's
++/// merged or read (design §5). Its size is checked first, by the caller, against [`SyncLimits::document_bytes`].
++pub(crate) fn checked_document(id: ItemId, bytes: &[u8]) -> Result<(LoroDoc, Item), Refusal> {
++    if LoroDoc::decode_import_blob_meta(bytes, true).is_err() {
++        return Err(Refusal::Corrupt);
++    }
++    // Read alone first: merged into ours, another item's `id` would be a concurrent write ours could win, unseen
++    let doc = LoroDoc::new();
++    if doc.import(bytes).is_err() {
++        return Err(Refusal::Corrupt);
++    }
++    let item = Item::read(id, &doc).map_err(|_| Refusal::WrongItem)?;
++    Ok((doc, item))
++}
+ 
+ /// The version of an item's document: which changes, by which peers, it holds.
+ ///
+diff --git a/src/sync/git.rs b/src/sync/git.rs
+index 6344f5a..0eb8da2 100644
+--- a/src/sync/git.rs
++++ b/src/sync/git.rs
+@@ -47,6 +47,9 @@ pub(crate) struct GitOutput {
+ }
+ 
+ mod command_line;
++mod repository;
++
++pub use repository::{GitDatabase, GitRepository, RefSource};
+ 
+ /// One ref of a remote, through a clone.
+ #[derive(Debug)]
+@@ -166,17 +169,8 @@ impl GitTransport {
+         checked(&*self.git, args, input, env)
+     }
+ 
+-    /// Reads blobs through one `git cat-file --batch`; a blob git lacks is left out.
+     fn cat_blobs(&self, oids: &[&str]) -> Result<Vec<(String, Vec<u8>)>, TransportError> {
+-        if oids.is_empty() {
+-            return Ok(Vec::new());
+-        }
+-        let request: String = oids.iter().fold(String::new(), |mut request, oid| {
+-            let _ = writeln!(request, "{oid}");
+-            request
+-        });
+-        let output = self.git_with(&["cat-file", "--batch"], Some(request.as_bytes()), &[])?;
+-        parse_batch(oids, &output.stdout)
++        cat_blobs(&*self.git, oids)
+     }
+ 
+     /// One blob, through `git cat-file --batch`: empty when git lacks it.
+@@ -696,6 +690,19 @@ fn checked(
+     }
+ }
+ 
++/// Reads blobs through one `git cat-file --batch`; a blob git lacks is left out.
++fn cat_blobs(git: &dyn Git, oids: &[&str]) -> Result<Vec<(String, Vec<u8>)>, TransportError> {
++    if oids.is_empty() {
++        return Ok(Vec::new());
++    }
++    let request: String = oids.iter().fold(String::new(), |mut request, oid| {
++        let _ = writeln!(request, "{oid}");
++        request
++    });
++    let output = checked(git, &["cat-file", "--batch"], Some(request.as_bytes()), &[])?;
++    parse_batch(oids, &output.stdout)
++}
++
+ /// The blobs in `git cat-file --batch`'s answer to `oids`, in their order: each is `<oid> <type> <size>`, then its
+ /// bytes and a newline, or `<oid> missing`. A missing object or one that isn't a blob is left out.
+ fn parse_batch(oids: &[&str], stdout: &[u8]) -> Result<Vec<(String, Vec<u8>)>, TransportError> {
+@@ -737,37 +744,61 @@ fn unique(prefix: &str) -> String {
+     format!("{prefix}-{}-{n}.tmp", std::process::id())
+ }
+ 
++/// What a ref's `store.json` says (design §3.2). Only its three values are read, without a JSON parser: a field that's
++/// missing or doesn't read counts as this sidedb's own value (no Loro version for `loro`), and the rest is ignored.
++#[derive(Debug, Clone, PartialEq, Eq)]
++struct StoreJson {
++    format: u64,
++    fan_out: u64,
++    loro: Option<String>,
++}
++
++impl StoreJson {
++    fn parse(bytes: &[u8]) -> Self {
++        let json = String::from_utf8_lossy(bytes);
++        // What follows `"key":`, its leading spaces skipped
++        let value_of = |key: &str| -> Option<&str> {
++            let at = json.find(&format!("\"{key}\""))?;
++            let rest = json[at + key.len() + 2..].trim_start();
++            Some(rest.strip_prefix(':')?.trim_start())
++        };
++        let number = |key: &str, default: u64| -> u64 {
++            let Some(value) = value_of(key) else {
++                return default;
++            };
++            let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
++            digits.parse().unwrap_or(default)
++        };
++        let loro = value_of("loro")
++            .and_then(|value| value.strip_prefix('"'))
++            .and_then(|value| value.split_once('"'))
++            .map(|(version, _)| version.to_owned());
++        Self {
++            format: number("format", STORE_FORMAT),
++            fan_out: number("fan_out", 2),
++            loro,
++        }
++    }
++
++    /// Refuses a store of a later format or another fan-out: this sidedb neither reads nor writes it.
++    fn check(&self) -> Result<(), TransportError> {
++        if self.format > STORE_FORMAT || self.fan_out != 2 {
++            return Err(TransportError::UnsupportedStore {
++                found: self.format,
++                fan_out: self.fan_out,
++                supported: STORE_FORMAT,
++            });
++        }
++        Ok(())
++    }
++}
++
+ /// Refuses a `store.json` of a later format or another fan-out, and returns the Loro version that wrote it when it's
+-/// later than this sidedb's (design §4.3). Only its three values are read, without a JSON parser: a field that's
+-/// missing or doesn't read counts as this sidedb's own value, and the rest is ignored.
++/// later than this sidedb's (design §4.3).
+ fn check_store_json(bytes: &[u8]) -> Result<Option<String>, TransportError> {
+-    let json = String::from_utf8_lossy(bytes);
+-    // What follows `"key":`, its leading spaces skipped
+-    let value_of = |key: &str| -> Option<&str> {
+-        let at = json.find(&format!("\"{key}\""))?;
+-        let rest = json[at + key.len() + 2..].trim_start();
+-        Some(rest.strip_prefix(':')?.trim_start())
+-    };
+-    let number = |key: &str, default: u64| -> u64 {
+-        let Some(value) = value_of(key) else {
+-            return default;
+-        };
+-        let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+-        digits.parse().unwrap_or(default)
+-    };
+-    let (found, fan_out) = (number("format", STORE_FORMAT), number("fan_out", 2));
+-    if found > STORE_FORMAT || fan_out != 2 {
+-        return Err(TransportError::UnsupportedStore {
+-            found,
+-            fan_out,
+-            supported: STORE_FORMAT,
+-        });
+-    }
+-    let loro = value_of("loro")
+-        .and_then(|value| value.strip_prefix('"'))
+-        .and_then(|value| value.split_once('"'))
+-        .map(|(version, _)| version.to_owned());
+-    Ok(loro.filter(|version| is_newer_loro(version)))
++    let store = StoreJson::parse(bytes);
++    store.check()?;
++    Ok(store.loro.filter(|version| is_newer_loro(version)))
+ }
+ 
+ /// The version a blob's header names. A blob whose header doesn't read lists with an empty version: nothing to pull,
+@@ -822,6 +853,8 @@ fn from_hex(hex: &str) -> Option<Vec<u8>> {
+         .collect()
+ }
+ 
++#[cfg(test)]
++mod scripted;
+ #[cfg(test)]
+ mod transport_tests;
+ 
+diff --git a/src/sync/git/command_line.rs b/src/sync/git/command_line.rs
+index 8ef0680..8536bdb 100644
+--- a/src/sync/git/command_line.rs
++++ b/src/sync/git/command_line.rs
+@@ -6,7 +6,7 @@ use std::io::Write;
+ use std::path::PathBuf;
+ use std::process::{Command, Stdio};
+ 
+-use super::{Git, GitOutput, GitTransport};
++use super::{Git, GitOutput, GitRepository, GitTransport, RefSource};
+ use crate::sync::TransportError;
+ 
+ /// The `git` program, run in a clone.
+@@ -83,3 +83,10 @@ impl GitTransport {
+         )
+     }
+ }
++
++impl GitRepository {
++    /// The databases of the git repository at `repo` (a clone, or any folder in one), read from `source`.
++    pub fn new(repo: impl Into<PathBuf>, source: RefSource) -> Self {
++        Self::with_git(Box::new(GitCommandLine { repo: repo.into() }), source)
++    }
++}
+diff --git a/src/sync/git/repository.rs b/src/sync/git/repository.rs
+new file mode 100644
+index 0000000..b95e28d
+--- /dev/null
++++ b/src/sync/git/repository.rs
+@@ -0,0 +1,280 @@
++//! A clone's databases, read through git and never written (design §4.4): what the `sidedb` command lists and exports.
++
++use std::collections::{BTreeSet, HashMap};
++use std::io::Write;
++
++use super::{Git, GitOutput, StoreJson, TreeListing, cat_blobs, checked, fnv1a, text};
++use crate::sync::{Refusal, RefusedItem, SyncLimits, TransportError, checked_document};
++use crate::{Error, History, ItemId, Result};
++
++/// How many blobs an export reads at once: with each at [`SyncLimits::document_bytes`], 256 MiB, a sync's pull limit.
++const EXPORT_BATCH: usize = 16;
++
++/// Where a [`GitRepository`] reads the refs: what the remote holds now, or the copy of it the clone's last sync left.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum RefSource {
++    /// The remote, by name or URL, as it is now: one `git ls-remote`, then one `git fetch` of the refs that may hold a
++    /// database. The fetch adds git objects to the clone and writes no ref.
++    Remote(String),
++    /// The refs a [`GitTransport`](crate::GitTransport) syncing with the remote (a name or URL) fetched into the
++    /// clone, as its last sync left them: no network, and nothing written.
++    LastSync(String),
++}
++
++/// A database: a ref whose tree holds sidedb's `store.json` at its root (design §3.2), as one commit has it.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct GitDatabase {
++    data_ref: String,
++    commit: String,
++    store: StoreJson,
++    /// Its items, in ID order, each with its blob.
++    items: Vec<(ItemId, String)>,
++}
++
++impl GitDatabase {
++    /// The ref, as the application names it on the remote (`refs/atm/items`).
++    #[must_use]
++    pub fn data_ref(&self) -> &str {
++        &self.data_ref
++    }
++
++    /// The commit it was read at.
++    #[must_use]
++    pub fn commit(&self) -> &str {
++        &self.commit
++    }
++
++    /// How many items it holds: its tree's item documents.
++    #[must_use]
++    pub fn items(&self) -> usize {
++        self.items.len()
++    }
++
++    /// The store format its `store.json` names (1 when it names none).
++    #[must_use]
++    pub fn format(&self) -> u64 {
++        self.store.format
++    }
++
++    /// The Loro version that last wrote it, when its `store.json` names one.
++    #[must_use]
++    pub fn loro(&self) -> Option<&str> {
++        self.store.loro.as_deref()
++    }
++}
++
++/// A git repository's databases, read and never written: no push, no replica record, no store file.
++#[derive(Debug)]
++pub struct GitRepository {
++    git: Box<dyn Git>,
++    source: RefSource,
++}
++
++impl GitRepository {
++    /// [`GitRepository::new`], running its commands through `git`.
++    pub(crate) fn with_git(git: Box<dyn Git>, source: RefSource) -> Self {
++        Self { git, source }
++    }
++
++    /// Where it reads the refs.
++    #[must_use]
++    pub fn source(&self) -> &RefSource {
++        &self.source
++    }
++
++    fn git(&self, args: &[&str]) -> Result<GitOutput, TransportError> {
++        checked(&*self.git, args, None, &[])
++    }
++
++    /// Every database among the source's refs, in the order of their names. A ref may hold any tree: one without
++    /// `store.json` at its root isn't a database, and isn't listed.
++    ///
++    /// # Errors
++    /// [`TransportError::Git`] when git fails: the remote can't be reached, or the folder isn't a git repository.
++    pub fn databases(&self) -> Result<Vec<GitDatabase>, TransportError> {
++        let refs = match &self.source {
++            RefSource::Remote(remote) => self.remote_refs(remote)?,
++            RefSource::LastSync(remote) => self.synced_refs(remote)?,
++        };
++        let mut found = Vec::new();
++        for (data_ref, commit) in refs {
++            let tree = self.git(&["ls-tree", "-r", "-z", &commit, "--", "items", "store.json"])?;
++            let listing = TreeListing::parse(&tree.stdout);
++            if let Some(store_json) = listing.store_json {
++                found.push((data_ref, commit, store_json, listing.items));
++            }
++        }
++        let oids: Vec<&str> = found.iter().map(|(_, _, oid, _)| oid.as_str()).collect();
++        let blobs: HashMap<String, Vec<u8>> = cat_blobs(&*self.git, &oids)?.into_iter().collect();
++        Ok(found
++            .into_iter()
++            .map(|(data_ref, commit, store_json, mut items)| {
++                items.sort();
++                GitDatabase {
++                    data_ref,
++                    commit,
++                    store: StoreJson::parse(blobs.get(&store_json).map_or(&[][..], Vec::as_slice)),
++                    items,
++                }
++            })
++            .collect())
++    }
++
++    /// The remote's refs that may hold a database, each with its commit, fetched into the clone's objects.
++    fn remote_refs(&self, remote: &str) -> Result<Vec<(String, String)>, TransportError> {
++        let listed = self.git(&["ls-remote", "--", remote])?;
++        let mut refs: Vec<(String, String)> = text(&listed)
++            .lines()
++            .filter_map(|line| {
++                let (commit, name) = line.split_once('\t')?;
++                (is_object_id(commit) && may_hold_a_database(name))
++                    .then(|| (name.to_owned(), commit.to_owned()))
++            })
++            .collect();
++        refs.sort();
++        if refs.is_empty() {
++            return Ok(refs);
++        }
++        // Named on stdin, never as arguments: a remote may have many, and their names are the remote's
++        let names = refs.iter().fold(String::new(), |mut names, (name, _)| {
++            names.push_str(name);
++            names.push('\n');
++            names
++        });
++        checked(
++            &*self.git,
++            &[
++                "fetch",
++                "--no-tags",
++                "--no-write-fetch-head",
++                "--stdin",
++                "--",
++                remote,
++            ],
++            Some(names.as_bytes()),
++            &[],
++        )?;
++        Ok(refs)
++    }
++
++    /// The refs a sync with `remote` fetched (`refs/sidedb/<the remote's hash>/<ref>`), named as the remote names them.
++    fn synced_refs(&self, remote: &str) -> Result<Vec<(String, String)>, TransportError> {
++        let prefix = format!("refs/sidedb/{:016x}", fnv1a(remote.as_bytes()));
++        let listed = self.git(&[
++            "for-each-ref",
++            "--format=%(objectname) %(refname)",
++            "--",
++            &prefix,
++        ])?;
++        let mut refs: Vec<(String, String)> = text(&listed)
++            .lines()
++            .filter_map(|line| {
++                let (commit, name) = line.split_once(' ')?;
++                let rest = name.strip_prefix(&prefix)?.strip_prefix('/')?;
++                Some((format!("refs/{rest}"), commit.to_owned()))
++            })
++            .collect();
++        refs.sort();
++        Ok(refs)
++    }
++
++    /// Writes the database's items as JSON, in the format of [`Store::export`](crate::Store::export): every item when
++    /// `ids` is empty, else the items it names, in ID order either way. Every document is checked as a sync checks it
++    /// (design §5): its size, its header, and that it is the item it's stored as. One that fails is left out, and
++    /// returned with the reason.
++    ///
++    /// # Errors
++    /// [`Error::ItemNotFound`] for the first of `ids` the database doesn't hold, before anything is written;
++    /// [`Error::Transport`] for a store of a format this sidedb doesn't read, or when git fails; [`Error::Io`] when
++    /// `out` can't be written.
++    pub fn export(
++        &self,
++        database: &GitDatabase,
++        ids: &[ItemId],
++        out: &mut dyn Write,
++    ) -> Result<Vec<RefusedItem>> {
++        database.store.check()?;
++        let selected: Vec<&(ItemId, String)> = if ids.is_empty() {
++            database.items.iter().collect()
++        } else {
++            let mut selected = Vec::new();
++            for id in ids.iter().collect::<BTreeSet<_>>() {
++                let at = database
++                    .items
++                    .binary_search_by_key(id, |(item, _)| *item)
++                    .map_err(|_| Error::ItemNotFound(*id))?;
++                selected.push(&database.items[at]);
++            }
++            selected
++        };
++        let limit = SyncLimits::default().document_bytes;
++        let mut refused = Vec::new();
++        let mut first = true;
++        crate::export::write_header(out)?;
++        for batch in selected.chunks(EXPORT_BATCH) {
++            let oids: Vec<&str> = batch.iter().map(|(_, oid)| oid.as_str()).collect();
++            let blobs: HashMap<String, Vec<u8>> =
++                cat_blobs(&*self.git, &oids)?.into_iter().collect();
++            for (id, oid) in batch {
++                let bytes = blobs.get(oid).ok_or_else(|| TransportError::Git {
++                    command: "cat-file".into(),
++                    stderr: format!("{oid}: no such blob in the clone"),
++                })?;
++                if bytes.len() > limit {
++                    refused.push(RefusedItem {
++                        item: *id,
++                        reason: Refusal::TooLarge {
++                            bytes: bytes.len(),
++                            limit,
++                        },
++                    });
++                    continue;
++                }
++                match checked_document(*id, bytes) {
++                    Ok((doc, item)) => {
++                        crate::export::write_item(out, &item, &History::of(&doc), first)?;
++                        first = false;
++                    }
++                    Err(reason) => refused.push(RefusedItem { item: *id, reason }),
++                }
++            }
++        }
++        crate::export::write_footer(out)?;
++        Ok(refused)
++    }
++}
++
++/// An object ID as git prints it: 40 hex digits (SHA-1), or 64 (SHA-256).
++fn is_object_id(text: &str) -> bool {
++    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
++}
++
++/// Whether a remote's ref may hold a database (design §5): under `refs/`, outside branches and tags and the refs hosts
++/// keep for reviews and builds, named only with letters, digits, `-`, `_`, `.` and `/`, as an application's data ref
++/// is. Any other name is the remote's, unchecked, and never reaches a git command.
++fn may_hold_a_database(name: &str) -> bool {
++    const NOT_DATA: [&str; 8] = [
++        "refs/heads/",
++        "refs/tags/",
++        "refs/pull/",           // GitHub
++        "refs/merge-requests/", // GitLab
++        "refs/keep-around/",    // GitLab
++        "refs/pipelines/",      // GitLab
++        "refs/environments/",   // GitLab
++        "refs/changes/",        // Gerrit
++    ];
++    name.starts_with("refs/")
++        && !NOT_DATA.iter().any(|prefix| name.starts_with(prefix))
++        && name.len() <= 255
++        && name
++            .bytes()
++            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
++        && !name.contains("..")
++        // As git refuses: an empty part (`//`, a trailing `/`), one starting with `.`, or one ending in `.lock`
++        && name.split('/').all(|part| {
++            !part.is_empty() && !part.starts_with('.') && part.strip_suffix(".lock").is_none()
++        })
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/src/sync/git/repository/tests.rs b/src/sync/git/repository/tests.rs
+new file mode 100644
+index 0000000..5250f92
+--- /dev/null
++++ b/src/sync/git/repository/tests.rs
+@@ -0,0 +1,546 @@
++//! [`GitRepository`] against a scripted git ([`super::super::scripted`]). Real git is in `crates/sidedb-cli/tests/`.
++
++use super::super::scripted::{Answer, ScriptedGit, prints, tree};
++use super::*;
++use crate::{Change, FieldType, KindSchema, Schema, Store};
++
++const C1: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
++const C2: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
++const C3: &str = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
++/// `fnv1a("origin")`: where a sync with `origin` keeps its copies of the remote's refs.
++const SYNCED: &str = "refs/sidedb/b9eae4fe785a14cf";
++
++fn repository(git: &ScriptedGit, source: RefSource) -> GitRepository {
++    GitRepository::with_git(Box::new(git.clone()), source)
++}
++
++fn remote(git: &ScriptedGit) -> GitRepository {
++    repository(git, RefSource::Remote("origin".into()))
++}
++
++fn ls_tree(commit: &str) -> [&str; 7] {
++    ["ls-tree", "-r", "-z", commit, "--", "items", "store.json"]
++}
++
++fn fetch(git: &ScriptedGit) {
++    git.expect(
++        &[
++            "fetch",
++            "--no-tags",
++            "--no-write-fetch-head",
++            "--stdin",
++            "--",
++            "origin",
++        ],
++        prints(""),
++    );
++}
++
++/// Items as sidedb writes them: each a task with a title, its document and ID, in ID order.
++fn items(count: usize) -> Vec<(ItemId, Vec<u8>)> {
++    let schema = Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar));
++    let mut store = Store::in_memory(schema).unwrap();
++    (0..count)
++        .map(|n| {
++            let id = store
++                .put(Change::create("task").set("title", format!("Task {n}").as_str()))
++                .unwrap();
++            (id, store.snapshot(id))
++        })
++        .collect()
++}
++
++const STORE_JSON: &str = "{\"format\":1,\"fan_out\":2,\"loro\":\"1.21.1\"}\n";
++
++/// A database's tree at `commit`: `store.json` and the items, whose blobs git has.
++fn expect_tree(git: &ScriptedGit, commit: &str, items: &[(ItemId, Vec<u8>)], store_json: &str) {
++    let mut entries = vec![("store.json".to_owned(), git.object(store_json.as_bytes()))];
++    // A file that isn't an item is no item
++    entries.push(("items/README".into(), git.object(b"notes")));
++    for (id, bytes) in items {
++        entries.push((super::super::path_of_item(*id), git.object(bytes)));
++    }
++    let entries: Vec<(&str, &str)> = entries
++        .iter()
++        .map(|(p, o)| (p.as_str(), o.as_str()))
++        .collect();
++    git.expect(&ls_tree(commit), tree(&entries));
++}
++
++/// The one database at `refs/app/data`, read from the remote.
++fn one_database(git: &ScriptedGit, items: &[(ItemId, Vec<u8>)]) -> GitDatabase {
++    git.expect(
++        &["ls-remote", "--", "origin"],
++        prints(&format!("{C1}\trefs/app/data\n")),
++    );
++    fetch(git);
++    expect_tree(git, C1, items, STORE_JSON);
++    git.expect(&["cat-file", "--batch"], Answer::Objects);
++    let mut found = remote(git).databases().unwrap();
++    assert_eq!(found.len(), 1);
++    found.pop().unwrap()
++}
++
++fn export(
++    git: &ScriptedGit,
++    database: &GitDatabase,
++    ids: &[ItemId],
++) -> (Result<Vec<RefusedItem>>, String) {
++    let mut out = Vec::new();
++    let result = remote(git).export(database, ids, &mut out);
++    (result, String::from_utf8(out).unwrap())
++}
++
++/// The IDs in an export, in its order.
++fn exported(json: &str) -> Vec<ItemId> {
++    json.lines()
++        .filter_map(|line| line.strip_prefix("{\"id\":\"")?.get(..36)?.parse().ok())
++        .collect()
++}
++
++#[test]
++fn a_remote_without_a_ref_that_may_hold_a_database_has_none_and_nothing_is_fetched() {
++    for listed in [
++        String::new(),
++        format!("{C1}\tHEAD\n{C1}\trefs/heads/main\n{C2}\trefs/tags/v1\n{C2}\trefs/tags/v1^{{}}\n"),
++    ] {
++        let git = ScriptedGit::default();
++        git.expect(&["ls-remote", "--", "origin"], prints(&listed));
++        assert_eq!(remote(&git).databases().unwrap(), []);
++        git.assert_done();
++    }
++}
++
++#[test]
++fn the_remotes_databases_are_listed_with_their_items_format_and_loro() {
++    let git = ScriptedGit::default();
++    let stored = items(3);
++    git.expect(
++        &["ls-remote", "--", "origin"],
++        prints(&format!(
++            "{C1}\tHEAD\n{C1}\trefs/heads/main\n{C3}\trefs/z/other\n{C2}\trefs/app/data\n{C1}\trefs/pull/1/head\n\
++             {C1}\trefs/bad name\nnot-an-oid\trefs/app/forged\n"
++        )),
++    );
++    fetch(&git);
++    expect_tree(&git, C2, &stored, STORE_JSON);
++    // A ref of another tree: no store.json at its root, so no database
++    git.expect(&ls_tree(C3), tree(&[("items/x", "0123")]));
++    git.expect(&["cat-file", "--batch"], Answer::Objects);
++    let found = remote(&git).databases().unwrap();
++    git.assert_done();
++    // Only the refs that may hold a database are fetched, named on stdin, in order
++    assert_eq!(
++        git.last("fetch").input.as_deref(),
++        Some(&b"refs/app/data\nrefs/z/other\n"[..])
++    );
++    assert_eq!(found.len(), 1);
++    let database = &found[0];
++    assert_eq!(
++        (database.data_ref(), database.commit(), database.items()),
++        ("refs/app/data", C2, 3)
++    );
++    assert_eq!((database.format(), database.loro()), (1, Some("1.21.1")));
++}
++
++#[test]
++fn a_store_json_that_names_no_values_reads_as_this_sidedbs_and_no_loro() {
++    let git = ScriptedGit::default();
++    git.expect(
++        &["ls-remote", "--", "origin"],
++        prints(&format!("{C1}\trefs/app/data\n")),
++    );
++    fetch(&git);
++    expect_tree(&git, C1, &[], "{}");
++    git.expect(&["cat-file", "--batch"], Answer::Objects);
++    let found = remote(&git).databases().unwrap();
++    assert_eq!(
++        (found[0].format(), found[0].loro(), found[0].items()),
++        (1, None, 0)
++    );
++}
++
++#[test]
++fn several_databases_are_listed_in_the_order_of_their_refs() {
++    let git = ScriptedGit::default();
++    git.expect(
++        &["ls-remote", "--", "origin"],
++        prints(&format!("{C2}\trefs/b/data\n{C1}\trefs/a/data\n")),
++    );
++    fetch(&git);
++    expect_tree(&git, C1, &items(1), STORE_JSON);
++    expect_tree(&git, C2, &items(2), STORE_JSON);
++    git.expect(&["cat-file", "--batch"], Answer::Objects);
++    let found = remote(&git).databases().unwrap();
++    let refs: Vec<_> = found.iter().map(|d| (d.data_ref(), d.items())).collect();
++    assert_eq!(refs, [("refs/a/data", 1), ("refs/b/data", 2)]);
++}
++
++#[test]
++fn a_git_that_fails_fails_the_listing_with_its_message() {
++    let cases: [(&[(&str, Answer)], &str); 3] = [
++        (
++            &[(
++                "ls-remote",
++                Answer::Fails("fatal: 'origin' does not appear to be a git repository"),
++            )],
++            "git ls-remote: fatal: 'origin' does not appear to be a git repository",
++        ),
++        (
++            &[
++                ("ls-remote", prints(&format!("{C1}\trefs/app/data\n"))),
++                ("fetch", Answer::Fails("fatal: unable to access")),
++            ],
++            "git fetch: fatal: unable to access",
++        ),
++        (
++            &[
++                ("ls-remote", prints(&format!("{C1}\trefs/app/data\n"))),
++                ("fetch", prints("")),
++                ("ls-tree", Answer::Fails("fatal: not a tree object")),
++            ],
++            "git ls-tree: fatal: not a tree object",
++        ),
++    ];
++    for (answers, message) in cases {
++        let git = ScriptedGit::default();
++        for (command, answer) in answers.iter().map(|(c, a)| (*c, a)) {
++            let args: Vec<&str> = match command {
++                "ls-remote" => vec!["ls-remote", "--", "origin"],
++                "fetch" => vec![
++                    "fetch",
++                    "--no-tags",
++                    "--no-write-fetch-head",
++                    "--stdin",
++                    "--",
++                    "origin",
++                ],
++                _ => ls_tree(C1).to_vec(),
++            };
++            git.expect(&args, clone(answer));
++        }
++        let error = remote(&git).databases().unwrap_err();
++        assert_eq!(error.to_string(), message);
++    }
++}
++
++fn clone(answer: &Answer) -> Answer {
++    match answer {
++        Answer::Prints(out) => Answer::Prints(out.clone()),
++        Answer::Fails(err) => Answer::Fails(err),
++        Answer::Unstartable => Answer::Unstartable,
++        Answer::Objects => Answer::Objects,
++    }
++}
++
++#[test]
++fn the_last_syncs_copies_are_read_without_the_network_named_as_the_remote_names_them() {
++    let git = ScriptedGit::default();
++    let source = RefSource::LastSync("origin".into());
++    git.expect(
++        &[
++            "for-each-ref",
++            "--format=%(objectname) %(refname)",
++            "--",
++            SYNCED,
++        ],
++        prints(&format!(
++            "{C2}\t{SYNCED}/b/data\n{C2} {SYNCED}/b/data\n{C1} {SYNCED}/a/data\n{C3} refs/sidedb/0000000000000000/x\n"
++        )),
++    );
++    expect_tree(&git, C1, &items(2), STORE_JSON);
++    expect_tree(&git, C2, &items(1), STORE_JSON);
++    git.expect(&["cat-file", "--batch"], Answer::Objects);
++    let repo = repository(&git, source.clone());
++    assert_eq!(repo.source(), &source);
++    let found = repo.databases().unwrap();
++    git.assert_done();
++    let refs: Vec<_> = found.iter().map(|d| (d.data_ref(), d.commit())).collect();
++    assert_eq!(refs, [("refs/a/data", C1), ("refs/b/data", C2)]);
++}
++
++#[test]
++fn the_copies_read_are_where_a_transport_syncing_with_the_remote_keeps_them() {
++    let git = ScriptedGit::default();
++    git.expect(&["check-ref-format", "refs/app/data"], prints(""));
++    git.expect(
++        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
++        prints("/nonexistent/sidedb-unit\n"),
++    );
++    let transport = crate::GitTransport::with_git(
++        Box::new(git.clone()),
++        "origin".into(),
++        "refs/app/data".into(),
++    )
++    .unwrap();
++    assert_eq!(transport.tracking_ref, format!("{SYNCED}/app/data"));
++}
++
++#[test]
++fn a_clone_that_never_synced_has_no_copies() {
++    let git = ScriptedGit::default();
++    git.expect(
++        &[
++            "for-each-ref",
++            "--format=%(objectname) %(refname)",
++            "--",
++            SYNCED,
++        ],
++        prints(""),
++    );
++    let repo = repository(&git, RefSource::LastSync("origin".into()));
++    assert_eq!(repo.databases().unwrap(), []);
++}
++
++#[test]
++fn every_item_is_exported_in_id_order_as_the_store_exports_it() {
++    let git = ScriptedGit::default();
++    let stored = items(3);
++    let database = one_database(&git, &stored);
++    git.expect(&["cat-file", "--batch"], Answer::Objects);
++    let (result, json) = export(&git, &database, &[]);
++    assert_eq!(result.unwrap(), []);
++    git.assert_done();
++    let ids: Vec<ItemId> = stored.iter().map(|(id, _)| *id).collect();
++    assert_eq!(exported(&json), ids);
++    assert!(
++        json.starts_with("{\"sidedb_export\":1,\"items\":[\n{\"id\":"),
++        "{json}"
++    );
++    assert!(json.contains("\"fields\":{\"title\":\"Task 0\"}"), "{json}");
++    assert!(json.ends_with("\n]}\n"), "{json}");
++}
++
++#[test]
++fn an_empty_database_exports_no_items() {
++    let git = ScriptedGit::default();
++    let database = one_database(&git, &[]);
++    let (result, json) = export(&git, &database, &[]);
++    assert_eq!(result.unwrap(), []);
++    assert_eq!(json, "{\"sidedb_export\":1,\"items\":[\n]}\n");
++}
++
++#[test]
++fn the_items_named_are_exported_once_each_in_id_order() {
++    let git = ScriptedGit::default();
++    let stored = items(4);
++    let database = one_database(&git, &stored);
++    let (first, third) = (stored[0].0, stored[2].0);
++    for (ids, want) in [
++        (vec![third], vec![third]),
++        (vec![third, first, third], vec![first, third]),
++    ] {
++        git.expect(&["cat-file", "--batch"], Answer::Objects);
++        let (result, json) = export(&git, &database, &ids);
++        assert_eq!(result.unwrap(), []);
++        assert_eq!(exported(&json), want);
++        assert_eq!(
++            git.last("cat-file").input.unwrap().len(),
++            want.len() * 41,
++            "only the blobs named are read"
++        );
++    }
++}
++
++#[test]
++fn an_id_the_database_doesnt_hold_fails_before_anything_is_written() {
++    let git = ScriptedGit::default();
++    let stored = items(2);
++    let database = one_database(&git, &stored);
++    let missing = ItemId::generate();
++    let (result, json) = export(&git, &database, &[stored[0].0, missing]);
++    assert!(matches!(result, Err(Error::ItemNotFound(id)) if id == missing));
++    assert_eq!(json, "");
++    git.assert_done();
++}
++
++#[test]
++fn a_document_that_fails_a_syncs_checks_is_left_out_and_returned() {
++    let git = ScriptedGit::default();
++    let mut stored = items(4);
++    // Not a Loro document; another item's document; one past the size a sync takes
++    stored[0].1 = b"not loro".to_vec();
++    stored[1].1 = stored[3].1.clone();
++    let limit = SyncLimits::default().document_bytes;
++    stored[2].1 = vec![0; limit + 1];
++    let database = one_database(&git, &stored);
++    git.expect(&["cat-file", "--batch"], Answer::Objects);
++    let (result, json) = export(&git, &database, &[]);
++    let refused = result.unwrap();
++    assert_eq!(
++        refused,
++        [
++            RefusedItem {
++                item: stored[0].0,
++                reason: Refusal::Corrupt
++            },
++            RefusedItem {
++                item: stored[1].0,
++                reason: Refusal::WrongItem
++            },
++            RefusedItem {
++                item: stored[2].0,
++                reason: Refusal::TooLarge {
++                    bytes: limit + 1,
++                    limit
++                }
++            },
++        ]
++    );
++    assert_eq!(exported(&json), [stored[3].0]);
++    assert!(
++        json.starts_with("{\"sidedb_export\":1,\"items\":[\n{"),
++        "{json}"
++    );
++}
++
++#[test]
++fn a_header_that_reads_with_a_body_that_doesnt_is_corrupt() {
++    let git = ScriptedGit::default();
++    let mut stored = items(1);
++    let last = stored[0].1.len() - 1;
++    stored[0].1[last] ^= 0xff;
++    let database = one_database(&git, &stored);
++    git.expect(&["cat-file", "--batch"], Answer::Objects);
++    let (result, _) = export(&git, &database, &[]);
++    assert_eq!(result.unwrap()[0].reason, Refusal::Corrupt);
++}
++
++#[test]
++fn a_large_database_is_read_a_batch_of_blobs_at_a_time() {
++    let git = ScriptedGit::default();
++    let stored = items(EXPORT_BATCH + 1);
++    let database = one_database(&git, &stored);
++    git.expect(&["cat-file", "--batch"], Answer::Objects);
++    git.expect(&["cat-file", "--batch"], Answer::Objects);
++    let (result, json) = export(&git, &database, &[]);
++    assert_eq!(result.unwrap(), []);
++    assert_eq!(exported(&json).len(), EXPORT_BATCH + 1);
++    git.assert_done();
++}
++
++#[test]
++fn a_store_of_a_later_format_isnt_exported() {
++    let git = ScriptedGit::default();
++    git.expect(
++        &["ls-remote", "--", "origin"],
++        prints(&format!("{C1}\trefs/app/data\n")),
++    );
++    fetch(&git);
++    expect_tree(&git, C1, &items(1), "{\"format\":2,\"fan_out\":2}");
++    git.expect(&["cat-file", "--batch"], Answer::Objects);
++    let database = remote(&git).databases().unwrap().pop().unwrap();
++    // Listed, with the format that says why it isn't read
++    assert_eq!(database.format(), 2);
++    let (result, json) = export(&git, &database, &[]);
++    assert!(matches!(
++        result,
++        Err(Error::Transport(TransportError::UnsupportedStore {
++            found: 2,
++            ..
++        }))
++    ));
++    assert_eq!(json, "");
++}
++
++#[test]
++fn a_blob_the_clone_lacks_or_a_git_that_fails_fails_the_export() {
++    let git = ScriptedGit::default();
++    let stored = items(1);
++    let database = one_database(&git, &stored);
++    git.expect(&["cat-file", "--batch"], prints(""));
++    assert!(matches!(
++        export(&git, &database, &[]).0,
++        Err(Error::Transport(TransportError::Git { .. }))
++    ));
++    git.expect(&["cat-file", "--batch"], Answer::Fails("fatal: bad object"));
++    assert!(matches!(
++        export(&git, &database, &[]).0,
++        Err(Error::Transport(TransportError::Git { .. }))
++    ));
++    // A blob git answers as missing
++    let other = GitDatabase {
++        items: vec![(
++            stored[0].0,
++            "0000000000000000000000000000000000000000".into(),
++        )],
++        ..database
++    };
++    git.expect(&["cat-file", "--batch"], Answer::Objects);
++    let (result, _) = export(&git, &other, &[]);
++    let Err(Error::Transport(TransportError::Git { command, stderr })) = result else {
++        panic!("{result:?}");
++    };
++    assert_eq!(command, "cat-file");
++    assert!(stderr.ends_with("no such blob in the clone"), "{stderr}");
++}
++
++#[test]
++fn an_export_that_cant_be_written_fails() {
++    /// A disk with no room left.
++    struct FullDisk;
++    impl Write for FullDisk {
++        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
++            Err(std::io::Error::other("disk full"))
++        }
++        fn flush(&mut self) -> std::io::Result<()> {
++            Ok(())
++        }
++    }
++    let git = ScriptedGit::default();
++    let database = one_database(&git, &items(1));
++    let result = remote(&git).export(&database, &[], &mut FullDisk);
++    assert!(matches!(result, Err(Error::Io(_))));
++}
++
++#[test]
++fn only_a_plain_name_outside_branches_tags_and_hosts_refs_may_hold_a_database() {
++    let cases = [
++        ("refs/app/data", true),
++        ("refs/atm/items", true),
++        ("refs/sidedb-test/data_1.v2", true),
++        ("HEAD", false),
++        ("refs/heads/main", false),
++        ("refs/tags/v1", false),
++        ("refs/tags/v1^{}", false),
++        ("refs/pull/7/head", false),
++        ("refs/merge-requests/7/head", false),
++        ("refs/keep-around/abc", false),
++        ("refs/pipelines/1", false),
++        ("refs/environments/prod", false),
++        ("refs/changes/01/1/1", false),
++        ("refs/app data", false),
++        ("refs/app/-n", true),
++        ("refs/app/../x", false),
++        ("refs/app//x", false),
++        ("refs/app/", false),
++        ("refs/app/data.lock", false),
++        ("refs/app.lock/data", false),
++        ("refs/app/.hidden", false),
++        ("refs/app/data.locked", true),
++        ("refs/app/caf\u{e9}", false),
++        ("refs/app/x:y", false),
++        ("refs/app/$(id)", false),
++    ];
++    for (name, want) in cases {
++        assert_eq!(may_hold_a_database(name), want, "{name}");
++    }
++    assert!(!may_hold_a_database(&format!("refs/{}", "a".repeat(251))));
++    assert!(may_hold_a_database(&format!("refs/{}", "a".repeat(250))));
++}
++
++#[test]
++fn an_object_id_is_forty_or_sixty_four_hex_digits() {
++    let cases = [
++        (C1.to_owned(), true),
++        ("a".repeat(64), true),
++        ("A".repeat(40), true),
++        ("a".repeat(39), false),
++        ("a".repeat(41), false),
++        ("g".repeat(40), false),
++        (String::new(), false),
++    ];
++    for (text, want) in cases {
++        assert_eq!(is_object_id(&text), want, "{text}");
++    }
++}
+diff --git a/src/sync/git/scripted.rs b/src/sync/git/scripted.rs
+new file mode 100644
+index 0000000..1f176c0
+--- /dev/null
++++ b/src/sync/git/scripted.rs
+@@ -0,0 +1,185 @@
++//! A scripted git for the git module's unit tests: each test lists the commands it expects, in order, with git's
++//! answers. Object reads and writes are answered from a store of objects in memory. Real git is in `tests/git_*.rs`.
++
++use std::collections::{HashMap, VecDeque};
++use std::sync::{Arc, Mutex};
++
++use super::{Git, GitOutput, fnv1a};
++
++/// What git answers one command.
++pub(super) enum Answer {
++    /// Succeeds, printing this.
++    Prints(Vec<u8>),
++    /// Fails, printing this on stderr.
++    Fails(&'static str),
++    /// Doesn't start.
++    Unstartable,
++    /// Answered from the objects: `hash-object` writes them, `cat-file` reads them.
++    Objects,
++}
++
++pub(super) fn prints(text: &str) -> Answer {
++    Answer::Prints(text.as_bytes().to_vec())
++}
++
++/// `git ls-tree -r -z`'s listing of these paths and objects.
++pub(super) fn tree(entries: &[(&str, &str)]) -> Answer {
++    let mut out = Vec::new();
++    for (path, id) in entries {
++        out.extend(format!("100644 blob {id}\t{path}\0").bytes());
++    }
++    Answer::Prints(out)
++}
++
++/// A command as the code under test ran it.
++#[derive(Debug, Clone)]
++pub(super) struct Call {
++    pub(super) args: Vec<String>,
++    pub(super) input: Option<Vec<u8>>,
++    pub(super) env: Vec<(String, std::ffi::OsString)>,
++}
++
++#[derive(Default)]
++struct Script {
++    expected: VecDeque<(Vec<String>, Answer)>,
++    calls: Vec<Call>,
++    objects: HashMap<String, Vec<u8>>,
++}
++
++#[derive(Clone, Default)]
++pub(super) struct ScriptedGit(Arc<Mutex<Script>>);
++
++impl std::fmt::Debug for ScriptedGit {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("ScriptedGit")
++    }
++}
++
++/// A made-up object ID for `bytes`: 40 hex digits, the same for the same bytes.
++pub(super) fn oid(bytes: &[u8]) -> String {
++    format!("{:016x}{:024x}", fnv1a(bytes), bytes.len())
++}
++
++impl ScriptedGit {
++    pub(super) fn expect(&self, args: &[&str], answer: Answer) {
++        let args = args.iter().map(|a| (*a).to_owned()).collect();
++        self.0.lock().unwrap().expected.push_back((args, answer));
++    }
++
++    /// Adds an object git has; its ID.
++    pub(super) fn object(&self, bytes: &[u8]) -> String {
++        let id = oid(bytes);
++        self.0
++            .lock()
++            .unwrap()
++            .objects
++            .insert(id.clone(), bytes.to_vec());
++        id
++    }
++
++    pub(super) fn calls(&self) -> Vec<Call> {
++        self.0.lock().unwrap().calls.clone()
++    }
++
++    /// The last call that ran `git <first>`.
++    pub(super) fn last(&self, first: &str) -> Call {
++        self.calls()
++            .into_iter()
++            .rev()
++            .find(|call| call.args[0] == first)
++            .unwrap_or_else(|| panic!("no git {first}"))
++    }
++
++    pub(super) fn assert_done(&self) {
++        let script = self.0.lock().unwrap();
++        let left: Vec<_> = script.expected.iter().map(|(args, _)| args).collect();
++        assert!(left.is_empty(), "never ran: {left:?}");
++    }
++
++    fn answer_from_objects(script: &mut Script, args: &[String], input: Option<&[u8]>) -> Vec<u8> {
++        let input = input.unwrap_or_default();
++        let mut out = Vec::new();
++        match args
++            .iter()
++            .map(String::as_str)
++            .collect::<Vec<_>>()
++            .as_slice()
++        {
++            ["hash-object", "-w", "--stdin-paths"] => {
++                for path in String::from_utf8_lossy(input).lines() {
++                    let bytes = std::fs::read(path).unwrap();
++                    let id = oid(&bytes);
++                    script.objects.insert(id.clone(), bytes);
++                    out.extend(format!("{id}\n").bytes());
++                }
++            }
++            ["hash-object", "-w", "--stdin"] => {
++                let id = oid(input);
++                script.objects.insert(id.clone(), input.to_vec());
++                out.extend(format!("{id}\n").bytes());
++            }
++            ["cat-file", "--batch"] => {
++                for id in String::from_utf8_lossy(input).lines() {
++                    match script.objects.get(id) {
++                        Some(bytes) => {
++                            out.extend(format!("{id} blob {}\n", bytes.len()).bytes());
++                            out.extend(bytes);
++                            out.push(b'\n');
++                        }
++                        None => out.extend(format!("{id} missing\n").bytes()),
++                    }
++                }
++            }
++            ["cat-file", "blob", id] => out.clone_from(&script.objects[*id]),
++            other => panic!("no objects answer git {other:?}"),
++        }
++        out
++    }
++}
++
++impl Git for ScriptedGit {
++    fn run(
++        &self,
++        args: &[&str],
++        input: Option<&[u8]>,
++        env: &[(&str, &std::ffi::OsStr)],
++    ) -> std::io::Result<GitOutput> {
++        let mut script = self.0.lock().unwrap();
++        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
++        script.calls.push(Call {
++            args: args.clone(),
++            input: input.map(<[u8]>::to_vec),
++            env: env
++                .iter()
++                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
++                .collect(),
++        });
++        let (expected, answer) = script
++            .expected
++            .pop_front()
++            .unwrap_or_else(|| panic!("unexpected git {args:?}"));
++        assert_eq!(args, expected, "git's arguments");
++        let succeeds = |stdout| GitOutput {
++            success: true,
++            stdout,
++            stderr: Vec::new(),
++        };
++        match answer {
++            Answer::Prints(stdout) => Ok(succeeds(stdout)),
++            Answer::Fails(stderr) => Ok(GitOutput {
++                success: false,
++                stdout: Vec::new(),
++                stderr: stderr.as_bytes().to_vec(),
++            }),
++            Answer::Unstartable => Err(std::io::Error::new(
++                std::io::ErrorKind::NotFound,
++                "git: not found",
++            )),
++            Answer::Objects => Ok(succeeds(Self::answer_from_objects(
++                &mut script,
++                &args,
++                input,
++            ))),
++        }
++    }
++}
+diff --git a/src/sync/git/transport_tests.rs b/src/sync/git/transport_tests.rs
+index 12bd381..7b7ca7f 100644
+--- a/src/sync/git/transport_tests.rs
++++ b/src/sync/git/transport_tests.rs
+@@ -1,9 +1,8 @@
+-//! [`GitTransport`] against a scripted git: each test lists the commands it expects, in order, with git's answers.
+-//! Object reads and writes are answered from a store of objects in memory. Real git is in `tests/git_*.rs`.
++//! [`GitTransport`] against a scripted git ([`super::scripted`]). Real git is in `tests/git_*.rs`.
+ 
+-use std::collections::{BTreeSet, VecDeque};
+-use std::sync::{Arc, Mutex};
++use std::collections::BTreeSet;
+ 
++use super::scripted::{Answer, Call, ScriptedGit, oid, prints, tree};
+ use super::*;
+ 
+ const REMOTE: &str = "origin";
+@@ -14,175 +13,6 @@ const TREE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+ /// A finish that dropped no replica from the record.
+ const NO_REPLICA: [ReplicaId; 0] = [];
+ 
+-/// What git answers one command.
+-enum Answer {
+-    /// Succeeds, printing this.
+-    Prints(Vec<u8>),
+-    /// Fails, printing this on stderr.
+-    Fails(&'static str),
+-    /// Doesn't start.
+-    Unstartable,
+-    /// Answered from the objects: `hash-object` writes them, `cat-file` reads them.
+-    Objects,
+-}
+-
+-fn prints(text: &str) -> Answer {
+-    Answer::Prints(text.as_bytes().to_vec())
+-}
+-
+-/// A command as the transport ran it.
+-#[derive(Debug, Clone)]
+-struct Call {
+-    args: Vec<String>,
+-    input: Option<Vec<u8>>,
+-    env: Vec<(String, std::ffi::OsString)>,
+-}
+-
+-#[derive(Default)]
+-struct Script {
+-    expected: VecDeque<(Vec<String>, Answer)>,
+-    calls: Vec<Call>,
+-    objects: HashMap<String, Vec<u8>>,
+-}
+-
+-#[derive(Clone, Default)]
+-struct ScriptedGit(Arc<Mutex<Script>>);
+-
+-impl std::fmt::Debug for ScriptedGit {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+-        f.write_str("ScriptedGit")
+-    }
+-}
+-
+-/// A made-up object ID for `bytes`: 40 hex digits, the same for the same bytes.
+-fn oid(bytes: &[u8]) -> String {
+-    format!("{:016x}{:024x}", fnv1a(bytes), bytes.len())
+-}
+-
+-impl ScriptedGit {
+-    fn expect(&self, args: &[&str], answer: Answer) {
+-        let args = args.iter().map(|a| (*a).to_owned()).collect();
+-        self.0.lock().unwrap().expected.push_back((args, answer));
+-    }
+-
+-    /// Adds an object git has; its ID.
+-    fn object(&self, bytes: &[u8]) -> String {
+-        let id = oid(bytes);
+-        self.0
+-            .lock()
+-            .unwrap()
+-            .objects
+-            .insert(id.clone(), bytes.to_vec());
+-        id
+-    }
+-
+-    fn calls(&self) -> Vec<Call> {
+-        self.0.lock().unwrap().calls.clone()
+-    }
+-
+-    /// The last call that ran `git <first>`.
+-    fn last(&self, first: &str) -> Call {
+-        self.calls()
+-            .into_iter()
+-            .rev()
+-            .find(|call| call.args[0] == first)
+-            .unwrap_or_else(|| panic!("no git {first}"))
+-    }
+-
+-    fn assert_done(&self) {
+-        let script = self.0.lock().unwrap();
+-        let left: Vec<_> = script.expected.iter().map(|(args, _)| args).collect();
+-        assert!(left.is_empty(), "never ran: {left:?}");
+-    }
+-
+-    fn answer_from_objects(script: &mut Script, args: &[String], input: Option<&[u8]>) -> Vec<u8> {
+-        let input = input.unwrap_or_default();
+-        let mut out = Vec::new();
+-        match args
+-            .iter()
+-            .map(String::as_str)
+-            .collect::<Vec<_>>()
+-            .as_slice()
+-        {
+-            ["hash-object", "-w", "--stdin-paths"] => {
+-                for path in String::from_utf8_lossy(input).lines() {
+-                    let bytes = std::fs::read(path).unwrap();
+-                    let id = oid(&bytes);
+-                    script.objects.insert(id.clone(), bytes);
+-                    out.extend(format!("{id}\n").bytes());
+-                }
+-            }
+-            ["hash-object", "-w", "--stdin"] => {
+-                let id = oid(input);
+-                script.objects.insert(id.clone(), input.to_vec());
+-                out.extend(format!("{id}\n").bytes());
+-            }
+-            ["cat-file", "--batch"] => {
+-                for id in String::from_utf8_lossy(input).lines() {
+-                    match script.objects.get(id) {
+-                        Some(bytes) => {
+-                            out.extend(format!("{id} blob {}\n", bytes.len()).bytes());
+-                            out.extend(bytes);
+-                            out.push(b'\n');
+-                        }
+-                        None => out.extend(format!("{id} missing\n").bytes()),
+-                    }
+-                }
+-            }
+-            ["cat-file", "blob", id] => out.clone_from(&script.objects[*id]),
+-            other => panic!("no objects answer git {other:?}"),
+-        }
+-        out
+-    }
+-}
+-
+-impl Git for ScriptedGit {
+-    fn run(
+-        &self,
+-        args: &[&str],
+-        input: Option<&[u8]>,
+-        env: &[(&str, &std::ffi::OsStr)],
+-    ) -> std::io::Result<GitOutput> {
+-        let mut script = self.0.lock().unwrap();
+-        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+-        script.calls.push(Call {
+-            args: args.clone(),
+-            input: input.map(<[u8]>::to_vec),
+-            env: env
+-                .iter()
+-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+-                .collect(),
+-        });
+-        let (expected, answer) = script
+-            .expected
+-            .pop_front()
+-            .unwrap_or_else(|| panic!("unexpected git {args:?}"));
+-        assert_eq!(args, expected, "git's arguments");
+-        let succeeds = |stdout| GitOutput {
+-            success: true,
+-            stdout,
+-            stderr: Vec::new(),
+-        };
+-        match answer {
+-            Answer::Prints(stdout) => Ok(succeeds(stdout)),
+-            Answer::Fails(stderr) => Ok(GitOutput {
+-                success: false,
+-                stdout: Vec::new(),
+-                stderr: stderr.as_bytes().to_vec(),
+-            }),
+-            Answer::Unstartable => Err(std::io::Error::new(
+-                std::io::ErrorKind::NotFound,
+-                "git: not found",
+-            )),
+-            Answer::Objects => Ok(succeeds(Self::answer_from_objects(
+-                &mut script,
+-                &args,
+-                input,
+-            ))),
+-        }
+-    }
+-}
+-
+ /// A folder of the test's own, standing in for the clone's git folder; removed when dropped.
+ struct GitDir(PathBuf);
+ 
+@@ -224,15 +54,6 @@ fn store_json(loro: &str) -> Vec<u8> {
+     format!("{{\"format\":{STORE_FORMAT},\"fan_out\":2,\"loro\":\"{loro}\"}}\n").into_bytes()
+ }
+ 
+-/// `git ls-tree -r -z`'s listing of these paths and objects.
+-fn tree(entries: &[(&str, &str)]) -> Answer {
+-    let mut out = Vec::new();
+-    for (path, id) in entries {
+-        out.extend(format!("100644 blob {id}\t{path}\0").bytes());
+-    }
+-    Answer::Prints(out)
+-}
+-
+ /// The start of a list: the remote query, the tracking ref, and what follows from them up to the tree.
+ fn expect_list(git: &ScriptedGit, t: &GitTransport, remote: Option<&str>, tracking: Option<&str>) {
+     // Another ref of the remote, with our ref's name as a prefix, is no answer

@@ -1,0 +1,91 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index ec52584..46001d6 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -64,7 +64,8 @@ From the repository root:
+ - **Unit or integration.** A unit test tests its unit alone: what it integrates with (git, the clock, the file system
+   beyond a folder of its own, a process, the network) is replaced by a fake behind a trait that names something real.
+   A test through real git, a real SQLite file shared by processes, or timing is an integration test, in `tests/`.
+-- **Coverage counts unit tests only:** a line only an integration test runs is uncovered. Unit coverage stays close
++- **Coverage counts unit tests only:** a line only an integration test, a doctest, a property test or the fuzzer runs
++  is uncovered. Unit coverage stays close
+   to 100%: `cargo make coverage` (cargo-llvm-cov, and the toolchain's `llvm-tools`) lists the lines no unit test runs
+   and fails below `COVERAGE_MIN_LINES` (99) percent; `check` runs it on Linux. Left out: the tests, and
+   `src/sync/git/command_line.rs`, the one place the git transport starts a process. A line left uncovered is one no
+diff --git a/Makefile.toml b/Makefile.toml
+index 15c9b55..7bf8f9d 100644
+--- a/Makefile.toml
++++ b/Makefile.toml
+@@ -77,8 +77,9 @@ if greater_than ${took} ${INTEGRATION_BUDGET_MS}
+ end
+ '''
+ 
+-# Unit-test coverage (AGENTS.md, Testing conventions): the unit tests only, so a line only an integration test runs is
+-# uncovered. Left out: the tests themselves, and `sync/git/command_line.rs`, where the git transport starts git (no
++# Unit-test coverage (AGENTS.md, Testing conventions): the unit tests only, so a line only an integration test, a
++# doctest, a property test or the fuzzer runs is uncovered. `--lib` builds and runs the library's own test binary
++# alone: no `tests/`, no doctests (llvm-cov counts them only with `--doctests`), and `fuzz/` is another workspace. Left out: the tests themselves, and `sync/git/command_line.rs`, where the git transport starts git (no
+ # unit test starts a process; the git integration tests run it). Fails below COVERAGE_MIN_LINES percent of lines.
+ # Needs cargo-llvm-cov, a tool, not a crate dependency.
+ [tasks.coverage]
+@@ -95,6 +96,10 @@ args = [
+     "--show-missing-lines",
+     "--fail-under-lines",
+     "${COVERAGE_MIN_LINES}",
++    "--",
++    # The property tests run in the unit suite, but don't count: a line only they reach is uncovered
++    "--skip",
++    "merge_props",
+ ]
+ 
+ # In `check`, on Linux only: the figure is the same on every platform, and the tool needs llvm-tools
+diff --git a/src/store/sync/tests.rs b/src/store/sync/tests.rs
+index 52bab09..53ec80a 100644
+--- a/src/store/sync/tests.rs
++++ b/src/store/sync/tests.rs
+@@ -245,19 +245,38 @@ fn a_same_value_write_on_both_sides_is_not_concurrent() {
+ fn an_unset_against_a_write_is_concurrent() {
+     let mut transport = MemoryTransport::default();
+     let mut a = store();
+-    let id = task(&mut a, "T");
++    // Written in opposite directions on two items: the same Lamport times, so the peers decide, and the unset wins
++    // on exactly one of them whichever peers the stores drew
++    let (we_unset, they_unset) = (task(&mut a, "T"), task(&mut a, "U"));
+     a.sync(&mut transport).unwrap();
+     let mut b = store();
+     b.sync(&mut transport).unwrap();
+-    a.put(Change::update(id).unset("status")).unwrap();
+-    b.put(Change::update(id).set("status", "done")).unwrap();
++    a.put(Change::update(we_unset).unset("status")).unwrap();
++    a.put(Change::update(they_unset).set("status", "doing"))
++        .unwrap();
++    b.put(Change::update(we_unset).set("status", "done"))
++        .unwrap();
++    b.put(Change::update(they_unset).unset("status")).unwrap();
+     b.sync(&mut transport).unwrap();
+     let writes = a.sync(&mut transport).unwrap().concurrent_writes;
+-    assert_eq!(writes.len(), 1);
+-    assert_eq!(
+-        (writes[0].ours.clone(), writes[0].theirs.clone()),
+-        (None, Some("done".into()))
++    assert_eq!(writes.len(), 2, "{writes:?}");
++    let sides: Vec<_> = writes
++        .iter()
++        .map(|w| (w.item, w.ours.clone(), w.theirs.clone()))
++        .collect();
++    assert!(
++        sides.contains(&(we_unset, None, Some("done".into()))),
++        "{sides:?}"
++    );
++    assert!(
++        sides.contains(&(they_unset, Some("doing".into()), None)),
++        "{sides:?}"
+     );
++    let kept_nothing = writes.iter().filter(|w| w.kept.is_none()).count();
++    assert_eq!(kept_nothing, 1, "{writes:?}");
++    for write in &writes {
++        assert_eq!(write.kept, scalar(&a, write.item, "status"));
++    }
+ }
+ 
+ #[test]

@@ -1,0 +1,102 @@
+{
+  "number": 1,
+  "kind": {
+    "kind": "range",
+    "base": "436a3715fcfe9dabc3e5bef7a1afcd0712540aae",
+    "head": "0269538f8183273ad12f27d491bb2d8db1052990"
+  },
+  "files": [
+    {
+      "path": "Makefile.toml",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/Cargo.toml",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/src/main.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/src/tests.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/tests/command.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/tests/export.rs",
+      "status": "deleted",
+      "binary": false
+    },
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/lib.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/sync.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git/command_line.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git/repository.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git/repository/tests.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git/scripted.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git/transport_tests.rs",
+      "status": "modified",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T04:28:18Z"
+}

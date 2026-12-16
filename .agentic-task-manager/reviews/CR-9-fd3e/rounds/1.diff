@@ -1,0 +1,648 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index d67e219..432ab48 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -34,7 +34,7 @@ jobs:
+         run: rustup toolchain install
+       - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+         with:
+-          tool: cargo-make@0.37.24,cargo-deny@0.22.3,ast-grep@0.51.4
++          tool: cargo-make@0.37.24,cargo-deny@0.22.3,ast-grep@0.51.4,cargo-llvm-cov@0.9.4
+       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+       - name: Every check
+         run: cargo make check
+diff --git a/AGENTS.md b/AGENTS.md
+index 34d286c..ec52584 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -65,7 +65,11 @@ From the repository root:
+   beyond a folder of its own, a process, the network) is replaced by a fake behind a trait that names something real.
+   A test through real git, a real SQLite file shared by processes, or timing is an integration test, in `tests/`.
+ - **Coverage counts unit tests only:** a line only an integration test runs is uncovered. Unit coverage stays close
+-  to 100%, well above 99% (SDB-16 enforces it).
++  to 100%: `cargo make coverage` (cargo-llvm-cov, and the toolchain's `llvm-tools`) lists the lines no unit test runs
++  and fails below `COVERAGE_MIN_LINES` (99) percent; `check` runs it on Linux. Left out: the tests, and
++  `src/sync/git/command_line.rs`, the one place the git transport starts a process. A line left uncovered is one no
++  unit test can reach without injecting a fault (a failed SQLite write in a transaction) or breaking an invariant
++  sidedb keeps; anything else gets a test.
+ - **Time budgets:** all unit tests together run in about 1 s, and all integration tests and doctests together in
+   10 s at most, 5 s as the aim. `cargo make unit` and `cargo make integration` time each suite, leaving the build out,
+   and warn past `UNIT_BUDGET_MS` (1,500: cargo's own start counts) or `INTEGRATION_BUDGET_MS` (10,000); `cargo make
+diff --git a/Makefile.toml b/Makefile.toml
+index f9db02d..15c9b55 100644
+--- a/Makefile.toml
++++ b/Makefile.toml
+@@ -77,6 +77,32 @@ if greater_than ${took} ${INTEGRATION_BUDGET_MS}
+ end
+ '''
+ 
++# Unit-test coverage (AGENTS.md, Testing conventions): the unit tests only, so a line only an integration test runs is
++# uncovered. Left out: the tests themselves, and `sync/git/command_line.rs`, where the git transport starts git (no
++# unit test starts a process; the git integration tests run it). Fails below COVERAGE_MIN_LINES percent of lines.
++# Needs cargo-llvm-cov, a tool, not a crate dependency.
++[tasks.coverage]
++description = "Unit-test line coverage, failing below COVERAGE_MIN_LINES"
++clear = true # cargo-make's own coverage task runs tarpaulin or kcov
++install_crate = { crate_name = "cargo-llvm-cov", binary = "cargo", test_arg = ["llvm-cov", "--version"] }
++command = "cargo"
++args = [
++    "llvm-cov",
++    "--lib",
++    "--quiet",
++    "--ignore-filename-regex",
++    "(command_line|merge_props|plan_tests|transport_tests|tests)\\.rs$",
++    "--show-missing-lines",
++    "--fail-under-lines",
++    "${COVERAGE_MIN_LINES}",
++]
++
++# In `check`, on Linux only: the figure is the same on every platform, and the tool needs llvm-tools
++[tasks.coverage-gate]
++description = "Unit-test coverage, in check, on Linux"
++condition = { platforms = ["linux"] }
++run_task = "coverage"
++
+ [tasks.deny]
+ description = "Check dependencies' licenses, advisories, bans and sources (deny.toml)"
+ install_crate = { crate_name = "cargo-deny", binary = "cargo-deny", test_arg = "--version" }
+@@ -86,11 +112,11 @@ args = ["deny", "check"]
+ [tasks.check]
+ description = "Every check CI runs"
+ clear = true # cargo-make's own check task would add a `cargo check`
+-dependencies = ["fmt-check", "type-names", "lint", "test", "deny"]
++dependencies = ["fmt-check", "type-names", "lint", "test", "coverage-gate", "deny"]
+ 
+ [tasks.dev]
+ description = "Format, then every check"
+-dependencies = ["fmt", "type-names", "lint", "test", "deny"]
++dependencies = ["fmt", "type-names", "lint", "test", "coverage-gate", "deny"]
+ 
+ # Fuzzing (S9, design §5): needs a nightly toolchain and cargo-fuzz, on Linux or macOS. Each target runs for
+ # FUZZ_SECONDS, 5 minutes by default; a longer run by hand stays under 15 minutes. A finding is saved under
+@@ -101,6 +127,7 @@ FUZZ_SECONDS = { value = "300", condition = { env_not_set = ["FUZZ_SECONDS"] } }
+ UNIT_BUDGET_MS = { value = "1500", condition = { env_not_set = ["UNIT_BUDGET_MS"] } }
+ INTEGRATION_BUDGET_MS = { value = "10000", condition = { env_not_set = ["INTEGRATION_BUDGET_MS"] } }
+ BUDGET_STRICT = { value = "0", condition = { env_not_set = ["BUDGET_STRICT"] } }
++COVERAGE_MIN_LINES = { value = "99", condition = { env_not_set = ["COVERAGE_MIN_LINES"] } }
+ 
+ [tasks.fuzz-import-document]
+ description = "Fuzz the import of one document, seeded with the encoding fixtures"
+diff --git a/rust-toolchain.toml b/rust-toolchain.toml
+index a7779eb..6bdcb31 100644
+--- a/rust-toolchain.toml
++++ b/rust-toolchain.toml
+@@ -1,5 +1,5 @@
+ # The pinned toolchain (docs/guides/rust.md): an upgrade is a commit of its own
+ [toolchain]
+ channel = "1.99.0"
+-components = ["rustfmt", "clippy"]
++components = ["rustfmt", "clippy", "llvm-tools"]
+ profile = "minimal"
+diff --git a/src/item.rs b/src/item.rs
+index 0271206..f22dca1 100644
+--- a/src/item.rs
++++ b/src/item.rs
+@@ -269,12 +269,81 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn a_link_with_a_bad_target_is_left_out() {
+-        let value: LoroValue = Scalar::Map(BTreeMap::from([
+-            ("rel".to_owned(), "depends_on".into()),
+-            ("target".to_owned(), "nope".into()),
++    fn a_link_that_doesnt_read_is_left_out() {
++        let target = ItemId::generate().to_string();
++        let link = |entries: Vec<(&str, Scalar)>| -> LoroValue {
++            Scalar::Map(
++                entries
++                    .into_iter()
++                    .map(|(k, v)| (k.to_owned(), v))
++                    .collect(),
++            )
++            .into()
++        };
++        let cases: [(&str, LoroValue); 7] = [
++            ("not a map", Scalar::String("depends_on".into()).into()),
++            ("no rel", link(vec![("target", target.as_str().into())])),
++            (
++                "a rel that isn't text",
++                link(vec![
++                    ("rel", Scalar::Int(1)),
++                    ("target", target.as_str().into()),
++                ]),
++            ),
++            ("no target", link(vec![("rel", "depends_on".into())])),
++            (
++                "a target that isn't text",
++                link(vec![
++                    ("rel", "depends_on".into()),
++                    ("target", Scalar::Int(7)),
++                ]),
++            ),
++            (
++                "a target that isn't an ID",
++                link(vec![
++                    ("rel", "depends_on".into()),
++                    ("target", "nope".into()),
++                ]),
++            ),
++            (
++                "not a scalar",
++                LoroValue::Container(loro::ContainerID::new_root("x", loro::ContainerType::Map)),
++            ),
++        ];
++        for (case, value) in cases {
++            assert_eq!(read_link(&value), None, "{case}");
++        }
++        // Attributes that aren't a map are read as none
++        let read = read_link(&link(vec![
++            ("rel", "depends_on".into()),
++            ("target", target.as_str().into()),
++            ("attrs", Scalar::Int(3)),
+         ]))
+-        .into();
+-        assert_eq!(read_link(&value), None);
++        .unwrap();
++        assert_eq!(read.attrs, BTreeMap::new());
++    }
++
++    #[test]
++    fn an_item_map_of_the_wrong_shape_is_malformed() {
++        let id = ItemId::generate();
++        // The item's root holds a list, not a map
++        let doc = LoroDoc::new();
++        doc.get_list(ITEM).push("x").unwrap();
++        assert!(matches!(
++            Item::read(id, &doc),
++            Err(Error::MalformedDocument(_))
++        ));
++        // Its ID, or its kind, isn't text
++        for (key, value) in [("id", LoroValue::I64(5)), ("kind", LoroValue::Bool(true))] {
++            let doc = LoroDoc::new();
++            let meta = doc.get_map(ITEM);
++            meta.insert("id", id.to_string()).unwrap();
++            meta.insert("kind", "task").unwrap();
++            meta.insert(key, value).unwrap();
++            assert!(
++                matches!(Item::read(id, &doc), Err(Error::MalformedDocument(_))),
++                "{key}"
++            );
++        }
+     }
+ }
+diff --git a/src/store/derive/tests.rs b/src/store/derive/tests.rs
+index 0483952..d30a905 100644
+--- a/src/store/derive/tests.rs
++++ b/src/store/derive/tests.rs
+@@ -423,6 +423,90 @@ fn a_rebuilt_index_derives_the_same() {
+     std::fs::remove_dir_all(dir).unwrap();
+ }
+ 
++/// A hook that derives a field of each scalar type for every item, and leaves concurrent writes to the application.
++#[derive(Debug)]
++struct EveryType;
++
++impl Hook for EveryType {
++    fn version(&self) -> &'static str {
++        "every-type-1"
++    }
++
++    fn derive(&self, item: &Item, _neighbors: &[Neighbor]) -> DerivedData {
++        DerivedData::new()
++            .field("score", 2.5)
++            .field("label", item.kind().as_str())
++            .field("nothing", Scalar::Null)
++            .field("flag", true)
++    }
++}
++
++fn every_type_schema() -> Schema {
++    Schema::new()
++        .kind(
++            "task",
++            KindSchema::new()
++                .field("status", FieldType::Scalar)
++                .derived("score")
++                .derived("label")
++                .derived("nothing")
++                .derived("flag"),
++        )
++        .hook(EveryType)
++}
++
++#[test]
++fn derived_fields_of_every_scalar_type_read_back() {
++    let mut store = Store::in_memory(every_type_schema()).unwrap();
++    let id = task(&mut store, "todo");
++    assert_eq!(
++        derived(&store, id),
++        BTreeMap::from([
++            ("score".to_owned(), Scalar::Float(2.5)),
++            ("label".to_owned(), Scalar::String("task".into())),
++            ("nothing".to_owned(), Scalar::Null),
++            // SQLite keeps a boolean as an integer
++            ("flag".to_owned(), Scalar::Int(1)),
++        ])
++    );
++}
++
++#[test]
++fn a_hook_without_a_resolve_leaves_concurrent_writes_to_the_application() {
++    let dir = tempdir();
++    let mut transport = FolderTransport::new(dir.join("shared"));
++    let schema = || every_type_schema();
++    let (mut a, mut b) = (
++        Store::in_memory(schema()).unwrap(),
++        Store::in_memory(schema()).unwrap(),
++    );
++    let id = task(&mut a, "todo");
++    a.sync(&mut transport).unwrap();
++    b.sync(&mut transport).unwrap();
++    a.put(Change::update(id).set("status", "done")).unwrap();
++    b.put(Change::update(id).set("status", "blocked")).unwrap();
++    a.sync(&mut transport).unwrap();
++    let before = b.history(id).unwrap().unwrap().commits.len();
++    let report = b.sync(&mut transport).unwrap();
++    assert_eq!(report.concurrent_writes.len(), 1);
++    // Nothing written of its own: the history holds the two replicas' writes only
++    assert_eq!(b.history(id).unwrap().unwrap().commits.len(), before + 1);
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn an_item_of_a_kind_the_schema_lacks_has_no_derived_fields() {
++    // Another application's kind, merged in from a replica that knows it
++    let mut other = Store::in_memory(
++        Schema::new().kind("note", KindSchema::new().field("body", FieldType::Scalar)),
++    )
++    .unwrap();
++    let note = other.put(Change::create("note").set("body", "b")).unwrap();
++    let mut store = Store::in_memory(every_type_schema()).unwrap();
++    store.merge(note, &other.snapshot(note)).unwrap().unwrap();
++    assert_eq!(derived(&store, note), BTreeMap::new());
++}
++
+ #[test]
+ fn a_concurrent_write_is_resolved_by_the_hook_and_pushed() {
+     let dir = tempdir();
+diff --git a/src/store/index/tests.rs b/src/store/index/tests.rs
+index 6336b1c..e35a704 100644
+--- a/src/store/index/tests.rs
++++ b/src/store/index/tests.rs
+@@ -101,6 +101,45 @@ fn conditions_on_indexed_fields_all_apply() {
+     }
+ }
+ 
++#[test]
++fn text_and_lists_are_never_indexed_nor_numbers_searched() {
++    // A schema that asks for what can't be done: the store indexes and searches what it can, and nothing else
++    let schema = Schema::new().kind(
++        "note",
++        KindSchema::new()
++            .field("body", FieldType::Text)
++            .field("tags", FieldType::List)
++            .field("rank", FieldType::Scalar)
++            .field("votes", FieldType::Counter)
++            .index("body")
++            .index("tags")
++            .search("rank")
++            .search("votes"),
++    );
++    let mut store = Store::in_memory(schema).unwrap();
++    store
++        .put(
++            Change::create("note")
++                .set_text("body", "hello")
++                .push("tags", "a")
++                .set("rank", 42)
++                .increment("votes", 3.0),
++        )
++        .unwrap();
++    assert_eq!(
++        store
++            .query(&Query::kind("note").eq("body", "hello"))
++            .unwrap(),
++        []
++    );
++    assert_eq!(
++        store.query(&Query::kind("note").eq("tags", "a")).unwrap(),
++        []
++    );
++    assert_eq!(store.search("42").unwrap(), []);
++    assert_eq!(store.search("3").unwrap(), []);
++}
++
+ #[test]
+ fn a_condition_on_a_field_that_isnt_indexed_matches_nothing() {
+     let mut store = store();
+diff --git a/src/store/tests.rs b/src/store/tests.rs
+index e3c4e55..336c816 100644
+--- a/src/store/tests.rs
++++ b/src/store/tests.rs
+@@ -940,6 +940,38 @@ fn every_item_is_exported_with_its_fields_links_and_history() {
+     );
+ }
+ 
++#[test]
++fn an_items_links_are_exported_in_order_separated_by_commas() {
++    let mut store = memory(schema());
++    let (a, b) = (task(&mut store, "A", ""), task(&mut store, "B", ""));
++    let id = store
++        .put(
++            Change::create("task")
++                .set("title", "C")
++                .link("depends_on", a)
++                .link("depends_on", b),
++        )
++        .unwrap();
++    let links: Vec<_> = store
++        .get(id)
++        .unwrap()
++        .unwrap()
++        .links()
++        .map(|(l, e)| (l, e.target))
++        .collect();
++    let mut out = Vec::new();
++    store.export(&mut out).unwrap();
++    let out = String::from_utf8(out).unwrap();
++    let expected = links
++        .iter()
++        .map(|(link, target)| {
++            format!("{{\"id\":\"{link}\",\"rel\":\"depends_on\",\"target\":\"{target}\",\"attrs\":{{}}}}")
++        })
++        .collect::<Vec<_>>()
++        .join(",");
++    assert!(out.contains(&format!("\"links\":[{expected}]")), "{out}");
++}
++
+ #[test]
+ fn a_store_opened_read_only_reads_and_changes_nothing() {
+     let dir = tempdir();
+diff --git a/src/sync/folder.rs b/src/sync/folder.rs
+index e4d758a..ba1bb07 100644
+--- a/src/sync/folder.rs
++++ b/src/sync/folder.rs
+@@ -40,13 +40,14 @@ impl FolderTransport {
+         self
+     }
+ 
+-    fn item_path(&self, id: ItemId, extension: &str) -> PathBuf {
++    /// The folder of the item's files: `items/<the ID's last two hex digits>`.
++    fn item_folder(&self, id: ItemId) -> PathBuf {
+         let name = id.to_string();
+-        let fan_out = &name[name.len() - 2..];
+-        self.root
+-            .join("items")
+-            .join(fan_out)
+-            .join(format!("{name}.{extension}"))
++        self.root.join("items").join(&name[name.len() - 2..])
++    }
++
++    fn item_path(&self, id: ItemId, extension: &str) -> PathBuf {
++        self.item_folder(id).join(format!("{id}.{extension}"))
+     }
+ 
+     fn lock(&self) -> Result<FolderLock, TransportError> {
+@@ -167,9 +168,7 @@ impl Transport for FolderTransport {
+         if read_version(&version_path)?.as_ref() != expected {
+             return Err(TransportError::Conflict);
+         }
+-        if let Some(folder) = document_path.parent() {
+-            fs::create_dir_all(folder)?;
+-        }
++        fs::create_dir_all(self.item_folder(id))?;
+         // The document first: a crash between the two leaves a version older than its document, which the next
+         // sync pulls and pushes again, harmlessly
+         replace(&document_path, document)?;
+@@ -204,6 +203,28 @@ mod tests {
+         assert!(FolderTransport::new(folder()).list().unwrap().is_empty());
+     }
+ 
++    #[test]
++    fn a_folder_it_cant_read_fails_the_list() {
++        // Where the items' folder goes, a file
++        let root = folder();
++        fs::create_dir_all(&root).unwrap();
++        fs::write(root.join("items"), b"").unwrap();
++        assert!(matches!(
++            FolderTransport::new(&root).list(),
++            Err(TransportError::Io(_))
++        ));
++        fs::remove_dir_all(&root).unwrap();
++        // Where an item's version goes, a folder
++        let root = folder();
++        let transport = FolderTransport::new(&root);
++        fs::create_dir_all(transport.item_path(ItemId::generate(), "version")).unwrap();
++        assert!(matches!(
++            FolderTransport::new(&root).list(),
++            Err(TransportError::Io(_))
++        ));
++        fs::remove_dir_all(root).unwrap();
++    }
++
+     #[test]
+     fn a_folder_keeps_no_record_of_replicas_and_names_no_trim_floor() {
+         let mut transport = FolderTransport::new(folder());
+diff --git a/src/sync/git.rs b/src/sync/git.rs
+index f2d1183..6344f5a 100644
+--- a/src/sync/git.rs
++++ b/src/sync/git.rs
+@@ -13,9 +13,7 @@
+ 
+ use std::collections::{BTreeMap, HashMap};
+ use std::fmt::Write as _;
+-use std::io::Write;
+ use std::path::{Path, PathBuf};
+-use std::process::{Command, Stdio};
+ 
+ use loro::LoroDoc;
+ 
+@@ -48,61 +46,7 @@ pub(crate) struct GitOutput {
+     pub(crate) stderr: Vec<u8>,
+ }
+ 
+-/// The `git` program, run in a clone.
+-#[derive(Debug)]
+-struct GitCommandLine {
+-    repo: PathBuf,
+-}
+-
+-impl Git for GitCommandLine {
+-    fn run(
+-        &self,
+-        args: &[&str],
+-        input: Option<&[u8]>,
+-        env: &[(&str, &std::ffi::OsStr)],
+-    ) -> std::io::Result<GitOutput> {
+-        let mut command = Command::new("git");
+-        command
+-            .current_dir(&self.repo)
+-            .env("LC_ALL", "C")
+-            .args(args)
+-            .stdin(if input.is_some() {
+-                Stdio::piped()
+-            } else {
+-                Stdio::null()
+-            })
+-            .stdout(Stdio::piped())
+-            .stderr(Stdio::piped());
+-        for (key, value) in env {
+-            command.env(key, value);
+-        }
+-        let mut child = command.spawn()?;
+-        // Written from a thread: git may answer while it reads, and a full pipe both ways would stall
+-        let writer = input.map(|input| {
+-            let mut stdin = child
+-                .stdin
+-                .take()
+-                .expect("stdin is piped when there is input");
+-            let input = input.to_vec();
+-            std::thread::spawn(move || stdin.write_all(&input))
+-        });
+-        let output = child.wait_with_output()?;
+-        if let Some(writer) = writer {
+-            let written = writer
+-                .join()
+-                .unwrap_or_else(|_| Err(std::io::Error::other("writing to git's stdin panicked")));
+-            // A git that failed may have stopped reading: its own error says more than the broken pipe
+-            if output.status.success() {
+-                written?;
+-            }
+-        }
+-        Ok(GitOutput {
+-            success: output.status.success(),
+-            stdout: output.stdout,
+-            stderr: output.stderr,
+-        })
+-    }
+-}
++mod command_line;
+ 
+ /// One ref of a remote, through a clone.
+ #[derive(Debug)]
+@@ -141,23 +85,6 @@ struct ReplicaLine {
+ }
+ 
+ impl GitTransport {
+-    /// The ref `data_ref` (atm: `refs/atm/data`) of `remote` (a remote's name or URL), through the clone at `repo`.
+-    ///
+-    /// # Errors
+-    /// [`TransportError::Git`] when `repo` isn't a git repository or `data_ref` isn't a valid ref outside
+-    /// `refs/heads/` and `refs/tags/`.
+-    pub fn new(
+-        repo: impl Into<PathBuf>,
+-        remote: impl Into<String>,
+-        data_ref: impl Into<String>,
+-    ) -> Result<Self, TransportError> {
+-        Self::with_git(
+-            Box::new(GitCommandLine { repo: repo.into() }),
+-            remote.into(),
+-            data_ref.into(),
+-        )
+-    }
+-
+     /// [`GitTransport::new`], running its commands through `git`.
+     pub(crate) fn with_git(
+         git: Box<dyn Git>,
+@@ -298,9 +225,7 @@ impl GitTransport {
+             }
+         }
+         let path = self.cache_path();
+-        if let Some(folder) = path.parent() {
+-            std::fs::create_dir_all(folder)?;
+-        }
++        std::fs::create_dir_all(self.git_dir.join("sidedb"))?;
+         let temporary = path.with_file_name(unique("versions"));
+         std::fs::write(&temporary, cache)?;
+         std::fs::rename(&temporary, &path)?;
+diff --git a/src/sync/git/command_line.rs b/src/sync/git/command_line.rs
+new file mode 100644
+index 0000000..8ef0680
+--- /dev/null
++++ b/src/sync/git/command_line.rs
+@@ -0,0 +1,85 @@
++//! The real `git` program, and the transport that runs it. This file is the transport's one edge with the system:
++//! starting a process is what it does, so no unit test reaches it. It is left out of the unit coverage figure
++//! (`cargo make coverage`), and the git integration tests (`tests/git_*.rs`) run it.
++
++use std::io::Write;
++use std::path::PathBuf;
++use std::process::{Command, Stdio};
++
++use super::{Git, GitOutput, GitTransport};
++use crate::sync::TransportError;
++
++/// The `git` program, run in a clone.
++#[derive(Debug)]
++pub(super) struct GitCommandLine {
++    pub(super) repo: PathBuf,
++}
++
++impl Git for GitCommandLine {
++    fn run(
++        &self,
++        args: &[&str],
++        input: Option<&[u8]>,
++        env: &[(&str, &std::ffi::OsStr)],
++    ) -> std::io::Result<GitOutput> {
++        let mut command = Command::new("git");
++        command
++            .current_dir(&self.repo)
++            .env("LC_ALL", "C")
++            .args(args)
++            .stdin(if input.is_some() {
++                Stdio::piped()
++            } else {
++                Stdio::null()
++            })
++            .stdout(Stdio::piped())
++            .stderr(Stdio::piped());
++        for (key, value) in env {
++            command.env(key, value);
++        }
++        let mut child = command.spawn()?;
++        // Written from a thread: git may answer while it reads, and a full pipe both ways would stall
++        let writer = input.map(|input| {
++            let mut stdin = child
++                .stdin
++                .take()
++                .expect("stdin is piped when there is input");
++            let input = input.to_vec();
++            std::thread::spawn(move || stdin.write_all(&input))
++        });
++        let output = child.wait_with_output()?;
++        if let Some(writer) = writer {
++            let written = writer
++                .join()
++                .unwrap_or_else(|_| Err(std::io::Error::other("writing to git's stdin panicked")));
++            // A git that failed may have stopped reading: its own error says more than the broken pipe
++            if output.status.success() {
++                written?;
++            }
++        }
++        Ok(GitOutput {
++            success: output.status.success(),
++            stdout: output.stdout,
++            stderr: output.stderr,
++        })
++    }
++}
++
++impl GitTransport {
++    /// The ref `data_ref` (atm: `refs/atm/data`) of `remote` (a remote's name or URL), through the clone at `repo`.
++    ///
++    /// # Errors
++    /// [`TransportError::Git`] when `repo` isn't a git repository or `data_ref` isn't a valid ref outside
++    /// `refs/heads/` and `refs/tags/`.
++    pub fn new(
++        repo: impl Into<PathBuf>,
++        remote: impl Into<String>,
++        data_ref: impl Into<String>,
++    ) -> Result<Self, TransportError> {
++        Self::with_git(
++            Box::new(GitCommandLine { repo: repo.into() }),
++            remote.into(),
++            data_ref.into(),
++        )
++    }
++}
