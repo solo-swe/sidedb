@@ -1,0 +1,22 @@
+{
+  "number": 2,
+  "kind": {
+    "kind": "range",
+    "base": "7b8cef7d55688d39e3915e5afe263f09f6ee038f",
+    "head": "c4bac03b16d9e666ccd3c7bf5d1e11c47b07d5be"
+  },
+  "files": [
+    {
+      "path": "README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T05:58:08Z"
+}

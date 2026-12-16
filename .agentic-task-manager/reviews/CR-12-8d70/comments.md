@@ -120,3 +120,27 @@
         - A unit test for each refusal: v1 against a v2 item with no `writable_from` (refused), with `writable_from(1)` (allowed), and with `writable_from(2)` against a v1 writer (refused).
 
         If that answers it, I'll add `writable_from`, the "new data in new fields" rule and scenarios 2 and 3 to §2.6, and start round 2.
+        - **Hakan Serce** · 2026-12-16T05:56:22Z · c5
+          This is good, can you document that in the readme with an example in a section. Also this property of sidedb should go into the intro parts of README, talking about Why? and How? sections
+          - **claude:dfa9ff76** · 2026-12-16T05:58:08Z · c6
+            Done, in round 2 (commit c4bac03).
+
+            **README**
+            - **New "Why" and "How" sections in the intro.**
+              - "Why" adds surviving the application changing: old and new versions editing the same items for weeks, with neither erasing the other's writes.
+              - "How" explains that a write is a set of operations, never a whole record, so an older app keeps a newer app's fields. It also covers versions per kind and the `migrate` hook.
+            - **A "Changing the schema" section with a worked example.** Task projects move from a field to a link:
+              - version 2 expands (`writable_from(1)`, with its `migrate` step in code);
+              - what happens machine by machine: Alice's laptop and her desktop, the desktop's edit absorbed, two machines migrating at once;
+              - version 3 contracts;
+              - the three rules a step keeps, including "new data goes into new fields".
+
+            **Design §2.6**
+            - `writable_from(m)`: the value of each version key in the `schema` map is now the version's floor. `put` refuses only below the item's floor.
+            - A part on what protects what: per-field writes and `UnknownField` protect unknown fields; the floor protects meaning; and the one case sidedb can't check (a value rewritten whole).
+            - Every scenario from c2, written up as worked examples.
+            - §5 is updated for the floor, and so is the test plan.
+
+            **Tasks.** SDB-28 (the version and the floor) and SDB-30 (property tests for unknown fields surviving older writers, and expand then contract over git) now include all of this.
+
+            The README's example uses the API SDB-28 and SDB-29 will add, and the README isn't compiled as a doctest. SDB-31 puts the same migration into the task manager example, where it is compiled and tested.

@@ -1719,7 +1719,7 @@
         "docs/design.md"
       ],
       "created_at": "2026-12-16T05:28:44Z",
-      "updated_at": "2026-12-16T05:33:03Z",
+      "updated_at": "2026-12-16T05:57:38Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1737,7 +1737,7 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "commit": "7b8cef7d55688d39e3915e5afe263f09f6ee038f",
+      "commit": "c4bac03b16d9e666ccd3c7bf5d1e11c47b07d5be",
       "code_reviews": [
         {
           "id": "01a27d57-0142-74ea-8091-e943d4278d70",
@@ -1763,7 +1763,7 @@
       "labels": [
         "migrations"
       ],
-      "description": "Implement the first half of the migrations design (the task before): the version itself.\n\n## Change\n- The API to declare a version (as the design chose: `KindSchema::version(n)` or `Schema::version(n)`), default 0.\n- `put` writes the version into each item it creates or changes; `Item::schema_version()` reads it; an item without one reads as 0.\n- `put` on an item whose version is above the schema's refuses with the new error; `get`, `query`, `search` and sync still serve it.\n- Import checks the version's type and range (design §5): a wrong one is a refusal, like any malformed item.\n- The version is part of the index's signature.\n- Encoding: a fixture written by this version goes into `tests/encoding_fixtures.rs`, and the 0.1 fixtures still read, as version 0 (§4.3).\n- The fuzz target for the import covers the new key; add seeds with a version.\n\n## Tests\nUnit tests for every case: no version, each version below, equal, above; a malformed version (each wrong type, negative, too large); create and update both write it; the refusal's message.",
+      "description": "Implement the first half of the migrations design ([§2.6](docs/design.md#26-schema-versions-and-migrations), approved in CR-12): the version itself.\n\n## Change\n- `KindSchema::version(n)` and `KindSchema::writable_from(m)` (at most the version; the version when not set), default 0.\n- `put` writes the version into each item it creates or migrates: the root map `schema`, key = the version, value = its `writable_from`. `Item::schema_version()` reads it; an item without one reads as 0.\n- Every commit's message starts with the line `sidedb:v<n>`; `Store::history` and the export split it from the application's message (`Commit::schema_version`).\n- `put` on an item whose floor (its highest key's value) is above the application's version refuses with `Error::NewerItem`; `get`, `query`, `search` and sync still serve it.\n- Import checks the `schema` map (design §5): a key that isn't a decimal `u32`, or a value that isn't a `u32` at most the key, is a refusal, like any malformed item.\n- The index keeps each item's version (a column of `item_index`); it isn't part of the index's signature.\n- Encoding: a fixture written by this version goes into `tests/encoding_fixtures.rs`, and the existing fixtures still read, as version 0 (§4.3).\n- The fuzz target for the import covers the new map and the message line; add seeds with them.\n\n## Tests\nUnit tests for every case: no version, each version below, equal, above; each floor (refused below it, written at and above); a malformed map (each wrong key and value type, negative, too large, value above its key); a message with and without the line; create and update both write them; the refusal's message.\n",
       "requirements": [],
       "use_cases": [],
       "status": "todo",
@@ -1780,7 +1780,7 @@
         "fuzz/"
       ],
       "created_at": "2026-12-16T05:28:44Z",
-      "updated_at": "2026-12-16T05:28:44Z",
+      "updated_at": "2026-12-16T05:57:49Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1837,7 +1837,7 @@
       "labels": [
         "migrations"
       ],
-      "description": "Test migrations beyond the unit tests, as the user asked in CR-11 c5 (\"test it properly\").\n\n## Tests\n- **Property tests** (`proptest`, beside the merge's): replicas at mixed versions (old app, new app) making random edits, migrating and syncing in any order converge to the same items, and no edit an old replica made is lost once a new replica has migrated it. They run in `cargo make proptest` at 4,096 cases.\n- **Integration** (`tests/`): a real store file written by a schema at version 1, opened by version 2: every item migrated, a second open does nothing; a version 1 process refuses to write an item a version 2 process wrote to the same file.\n- **Multi-replica over git** (`cargo make compose-test`, `tests/compose/`): three replicas, one staying at version 1 and two upgrading to version 2, push, pull and edit the same items concurrently; all three converge, the old replica's edits survive, and its writes to migrated items are refused.\n- **Fuzzing:** run the import's fuzz targets with the new seeds for 5 minutes each (`cargo make fuzz`); a crash found becomes a unit test.\n- Keep the integration suite within its 10 s budget.\n\n## Report\nThe review's test report lists each scenario and its result.",
+      "description": "Test migrations beyond the unit tests, as the user asked in CR-11 c5 (\"test it properly\"), with the scenarios of [§2.6](docs/design.md#26-schema-versions-and-migrations) (CR-12).\n\n## Tests\n- **Property tests** (`proptest`, beside the merge's): replicas at mixed versions (old app, new app; with and without `writable_from`) making random edits, migrating and syncing in any order:\n  - converge to the same items;\n  - no edit an old replica made is lost once a new replica has migrated it;\n  - every field a new replica wrote is still there after an old replica edited the item.\n  They run in `cargo make proptest` at 4,096 cases.\n- **Integration** (`tests/`): a real store file written by a schema at version 1, opened by version 2: every item migrated, a second open does nothing. Two processes on one file, the version 1 one refused writes to a version 2 item without `writable_from(1)`, and allowed them with it.\n- **Multi-replica over git** (`cargo make compose-test`, `tests/compose/`): three replicas, one staying at version 1 and two upgrading to version 2 (`writable_from(1)`, expand), push, pull and edit the same items concurrently; all three converge and the old replica's edits survive in the new shape. Then version 3 (contract, no `writable_from`): the old replica's writes are refused.\n- **Fuzzing:** run the import's fuzz targets with the new seeds for 5 minutes each (`cargo make fuzz`); a crash found becomes a unit test.\n- Keep the integration suite within its 10 s budget.\n\n## Report\nThe review's test report lists each scenario and its result.\n",
       "requirements": [],
       "use_cases": [],
       "status": "todo",
@@ -1850,7 +1850,7 @@
         "tests/compose/"
       ],
       "created_at": "2026-12-16T05:28:44Z",
-      "updated_at": "2026-12-16T05:28:44Z",
+      "updated_at": "2026-12-16T05:57:58Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
