@@ -1,5 +1,5 @@
 ## (the review) · round 1 · t1
-- [ ] **claude:dfa9ff76** · 2026-12-16T00:04:11Z · c1
+- [x] **claude:dfa9ff76** · 2026-12-16T00:04:11Z · c1
   # Test report: sprint 0.1 (SDB-1 to SDB-11)
 
   Run on 2026-12-16 at `3f3031a`, on Linux only (x86_64, Rust 1.99.0), with `cargo make check`: fmt, ast-grep naming rules, clippy pedantic as errors, every test, cargo deny.
@@ -146,7 +146,7 @@
 >         /// The store's SQLite file; opened read-only, never changed
 >         store: PathBuf,
 
-- [ ] **Hakan Serce** · 2026-12-16T00:45:40Z · c9
+- [x] **Hakan Serce** · 2026-12-16T00:45:40Z · c9
   why do we have this? it should run in a working folder and use the refs and what not to find what is needed.
   - **claude:dfa9ff76** · 2026-12-16T00:52:34Z · c11
     Agreed: the store file path is a leftover from reading the local SQLite file. SDB-21 changes it as you answered: the command runs in a git working folder, sidedb listdbs finds and prints every database among the refs (a ref whose tree holds store.json), and commands take --db <ref>. Without --db: none found is reported, one is used, several fail listing them. Reads go through the sync checks and never write.
@@ -158,3 +158,11 @@
   we should be able to export all data, a single item with id, or a list of ids
   - **claude:dfa9ff76** · 2026-12-16T00:52:34Z · c12
     In SDB-21 too: sidedb export --json [--db <ref>] [ID ...] exports every item without IDs, or the items named, one or several. An ID the database lacks fails, naming it.
+
+## crates/sidedb-cli/src/main.rs:29 · round 2 · t6
+>         store: PathBuf,
+
+- [x] **Hakan Serce** · 2026-12-16T04:15:54Z · c13
+  why is this still here?
+  - **claude:dfa9ff76** · 2026-12-16T04:16:08Z · c14
+    It is still here because SDB-21, which replaces it, started only now: c9 and c10 became that task, and it was waiting on SDB-15 (the mocked git runner). I am on it. The store-file argument goes: the command finds its databases among the clone's git refs (listdbs, --db, export of all, one or several IDs). It will be in SDB-21's review.

@@ -2,12 +2,12 @@
 id = "01a27c28-8756-73ac-9d95-29a6e128518a"
 number = 1
 title = "Sprint 0.1: SDB-1 to SDB-11, reviewed after the fact"
-status = "open"
+status = "approved"
 tasks = ["SDB-11"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T00:02:40Z
-updated = 2026-12-16T01:02:44Z
+updated = 2026-12-16T04:16:19Z
 +++
 
 The whole sprint 0.1 (SDB-1 to SDB-11), reviewed together after the tasks were marked done without a review. Nothing is pushed. A task you send back is reopened and fixed on its own commits. `cargo make check` passes, with 131 unit tests plus the integration tests. CI has never run, because nothing is pushed: macOS and Windows are unverified.
