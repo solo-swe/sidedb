@@ -695,6 +695,113 @@ fn every_lens_operation_reads_back_from_its_json() {
     assert!(serde_json::from_str::<Lens>(wrong_mapping).is_err());
 }
 
+/// The schema guide (`docs/SideDBSchemaGuide.md`): what it shows a reader to write must be what sidedb reads
+const GUIDE: &str = include_str!("../../docs/SideDBSchemaGuide.md");
+
+/// The guide's JSON code blocks, in order
+fn guide_json_blocks() -> Vec<&'static str> {
+    GUIDE
+        .split("```json\n")
+        .skip(1)
+        .map(|block| block.split("```").next().unwrap())
+        .collect()
+}
+
+#[test]
+fn every_schema_file_in_the_guide_reads_and_its_lenses_apply() {
+    let blocks = guide_json_blocks();
+    assert!(blocks.len() >= 10, "{} blocks", blocks.len());
+    // The kinds the guide's lenses start from: its first version, and the fields its examples change
+    let base = || {
+        Schema::new()
+            .kind(
+                "task",
+                KindSchema::new()
+                    .field("title", FieldType::Text)
+                    .field("status", FieldType::Scalar)
+                    .field("owner", FieldType::Scalar)
+                    .field("estimate", FieldType::Scalar),
+            )
+            .kind("project", KindSchema::new())
+    };
+    for block in blocks {
+        let change = SchemaChange::from_json(block).unwrap_or_else(|e| panic!("{block}: {e}"));
+        if let Some(lens) = change.lens {
+            after(base(), lens).unwrap_or_else(|e| panic!("{block}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn every_operation_in_the_guides_table_reads_as_its_rust_builds_it() {
+    // Each row: | what | `rust` | `json` |
+    let rows: Vec<(&str, &str)> = GUIDE
+        .lines()
+        .filter(|line| line.starts_with("| ") && line.contains("`{\"op\""))
+        .map(|line| {
+            let cells: Vec<&str> = line.split(" | ").collect();
+            (
+                cells[1].trim_matches('`'),
+                cells[2].trim_end_matches(" |").trim_matches('`'),
+            )
+        })
+        .collect();
+    assert_eq!(rows.len(), 17);
+    let built = [
+        Lens::new().add_kind("note"),
+        Lens::new().drop_kind("note"),
+        Lens::new().rename_kind("task", "todo"),
+        Lens::new().add_field("task", "due", FieldType::Scalar, None),
+        Lens::new().add_field("task", "priority", FieldType::Scalar, Some(Scalar::Int(4))),
+        Lens::new().drop_field("task", "estimate", None),
+        Lens::new().drop_field("task", "estimate", Some(Scalar::Int(0))),
+        Lens::new().rename_field("task", "owner", "assignee"),
+        Lens::new().convert_field(
+            "task",
+            "owner",
+            FieldType::List,
+            Mapping::Wrap,
+            Mapping::Head,
+        ),
+        Lens::new().add_link("task", "blocks", &["task"]),
+        Lens::new().drop_link("task", "blocks"),
+        Lens::new().index("task", "due"),
+        Lens::new().unindex("task", "due"),
+        Lens::new().search("task", "notes"),
+        Lens::new().unsearch("task", "notes"),
+        Lens::new().derive("task", "overdue"),
+        Lens::new().underive("task", "overdue"),
+    ];
+    for ((rust, json), lens) in rows.into_iter().zip(built) {
+        let read = SchemaChange::from_json(&format!(r#"{{"lens": [{json}]}}"#))
+            .unwrap_or_else(|e| panic!("{json}: {e}"));
+        assert_eq!(read.lens, Some(lens), "{rust} and {json}");
+    }
+}
+
+#[test]
+fn the_guides_first_version_in_json_is_the_one_its_rust_declares() {
+    let declared = Schema::new()
+        .kind(
+            "task",
+            KindSchema::new()
+                .field("title", FieldType::Text)
+                .field("status", FieldType::Scalar)
+                .field("labels", FieldType::List)
+                .index("status")
+                .search("title")
+                .link("project", ["project"]),
+        )
+        .kind(
+            "project",
+            KindSchema::new()
+                .field("name", FieldType::Scalar)
+                .index("name"),
+        );
+    let json = SchemaChange::from_json(guide_json_blocks()[0]).unwrap();
+    assert_eq!(json.kinds, declared.entries().unwrap()[0].1.kinds);
+}
+
 #[test]
 fn a_schema_change_reads_from_json_as_first_kinds_or_a_lens() {
     // The example in the command's README

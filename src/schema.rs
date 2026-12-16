@@ -273,7 +273,10 @@ pub(crate) struct VersionKinds {
     pub(crate) dropped: BTreeMap<(Kind, String), Scalar>,
 }
 
-/// Every kind an application registers, the lenses that changed them since, and its hook (ADR-004).
+/// Every kind an application registers, the lenses that changed them since, and its hook. [The schema guide] says how
+/// to define one and change it.
+///
+/// [The schema guide]: https://github.com/solo-swe/sidedb/blob/main/docs/SideDBSchemaGuide.md
 ///
 /// The kinds given with [`Schema::kind`] are the database's first version; each [`Schema::lens`] makes the next, in
 /// order. The database keeps every version, and an item written under one reads under any other.

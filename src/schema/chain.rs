@@ -215,7 +215,9 @@ impl VersionEntry {
 }
 
 /// A new schema version, as [`Store::set_schema_in_repository`](crate::Store::set_schema_in_repository) and
-/// `sidedb setschema` take it (ADR-004).
+/// `sidedb setschema` take it. [The schema guide] has the file's forms and every operation.
+///
+/// [The schema guide]: https://github.com/solo-swe/sidedb/blob/main/docs/SideDBSchemaGuide.md
 ///
 /// In JSON, either a first schema, for a database that has none:
 /// ```json

@@ -9,8 +9,11 @@ use serde::{Deserialize, Serialize};
 use super::{Conversion, FieldSpec, KindSchema, VersionKinds};
 use crate::{FieldType, Kind, Scalar, Value};
 
-/// The change from one schema version to the next: operations applied in order (ADR-004). Built with its methods, or
-/// read from JSON as part of a [`SchemaChange`](crate::SchemaChange).
+/// The change from one schema version to the next: operations applied in order. Built with its methods, or read from
+/// JSON as part of a [`SchemaChange`](crate::SchemaChange). [The schema guide] says what each operation does, when it
+/// is refused, and what each reader sees.
+///
+/// [The schema guide]: https://github.com/solo-swe/sidedb/blob/main/docs/SideDBSchemaGuide.md
 ///
 /// ```
 /// use sidedb::{FieldType, KindSchema, Lens, Schema};

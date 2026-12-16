@@ -42,6 +42,8 @@
 //!   version, whichever wrote it: items are translated as they're read, never rewritten, so applications at different
 //!   versions share a database and all go on writing it. [`Store::set_schema`] and
 //!   [`Store::set_schema_in_repository`] add a version without one; [`Schema::stored`] opens at the database's own.
+//!   [The schema guide](https://github.com/solo-swe/sidedb/blob/main/docs/SideDBSchemaGuide.md) has every operation,
+//!   what each reader sees, recommendations and examples.
 //! - **A [`Change`]** is one commit: its fields, links and an optional message, kept in the item's [`History`].
 //! - **Derived data**: a [`Hook`] the application sets on the schema computes fields and [`Event`]s from an item and
 //!   its linked neighbors, after every write and merge. They're stored in the index, never in the document, so every

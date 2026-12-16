@@ -38,7 +38,8 @@ or several fail, saying so.
 ## Its schema
 
 The schema lives in the database, as a chain of versions synced with it
-([ADR-004](https://github.com/solo-swe/sidedb/blob/main/docs/adr/ADR-004-the-schema-lives-in-the-database.md)).
+([the schema guide](https://github.com/solo-swe/sidedb/blob/main/docs/SideDBSchemaGuide.md): every operation, the
+file's forms, and examples).
 
 - `sidedb setschema <name> <file>` adds a version from a JSON file: a lens from the latest version, a list of
   operations, or the first kinds of a database with no schema yet:

@@ -1,0 +1,408 @@
+# The sidedb schema guide
+
+How to define a sidedb database's schema, and how to change it later without breaking the people still on an older
+version. For the reasons behind the model, see
+[ADR-004](adr/ADR-004-the-schema-lives-in-the-database.md).
+
+- [The model in one page](#the-model-in-one-page)
+- [Defining the first version](#defining-the-first-version)
+- [Changing the schema](#changing-the-schema)
+- [Every operation](#every-operation)
+- [Converting a field](#converting-a-field)
+- [The schema file](#the-schema-file)
+- [What each reader sees](#what-each-reader-sees)
+- [Errors](#errors)
+- [Recommendations](#recommendations)
+- [Worked examples](#worked-examples)
+
+## The model in one page
+
+- **A schema is a set of kinds.** A kind (`task`, `project`) has:
+  - fields, each of one of four types;
+  - link relations to other items;
+  - the fields the index answers queries and searches on;
+  - the fields the application's hook derives.
+- **The schema lives in the database** and syncs with it, like the items. Every clone of the database has the same
+  schema.
+- **The schema is a chain of versions.**
+  - The first version is a set of kinds.
+  - Each later version is a **lens**: a list of operations applied to the version before it (rename a field, add one,
+    convert one to a list, ...).
+- **Nothing is ever rewritten for a new version.** An item stays as it was written. When an application reads an
+  item, sidedb translates it through the lenses into the application's version. When the application writes the item,
+  sidedb writes it so that every other version still reads it.
+- **Each application reads and writes at its own version.**
+  - Someone still running last month's build reads the items at last month's version, including the items a newer
+    build wrote, and goes on writing them.
+  - The newer build reads those writes at its version.
+  - Nobody has to upgrade at the same time, and no write is lost.
+- **Lenses are not additive-only.** A lens may drop, rename and convert, not only add. Since nothing is rewritten, an
+  older version still reads the data as it always did.
+
+### Field types
+
+| Type | JSON | Holds | When two replicas change it at once |
+|---|---|---|---|
+| `FieldType::Scalar` | `"scalar"` | one value: a string, a number, a boolean, null, or a list or map taken whole | the last writer wins, and the application is told of the concurrent write |
+| `FieldType::Text` | `"text"` | text | merged character by character |
+| `FieldType::List` | `"list"` | an ordered list of values | both sides' inserts are kept |
+| `FieldType::Counter` | `"counter"` | a number | both sides' increments count |
+
+Choose a type for how the field should merge, not only for what it holds:
+- A title two people may edit at once is `text`.
+- A status is a `scalar`: one value wins, and the conflict is reported.
+- Labels two people may add at once are a `list`.
+
+## Defining the first version
+
+In an application, the first version is the kinds the code declares:
+
+```rust
+use sidedb::{FieldType, KindSchema, Schema, Store};
+
+fn schema() -> Schema {
+    Schema::new()
+        .kind(
+            "task",
+            KindSchema::new()
+                .field("title", FieldType::Text)
+                .field("status", FieldType::Scalar)
+                .field("labels", FieldType::List)
+                .index("status")    // Store::query can filter on it: a scalar or a counter
+                .search("title")    // Store::search finds words in it: a text, or a scalar's string
+                .link("project", ["project"]), // a relation; its targets' kinds (none: any kind)
+        )
+        .kind("project", KindSchema::new().field("name", FieldType::Scalar).index("name"))
+}
+
+let mut store = Store::open_in_repository(".", "tasks", schema())?;
+```
+
+- **`.derived("field")`** names a field the application's hook computes (`Schema::hook`). It is kept in the index,
+  where `Store::query` filters on it, and read with `Store::derived`. A change can't write it.
+- **Opening the store** adds nothing yet. The application's first write, or its first sync, adds the version to the
+  database. That sync then shares it with every clone.
+
+Without an application, `sidedb setschema` sets the first version of a database that has none. The file holds the
+same kinds in JSON:
+
+```json
+{"kinds": {
+  "task": {
+    "fields": {"title": "text", "status": "scalar", "labels": "list"},
+    "index": ["status"],
+    "search": ["title"],
+    "links": {"project": ["project"]}
+  },
+  "project": {"fields": {"name": "scalar"}, "index": ["name"]}
+}}
+```
+
+```sh
+sidedb setschema tasks first.json
+```
+
+A kind's JSON may have `fields`, `links`, `index`, `search` and `derived`. Every one is optional, and any other key is
+refused.
+
+## Changing the schema
+
+A change is a lens. There are two ways to make one, and both give the same version.
+
+**In the application's code:** add the lens after the kinds, and keep every earlier lens. The code holds the whole
+chain, from the first version to its own.
+
+```rust
+use sidedb::{FieldType, Lens, Scalar};
+
+fn schema() -> Schema {
+    first_version()
+        // Version 2
+        .lens(Lens::new().rename_field("task", "status", "state"))
+        // Version 3
+        .lens(Lens::new().add_field("task", "priority", FieldType::Scalar, Some(Scalar::Int(4))))
+}
+```
+
+- The build that has the new lens opens the database at the new version.
+- Its first write or sync adds the version to the database.
+- Builds without the lens stay at their own version, and keep working.
+
+**From the command line,** with no application: put the lens in a file, and give the database's name.
+
+```json
+{"lens": [{"op": "rename_field", "kind": "task", "from": "status", "to": "state"}]}
+```
+
+```sh
+sidedb setschema tasks rename.json   # set the schema of tasks: version <its id>, shared by its next sync
+```
+
+- The `sidedb` command reads the database at its latest version, so `sidedb export` shows the change at once.
+- An application doesn't change version this way. Its version is set in its code. A build whose code has the same lens
+  gets exactly the version `setschema` added, so the two agree.
+- In a program, `Store::set_schema(&SchemaChange::new(lens))` does the same.
+
+**A version is named by its content:** 32 hex digits, a hash of the lens and the version before it. The same lens on
+the same version is the same version, however it was made. Adding it twice adds nothing.
+
+**Once added, a version can't be removed.** Versions only accumulate. To undo a change, add another lens that changes
+it back: for example, rename the field back. No data was rewritten, so nothing is lost either way.
+
+## Every operation
+
+A lens is a list of operations, applied in order. Each one names a kind by its name in the version before it, or as an
+earlier operation of the same lens left it.
+
+| Operation | Rust | JSON |
+|---|---|---|
+| Add a kind | `add_kind("note")` | `{"op": "add_kind", "kind": "note"}` |
+| Drop a kind | `drop_kind("note")` | `{"op": "drop_kind", "kind": "note"}` |
+| Rename a kind | `rename_kind("task", "todo")` | `{"op": "rename_kind", "from": "task", "to": "todo"}` |
+| Add a field | `add_field("task", "due", FieldType::Scalar, None)` | `{"op": "add_field", "kind": "task", "field": "due", "type": "scalar"}` |
+| ... with a default | `add_field("task", "priority", FieldType::Scalar, Some(Scalar::Int(4)))` | `{"op": "add_field", "kind": "task", "field": "priority", "type": "scalar", "default": 4}` |
+| Drop a field | `drop_field("task", "estimate", None)` | `{"op": "drop_field", "kind": "task", "field": "estimate"}` |
+| ... with a backwards default | `drop_field("task", "estimate", Some(Scalar::Int(0)))` | `{"op": "drop_field", "kind": "task", "field": "estimate", "backwards_default": 0}` |
+| Rename a field | `rename_field("task", "owner", "assignee")` | `{"op": "rename_field", "kind": "task", "from": "owner", "to": "assignee"}` |
+| Convert a field | `convert_field("task", "owner", FieldType::List, Mapping::Wrap, Mapping::Head)` | `{"op": "convert_field", "kind": "task", "field": "owner", "type": "list", "forward": "wrap", "backward": "head"}` |
+| Add a link relation | `add_link("task", "blocks", &["task"])` | `{"op": "add_link", "kind": "task", "rel": "blocks", "targets": ["task"]}` |
+| Drop a link relation | `drop_link("task", "blocks")` | `{"op": "drop_link", "kind": "task", "rel": "blocks"}` |
+| Index a field | `index("task", "due")` | `{"op": "index", "kind": "task", "field": "due"}` |
+| Stop indexing it | `unindex("task", "due")` | `{"op": "unindex", "kind": "task", "field": "due"}` |
+| Search a field | `search("task", "notes")` | `{"op": "search", "kind": "task", "field": "notes"}` |
+| Stop searching it | `unsearch("task", "notes")` | `{"op": "unsearch", "kind": "task", "field": "notes"}` |
+| Derive a field | `derive("task", "overdue")` | `{"op": "derive", "kind": "task", "field": "overdue"}` |
+| Stop deriving it | `underive("task", "overdue")` | `{"op": "underive", "kind": "task", "field": "overdue"}` |
+
+What each one does, and when it is refused:
+
+- **`add_kind`** adds a kind with no fields. Add its fields with `add_field` in the same lens.
+  - Refused when the kind exists.
+  - Versions before it don't have the kind: they can't query or write its items.
+- **`drop_kind`:** the kind's items are no longer seen at this version. Their data stays, and versions before it still
+  read them.
+  - Refused when there is no such kind.
+- **`rename_kind`:** the same items, under the new name. Links whose targets name the kind follow the rename.
+  - Refused when there is no such kind, or the new name is taken.
+- **`add_field`** adds a field.
+  - **`default`** (scalars only): what an item without the field reads, at this version and every later one.
+  - Refused when the field exists, or when a default is given for a field that isn't a scalar.
+- **`drop_field`:** the field is no longer seen at this version, and it leaves the index and the search. Its data stays.
+  - Versions before it still read the field as it last was.
+  - **`backwards_default`** (scalars only): what those versions read for an item that was never given the field (an
+    item created at this version or a later one).
+  - Refused when there is no such field, or when a backwards default is given for a field that isn't a scalar.
+- **`rename_field`:** the same data, under the new name. Being indexed or searched follows the rename.
+  - Refused when there is no such field, or the new name is taken.
+- **`convert_field`** changes the field's type, with a mapping each way. See [Converting a field](#converting-a-field).
+- **`add_link`:** a new link relation. `targets` are the kinds a target may be; none means any kind.
+  - Refused when the relation exists.
+- **`drop_link`:** the relation can't be written any more. Links already made stay, and read as before.
+  - Refused when there is no such relation.
+- **`index`, `search`, `derive`** and their reverses change only what the index keeps. No translation is involved. A
+  store that opens at the new version rebuilds its index.
+  - `index` and `search` are refused for a field the kind doesn't have; `derive` names a field the hook computes, so it
+    needs none.
+  - Refused when the field is already so, or (for a reverse) isn't.
+
+**A name used before gets new storage.** Dropping a field or a kind and adding it back under the same name gives a
+new, empty field or kind: the old data doesn't come back. The new one is kept apart, under the name and the version
+(`estimate~15cc4074`), so the two never mix. To keep data under a new name, rename it instead of dropping it.
+
+## Converting a field
+
+`convert_field` changes a field's type. It takes two mappings:
+- **`forward`** turns a value of the old type into the new type;
+- **`backward`** turns a value of the new type back.
+
+Readers on either side of the version then read each other's writes.
+
+| From | To | `forward` | `backward` | What each side reads |
+|---|---|---|---|---|
+| scalar | list | `wrap` | `head` | an older value reads as a list of one; a newer list reads as its first entry (none for an empty list) |
+| list | scalar | `head` | `wrap` | the other way round |
+| scalar | scalar | a table | a table | each value as the table pairs it; a value the table doesn't list stays as it is |
+
+A table is a list of `[from, to]` pairs:
+
+```json
+{"lens": [{"op": "convert_field", "kind": "task", "field": "status", "type": "scalar",
+           "forward": {"table": [["todo", "open"], ["done", "closed"]]},
+           "backward": {"table": [["open", "todo"], ["closed", "done"]]}}]}
+```
+
+```rust
+let lens = Lens::new().convert_field(
+    "task",
+    "status",
+    FieldType::Scalar,
+    Mapping::Table(vec![(Scalar::from("todo"), Scalar::from("open")), (Scalar::from("done"), Scalar::from("closed"))]),
+    Mapping::Table(vec![(Scalar::from("open"), Scalar::from("todo")), (Scalar::from("closed"), Scalar::from("done"))]),
+);
+```
+
+**Text and counter fields can't be converted.** No mapping keeps how they merge: a text merged character by character,
+or increments counted from both sides. To change one, add a new field and drop the old one, or move the data in the
+application.
+
+**Which write wins.** When an older and a newer version both write a converted field, the last write wins, as for any
+scalar:
+- An older build sets the owner to `"cy"`. The newer build then reads `["cy"]`.
+- The newer build then adds `"dee"`. The older build reads `"cy"`, the list's first entry.
+
+A field may be converted more than once, and every version on the way still reads it.
+
+## The schema file
+
+`sidedb setschema <name> <file>` takes one JSON object, at most 64 KiB, in one of two forms.
+
+**The first version,** for a database with no schema yet:
+
+```json
+{"kinds": {"task": {"fields": {"title": "text"}}}}
+```
+
+**A lens:**
+
+```json
+{"lens": [{"op": "add_field", "kind": "task", "field": "due", "type": "scalar"}]}
+```
+
+A lens may also carry:
+
+- **`kinds`:** the kinds the lens must lead to. The change is refused if the lens leads elsewhere, so you can check a
+  long lens against the schema you meant.
+
+  ```json
+  {"lens": [{"op": "rename_field", "kind": "task", "from": "title", "to": "name"}],
+   "kinds": {"task": {"fields": {"name": "text"}}}}
+  ```
+
+- **`parent`:** the version the lens starts from. It is needed only when the database has several latest versions
+  (see [Errors](#errors)).
+
+  ```json
+  {"parent": "15cc40745cd86cf0c393595694262d50",
+   "lens": [{"op": "add_field", "kind": "task", "field": "due", "type": "scalar"}]}
+  ```
+
+Any other key is refused, and so is a file that is neither form.
+
+## What each reader sees
+
+- **An application** reads and writes at the version its code declares, whatever version wrote an item.
+  - An item written at a newer version reads at the application's version: its fields renamed back, converted back,
+    defaulted.
+  - A field the application doesn't know is left as it is when the application writes the item.
+  - `Store::schema_version()` is the application's version.
+  - `Item::schema_version()` is the version an item was last written at.
+  - `Store::knows_version(v)` says whether a version is the application's own or one before it.
+- **A newer version's items.** `Store::watch` tells the application when items were written at a version its code
+  doesn't know (`Notice::NewerVersion`): "2 items were changed by a newer version of this application: update it to
+  see all of them". The application can show that, so a person on an old build knows to upgrade.
+- **The `sidedb` command** and `Schema::stored()` read at the database's latest version.
+
+## Errors
+
+| Error | When | What to do |
+|---|---|---|
+| `LensRefused { version, op, reason }` | an application's lens doesn't apply to the version before it (`op` is the operation's position, from 0); or `setschema`'s lens doesn't | fix the operation named |
+| `SchemaNotInChain` | an application's first version isn't the database's first version | start from the database's first version, and change it with lenses |
+| `SchemaMismatch` | a lens given with `kinds` leads elsewhere | fix the lens or the kinds |
+| `SchemaChangeRefused` | the first version for a database that has one; or a lens for one that has none | a lens, or the kinds first |
+| `SeveralSchemaHeads` | two clones each added a version concurrently, so the database has several latest versions, and the change names no `parent` | give `parent`: the error lists the latest versions |
+| `UnknownSchemaVersion` | the `parent` isn't in the database | check the version |
+| `MalformedSchema` | the file isn't a schema change, or is over 64 KiB | fix the file |
+| `NewerSchema(n)` | the database holds `n` versions this sidedb can't read (a later sidedb's operation, or a damaged version) | upgrade sidedb; until then the store reads and never writes |
+
+## Recommendations
+
+- **Change by small lenses, one release each.** A lens per release keeps each version easy to read, and easy to undo
+  with another.
+- **Rename rather than drop and re-add.** A rename keeps the data. A field dropped and added back under the same name
+  starts empty.
+- **Give an added scalar a default when items need a value.** Every item written before the field existed then reads
+  it. Without one, an item without the field has none.
+- **Give a dropped scalar a backwards default when older builds need a value.** Items created after the drop never
+  have the field, and older builds read the default for them.
+- **Choose a field's type for how it merges.** It is hard to change later: text and counters can't be converted.
+- **Keep every lens in the application's code**, in order, from the first version. Never edit a lens that has shipped:
+  that is another version, and the old one stays in the database.
+- **Make the change in code or with `setschema`, the same lens.** Either gives the same version. Use `setschema` for a
+  database you share with applications you don't build, or with none.
+- **Check a long lens with `kinds`** in the schema file.
+- **Keep a copy before a big change:** `sidedb export --json > before.json`. Nothing is rewritten, but a readable copy
+  of what was there costs little.
+- **Tell people on old builds.** Show `Notice::NewerVersion` from `Store::watch`, so they upgrade.
+
+## Worked examples
+
+### One owner becomes several, and a priority
+
+Version 1 gives a task one owner. Version 2 lets it have several, and adds a priority. Some people upgrade today, some
+next week.
+
+```rust
+let version_2 = version_1().lens(
+    Lens::new()
+        // One owner becomes a list of them: an owner reads as a list of one, a list as its first owner
+        .convert_field("task", "owner", FieldType::List, Mapping::Wrap, Mapping::Head)
+        .rename_field("task", "owner", "owners")
+        .add_field("task", "priority", FieldType::Scalar, Some(Scalar::Int(4))),
+);
+```
+
+```json
+{"lens": [
+  {"op": "convert_field", "kind": "task", "field": "owner", "type": "list", "forward": "wrap", "backward": "head"},
+  {"op": "rename_field", "kind": "task", "from": "owner", "to": "owners"},
+  {"op": "add_field", "kind": "task", "field": "priority", "type": "scalar", "default": 4}
+]}
+```
+
+What happens, machine by machine:
+- **Alice upgrades her laptop.**
+  - Opening the store rewrites nothing. Every task reads at version 2 as it is, and the index answers by version 2's
+    names.
+  - Her first write adds version 2 to the database, and her next sync shares it.
+- **Her desktop still runs version 1.** It reads every task at version 1, those the laptop wrote too, and goes on
+  writing them. It sets the owner, the only shape it knows, and the laptop reads that owner as a list of one.
+- **The laptop adds a second owner,** and the desktop reads the first. No write of either is lost, and both machines
+  converge.
+- **Tasks written before version 2** read a priority of 4 on the laptop.
+
+### Renaming a status's values
+
+Version 3 calls `todo` and `done` `open` and `closed`. Older builds keep their words:
+
+```json
+{"lens": [{"op": "convert_field", "kind": "task", "field": "status", "type": "scalar",
+           "forward": {"table": [["todo", "open"], ["done", "closed"]]},
+           "backward": {"table": [["open", "todo"], ["closed", "done"]]}}]}
+```
+
+A value only one side knows, such as a newer build's `"blocked"`, stays as it is in both directions.
+
+### Retiring a field
+
+Version 4 stops tracking estimates. Older builds expect a number, so tasks created from now on read 0 there:
+
+```json
+{"lens": [{"op": "drop_field", "kind": "task", "field": "estimate", "backwards_default": 0}]}
+```
+
+Estimates already written stay in the data, and older builds still read them.
+
+### A new kind, linked from the old one
+
+```json
+{"lens": [
+  {"op": "add_kind", "kind": "milestone"},
+  {"op": "add_field", "kind": "milestone", "field": "name", "type": "scalar"},
+  {"op": "add_field", "kind": "milestone", "field": "due", "type": "scalar"},
+  {"op": "index", "kind": "milestone", "field": "due"},
+  {"op": "add_link", "kind": "task", "rel": "milestone", "targets": ["milestone"]}
+]}
+```
+
+Older builds don't have the milestone kind or the new relation, so they can't create a milestone or write the link.

@@ -211,7 +211,7 @@ t -C alice --sync add 'Water the plants'    # pushed
 
 ## Changing the schema
 
-The schema lives in the database ([ADR-004](../../docs/adr/ADR-004-the-schema-lives-in-the-database.md)): `schema()`
+The schema lives in the database ([the schema guide](../../docs/SideDBSchemaGuide.md)): `schema()`
 in `model.rs` is its first version, and a later build adds a version with a lens, a list of changes such as
 `rename_field("task", "due", "deadline")` or `add_field("task", "estimate", FieldType::Scalar, None)`:
 

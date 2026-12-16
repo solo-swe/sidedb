@@ -124,7 +124,7 @@ policy and its limits, and the loop `watch` runs, written out.
 
 ## Changing the schema
 
-The schema lives in the database ([ADR-004](docs/adr/ADR-004-the-schema-lives-in-the-database.md)). Its first version
+The schema lives in the database ([the schema guide](docs/SideDBSchemaGuide.md)). Its first version
 is the kinds an application first opens it with; each later version is a **lens**: a list of changes from the version
 before it. Say version 1 of a task manager gives a task one owner, and version 2 lets it have several, and a priority.
 Some people upgrade today, some next week.
@@ -160,16 +160,19 @@ apply to the version before it is refused when the store opens.
 
 Without an application, `sidedb setschema tasks change.json` adds a version: `{"lens": [{"op": "rename_field",
 "kind": "task", "from": "owner", "to": "assignee"}]}`, or `{"kinds": {...}}` for a database with no schema yet.
-`Store::set_schema` does the same in a program. Before a change you may want to undo, tag the data ref
-(`git tag tasks-before-v3 refs/sidedb/db/tasks`): the tag is a backup you can read (`sidedb export --at
-tasks-before-v3`) and set the data back to (`Store::revert_to`).
+`Store::set_schema` does the same in a program.
 
-The [design](docs/design.md#26-schema-versions) has the details: where versions are kept, how a field converted more
-than once is read, and what is checked on versions from a remote.
+[The schema guide](docs/SideDBSchemaGuide.md) has the rest:
+- how to define a schema, and every way to change it, in Rust and in JSON;
+- what each reader sees;
+- the errors;
+- recommendations, and worked examples.
 
 ## Read more
 
-- [The design](docs/design.md): the data model, sync, storage, security, and the plan (S1 to S11).
+- [The schema guide](docs/SideDBSchemaGuide.md): defining a schema, and changing it.
+- [The design](docs/design.md), for those working on sidedb: the data model, sync, storage, security, and the plan
+  (S1 to S11).
 - [The task manager example](examples/tasks/README.md): how to try it, and what each part of sidedb does in it.
 - [The spike](https://github.com/solo-swe/agentic-task-manager/blob/main/docs/item-store-spike.md) that proved Loro
   carries it: merges, concurrent writes found, trimming, and 10,000 items written in under a quarter of a second.
