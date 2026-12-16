@@ -11,7 +11,7 @@ They show what an application brings to sidedb and what sidedb does with it:
 | **Search** | `find` runs a full-text query (SQLite FTS5) over titles and descriptions |
 | **History** | every change is a commit: `history` lists a task's, `undo` and `revert` go back |
 | **Sync** | two clones merge through a ref of their remote (or a shared folder), and report what both sides changed |
-| **Migrations** | version 2 of `task` keeps labels in lower case, and a step brings older tasks there |
+| **Schema versions** | the schema lives in the database and changes by lenses ([Changing the schema](#changing-the-schema)); labels an older build wrote are read in lower case |
 
 The tasks belong to a git repository: the one the command runs in, or the one `-C` names. sidedb keeps them for the
 repository, out of its working tree and out of its commits, and syncs them through a ref of its remote. Each clone
@@ -121,7 +121,8 @@ a command is its own) and a counter. `log` lists the `completed` events the hook
 cargo run --example tasks_web                       # --port changes the port, -C another repository
 ```
 
-Then open <http://127.0.0.1:8080> in a browser. It listens on `127.0.0.1` only.
+Then open <http://127.0.0.1:8080> in a browser. It listens on `127.0.0.1` only. Its own
+[README](../tasks_web/README.md) has its options, its JSON API and its code.
 
 The sidebar has search, Inbox (tasks in no project), Today (overdue included), Upcoming by day, the projects and the
 labels. The bar at the top adds a task in the view you're in. Anywhere in its text:
@@ -247,6 +248,6 @@ in `tests.rs` walks through it.
 - `examples/tasks/model.rs`: the schema, the hook, and every read and write both apps make
 - `examples/tasks/main.rs`: the CLI (clap); `tests.rs` runs its commands on a store in memory
 - `examples/tasks_web/`: the server (`main.rs`, tiny_http), its JSON API (`api.rs`), the quick-add parser
-  (`quick.rs`) and the page (`page.html`, one file, loading nothing from elsewhere)
+  (`quick.rs`) and the page (`page.html`, one file, loading nothing from elsewhere); [its README](../tasks_web/README.md)
 - `examples/tasks/seed.sh`: the demo tasks
 - `tests/example_tasks.rs` and `tests/example_tasks_web.rs`: both built binaries, run as a user runs them

@@ -68,8 +68,8 @@ and changes between releases ([ADR-002](docs/adr/ADR-002-sidedb-keeps-the-store.
 application or `sidedb export`.
 
 The model, the merge, trimming and the encoding caveat are in the [crate's docs](https://docs.rs/sidedb).
-A whole application is in [`examples/tasks`](examples/tasks/README.md): a task manager as a CLI and as a web app on
-the same tasks, with demo tasks to try, and two clones syncing through git.
+A whole application is in [`examples/tasks`](examples/tasks/README.md): a task manager as a CLI and as a
+[web app](examples/tasks_web/README.md) on the same tasks, with demo tasks to try, and two clones syncing through git.
 The `sidedb` command (`cargo install sidedb-cli`) lists a clone's databases by name (`sidedb listdbs`), deletes and
 restores them (`sidedb deletedb tasks`, `sidedb restoredb tasks`: changes like any other, which sync carries
 everywhere; [ADR-003](docs/adr/ADR-003-deleting-and-restoring-a-database.md)), changes a database's schema
