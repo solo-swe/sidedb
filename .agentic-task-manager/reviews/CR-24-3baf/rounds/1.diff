@@ -1,0 +1,244 @@
+diff --git a/examples/tasks/README.md b/examples/tasks/README.md
+index 40821bc..87aa2d7 100644
+--- a/examples/tasks/README.md
++++ b/examples/tasks/README.md
+@@ -23,6 +23,20 @@ cargo run --example tasks -- log
+ `reopen`, `remove`, `restore`, `projects`, `project-add`, `labels`, `history`, `undo`, `revert`, `log` and `sync`.
+ A task is named by the short ID `list` prints (its ID's last 8 characters), more of its end, or its whole ID.
+ 
++## Changing the schema
++
++A kind has a version, and an item records the one it was written at. When the shape of `task` changes, the example
++raises `TASK_VERSION` and writes a step in `Rules::migrate` (`model.rs`) that brings a task from the version before.
++sidedb runs the steps when a store opens and when a sync brings an older item, and runs a step again on a task an older
++build edited later, so a step reads the task as it is and returns `None` once it's in the new shape.
++
++Version 2 is the example: labels are kept in lower case, so `@Bills` and `@bills` are one label. The step lowercases
++a task's labels and merges the ones that become the same; a database made by an older build is migrated the first
++time this one opens it. `writable_from(0)` lets an older build go on writing tasks at version 2 (what it writes as
++typed is lowercased at the next open or merge); without it, an older build may not write a task a newer one
++migrated. The test `a_task_an_older_build_wrote_migrates_to_lower_case_labels_and_lists_by_them` in `tests.rs` walks
++through it.
++
+ ## The web app
+ 
+ `examples/tasks_web` serves the same database as a page, Sidelist, and a JSON API, on `127.0.0.1` only:
+diff --git a/examples/tasks/model.rs b/examples/tasks/model.rs
+index b158962..dab7e22 100644
+--- a/examples/tasks/model.rs
++++ b/examples/tasks/model.rs
+@@ -23,15 +23,29 @@ use sidedb::{
+ pub const TASK: &str = "task";
+ pub const PROJECT: &str = "project";
+ pub const SUBTASK_OF: &str = "subtask_of";
++/// The shape of `task` this model writes. 1 is the shape it always had: the example recorded no version before, so
++/// its tasks read as version 0, and the step to 1 only records it. 2 keeps labels in lower case.
++pub const TASK_VERSION: u32 = 2;
+ /// The lowest priority, a task's when none is given; 1 is the highest.
+ pub const DEFAULT_PRIORITY: i64 = 4;
+ 
+ /// The task manager's kinds and its hook.
+ pub fn schema() -> Schema {
++    schema_at(TASK_VERSION)
++}
++
++/// The kinds as the build of the example that writes `task` at `version` has them: 0 for the builds before versions
++/// were recorded, whose tasks keep labels as typed.
++pub fn schema_at(version: u32) -> Schema {
+     Schema::new()
+         .kind(
+             TASK,
++            // Version 2 keeps labels in lower case; `Rules::migrate` brings an older task there. An older build of
++            // the example may still write (`writable_from(0)`): a label it writes as typed is lowercased again when a
++            // version 2 store next opens the file or merges the item
+             KindSchema::new()
++                .version(version)
++                .writable_from(0)
+                 .field("title", FieldType::Scalar)
+                 .search("title")
+                 .field("description", FieldType::Text)
+@@ -93,6 +107,18 @@ impl Hook for Rules {
+         }
+         derived
+     }
++
++    /// Brings a task to version `to`. Version 1 is the shape tasks always had, so the step to it changes nothing; the
++    /// step to 2 lowercases and merges the labels. It returns `None` for a task already in that shape, so sidedb can
++    /// run it again on a task an older application edited since.
++    fn migrate(&self, item: &Item, to: u32) -> Option<Change> {
++        if item.kind().as_str() != TASK || to != 2 {
++            return None;
++        }
++        let labels = labels_of(item);
++        let clean = clean_labels(&labels);
++        (clean != labels).then(|| Change::update(item.id()).set("labels", label_list(&clean)))
++    }
+ }
+ 
+ fn scalar<'a>(item: &'a Item, field: &str) -> Option<&'a Scalar> {
+@@ -242,16 +268,7 @@ impl Task {
+         if item.kind().as_str() != TASK {
+             return None;
+         }
+-        let labels = match scalar(item, "labels") {
+-            Some(Scalar::List(labels)) => labels
+-                .iter()
+-                .filter_map(|l| match l {
+-                    Scalar::String(s) => Some(s.clone()),
+-                    _ => None,
+-                })
+-                .collect(),
+-            _ => Vec::new(),
+-        };
++        let labels = labels_of(item);
+         let project = match scalar(item, "project") {
+             Some(Scalar::String(id)) => id.parse().ok(),
+             _ => None,
+@@ -358,11 +375,26 @@ fn label_list(labels: &[String]) -> Scalar {
+     Scalar::List(labels.iter().map(|l| Scalar::from(l.as_str())).collect())
+ }
+ 
+-/// Labels without the leading `@` one may type, trimmed, empty ones dropped, each once.
++/// A task's labels as its item holds them.
++fn labels_of(item: &Item) -> Vec<String> {
++    match scalar(item, "labels") {
++        Some(Scalar::List(labels)) => labels
++            .iter()
++            .filter_map(|l| match l {
++                Scalar::String(s) => Some(s.clone()),
++                _ => None,
++            })
++            .collect(),
++        _ => Vec::new(),
++    }
++}
++
++/// Labels as version 2 of `task` keeps them: without the leading `@` one may type, trimmed, in lower case, empty
++/// ones dropped, each once. Version 1 kept the case as typed, so `Bills` and `bills` were two labels.
+ fn clean_labels(labels: &[String]) -> Vec<String> {
+     let mut clean: Vec<String> = Vec::new();
+     for label in labels {
+-        let label = label.trim().trim_start_matches('@').to_owned();
++        let label = label.trim().trim_start_matches('@').to_lowercase();
+         if !label.is_empty() && !clean.contains(&label) {
+             clean.push(label);
+         }
+@@ -444,8 +476,11 @@ fn keeps(filter: &TaskFilter, task: &Task, today: Date) -> bool {
+     if filter.inbox && task.project.is_some() {
+         return false;
+     }
++    // The label as it's kept: `@Bills` finds `bills`
+     if let Some(label) = &filter.label
+-        && !task.labels.contains(label)
++        && !clean_labels(std::slice::from_ref(label))
++            .iter()
++            .all(|l| task.labels.contains(l))
+     {
+         return false;
+     }
+diff --git a/examples/tasks/tests.rs b/examples/tasks/tests.rs
+index 5efa4d6..06c3c8d 100644
+--- a/examples/tasks/tests.rs
++++ b/examples/tasks/tests.rs
+@@ -3,6 +3,7 @@
+ 
+ use super::*;
+ use model::{Date, Due, NewTask, TaskFilter, TaskUpdate};
++use sidedb::{Change, Scalar};
+ 
+ fn store() -> Store {
+     Store::in_memory(model::schema()).unwrap()
+@@ -570,6 +571,93 @@ fn two_stores_sync_through_a_folder_and_report_what_both_changed() {
+     std::fs::remove_dir_all(folder).unwrap();
+ }
+ 
++/// What a build before version 2 wrote: labels as typed.
++fn add_as_typed(store: &mut Store, title: &str, labels: &[&str]) -> ItemId {
++    store
++        .put(
++            Change::create(model::TASK)
++                .set("title", title)
++                .set("priority", 4)
++                .set("done", false)
++                .set(
++                    "labels",
++                    Scalar::List(labels.iter().map(|l| Scalar::from(*l)).collect()),
++                ),
++        )
++        .unwrap()
++}
++
++fn labels_of(store: &Store, id: ItemId) -> Vec<String> {
++    model::get(store, id).unwrap().labels
++}
++
++#[test]
++fn a_task_an_older_build_wrote_migrates_to_lower_case_labels_and_lists_by_them() {
++    let folder = std::env::temp_dir().join(format!(
++        "sidedb-example-migrate-{}",
++        model::short_id(add(&mut store(), "x"))
++    ));
++    let path = folder.to_str().unwrap().to_owned();
++    let mut old = Store::in_memory(model::schema_at(0)).unwrap();
++    let mixed = add_as_typed(&mut old, "Pay the bills", &["Bills", "bills", "Home"]);
++    let lower = add_as_typed(&mut old, "Read", &["reading"]);
++    let none = add_as_typed(&mut old, "Rest", &[]);
++    assert_eq!(labels_of(&old, mixed), ["Bills", "bills", "Home"]);
++    lines(&mut old, &["sync", "--folder", &path]);
++
++    // The current build pulls them: each is migrated as the merge brings it
++    let mut new = store();
++    lines(&mut new, &["sync", "--folder", &path]);
++    assert_eq!(labels_of(&new, mixed), ["bills", "home"]);
++    assert_eq!(labels_of(&new, lower), ["reading"]);
++    assert!(labels_of(&new, none).is_empty());
++    for id in [mixed, lower, none] {
++        assert_eq!(
++            new.get(id).unwrap().unwrap().schema_version(),
++            model::TASK_VERSION
++        );
++    }
++    assert_eq!(
++        lines(&mut new, &["labels"]),
++        ["@bills  1", "@home  1", "@reading  1"]
++    );
++    let found = |store: &mut Store, label: &str| lines(store, &["list", "--label", label]).len();
++    assert_eq!(
++        found(&mut new, "Bills"),
++        1,
++        "a label is looked up as it's kept"
++    );
++    assert_eq!(found(&mut new, "@HOME"), 1);
++    // What the current build writes is in lower case from the start
++    let short = model::short_id(mixed);
++    lines(
++        &mut new,
++        &[
++            "update",
++            &short,
++            "--add-label",
++            "Urgent",
++            "--remove-label",
++            "HOME",
++        ],
++    );
++    assert_eq!(labels_of(&new, mixed), ["bills", "urgent"]);
++
++    // The older build may still write a task at version 2: what it writes as typed is lowercased at the next merge
++    lines(&mut new, &["sync", "--folder", &path]);
++    lines(&mut old, &["sync", "--folder", &path]);
++    assert_eq!(labels_of(&old, mixed), ["bills", "urgent"]);
++    old.put(Change::update(mixed).set(
++        "labels",
++        Scalar::List(vec![Scalar::from("bills"), Scalar::from("Later")]),
++    ))
++    .unwrap();
++    lines(&mut old, &["sync", "--folder", &path]);
++    lines(&mut new, &["sync", "--folder", &path]);
++    assert_eq!(labels_of(&new, mixed), ["bills", "later"]);
++    std::fs::remove_dir_all(folder).unwrap();
++}
++
+ #[test]
+ fn a_sync_report_names_what_was_refused_and_left_for_later() {
+     let id: ItemId = "0190f0e0-1111-7000-8000-0000aaaa0001".parse().unwrap();

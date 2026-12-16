@@ -1,0 +1,27 @@
+{
+  "number": 1,
+  "kind": {
+    "kind": "range",
+    "base": "5280d6a5c9351a5dc57b739639114a9fd2e83e0a",
+    "head": "a14ce29e1a2705195e16d29138a64289c940ccd6"
+  },
+  "files": [
+    {
+      "path": "examples/tasks/README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/model.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/tests.rs",
+      "status": "modified",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T10:01:06Z"
+}
