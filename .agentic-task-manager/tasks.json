@@ -1289,7 +1289,7 @@
       "labels": [
         "release"
       ],
-      "description": "Publish sidedb 0.1.0 and sidedb-cli 0.1.0, split out of SDB-11 (whose work, export, history and the docs, is done).\n\n## Steps\n1. Check that no commit to be pushed mentions Claude or an AI session (`git log origin/main..HEAD -i --grep=claude`); stop if one does.\n2. Push `main`, with the user's approval.\n3. Wait for CI to pass on Linux, macOS and Windows.\n4. With the user's approval: `cargo publish --dry-run -p sidedb`, then `cargo publish -p sidedb`; then the same for `sidedb-cli`, which depends on the published `sidedb`.\n\n## Done when\nBoth crates are on crates.io, with the maintainer's approval. Publishing can't be undone (a version can only be yanked).\n",
+      "description": "Publish sidedb 0.1.0 and sidedb-cli 0.1.0 from CI with crates.io's **trusted publishing**, never from a machine with a token. Split out of SDB-11 (whose work, export, history and the docs, is done).\n\n## The workflow\nA new `.github/workflows/release.yml`:\n- **Trigger:** a pushed tag `v*` (for 0.1, `v0.1.0`), and nothing else. It checks that the tag matches both crates' `version` and stops otherwise.\n- **The gate:** a GitHub environment `release` with the maintainer as required reviewer. The publish job waits there for their approval in GitHub.\n- **Before publishing,** it runs what CI runs (or requires CI's checks on the tagged commit to have passed), then `cargo publish --dry-run` for each crate.\n- **Publishing:** the job has `permissions: id-token: write` and nothing more. It exchanges GitHub's OIDC token for a short-lived crates.io token with `rust-lang/crates-io-auth-action`, then runs `cargo publish -p sidedb`, then `cargo publish -p sidedb-cli` (which depends on the published `sidedb`).\n- **Supply chain:** every action is pinned to a commit SHA, with its version in a comment. No crates.io token is stored in the repository's secrets.\n\n## Steps\n1. Write the workflow, and a short `RELEASING.md` (or a README section) saying how a release is made: bump the versions, tag, push the tag, approve in the `release` environment.\n2. Check that no commit to be pushed mentions Claude or an AI session (`git log origin/main..HEAD -i --grep=claude`); stop if one does.\n3. Push `main`, with the user's approval. Wait for CI to pass on Linux, macOS and Windows.\n4. **The maintainer, on crates.io and GitHub** (I can't do these):\n   - create the `release` environment with themself as required reviewer;\n   - add the trusted publisher on crates.io for each crate: repository `solo-swe/sidedb`, workflow `release.yml`, environment `release`.\n\n   If crates.io still lets a trusted publisher be added only to a crate that already exists, the first version of each crate needs a one-time publish by the maintainer. Check crates.io's docs at that point and ask the maintainer before anything else.\n5. With the user's approval, push the tag `v0.1.0`. The maintainer approves the job in GitHub, and CI publishes.\n\n## Done when\nBoth crates are on crates.io, published by the workflow through trusted publishing, with the maintainer's approval. Publishing can't be undone (a version can only be yanked).\n",
       "requirements": [],
       "use_cases": [],
       "status": "todo",
@@ -1321,10 +1321,12 @@
       ],
       "files": [
         "Cargo.toml",
-        "crates/sidedb-cli/Cargo.toml"
+        "crates/sidedb-cli/Cargo.toml",
+        ".github/workflows/release.yml",
+        "RELEASING.md"
       ],
       "created_at": "2026-12-16T00:32:17Z",
-      "updated_at": "2026-12-16T07:59:04Z",
+      "updated_at": "2026-12-16T19:34:57Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
