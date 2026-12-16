@@ -354,13 +354,37 @@ for debugging, and what an application's checks read against its schema.
 **As built (S11):**
 - `Store::export(out)` writes the JSON, item by item in creation order, deleted ones included. The format is in the
   crate's docs and is numbered (`sidedb_export: 1`).
-- The command `sidedb export --json <file>`, in its own crate (`crates/sidedb-cli`, with clap), opens the file with
-  `Store::open_read_only`. That needs no schema, never
-  rebuilds the index and changes nothing in the file. Writes and syncs are refused with `Error::ReadOnly`.
+- `Store::open_read_only` opens a store's file without a schema, never rebuilds the index and changes nothing in it.
+  Writes and syncs are refused with `Error::ReadOnly`.
 - `Store::history(id)` lists the item's commits from Loro's change metadata: peer, Lamport time, time, message,
   operation count, and whether the document was trimmed.
   - A write records its time from 0.1, to the second. Documents written before that have none.
   - Loro may fold a peer's consecutive commits without a message into one.
+
+**The command, on git refs (SDB-21):** `sidedb`, in its own crate (`crates/sidedb-cli`, clap and anyhow), runs in a
+clone and finds its data through the refs, never a store file's path.
+- **A database** is a ref whose tree holds `store.json` at its root (§3.2). sidedb doesn't fix the ref's name: the
+  application picks it.
+- `sidedb listdbs` prints each database: its ref, its item count, its format and the Loro version that wrote it.
+- `sidedb export --json [--db <ref>] [ID ...]` prints a database's items, every one without IDs, in the format of
+  `Store::export`. `--db` names the database; without it the only one is read, and none or several fail, saying so.
+  An ID the database doesn't hold fails, naming it, before anything is printed.
+- **Reading never writes:** no push, no replica record, no store file, no ref. Each document gets the checks a sync
+  gives it (§5): one that fails is left out of the export and named on stderr, and the command exits with 1.
+- In the library, `GitRepository::databases` and `GitRepository::export` do the reading, so an application can too.
+- **Where the refs are read from,** and what each costs:
+
+  | Source | How | Cost | Sees |
+  |---|---|---|---|
+  | The remote (the default; `--remote` names it, `origin` by default, or a URL) | `git ls-remote`, then one `git fetch` of the refs that may hold a database, with no destination ref | two round trips, and the objects the clone lacks; the fetch adds objects to the clone (pruned by git's gc while no ref holds them) and writes no ref, not even `FETCH_HEAD` | the remote as it is now, also from a clone that never synced |
+  | The last sync (`--offline`) | `git for-each-ref` on the refs a `GitTransport` fetched (`refs/sidedb/<the remote's hash>/<ref>`), named back as the remote names them | no network, nothing written | the remote as the clone's last sync left it; nothing in a clone that never synced |
+
+  The remote is the default because the command is for looking at what the replicas share: a clone that hasn't
+  synced, or synced long ago, would show a stale or empty answer without saying so. `--offline` is for no network, or
+  to see what this clone last merged.
+- A remote's refs that may hold a database are those under `refs/`, outside `refs/heads/`, `refs/tags/` and the refs
+  hosts keep for reviews and builds (GitHub's `refs/pull/`; GitLab's `refs/merge-requests/`, `refs/keep-around/`,
+  `refs/pipelines/`, `refs/environments/`; Gerrit's `refs/changes/`). Each is read with one `git ls-tree`.
 
 ## 5. Security
 
@@ -377,6 +401,13 @@ for debugging, and what an application's checks read against its schema.
 - **git runs with fixed arguments,** never with item text: an item ID, a blob ID or a ref name the application gave
   (checked with `git check-ref-format`, and refused under `refs/heads/` or `refs/tags/`), always after `--` where git
   takes one. Its errors carry git's stderr, never item text.
+- **The `sidedb` command** (SDB-21) reads the remote's refs, all of them, not only an application's own. A ref name
+  from `git ls-remote` is the remote's: one that isn't under `refs/` with only letters, digits, `-`, `_`, `.` and `/`
+  (no `..`, `//`, or trailing `/` or `.lock`) is ignored, and the names kept reach git on stdin, never as arguments.
+  A ref's tree is read whatever it holds: without `store.json` it isn't a database. Each exported document is checked
+  as a sync checks it (its size, its header, the item it claims to be), and one that fails is left out and named.
+  Blobs are read 16 at a time, at most 256 MiB with every one at the document limit; as in a sync, a blob is read
+  whole before its size is checked. The command writes nothing: no ref, no store file, no push.
 - **The folder transport** (S5): a folder replicas share, written by anyone who can write to it. Its documents and
   version files get the same checks as the ref's; a file not named after an item ID is ignored.
 - **Malformed input:** a corrupt or hostile document must fail to import with an error, never crash the application or
@@ -406,7 +437,8 @@ for debugging, and what an application's checks read against its schema.
   their own kinds.
 - **Its API, in one breath:** `Store::open(path, schema)`, `get`, `put` (a change: fields, links, a message),
   `query`, `links_of`, `search`, `history`, `sync(transport)`, `export`. Plus the `Transport` trait and the hooks.
-  As built (S11), also `Store::open_read_only`, `derived`, `events`, `event_counts` and `trim`.
+  As built (S11), also `Store::open_read_only`, `derived`, `events`, `event_counts` and `trim`; and (SDB-21)
+  `GitRepository` with `databases` and `export`, which read a git ref's database without a store (§4.4).
 - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
 
 ## 7. Implementation, in order

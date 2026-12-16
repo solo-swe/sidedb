@@ -10,12 +10,27 @@ mod git;
 use std::fmt;
 use std::time::Duration;
 
-use loro::VersionVector;
+use loro::{LoroDoc, VersionVector};
 
-use crate::{ItemId, ReplicaId, Scalar};
+use crate::{Item, ItemId, ReplicaId, Scalar};
 
 pub use folder::FolderTransport;
-pub use git::GitTransport;
+pub use git::{GitDatabase, GitRepository, GitTransport, RefSource};
+
+/// The document `bytes` hold, read on its own, and its item: every document from a transport is checked so before it's
+/// merged or read (design §5). Its size is checked first, by the caller, against [`SyncLimits::document_bytes`].
+pub(crate) fn checked_document(id: ItemId, bytes: &[u8]) -> Result<(LoroDoc, Item), Refusal> {
+    if LoroDoc::decode_import_blob_meta(bytes, true).is_err() {
+        return Err(Refusal::Corrupt);
+    }
+    // Read alone first: merged into ours, another item's `id` would be a concurrent write ours could win, unseen
+    let doc = LoroDoc::new();
+    if doc.import(bytes).is_err() {
+        return Err(Refusal::Corrupt);
+    }
+    let item = Item::read(id, &doc).map_err(|_| Refusal::WrongItem)?;
+    Ok((doc, item))
+}
 
 /// The version of an item's document: which changes, by which peers, it holds.
 ///

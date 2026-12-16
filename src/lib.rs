@@ -77,9 +77,11 @@
 //!
 //! # Reading without Loro
 //!
-//! [`Store::export`] writes every item as JSON: its fields, links and a summary of its history. The same comes out of
-//! the `sidedb export --json <store file>` command (the `sidedb-cli` crate), which opens the file with
-//! [`Store::open_read_only`] and changes nothing in it. The format:
+//! [`Store::export`] writes every item as JSON: its fields, links and a summary of its history. [`GitRepository`]
+//! writes the same from a git ref, without a store: [`GitRepository::databases`] finds the refs that hold a database
+//! (a `store.json` at their tree's root), and [`GitRepository::export`] reads one, checking each document as a sync
+//! does. It writes nothing. The `sidedb` command (the `sidedb-cli` crate) runs them in a clone: `sidedb listdbs`, and
+//! `sidedb export --json [--db <ref>] [ID ...]`. The format:
 //!
 //! ```json
 //! {"sidedb_export":1,"items":[
@@ -116,8 +118,9 @@ pub use query::{Direction, Edge, Query};
 pub use schema::{FieldType, Kind, KindSchema, Schema};
 pub use store::Store;
 pub use sync::{
-    ConcurrentWrite, FolderTransport, GitTransport, Refusal, RefusedItem, RemoteItem,
-    ReplicaRecord, SyncLimits, SyncReport, Transport, TransportError, Version,
+    ConcurrentWrite, FolderTransport, GitDatabase, GitRepository, GitTransport, RefSource, Refusal,
+    RefusedItem, RemoteItem, ReplicaRecord, SyncLimits, SyncReport, Transport, TransportError,
+    Version,
 };
 pub use value::{Scalar, Value};
 

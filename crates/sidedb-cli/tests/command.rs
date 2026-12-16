@@ -1,0 +1,384 @@
+//! The `sidedb` binary on real git, run as a user runs it (design §4.4): databases synced to a bare remote by
+//! `GitTransport`, then listed and exported from clones, one of which never synced.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use sidedb::{Change, FieldType, GitTransport, ItemId, KindSchema, Schema, Store};
+
+const DATA_REF: &str = "refs/app/data";
+
+fn sidedb(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_sidedb"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// Runs git in `dir`, panicking with its stderr when it fails; returns its stdout.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// A folder of the test's own, removed when dropped: a bare remote and the clones of it.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("sidedb-cli-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(dir.join("remote.git")).unwrap();
+        git(&dir.join("remote.git"), &["init", "--bare", "--quiet"]);
+        Self(dir)
+    }
+
+    fn remote(&self) -> PathBuf {
+        self.0.join("remote.git")
+    }
+
+    /// A clone with the remote as `origin`.
+    fn clone_dir(&self, name: &str) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        git(&path, &["init", "--quiet"]);
+        git(
+            &path,
+            &["remote", "add", "origin", self.remote().to_str().unwrap()],
+        );
+        path
+    }
+
+    /// Syncs items with these titles to `data_ref` through a clone of its own; their IDs.
+    fn database(&self, data_ref: &str, titles: &[&str]) -> Vec<ItemId> {
+        let name = data_ref.replace('/', "-");
+        let clone = self.clone_dir(&format!("writer-{name}"));
+        let schema =
+            Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar));
+        let mut store = Store::in_memory(schema).unwrap();
+        let ids = titles
+            .iter()
+            .map(|title| {
+                store
+                    .put(Change::create("task").set("title", *title))
+                    .unwrap()
+            })
+            .collect();
+        let mut transport = GitTransport::new(&clone, "origin", data_ref)
+            .unwrap()
+            .with_author("sidedb test", "test@example.invalid");
+        store.sync(&mut transport).unwrap();
+        ids
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The IDs in an export, in its order.
+fn exported(json: &str) -> Vec<ItemId> {
+    json.lines()
+        .filter_map(|line| line.strip_prefix("{\"id\":\"")?.get(..36)?.parse().ok())
+        .collect()
+}
+
+#[test]
+fn a_clone_that_never_synced_lists_and_exports_the_remotes_database_and_writes_no_ref() {
+    let scratch = Scratch::new("one");
+    let ids = scratch.database(DATA_REF, &["First", "Second"]);
+    let clone = scratch.clone_dir("reader");
+
+    let listed = sidedb(&clone, &["listdbs"]);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    let line = stdout(&listed);
+    assert!(
+        line.starts_with("refs/app/data\t2 items\tformat 1\tLoro 1."),
+        "{line}"
+    );
+    assert_eq!(line.lines().count(), 1);
+
+    // Every item, without --db: the only database
+    let all = sidedb(&clone, &["export", "--json"]);
+    assert!(all.status.success(), "{}", stderr(&all));
+    let json = stdout(&all);
+    assert_eq!(exported(&json), ids);
+    assert!(
+        json.starts_with("{\"sidedb_export\":1,\"items\":["),
+        "{json}"
+    );
+    assert!(json.contains("\"fields\":{\"title\":\"Second\"}"), "{json}");
+    assert!(json.ends_with("]}\n"), "{json}");
+
+    // One item, then both named, with --db
+    let one = sidedb(&clone, &["export", "--json", &ids[1].to_string()]);
+    assert_eq!(exported(&stdout(&one)), [ids[1]]);
+    let both = sidedb(
+        &clone,
+        &[
+            "export",
+            "--json",
+            "--db",
+            DATA_REF,
+            &ids[1].to_string(),
+            &ids[0].to_string(),
+        ],
+    );
+    assert_eq!(exported(&stdout(&both)), ids);
+
+    // Read and never written: no ref, no sidedb folder
+    assert_eq!(git(&clone, &["for-each-ref"]), "");
+    assert!(!clone.join(".git/sidedb").exists());
+}
+
+#[test]
+fn an_id_the_database_doesnt_hold_fails_naming_it_and_prints_nothing() {
+    let scratch = Scratch::new("missing");
+    let ids = scratch.database(DATA_REF, &["First"]);
+    let clone = scratch.clone_dir("reader");
+    let missing = "0190f0e0-1111-7000-8000-000000000001";
+    let output = sidedb(&clone, &["export", "--json", &ids[0].to_string(), missing]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        format!("Error: exporting refs/app/data: no item {missing}\n")
+    );
+    assert_eq!(stdout(&output), "");
+}
+
+#[test]
+fn offline_the_clones_copy_from_its_last_sync_is_read() {
+    let scratch = Scratch::new("offline");
+    scratch.database(DATA_REF, &["First"]);
+    let clone = scratch.clone_dir("reader");
+    // Never synced: no copy
+    let output = sidedb(&clone, &["--offline", "listdbs"]);
+    assert!(output.status.success());
+    assert_eq!(stdout(&output), "");
+    assert_eq!(
+        stderr(&output),
+        "no database among the clone's copy of origin's refs, as its last sync left them (without --offline, the remote is read)\n"
+    );
+    // The writer's clone synced: its copy is read, under the remote's name for the ref
+    let writer = scratch.0.join("writer-refs-app-data");
+    let output = sidedb(&writer, &["--offline", "listdbs"]);
+    assert!(
+        stdout(&output).starts_with("refs/app/data\t1 item\t"),
+        "{}{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let output = sidedb(&writer, &["export", "--json", "--offline"]);
+    assert_eq!(exported(&stdout(&output)).len(), 1);
+}
+
+#[test]
+fn several_databases_need_db_and_other_refs_are_no_databases() {
+    let scratch = Scratch::new("several");
+    let first = scratch.database(DATA_REF, &["A"]);
+    let second = scratch.database("refs/other/data", &["B", "C"]);
+    // A branch, and a ref of another tree: no database
+    let work = scratch.clone_dir("work");
+    git(
+        &work,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "--allow-empty",
+            "--quiet",
+            "-m",
+            "x",
+        ],
+    );
+    git(
+        &work,
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            "HEAD:refs/heads/main",
+            "HEAD:refs/misc/notes",
+        ],
+    );
+    let clone = scratch.clone_dir("reader");
+
+    let listed = stdout(&sidedb(&clone, &["listdbs"]));
+    let refs: Vec<&str> = listed
+        .lines()
+        .map(|line| line.split('\t').next().unwrap())
+        .collect();
+    assert_eq!(refs, ["refs/app/data", "refs/other/data"], "{listed}");
+
+    let output = sidedb(&clone, &["export", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "Error: the refs of origin hold several databases, refs/app/data, refs/other/data: name one with --db\n"
+    );
+    assert_eq!(stdout(&output), "");
+
+    for (data_ref, ids) in [(DATA_REF, &first), ("refs/other/data", &second)] {
+        let output = sidedb(&clone, &["export", "--json", "--db", data_ref]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(&exported(&stdout(&output)), ids);
+    }
+
+    let output = sidedb(&clone, &["export", "--json", "--db", "refs/misc/notes"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "Error: no database refs/misc/notes among the refs of origin: there are refs/app/data, refs/other/data\n"
+    );
+}
+
+#[test]
+fn a_remote_without_a_database_says_so() {
+    let scratch = Scratch::new("none");
+    let clone = scratch.clone_dir("reader");
+    let listed = sidedb(&clone, &["listdbs"]);
+    assert!(listed.status.success());
+    assert_eq!(stdout(&listed), "");
+    assert_eq!(stderr(&listed), "no database among the refs of origin\n");
+    let output = sidedb(&clone, &["export", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "Error: no database among the refs of origin\n"
+    );
+}
+
+#[test]
+fn another_folder_and_another_remote_are_named_by_argument() {
+    let scratch = Scratch::new("args");
+    scratch.database(DATA_REF, &["First"]);
+    let clone = scratch.clone_dir("reader");
+    git(&clone, &["remote", "rename", "origin", "upstream"]);
+    // Run from elsewhere, with -C; the remote named by --remote
+    let output = sidedb(
+        &scratch.0,
+        &[
+            "-C",
+            clone.to_str().unwrap(),
+            "--remote",
+            "upstream",
+            "listdbs",
+        ],
+    );
+    assert!(
+        stdout(&output).starts_with("refs/app/data\t1 item\t"),
+        "{}",
+        stderr(&output)
+    );
+    // A remote by URL works the same
+    let url = scratch.remote();
+    let output = sidedb(&clone, &["--remote", url.to_str().unwrap(), "listdbs"]);
+    assert!(
+        stdout(&output).starts_with("refs/app/data\t1 item\t"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_folder_that_isnt_a_clone_or_a_remote_that_isnt_there_fails_with_gits_message() {
+    let scratch = Scratch::new("fails");
+    let clone = scratch.clone_dir("reader");
+    git(
+        &clone,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            scratch.0.join("gone.git").to_str().unwrap(),
+        ],
+    );
+    let output = sidedb(&clone, &["listdbs"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).starts_with("Error: reading the refs of origin: git ls-remote: "),
+        "{}",
+        stderr(&output)
+    );
+    let output = sidedb(&scratch.0, &["--offline", "listdbs"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).starts_with("Error: reading the clone's copy of origin's refs"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn wrong_arguments_print_the_usage() {
+    let cases: [&[&str]; 5] = [
+        &[],
+        &["export"],
+        &["export", "--yaml"],
+        &["export", "--json", "not-an-id"],
+        &["import", "--json"],
+    ];
+    for args in cases {
+        let output = sidedb(Path::new("."), args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        // clap's error, then the usage or a pointer to --help
+        let said = stderr(&output);
+        assert!(
+            said.starts_with("error: ") || said.starts_with("Read the sidedb"),
+            "{args:?}: {said}"
+        );
+        assert!(
+            said.contains("Usage: sidedb") || said.contains("--help"),
+            "{args:?}: {said}"
+        );
+        assert_eq!(output.stdout.len(), 0, "{args:?}");
+    }
+}
+
+#[test]
+fn help_and_version_are_printed() {
+    let help = stdout(&sidedb(Path::new("."), &["export", "--help"]));
+    for flag in [
+        "--json",
+        "--db <REF>",
+        "[ID]...",
+        "--offline",
+        "--remote <REMOTE>",
+        "-C <FOLDER>",
+    ] {
+        assert!(help.contains(flag), "{flag}: {help}");
+    }
+    assert!(stdout(&sidedb(Path::new("."), &["--help"])).contains("listdbs"));
+    let version = sidedb(Path::new("."), &["--version"]);
+    assert!(version.status.success());
+    assert_eq!(
+        stdout(&version),
+        format!("sidedb {}\n", env!("CARGO_PKG_VERSION"))
+    );
+}

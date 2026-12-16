@@ -35,7 +35,8 @@ let report = store.sync(&mut GitTransport::new(".", "origin", "refs/sidedb/items
 ```
 
 The model, the merge, trimming and the encoding caveat are in the [crate's docs](https://docs.rs/sidedb).
-`sidedb export --json <store file>` (`cargo install sidedb-cli`) prints a store's items as JSON, without changing it.
+The `sidedb` command (`cargo install sidedb-cli`) lists the databases among a clone's git refs (`sidedb listdbs`) and
+prints their items as JSON (`sidedb export --json`), writing nothing.
 
 ## Read more
 

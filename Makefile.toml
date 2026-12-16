@@ -92,7 +92,7 @@ args = [
     "--lib",
     "--quiet",
     "--ignore-filename-regex",
-    "(command_line|merge_props|plan_tests|transport_tests|tests)\\.rs$",
+    "(command_line|merge_props|plan_tests|transport_tests|scripted|tests)\\.rs$",
     "--show-missing-lines",
     "--fail-under-lines",
     "${COVERAGE_MIN_LINES}",

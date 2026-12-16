@@ -47,6 +47,9 @@ pub(crate) struct GitOutput {
 }
 
 mod command_line;
+mod repository;
+
+pub use repository::{GitDatabase, GitRepository, RefSource};
 
 /// One ref of a remote, through a clone.
 #[derive(Debug)]
@@ -166,17 +169,8 @@ impl GitTransport {
         checked(&*self.git, args, input, env)
     }
 
-    /// Reads blobs through one `git cat-file --batch`; a blob git lacks is left out.
     fn cat_blobs(&self, oids: &[&str]) -> Result<Vec<(String, Vec<u8>)>, TransportError> {
-        if oids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let request: String = oids.iter().fold(String::new(), |mut request, oid| {
-            let _ = writeln!(request, "{oid}");
-            request
-        });
-        let output = self.git_with(&["cat-file", "--batch"], Some(request.as_bytes()), &[])?;
-        parse_batch(oids, &output.stdout)
+        cat_blobs(&*self.git, oids)
     }
 
     /// One blob, through `git cat-file --batch`: empty when git lacks it.
@@ -696,6 +690,19 @@ fn checked(
     }
 }
 
+/// Reads blobs through one `git cat-file --batch`; a blob git lacks is left out.
+fn cat_blobs(git: &dyn Git, oids: &[&str]) -> Result<Vec<(String, Vec<u8>)>, TransportError> {
+    if oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let request: String = oids.iter().fold(String::new(), |mut request, oid| {
+        let _ = writeln!(request, "{oid}");
+        request
+    });
+    let output = checked(git, &["cat-file", "--batch"], Some(request.as_bytes()), &[])?;
+    parse_batch(oids, &output.stdout)
+}
+
 /// The blobs in `git cat-file --batch`'s answer to `oids`, in their order: each is `<oid> <type> <size>`, then its
 /// bytes and a newline, or `<oid> missing`. A missing object or one that isn't a blob is left out.
 fn parse_batch(oids: &[&str], stdout: &[u8]) -> Result<Vec<(String, Vec<u8>)>, TransportError> {
@@ -737,37 +744,61 @@ fn unique(prefix: &str) -> String {
     format!("{prefix}-{}-{n}.tmp", std::process::id())
 }
 
-/// Refuses a `store.json` of a later format or another fan-out, and returns the Loro version that wrote it when it's
-/// later than this sidedb's (design §4.3). Only its three values are read, without a JSON parser: a field that's
-/// missing or doesn't read counts as this sidedb's own value, and the rest is ignored.
-fn check_store_json(bytes: &[u8]) -> Result<Option<String>, TransportError> {
-    let json = String::from_utf8_lossy(bytes);
-    // What follows `"key":`, its leading spaces skipped
-    let value_of = |key: &str| -> Option<&str> {
-        let at = json.find(&format!("\"{key}\""))?;
-        let rest = json[at + key.len() + 2..].trim_start();
-        Some(rest.strip_prefix(':')?.trim_start())
-    };
-    let number = |key: &str, default: u64| -> u64 {
-        let Some(value) = value_of(key) else {
-            return default;
+/// What a ref's `store.json` says (design §3.2). Only its three values are read, without a JSON parser: a field that's
+/// missing or doesn't read counts as this sidedb's own value (no Loro version for `loro`), and the rest is ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoreJson {
+    format: u64,
+    fan_out: u64,
+    loro: Option<String>,
+}
+
+impl StoreJson {
+    fn parse(bytes: &[u8]) -> Self {
+        let json = String::from_utf8_lossy(bytes);
+        // What follows `"key":`, its leading spaces skipped
+        let value_of = |key: &str| -> Option<&str> {
+            let at = json.find(&format!("\"{key}\""))?;
+            let rest = json[at + key.len() + 2..].trim_start();
+            Some(rest.strip_prefix(':')?.trim_start())
         };
-        let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
-        digits.parse().unwrap_or(default)
-    };
-    let (found, fan_out) = (number("format", STORE_FORMAT), number("fan_out", 2));
-    if found > STORE_FORMAT || fan_out != 2 {
-        return Err(TransportError::UnsupportedStore {
-            found,
-            fan_out,
-            supported: STORE_FORMAT,
-        });
+        let number = |key: &str, default: u64| -> u64 {
+            let Some(value) = value_of(key) else {
+                return default;
+            };
+            let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().unwrap_or(default)
+        };
+        let loro = value_of("loro")
+            .and_then(|value| value.strip_prefix('"'))
+            .and_then(|value| value.split_once('"'))
+            .map(|(version, _)| version.to_owned());
+        Self {
+            format: number("format", STORE_FORMAT),
+            fan_out: number("fan_out", 2),
+            loro,
+        }
     }
-    let loro = value_of("loro")
-        .and_then(|value| value.strip_prefix('"'))
-        .and_then(|value| value.split_once('"'))
-        .map(|(version, _)| version.to_owned());
-    Ok(loro.filter(|version| is_newer_loro(version)))
+
+    /// Refuses a store of a later format or another fan-out: this sidedb neither reads nor writes it.
+    fn check(&self) -> Result<(), TransportError> {
+        if self.format > STORE_FORMAT || self.fan_out != 2 {
+            return Err(TransportError::UnsupportedStore {
+                found: self.format,
+                fan_out: self.fan_out,
+                supported: STORE_FORMAT,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Refuses a `store.json` of a later format or another fan-out, and returns the Loro version that wrote it when it's
+/// later than this sidedb's (design §4.3).
+fn check_store_json(bytes: &[u8]) -> Result<Option<String>, TransportError> {
+    let store = StoreJson::parse(bytes);
+    store.check()?;
+    Ok(store.loro.filter(|version| is_newer_loro(version)))
 }
 
 /// The version a blob's header names. A blob whose header doesn't read lists with an empty version: nothing to pull,
@@ -822,6 +853,8 @@ fn from_hex(hex: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+#[cfg(test)]
+mod scripted;
 #[cfg(test)]
 mod transport_tests;
 

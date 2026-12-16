@@ -236,17 +236,10 @@ pub(crate) fn merge_document(
     id: ItemId,
     bytes: &[u8],
 ) -> Result<Result<Vec<ConcurrentWrite>, Refusal>> {
-    if LoroDoc::decode_import_blob_meta(bytes, true).is_err() {
-        return Ok(Err(Refusal::Corrupt));
-    }
-    // Read alone first: merged into ours, another item's `id` would be a concurrent write ours could win, unseen
-    let incoming = LoroDoc::new();
-    if incoming.import(bytes).is_err() {
-        return Ok(Err(Refusal::Corrupt));
-    }
-    if Item::read(id, &incoming).is_err() {
-        return Ok(Err(Refusal::WrongItem));
-    }
+    let incoming = match crate::sync::checked_document(id, bytes) {
+        Ok((incoming, _)) => incoming,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let theirs = incoming.oplog_vv();
 
     let ours = db::load(tx, id)?;

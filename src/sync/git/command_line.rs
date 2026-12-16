@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use super::{Git, GitOutput, GitTransport};
+use super::{Git, GitOutput, GitRepository, GitTransport, RefSource};
 use crate::sync::TransportError;
 
 /// The `git` program, run in a clone.
@@ -81,5 +81,12 @@ impl GitTransport {
             remote.into(),
             data_ref.into(),
         )
+    }
+}
+
+impl GitRepository {
+    /// The databases of the git repository at `repo` (a clone, or any folder in one), read from `source`.
+    pub fn new(repo: impl Into<PathBuf>, source: RefSource) -> Self {
+        Self::with_git(Box::new(GitCommandLine { repo: repo.into() }), source)
     }
 }
