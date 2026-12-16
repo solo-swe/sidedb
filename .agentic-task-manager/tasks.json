@@ -792,7 +792,7 @@
         "src/sync/folder.rs"
       ],
       "created_at": "2026-12-16T00:30:43Z",
-      "updated_at": "2026-12-16T00:56:30Z",
+      "updated_at": "2026-12-16T02:30:48Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -810,7 +810,7 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "commit": "b27c110f44eebacbb540aa15707a31d060e165e7",
+      "commit": "bbed51a4aabab1981fae11de2bcb5d0cc842269e",
       "code_reviews": [
         {
           "id": "01a27c59-d1df-7074-b3e1-9c97536a7586",

@@ -1,0 +1,182 @@
+{
+  "number": 2,
+  "kind": {
+    "kind": "range",
+    "base": "b27c110f44eebacbb540aa15707a31d060e165e7",
+    "head": "bbed51a4aabab1981fae11de2bcb5d0cc842269e"
+  },
+  "files": [
+    {
+      "path": "AGENTS.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "Cargo.lock",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "Cargo.toml",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "Makefile.toml",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "benches/index.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "benches/sync.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "ci/windows/.gitignore",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "ci/windows/compose.yml",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "ci/windows/oem/check.ps1",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "ci/windows/oem/install.bat",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "ci/windows/oem/install.ps1",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "ci/windows/vm.sh",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "docs/guides/rust.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/measure_index.rs",
+      "status": "deleted",
+      "binary": false
+    },
+    {
+      "path": "examples/measure_sync.rs",
+      "status": "deleted",
+      "binary": false
+    },
+    {
+      "path": "src/store.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/merge_props.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/compose.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/.gitignore",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/README.md",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/compose.yml",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/git.Dockerfile",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/pre-receive",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/replica.Dockerfile",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/replica/Cargo.lock",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/replica/Cargo.toml",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/replica/src/main.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/run.sh",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/serve.sh",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/git_costs.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/sync_folder.rs",
+      "status": "modified",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T02:30:56Z"
+}
