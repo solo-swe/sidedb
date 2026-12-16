@@ -1963,7 +1963,7 @@
       "description": "Test migrations beyond the unit tests, as the user asked in CR-11 c5 (\"test it properly\"), with the scenarios of [§2.6](docs/design.md#26-schema-versions-and-migrations) (CR-12).\n\n## Tests\n- **Property tests** (`proptest`, beside the merge's): replicas at mixed versions (old app, new app; with and without `writable_from`) making random edits, migrating and syncing in any order:\n  - converge to the same items;\n  - no edit an old replica made is lost once a new replica has migrated it;\n  - every field a new replica wrote is still there after an old replica edited the item.\n  They run in `cargo make proptest` at 4,096 cases.\n- **Integration** (`tests/`): a real store file written by a schema at version 1, opened by version 2: every item migrated, a second open does nothing. Two processes on one file, the version 1 one refused writes to a version 2 item without `writable_from(1)`, and allowed them with it.\n- **Multi-replica over git** (`cargo make compose-test`, `tests/compose/`): three replicas, one staying at version 1 and two upgrading to version 2 (`writable_from(1)`, expand), push, pull and edit the same items concurrently; all three converge and the old replica's edits survive in the new shape. Then version 3 (contract, no `writable_from`): the old replica's writes are refused.\n- **Fuzzing:** run the import's fuzz targets with the new seeds for 5 minutes each (`cargo make fuzz`); a crash found becomes a unit test.\n- Keep the integration suite within its 10 s budget.\n\n## Report\nThe review's test report lists each scenario and its result.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [
         "01a27d53-0daf-72e2-9752-3ddc02a22add"
       ],
@@ -1973,9 +1973,9 @@
         "tests/compose/"
       ],
       "created_at": "2026-12-16T05:28:44Z",
-      "updated_at": "2026-12-16T09:01:02Z",
+      "updated_at": "2026-12-16T09:01:22Z",
       "created_by": "claude:dfa9ff76",
-      "updated_by": "Hakan Serce",
+      "updated_by": "claude:dfa9ff76",
       "sprint_history": [
         {
           "sprint": "0.1",
@@ -1999,7 +1999,6 @@
         }
       ],
       "review_requested_at": "2026-12-16T08:45:58Z",
-      "review_state": "approved",
       "notes": [
         {
           "at": "2026-12-16T08:45:58Z",
@@ -2012,9 +2011,27 @@
           "kind": "note",
           "text": "Approved: in CR-17 (round 1)",
           "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-16T09:01:22Z",
+          "kind": "outcome",
+          "text": "CR-17 approved: property, integration, compose and fuzz tests of migrations. The shared-file gap follows as SDB-37.",
+          "by": "claude:dfa9ff76"
         }
       ],
-      "reviewed_at": "2026-12-16T09:01:02Z"
+      "reviews": [
+        {
+          "from": "2026-12-16T08:45:58Z",
+          "to": "2026-12-16T09:01:02Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-16T09:01:22Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27d53-0daf-72e2-9752-3dde46ec4445",
