@@ -1,0 +1,76 @@
+{
+  "number": 2,
+  "kind": {
+    "kind": "commits",
+    "base": "3f3031a0cc784981cce98e6833cc6f4574d86b5e",
+    "head": "c5f8acf46ade23a20a182851bfe27d78fc5f5dff",
+    "commits": [
+      "92b0b45951561a3596ff1c4529bfa93b97ffb735",
+      "c37f9cde0e601be526359f6802394be8465ba0be",
+      "c5f8acf46ade23a20a182851bfe27d78fc5f5dff"
+    ]
+  },
+  "files": [
+    {
+      "path": "Cargo.lock",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "Cargo.toml",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/Cargo.toml",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/README.md",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/src/main.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/tests/export.rs",
+      "status": {
+        "renamed": {
+          "from": "tests/export_cli.rs"
+        }
+      },
+      "binary": false
+    },
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "docs/guides/rust.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/lib.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/main.rs",
+      "status": "deleted",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T00:39:04Z"
+}

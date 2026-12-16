@@ -113,3 +113,21 @@
   5. **The fixtures cover one Loro version (1.21.1).** The upgrade check only bites when loro is next upgraded.
   6. **Real remotes aren't tested.** The git tests use local bare repositories: no network, no credentials, no hosting service rejecting a push.
   7. **Concurrency between processes** is tested only by the crash test. Two processes writing one store file at once isn't.
+
+## src/main.rs:9 · round 1 · t2
+> fn main() -> ExitCode {
+
+- [x] **Hakan Serce** · 2026-12-16T00:35:36Z · c2
+  Use clap for CLIs, doesn't the rust guide tell you this? If not add this to Rust guide.
+  - **claude:dfa9ff76** · 2026-12-16T00:36:05Z · c3
+    It does not: the guide only says a CLI earns its own crate. Adding the rule (CLIs use clap with derive, in their own crate under crates/, so the library never carries clap), moving the binary to crates/sidedb-cli and parsing with clap. Will post the round here.
+  - **claude:dfa9ff76** · 2026-12-16T00:38:57Z · c5
+    Done in c5f8acf. The binary moved to its own crate, crates/sidedb-cli (the root is now a workspace), so the library never builds clap. Arguments are a clap derive Parser, with --help, --version, and usage errors exiting 2. The guide (Crates and modules) now says CLIs use clap, derive API, in their own crate. SDB-19 publishes both crates, sidedb first.
+
+## src/main.rs:9 · round 1 · t3
+> fn main() -> ExitCode {
+
+- [ ] **Hakan Serce** · 2026-12-16T00:37:16Z · c4
+  also for libs use thiserror and for apps use anyhow for exceptions, do not use raw exceptions. Update the guide as such if not already there.
+  - **claude:dfa9ff76** · 2026-12-16T00:39:04Z · c6
+    Done in c5f8acf. The guide (Errors) said thiserror for the library and no anyhow in it, but nothing for applications. It now says applications use anyhow, with .context() naming what was being done, main returning anyhow::Result, never errors printed by hand. The CLI does so (Error: opening <file>, exit 1), and the library keeps its thiserror enums.

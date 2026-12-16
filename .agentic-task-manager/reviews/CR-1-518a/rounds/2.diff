@@ -1,0 +1,512 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 73378d3..05a0a98 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -25,6 +25,62 @@ dependencies = [
+  "memchr",
+ ]
+ 
++[[package]]
++name = "anstream"
++version = "1.0.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "85c097ce94629611e0a15ef1078a2fe2ce3b4a0f4b44708e85eeb09dd5f188eb"
++dependencies = [
++ "anstyle",
++ "anstyle-parse",
++ "anstyle-query",
++ "anstyle-wincon",
++ "colorchoice",
++ "is_terminal_polyfill",
++ "utf8parse",
++]
++
++[[package]]
++name = "anstyle"
++version = "1.0.15"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
++
++[[package]]
++name = "anstyle-parse"
++version = "1.0.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a0571a23d2188b4aae7adc1df454cc81d6232cf37674fa717ac119f6c74d0dc1"
++dependencies = [
++ "utf8parse",
++]
++
++[[package]]
++name = "anstyle-query"
++version = "1.1.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
++dependencies = [
++ "windows-sys",
++]
++
++[[package]]
++name = "anstyle-wincon"
++version = "3.0.12"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
++dependencies = [
++ "anstyle",
++ "once_cell_polyfill",
++ "windows-sys",
++]
++
++[[package]]
++name = "anyhow"
++version = "1.0.105"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
++
+ [[package]]
+ name = "append-only-bytes"
+ version = "0.1.12"
+@@ -119,6 +175,46 @@ version = "1.0.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+ 
++[[package]]
++name = "clap"
++version = "4.6.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
++dependencies = [
++ "clap_builder",
++ "clap_derive",
++]
++
++[[package]]
++name = "clap_builder"
++version = "4.6.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
++dependencies = [
++ "anstream",
++ "anstyle",
++ "clap_lex",
++ "strsim",
++]
++
++[[package]]
++name = "clap_derive"
++version = "4.6.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b4c174f11f949b9ca8c60580925e282b9cbd5454750e506f08648b2038080cd7"
++dependencies = [
++ "heck 0.5.0",
++ "proc-macro2",
++ "quote",
++ "syn 3.0.10",
++]
++
++[[package]]
++name = "clap_lex"
++version = "1.1.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
++
+ [[package]]
+ name = "cobs"
+ version = "0.3.0"
+@@ -128,6 +224,12 @@ dependencies = [
+  "thiserror 2.0.21",
+ ]
+ 
++[[package]]
++name = "colorchoice"
++version = "1.0.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
++
+ [[package]]
+ name = "critical-section"
+ version = "1.2.0"
+@@ -457,6 +559,12 @@ version = "0.2.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6"
+ 
++[[package]]
++name = "is_terminal_polyfill"
++version = "1.70.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
++
+ [[package]]
+ name = "itertools"
+ version = "0.11.0"
+@@ -808,6 +916,12 @@ version = "1.21.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+ 
++[[package]]
++name = "once_cell_polyfill"
++version = "1.70.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
++
+ [[package]]
+ name = "parking_lot"
+ version = "0.12.5"
+@@ -1136,6 +1250,15 @@ dependencies = [
+  "uuid",
+ ]
+ 
++[[package]]
++name = "sidedb-cli"
++version = "0.1.0"
++dependencies = [
++ "anyhow",
++ "clap",
++ "sidedb",
++]
++
+ [[package]]
+ name = "slab"
+ version = "0.4.12"
+@@ -1330,6 +1453,12 @@ version = "1.0.27"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+ 
++[[package]]
++name = "utf8parse"
++version = "0.2.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
++
+ [[package]]
+ name = "uuid"
+ version = "1.29.3"
+diff --git a/Cargo.toml b/Cargo.toml
+index 2ccf225..eb324ba 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,11 +1,30 @@
+-[package]
+-name = "sidedb"
++# The library at the root; the command-line tool in its own crate, so the library's users never build clap
++[workspace]
++members = ["crates/sidedb-cli"]
++default-members = [".", "crates/sidedb-cli"]
++
++[workspace.package]
+ version = "0.1.0"
+ edition = "2024"
+ rust-version = "1.99"
+-description = "A local-first item store: each item a Loro CRDT document, indexed in SQLite with full-text search, synced over git refs"
+ license = "Apache-2.0"
+ repository = "https://github.com/solo-swe/sidedb"
++
++[workspace.lints.rust]
++unsafe_code = "forbid"
++
++[workspace.lints.clippy]
++all = { level = "deny", priority = -1 }
++pedantic = { level = "deny", priority = -1 }
++
++[package]
++name = "sidedb"
++version.workspace = true
++edition.workspace = true
++rust-version.workspace = true
++description = "A local-first item store: each item a Loro CRDT document, indexed in SQLite with full-text search, synced over git refs"
++license.workspace = true
++repository.workspace = true
+ readme = "README.md"
+ keywords = ["crdt", "loro", "git", "local-first", "sync"]
+ categories = ["database"]
+@@ -24,9 +43,5 @@ uuid = { version = "1", default-features = false, features = ["v7", "std"] }
+ [profile.dev.package.libsqlite3-sys]
+ opt-level = 3
+ 
+-[lints.rust]
+-unsafe_code = "forbid"
+-
+-[lints.clippy]
+-all = { level = "deny", priority = -1 }
+-pedantic = { level = "deny", priority = -1 }
++[lints]
++workspace = true
+diff --git a/README.md b/README.md
+index bedd5a1..6386ae5 100644
+--- a/README.md
++++ b/README.md
+@@ -35,7 +35,7 @@ let report = store.sync(&mut GitTransport::new(".", "origin", "refs/sidedb/items
+ ```
+ 
+ The model, the merge, trimming and the encoding caveat are in the [crate's docs](https://docs.rs/sidedb).
+-`sidedb export --json <store file>` (`cargo install sidedb`) prints a store's items as JSON, without changing it.
++`sidedb export --json <store file>` (`cargo install sidedb-cli`) prints a store's items as JSON, without changing it.
+ 
+ ## Read more
+ 
+diff --git a/crates/sidedb-cli/Cargo.toml b/crates/sidedb-cli/Cargo.toml
+new file mode 100644
+index 0000000..232c9e7
+--- /dev/null
++++ b/crates/sidedb-cli/Cargo.toml
+@@ -0,0 +1,25 @@
++[package]
++name = "sidedb-cli"
++version.workspace = true
++edition.workspace = true
++rust-version.workspace = true
++description = "The sidedb command: a store's items as JSON, read without changing the store"
++license.workspace = true
++repository.workspace = true
++readme = "README.md"
++keywords = ["crdt", "loro", "local-first", "cli"]
++categories = ["command-line-utilities", "database"]
++
++[[bin]]
++name = "sidedb"
++path = "src/main.rs"
++
++[dependencies]
++# Errors in applications (docs/guides/rust.md, Errors)
++anyhow = "1"
++# Argument parsing for CLIs (docs/guides/rust.md, Crates and modules): derive only, the default features otherwise
++clap = { version = "4.6", features = ["derive"] }
++sidedb = { version = "0.1.0", path = "../.." }
++
++[lints]
++workspace = true
+diff --git a/crates/sidedb-cli/README.md b/crates/sidedb-cli/README.md
+new file mode 100644
+index 0000000..863cb96
+--- /dev/null
++++ b/crates/sidedb-cli/README.md
+@@ -0,0 +1,13 @@
++# sidedb-cli
++
++The `sidedb` command, for stores written by the [sidedb](https://crates.io/crates/sidedb) library.
++
++```sh
++cargo install sidedb-cli
++sidedb export --json items.sqlite > items.json
++```
++
++`sidedb export --json` prints every item of a store as JSON: its fields, links and a summary of its history. It opens
++the file read-only and changes nothing in it. The format is in [sidedb's docs](https://docs.rs/sidedb).
++
++Apache-2.0.
+diff --git a/crates/sidedb-cli/src/main.rs b/crates/sidedb-cli/src/main.rs
+new file mode 100644
+index 0000000..415ffa4
+--- /dev/null
++++ b/crates/sidedb-cli/src/main.rs
+@@ -0,0 +1,43 @@
++//! The `sidedb` command: `sidedb export --json <store file>` prints every item of a store as JSON on stdout (design
++//! §4.4), read without its application's schema and without changing the file.
++
++use std::io::Write;
++use std::path::PathBuf;
++
++use anyhow::Context;
++use clap::{Parser, Subcommand};
++
++#[derive(Parser)]
++#[command(
++    name = "sidedb",
++    version,
++    about = "Read sidedb stores without changing them"
++)]
++struct Cli {
++    #[command(subcommand)]
++    command: Command,
++}
++
++#[derive(Subcommand)]
++enum Command {
++    /// Print every item of a store, deleted ones too: its fields, links and a summary of its history
++    Export {
++        /// Print JSON, the format the crate's docs describe (the only format for now)
++        #[arg(long, required = true)]
++        json: bool,
++        /// The store's SQLite file; opened read-only, never changed
++        store: PathBuf,
++    },
++}
++
++fn main() -> anyhow::Result<()> {
++    let Command::Export { json: _, store } = Cli::parse().command;
++    let opened = sidedb::Store::open_read_only(&store)
++        .with_context(|| format!("opening {}", store.display()))?;
++    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
++    opened
++        .export(&mut out)
++        .with_context(|| format!("exporting {}", store.display()))?;
++    out.flush().context("writing to stdout")?;
++    Ok(())
++}
+diff --git a/tests/export_cli.rs b/crates/sidedb-cli/tests/export.rs
+similarity index 68%
+rename from tests/export_cli.rs
+rename to crates/sidedb-cli/tests/export.rs
+index d31e961..d548c9c 100644
+--- a/tests/export_cli.rs
++++ b/crates/sidedb-cli/tests/export.rs
+@@ -1,4 +1,4 @@
+-//! `sidedb export --json` (S11, design §4.4): the binary, run as a user runs it.
++//! `sidedb export --json` (design §4.4): the binary, run as a user runs it.
+ 
+ use std::process::Command;
+ 
+@@ -50,9 +50,11 @@ fn a_store_is_exported_as_json_on_stdout() {
+ 
+ #[test]
+ fn wrong_arguments_print_the_usage() {
+-    let cases: [&[&str]; 4] = [
++    let cases: [&[&str]; 6] = [
+         &[],
+         &["export"],
++        &["export", "items.sqlite"],
++        &["export", "--json"],
+         &["export", "--yaml", "items.sqlite"],
+         &["import", "--json", "items.sqlite"],
+     ];
+@@ -60,20 +62,43 @@ fn wrong_arguments_print_the_usage() {
+         let output = sidedb(args);
+         assert_eq!(output.status.code(), Some(2), "{args:?}");
+         assert!(
+-            String::from_utf8_lossy(&output.stderr).contains("usage: sidedb export --json"),
+-            "{args:?}"
++            String::from_utf8_lossy(&output.stderr).contains("Usage: sidedb"),
++            "{args:?}: {}",
++            String::from_utf8_lossy(&output.stderr)
+         );
+         assert_eq!(output.stdout.len(), 0, "{args:?}");
+     }
+ }
+ 
++#[test]
++fn help_and_version_are_printed() {
++    let help = sidedb(&["export", "--help"]);
++    assert!(help.status.success());
++    let help = String::from_utf8(help.stdout).unwrap();
++    assert!(
++        help.contains("--json") && help.contains("<STORE>"),
++        "{help}"
++    );
++    let version = sidedb(&["--version"]);
++    assert!(version.status.success());
++    assert_eq!(
++        String::from_utf8(version.stdout).unwrap(),
++        format!("sidedb {}\n", env!("CARGO_PKG_VERSION"))
++    );
++}
++
+ #[test]
+ fn a_file_it_cant_read_fails_and_isnt_created() {
+     let dir = scratch();
+     let missing = dir.join("missing.sqlite");
+     let output = sidedb(&["export", "--json", missing.to_str().unwrap()]);
+     assert_eq!(output.status.code(), Some(1));
+-    assert!(String::from_utf8_lossy(&output.stderr).starts_with("sidedb: "));
++    let stderr = String::from_utf8_lossy(&output.stderr);
++    assert!(
++        stderr.starts_with(&format!("Error: opening {}", missing.display())),
++        "{stderr}"
++    );
++    assert_eq!(output.stdout.len(), 0);
+     assert!(!missing.exists());
+     std::fs::remove_dir_all(dir).unwrap();
+ }
+diff --git a/docs/design.md b/docs/design.md
+index e952612..cc4333d 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -345,7 +345,8 @@ for debugging, and what an application's checks read against its schema.
+ **As built (S11):**
+ - `Store::export(out)` writes the JSON, item by item in creation order, deleted ones included. The format is in the
+   crate's docs and is numbered (`sidedb_export: 1`).
+-- The binary `sidedb export --json <file>` opens the file with `Store::open_read_only`. That needs no schema, never
++- The command `sidedb export --json <file>`, in its own crate (`crates/sidedb-cli`, with clap), opens the file with
++  `Store::open_read_only`. That needs no schema, never
+   rebuilds the index and changes nothing in the file. Writes and syncs are refused with `Error::ReadOnly`.
+ - `Store::history(id)` lists the item's commits from Loro's change metadata: peer, Lamport time, time, message,
+   operation count, and whether the document was trimmed.
+diff --git a/docs/guides/rust.md b/docs/guides/rust.md
+index 839b98f..26c0766 100644
+--- a/docs/guides/rust.md
++++ b/docs/guides/rust.md
+@@ -20,6 +20,9 @@ Written in American English, names, errors and comments alike: `labeled`, `cance
+ 
+ - **One crate** until a second earns its place (a CLI, a separate transport with heavy dependencies), then a workspace
+   under `crates/`.
++- **CLIs use `clap`** with its derive API, in their own crate (`crates/sidedb-cli`), so the library's users never
++  build it. Arguments are a `Parser` struct with a doc comment per argument (clap's `--help` shows them); clap's usage
++  errors exit with code 2, the command's own failures with 1 (an `anyhow` error returned from `main`: see Errors).
+ - **Module files:** `foo.rs` next to a `foo/` directory, never `foo/mod.rs`.
+ - **Visibility:** `pub` only for the crate's API (the design's §6); `pub(crate)` for the rest. The public API is kept
+   small: what isn't public can change in any release.
+@@ -45,8 +48,11 @@ The rules in [AGENTS.md](../../AGENTS.md) (Naming and types), as they apply in R
+ 
+ ## Errors
+ 
+-- Typed error enums with `thiserror`, one per area, with variants callers can act on (a refused blob, a replica too
+-  far behind, a conflict on push). No `anyhow` in the library.
++- **Libraries use `thiserror`:** typed error enums, one per area, with variants callers can act on (a refused blob, a
++  replica too far behind, a conflict on push). No `anyhow` in a library.
++- **Applications use `anyhow`** (the CLI): `anyhow::Result`, with `.context(…)` saying what was being done (the file,
++  the step), and `main` returning it. Never a raw error printed by hand, and never a library error type extended for
++  an application's needs.
+ - **No `unwrap`** outside tests. **`expect`** only for a proven invariant, with a message saying why it can't fail.
+ - Errors are safe to print and log: no item text, no file contents.
+ 
+diff --git a/src/lib.rs b/src/lib.rs
+index 33aac3d..16a8e48 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -78,8 +78,8 @@
+ //! # Reading without Loro
+ //!
+ //! [`Store::export`] writes every item as JSON: its fields, links and a summary of its history. The same comes out of
+-//! the binary, `sidedb export --json <store file>`, which opens the file with [`Store::open_read_only`] and changes
+-//! nothing in it. The format:
++//! the `sidedb export --json <store file>` command (the `sidedb-cli` crate), which opens the file with
++//! [`Store::open_read_only`] and changes nothing in it. The format:
+ //!
+ //! ```json
+ //! {"sidedb_export":1,"items":[
+diff --git a/src/main.rs b/src/main.rs
+deleted file mode 100644
+index fe43b06..0000000
+--- a/src/main.rs
++++ /dev/null
+@@ -1,32 +0,0 @@
+-//! `sidedb export --json <store file>`: every item of a store as JSON on stdout (design §4.4), read without its
+-//! application's schema and without changing the file.
+-
+-use std::io::Write;
+-use std::process::ExitCode;
+-
+-const USAGE: &str = "usage: sidedb export --json <store file>";
+-
+-fn main() -> ExitCode {
+-    let args: Vec<String> = std::env::args().skip(1).collect();
+-    let [command, format, path] = args.as_slice() else {
+-        eprintln!("{USAGE}");
+-        return ExitCode::from(2);
+-    };
+-    if command != "export" || format != "--json" {
+-        eprintln!("{USAGE}");
+-        return ExitCode::from(2);
+-    }
+-    let exported = sidedb::Store::open_read_only(path).and_then(|store| {
+-        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+-        store.export(&mut out)?;
+-        out.flush()?;
+-        Ok(())
+-    });
+-    match exported {
+-        Ok(()) => ExitCode::SUCCESS,
+-        Err(e) => {
+-            eprintln!("sidedb: {path}: {e}");
+-            ExitCode::FAILURE
+-        }
+-    }
+-}
