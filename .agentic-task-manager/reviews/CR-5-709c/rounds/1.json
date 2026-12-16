@@ -1,0 +1,92 @@
+{
+  "number": 1,
+  "kind": {
+    "kind": "range",
+    "base": "eb9fcd804a14fa53b8e1228433f7bf02cdcfd684",
+    "head": "c3c52bcbce6452b3eaabe4799aca4d24aaacc5f5"
+  },
+  "files": [
+    {
+      "path": "AGENTS.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "Makefile.toml",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/compose.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/.gitignore",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/README.md",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/compose.yml",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/git.Dockerfile",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/pre-receive",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/replica.Dockerfile",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/replica/Cargo.lock",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/replica/Cargo.toml",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/replica/src/main.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/run.sh",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/serve.sh",
+      "status": "added",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T02:04:16Z"
+}

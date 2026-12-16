@@ -1,0 +1,55 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 555c388..5785510 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -52,7 +52,8 @@ From the repository root:
+   about 40 GB of disk, kept in `~/.local/share/sidedb-windows`. The first `up` downloads and installs Windows and the
+   build tools, an hour or more (watch it at http://127.0.0.1:18006); later starts take a minute. The machine is
+   shared: the VM gets 4 CPUs, `up` refuses while another `sidedb-*` container runs, and `down` stops it when the
+-  checks end
++  checks end. A shell started before its user joined the `docker` group lacks it: `sg docker -c 'ci/windows/vm.sh up'`
++- Tests that delete a file close what holds it open first: Windows doesn't delete an open file
+ 
+ ## Testing conventions
+ - **Unit or integration.** A unit test tests its unit alone: what it integrates with (git, the clock, the file system
+diff --git a/src/store/tests.rs b/src/store/tests.rs
+index d09b2e1..d835223 100644
+--- a/src/store/tests.rs
++++ b/src/store/tests.rs
+@@ -343,6 +343,8 @@ fn a_store_reopens_with_its_items() {
+     let store = Store::open(&path, schema()).unwrap();
+     assert_eq!(field(&store, id, "description"), text("kept"));
+     assert_eq!(field(&store, id, "status"), scalar("done"));
++    // Closed first: Windows doesn't delete a file that is open
++    drop(store);
+     std::fs::remove_dir_all(dir).unwrap();
+ }
+ 
+diff --git a/tests/sync_folder.rs b/tests/sync_folder.rs
+index eaf57fc..a3f7e05 100644
+--- a/tests/sync_folder.rs
++++ b/tests/sync_folder.rs
+@@ -101,6 +101,8 @@ fn concurrent_writes_found() {
+     );
+     b.sync(&mut transport).unwrap();
+     assert_eq!(a.get(id).unwrap(), b.get(id).unwrap());
++    // Closed first: Windows doesn't delete a file that is open
++    drop((a, b));
+     std::fs::remove_dir_all(dir).unwrap();
+ }
+ 
+@@ -141,6 +143,7 @@ fn a_corrupt_blob_refused() {
+     );
+     assert_eq!(b.get(id).unwrap(), before);
+     assert_eq!(status(&b, id), Some(Value::Scalar("todo".into())));
++    drop((b, writer));
+     std::fs::remove_dir_all(dir).unwrap();
+ }
+ 
+@@ -179,5 +182,6 @@ fn a_blob_of_another_item_under_an_items_name_is_refused() {
+         "{report:?}"
+     );
+     assert_eq!(b.get(id).unwrap(), before);
++    drop((a, b));
+     std::fs::remove_dir_all(dir).unwrap();
+ }
