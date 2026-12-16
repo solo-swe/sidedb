@@ -39,7 +39,7 @@ An application that keeps its data next to a repository (tasks, reviews, notes) 
 - **Every push is a commit holding the whole database,** so the ref's history is the database's: `sidedb log` lists
   it, `sidedb export --at <commit or tag>` reads any point, and `Store::revert_to` sets the data back to one with a
   forward change that syncs like any edit (moving the ref back wouldn't: every replica would merge its newer changes
-  over it).
+  over it). One item goes back to any of its own commits, write by write, with `Store::revert_item`.
 
 ## Use
 

@@ -1947,7 +1947,7 @@
       "labels": [
         "migrations"
       ],
-      "description": "Implement the writing half of [§4.5](docs/design.md#45-going-back-in-time), asked for in CR-12 c9.\n\n## Change\n- `Store::revert_to(&PastState, ids: Option<&[ItemId]>) -> RevertReport`, one transaction, one commit per item changed (`revert to <commit>`), as §4.5 says for each part:\n  - scalars set or unset;\n  - text through `LoroText::update`;\n  - lists by a diff of values (an internal list delete op);\n  - counters by the difference;\n  - links removed or added back under their IDs;\n  - the tombstone, including tombstones for items created since;\n  - the migration's steps run from the past item's version;\n  - unknown fields kept;\n  - items above the floor left alone;\n  - items the store lacks imported as they were.\n- The derive hook on every item changed; the next sync pushes it.\n- The task manager example gets `tasks revert --git <clone> [--remote] [--ref] --to <commit or tag>`, printing the report.\n- Docs: §4.5 \"as built\", the README's line.\n\n## Tests\n- Unit tests for each value type and each case above: an item unchanged; one created since; a revert undone by another revert; a past item at a lower version migrated; an item newer than the floor; unknown fields kept; `ids` given.\n- Integration on real git: replica A reverts to a tag while replica B edits the same items; both sync and converge, B's edits merged as any concurrent edit; A's revert then undone.\n- Property test (beside the merge's): a revert to any past point, with concurrent edits, converges on every replica.",
+      "description": "Implement the writing half of [§4.5](docs/design.md#45-going-back-in-time), asked for in CR-12 c9: the whole database back to a point in the ref's history, and one item back to one of its own commits (added at the user's request).\n\n## Change\n- `Store::revert_to(&PastState, ids: Option<&[ItemId]>) -> RevertReport`, one transaction, one commit per item changed (`revert to <commit>`), as §4.5 says for each part:\n  - scalars set or unset;\n  - text through `LoroText::update`;\n  - lists by a diff of values (an internal list delete op);\n  - counters by the difference;\n  - links removed or added back under their IDs;\n  - the tombstone, including tombstones for items created since;\n  - the migration's steps run from the past item's version;\n  - unknown fields kept;\n  - items above the floor left alone;\n  - items the store lacks imported as they were.\n- `Store::revert_item(id, CommitId) -> RevertReport`: the past item from `LoroDoc::fork_at` the commit's frontier, compared and written by the same code. `Commit::id` (peer, last counter) in `Store::history`. `Error::UnknownCommit` for a commit the document doesn't hold (trimmed, or never there).\n- The derive hook on every item changed; the next sync pushes it.\n- The task manager example:\n  - `tasks revert --git <clone> [--remote] [--ref] --to <commit or tag>`, printing the report;\n  - `tasks undo <task> [--to <commit>]`, which goes back to the commit before the last, or to the commit named;\n  - `tasks history` prints each commit's ID.\n- Docs: §4.5 \"as built\", the README's lines.\n\n## Tests\n- Unit tests for each value type and each case above: an item unchanged; one created since; a revert undone by another revert; a past item at a lower version migrated; an item newer than the floor; unknown fields kept; `ids` given.\n- `revert_item`:\n  - to each commit of an item's history, its first, and its last (nothing changes);\n  - to a commit a trim dropped, which is refused;\n  - past a concurrent commit;\n  - on a store with no git (folder transport).\n- Integration on real git: replica A reverts to a tag while replica B edits the same items; both sync and converge, B's edits merged as any concurrent edit; A's revert then undone.\n- Property test (beside the merge's): a revert to any past point, or of an item to any of its commits, with concurrent edits, converges on every replica.\n",
       "requirements": [],
       "use_cases": [],
       "status": "todo",
@@ -1964,10 +1964,11 @@
         "examples/tasks/main.rs",
         "examples/tasks/model.rs",
         "docs/design.md",
-        "README.md"
+        "README.md",
+        "src/history.rs"
       ],
       "created_at": "2026-12-16T06:18:29Z",
-      "updated_at": "2026-12-16T06:18:29Z",
+      "updated_at": "2026-12-16T06:47:10Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
