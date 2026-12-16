@@ -2136,13 +2136,13 @@
       "description": "A section in `docs/design.md` (and an ADR if it changes a decision) for how apps learn of changes and when sidedb syncs, agreed with the user in chat on 2026-12-16: **one long-polling API for every app**, short-lived commands and long-running ones alike, with **no threads in sidedb**.\n\n## The API\n- **`Store::changes(since: Since, timeout: Duration) -> Result<Changes>`**: blocks until something changed after `since`, or the timeout passes. Inside, it syncs whenever the policy says one is due, and waits in between.\n- **`Since::Now`** (nothing before this call) or **`Since::After(Cursor)`**.\n- **`Cursor`** is opaque: a replica-local sequence number in the store file, raised by every write, merge, migration and resolve. Never a git commit ID: local writes have no commit, and the folder transport has none.\n- **A timeout of zero** is how a short-lived command calls it: it syncs if due and returns at once. With a zero timeout, a pending local write counts as due, so a CLI pushes its own write before it exits.\n- `Store::sync` stays, for \"sync right now\" and the full `SyncReport`.\n\n## What it returns\n- `Changes { cursor, items: Vec<ItemChange>, refused: Vec<RefusedItem>, complete: bool, sync: SyncStatus }`\n- `ItemChange { id, kind, deleted, sources: Vec<ChangeSource>, concurrent_writes: Vec<ConcurrentWrite> }`: one entry per item, oldest change first. It carries IDs, not contents: the app calls `get`. `ChangeSource` is write, pull, migration or resolve.\n- `SyncStatus { last_success, last_failure, failures, next_due, pending_writes, last_commit }`; `last_commit` is the remote's commit when the transport is git.\n- A failed sync (offline, rejected) doesn't fail the call: it shows in `sync.last_failure`, and local changes are still returned. Only store errors are `Err`.\n\n## Decide and describe\n- **The change log:** its table, how concurrent writes and refusals are kept with the merge row (so a process that only waits sees conflicts from another process's sync), how it is bounded and trimmed, and `complete: false` for a cursor older than the log.\n- **Seeing other processes' writes** on the same file while waiting (`PRAGMA data_version`), without sleeping in tests.\n- **The policy** (`SyncPolicy`): interval (e.g. 60 s), delay after a write (e.g. 5 s), backoff after failures (doubling up to a cap), jitter, the defaults and their limits; its state (last sync, last failure, failure count, pending writes) in the store file, so separate processes share one schedule.\n- **Upgrading an existing store file** with the new tables.\n- **What stays with the app:** the transport, credentials, whether to sync at all, what to do with conflicts, which thread waits.\n- **Testing:** time only through the `Clock` trait and a fake waiter; no sleeps and no timing assertions in unit tests.\n- §5, if anything new is read from a remote (nothing is expected).\n\nIts review comes before SDB-35 and SDB-36 are built.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [],
       "files": [
         "docs/design.md"
       ],
       "created_at": "2026-12-16T07:58:52Z",
-      "updated_at": "2026-12-16T08:09:43Z",
+      "updated_at": "2026-12-16T08:15:32Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -2152,7 +2152,13 @@
         }
       ],
       "sprint": "0.1",
-      "number": 34
+      "number": 34,
+      "started_at": "2026-12-16T08:15:32Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27ddc-804f-755b-a4f4-fb8e8a3ca53d",
