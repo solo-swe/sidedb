@@ -1608,7 +1608,7 @@
       "description": "A script that creates a database to try the task manager with: `examples/tasks/seed.sh [file]` (default `tasks.sqlite`, refusing to overwrite an existing file).\n\n## What it creates\nIt builds the example once (`cargo build --example tasks`) and runs the built binary, so it takes seconds:\n- 3 projects (e.g. Home, Work, Side project) with colors;\n- about 25 tasks across them and the inbox (no project), with priorities 1 to 4, labels, descriptions on some;\n- due dates relative to the day it runs: some overdue, some today, some in the next two weeks, some none;\n- a few completed, one removed, and a task with three subtasks, one done.\n\nPOSIX `sh` (runs on Linux, macOS and Git Bash on Windows); dates computed without GNU-only `date` flags.\n\n## Test\nAn integration test (`tests/example_tasks.rs`) runs the built example binary through a whole session in a folder of its own: add, list with each filter, find, show, update, complete, reopen, remove, restore, projects, labels, history, and a sync between two databases through a folder. Within the integration budget (SDB-20). The script itself isn't run by CI.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [
         "01a27d37-f8bb-7372-9247-b95a0ee4f029"
       ],
@@ -1617,7 +1617,7 @@
         "tests/example_tasks.rs"
       ],
       "created_at": "2026-12-16T04:59:09Z",
-      "updated_at": "2026-12-16T09:17:10Z",
+      "updated_at": "2026-12-16T09:18:31Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1643,15 +1643,39 @@
         }
       ],
       "review_requested_at": "2026-12-16T09:17:10Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-16T09:17:10Z",
           "kind": "review",
           "text": "CR-20: The task manager seed script and its end-to-end test",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-16T09:18:14Z",
+          "kind": "note",
+          "text": "Approved: in CR-20 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-16T09:18:31Z",
+          "kind": "outcome",
+          "text": "CR-20 approved: examples/tasks/seed.sh, relative due dates, and the end-to-end test of the example",
+          "by": "claude:dfa9ff76"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-16T09:17:10Z",
+          "to": "2026-12-16T09:18:14Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-16T09:18:31Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27d37-f8bb-7372-9247-b95c19dc4be9",
@@ -1664,7 +1688,7 @@
       "description": "The web version of the task manager, as a second Cargo example: `cargo run --example tasks_web -- [--db tasks.sqlite] [--port 8080]`, serving on `127.0.0.1` only.\n\n## Server\n- `examples/tasks_web/main.rs`, with `tiny_http` as a new dev-dependency of `sidedb` (approved by the user: small, synchronous, MIT/Apache); `cargo deny check` passes. It includes the CLI's model (`#[path = \"../tasks/model.rs\"] mod model;`), so both apps read the same database.\n- One store, opened at start; requests handled one at a time.\n\n## API (JSON)\n- `GET /api/tasks?view=inbox|today|upcoming|all&project=&label=&q=`\n- `POST /api/tasks`, `PATCH /api/tasks/<id>`, `POST /api/tasks/<id>/complete`, `POST /api/tasks/<id>/reopen`, `DELETE /api/tasks/<id>`\n- `GET /api/projects`, `POST /api/projects`, `GET /api/labels`\n- Errors as `{\"error\": \"...\"}` with 400 or 404; a body over 64 KiB is refused (413).\n- JSON written and read without a new crate if that stays small, else propose `serde_json` first.\n- `GET /` serves the page (new-4); until then a placeholder.\n\n## Tests\nAn integration test starts the example on a free port and calls each endpoint, the errors included.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27d37-f8bb-7372-9247-b95a0ee4f029"
       ],
@@ -1674,7 +1698,7 @@
         "tests/example_tasks_web.rs"
       ],
       "created_at": "2026-12-16T04:59:09Z",
-      "updated_at": "2026-12-16T04:59:09Z",
+      "updated_at": "2026-12-16T09:17:13Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1685,7 +1709,13 @@
       ],
       "sprint": "0.1",
       "review": "async",
-      "number": 24
+      "number": 24,
+      "started_at": "2026-12-16T09:17:13Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27d37-f8bb-7372-9247-b95d784aaf85",

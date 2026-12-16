@@ -2,12 +2,12 @@
 id = "01a27e24-2f04-73db-80f4-1afe1b722d03"
 number = 20
 title = "The task manager seed script and its end-to-end test"
-status = "open"
+status = "approved"
 tasks = ["SDB-23"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T09:17:10Z
-updated = 2026-12-16T09:17:10Z
+updated = 2026-12-16T09:18:14Z
 +++
 
 # SDB-23: the task manager's seed script and its end-to-end test
