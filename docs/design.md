@@ -615,6 +615,73 @@ SyncPolicy::default()                    // every 60 s; 5 s after a write; backo
   on a failing step: nothing there is from elsewhere, and going on would leave the file half migrated without a way
   to report it.
 
+**A whole loop, migrations included** (CR-16 c7). A task list's page, kept current from its own thread; the
+application's version of `task` is 2. What migrations add is one `if` and one refusal: a migrated item is a change like
+any other, redrawn in its new shape.
+
+```rust
+use std::time::Duration;
+use sidedb::{ChangeSource, ItemId, Refusal, Since, Store, Value};
+
+const TASK_VERSION: u32 = 2; // what this application's schema says `task` is
+
+pub fn watch(store: &mut Store, page: &Page) -> sidedb::Result<()> {
+    let mut since = Since::Now;
+    loop {
+        let changes = store.changes(since, Duration::from_secs(30))?; // only the store's own errors end the loop
+        if !changes.complete {
+            page.replace_all(rows(store)?); // away longer than the log keeps: start over
+        }
+        for change in &changes.items {
+            match store.get(change.id)? {
+                Some(item) if !item.is_deleted() => page.put(Row {
+                    id: change.id,
+                    title: text(item.field("title")),
+                    assignee: text(item.field("assignee")), // version 2's shape: a migration may just have made it
+                    // A newer application wrote it and doesn't let this one write it: show it, don't offer to edit
+                    read_only: item.writable_from() > TASK_VERSION,
+                    // Highlight what came from elsewhere; a migration alone isn't someone's edit
+                    from_elsewhere: change.sources.contains(&ChangeSource::Pull),
+                }),
+                _ => page.remove(change.id),
+            }
+            for conflict in &change.concurrent_writes {
+                page.flag(change.id, &conflict.field); // two replicas wrote it differently: let the person look
+            }
+        }
+        if changes.items.iter().any(|c| c.schema_version > TASK_VERSION) {
+            page.banner("Some tasks were changed by a newer version of this app. Update it to edit them.");
+        }
+        for refused in &changes.refused {
+            match &refused.reason {
+                // This application's own step failed on an item from elsewhere: a bug to fix, the rest synced on
+                Refusal::Migration { step, error } => page.banner(&format!(
+                    "Task {} couldn't be moved to version {step} ({error}); it stays as it was until the app is fixed.",
+                    refused.item
+                )),
+                other => page.banner(&format!("Task {} wasn't taken from the remote: {other}", refused.item)),
+            }
+        }
+        page.status(&changes.sync); // "synced 2 min ago", "offline since 10:02, retrying", "3 changes not pushed"
+        since = Since::After(changes.cursor);
+    }
+}
+
+fn rows(store: &Store) -> sidedb::Result<Vec<Row>> { /* query the tasks and build each row as above */ }
+
+fn text(value: Option<&Value>) -> String { /* a scalar string, or empty */ }
+```
+
+- **The migration itself is invisible here:** the open migrated the file before the loop started, and a merge
+  migrates what a sync brings before `changes` returns, so every item the loop reads is in the shape this application
+  knows, or newer.
+- **Newer items** are the one new case: readable, maybe not writable. `writable_from` decides, read from the item; the
+  banner uses `schema_version` from the change, without reading anything.
+- **A failing step** comes as a refusal (if the proposal under *With migrations* is taken), not as the loop's end: the
+  other items keep syncing.
+- **Writes** go through another `Store` on the same file, from the request or UI thread; the loop sees them like any
+  change, with the source `Write`.
+
 **Upgrading a store file:** the three tables come with store format 3; opening a format 2 file creates them, empty,
 and its first call is `complete: true` from `Since::Now`, as for a new file. A format 3 file is refused by an older
 sidedb (`NewerStoreFormat`), as every format change is: an older one would write without logging.
