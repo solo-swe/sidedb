@@ -1292,7 +1292,7 @@
       "description": "Publish sidedb 0.1.0 and sidedb-cli 0.1.0, split out of SDB-11 (whose work, export, history and the docs, is done).\n\n## Steps\n1. Check that no commit to be pushed mentions Claude or an AI session (`git log origin/main..HEAD -i --grep=claude`); stop if one does.\n2. Push `main`, with the user's approval.\n3. Wait for CI to pass on Linux, macOS and Windows.\n4. With the user's approval: `cargo publish --dry-run -p sidedb`, then `cargo publish -p sidedb`; then the same for `sidedb-cli`, which depends on the published `sidedb`.\n\n## Done when\nBoth crates are on crates.io, with the maintainer's approval. Publishing can't be undone (a version can only be yanked).\n",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a588b913193e",
         "01a27c42-3574-7555-8048-91aa7bd909e6",
@@ -1301,7 +1301,6 @@
         "01a27c42-3574-7555-8048-91ad08165ea0",
         "01a27c42-3574-7555-8048-91ae500a8f0f",
         "01a27c42-3574-7555-8048-91af6d9cfccd",
-        "01a27c42-3574-7555-8048-91b0b13eadc1",
         "01a27c4d-f487-7709-8915-c60b3e5eb84b",
         "01a27c56-17ee-77f0-b9c8-703ff61af029"
       ],
@@ -1310,7 +1309,7 @@
         "crates/sidedb-cli/Cargo.toml"
       ],
       "created_at": "2026-12-16T00:32:17Z",
-      "updated_at": "2026-12-16T00:52:34Z",
+      "updated_at": "2026-12-16T04:42:08Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1321,7 +1320,13 @@
       ],
       "sprint": "0.1",
       "review": "async",
-      "number": 19
+      "number": 19,
+      "started_at": "2026-12-16T04:42:08Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27c4d-f487-7709-8915-c60b3e5eb84b",
