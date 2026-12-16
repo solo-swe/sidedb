@@ -12,8 +12,10 @@ mod merge_props;
 mod migrate;
 mod revert;
 mod sync;
+mod watch;
 
 pub use revert::RevertReport;
+pub use watch::{Notice, Update, Watch};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

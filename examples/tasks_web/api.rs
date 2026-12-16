@@ -11,6 +11,7 @@ use sidedb::{ItemId, Store};
 use crate::json::Json;
 use crate::model::{self, Date, Due, Edit, NewTask, Task, TaskFilter, TaskUpdate};
 use crate::quick;
+use crate::watch::WatchState;
 
 /// The largest request body read; a longer one is refused with 413.
 pub const MAX_BODY: usize = 64 * 1024;
@@ -42,6 +43,11 @@ impl Response {
     pub fn error(status: u16, message: &str) -> Self {
         Self::json(status, &Json::object([("error", message.into())]))
     }
+}
+
+/// `GET /api/live`: what the watch has seen, which the page asks for every few seconds.
+pub fn live(state: &WatchState) -> Response {
+    Response::json(200, &state.to_json())
 }
 
 /// A refusal: its status, and the message for `{"error": …}`.

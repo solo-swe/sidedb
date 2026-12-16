@@ -1,16 +1,20 @@
 //! The task manager as a web app: `cargo run --example tasks_web -- [--db tasks.sqlite] [--port 8080]`, then open
 //! the address it prints. It shares its model, and so its database, with the `tasks` CLI.
 //!
-//! It serves `127.0.0.1` only, and answers one request at a time from one store. Its JSON API is in `api.rs`.
+//! It serves `127.0.0.1` only, and answers one request at a time from one store. Its JSON API is in `api.rs`. A
+//! second store on the file watches it on its own thread (`watch.rs`): it syncs when due, through `--sync-folder` or
+//! `--sync-git`, and the page asks it what changed.
 
 mod api;
 mod json;
 #[path = "../tasks/model.rs"]
 mod model;
 mod quick;
+mod watch;
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -26,11 +30,37 @@ struct Cli {
     /// The port on 127.0.0.1; 0 picks a free one
     #[arg(long, default_value_t = 8080)]
     port: u16,
+    /// Sync through this shared folder whenever a sync is due
+    #[arg(long, value_name = "FOLDER", conflicts_with = "sync_git")]
+    sync_folder: Option<PathBuf>,
+    /// Sync through this clone's `origin` and `refs/tasks/data` whenever a sync is due
+    #[arg(long, value_name = "CLONE")]
+    sync_git: Option<PathBuf>,
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let mut store = model::open(&cli.db)?;
+    let target = match (cli.sync_folder, cli.sync_git) {
+        (Some(folder), _) => Some(watch::SyncTarget::Folder(folder)),
+        (None, Some(clone)) => Some(watch::SyncTarget::Git(clone)),
+        (None, None) => None,
+    };
+    let state = Arc::new(Mutex::new(watch::WatchState {
+        syncing: target.is_some(),
+        ..watch::WatchState::default()
+    }));
+    {
+        let (db, state) = (cli.db.clone(), state.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = watch::run(&db, target, &state) {
+                eprintln!("watching {}: {e:#}", db.display());
+                if let Ok(mut state) = state.lock() {
+                    state.stopped = Some(format!("{e:#}"));
+                }
+            }
+        });
+    }
     let server = Server::http(("127.0.0.1", cli.port))
         .map_err(|e| anyhow::anyhow!("{e}"))
         .with_context(|| format!("listening on 127.0.0.1:{}", cli.port))?;
@@ -42,7 +72,7 @@ fn main() -> anyhow::Result<()> {
     println!("serving {} on http://127.0.0.1:{port}", cli.db.display());
     std::io::stdout().flush()?;
     for request in server.incoming_requests() {
-        if let Err(e) = answer(&mut store, port, request) {
+        if let Err(e) = answer(&mut store, &state, port, request) {
             eprintln!("answering a request: {e}");
         }
     }
@@ -63,7 +93,12 @@ fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
         .map(|h| h.value.as_str())
 }
 
-fn answer(store: &mut sidedb::Store, port: u16, mut request: Request) -> std::io::Result<()> {
+fn answer(
+    store: &mut sidedb::Store,
+    state: &Mutex<watch::WatchState>,
+    port: u16,
+    mut request: Request,
+) -> std::io::Result<()> {
     let method = request.method().to_string();
     let checked = api::check_origin(
         &method,
@@ -75,6 +110,10 @@ fn answer(store: &mut sidedb::Store, port: u16, mut request: Request) -> std::io
         Err(refusal) => refusal,
         Ok(()) => match api::read_body(request.as_reader())? {
             None => api::Response::error(413, &format!("the body is over {} bytes", api::MAX_BODY)),
+            Some(_) if method == "GET" && request.url() == "/api/live" => match state.lock() {
+                Ok(state) => api::live(&state),
+                Err(_) => api::Response::error(500, "the watch failed"),
+            },
             Some(body) => api::handle(store, &method, request.url(), &body, now_millis()),
         },
     };

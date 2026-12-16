@@ -6,6 +6,7 @@ use sidedb::Store;
 use crate::api::{self, Response};
 use crate::json::Json;
 use crate::model::{self, Date};
+use crate::watch::WatchState;
 
 const NOW: i64 = 1_765_000_000_000;
 
@@ -705,6 +706,71 @@ fn the_page_loads_nothing_from_elsewhere_and_shows_task_text_as_text() {
     ] {
         assert!(api::CONTENT_SECURITY_POLICY.contains(policy), "{policy}");
     }
+}
+
+#[test]
+fn the_live_view_counts_changes_keeps_the_last_status_and_numbers_its_notices() {
+    use sidedb::{Notice, Refusal, Since, SyncStatus, Update};
+
+    let mut store = store();
+    let id = model::add(
+        &mut store,
+        model::NewTask {
+            title: "Seen".into(),
+            ..model::NewTask::default()
+        },
+    )
+    .unwrap();
+    let item = store.get(id).unwrap().unwrap();
+    let cursor = store
+        .changes(Since::Now, std::time::Duration::ZERO)
+        .unwrap()
+        .cursor;
+    let live = |state: &WatchState| Json::parse(&api::live(state).body).unwrap();
+    let mut state = WatchState::default();
+    let empty = live(&state);
+    assert_eq!(empty.get("changes").and_then(Json::as_i64), Some(0));
+    assert_eq!(empty.get("syncing"), Some(&Json::Bool(false)));
+    for key in ["sync", "notice", "stopped"] {
+        assert_eq!(empty.get(key), Some(&Json::Null), "{key}");
+    }
+    // A reset, a shown item and a hidden one: three changes for the page to reload at
+    state.record(&Update::Reset);
+    state.record(&Update::Show {
+        item: &item,
+        writable: true,
+        from_elsewhere: false,
+        conflicts: &[],
+    });
+    state.record(&Update::Hide(id));
+    let mut sync = SyncStatus::default();
+    sync.last_success = Some(NOW);
+    sync.failures = 2;
+    sync.next_due = Some(NOW + 60_000);
+    sync.pending_writes = true;
+    state.record(&Update::Status {
+        sync: &sync,
+        cursor,
+    });
+    for reason in [Refusal::Corrupt, Refusal::WrongItem] {
+        state.record(&Update::Notice(Notice::NotTaken { item: id, reason }));
+    }
+    state.stopped = Some("the file is gone".into());
+    let json = live(&state);
+    assert_eq!(json.get("changes").and_then(Json::as_i64), Some(3));
+    let shown = json.get("sync").unwrap();
+    assert_eq!(shown.get("last_success").and_then(Json::as_i64), Some(NOW));
+    assert_eq!(shown.get("failures").and_then(Json::as_i64), Some(2));
+    assert_eq!(shown.get("failure"), Some(&Json::Null));
+    assert_eq!(
+        shown.get("next_due").and_then(Json::as_i64),
+        Some(NOW + 60_000)
+    );
+    assert_eq!(shown.get("pending_writes"), Some(&Json::Bool(true)));
+    let notice = json.get("notice").unwrap();
+    assert_eq!(notice.get("n").and_then(Json::as_i64), Some(2));
+    assert!(field(notice, "text").ends_with("its document holds another item"));
+    assert_eq!(field(&json, "stopped"), "the file is gone");
 }
 
 #[test]

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rusqlite::{Transaction, TransactionBehavior};
@@ -11,6 +12,13 @@ use crate::changes::{
     self, Changes, Cursor, ItemChange, Since, SyncFailure, SyncPolicy, SyncStatus,
 };
 use crate::{Error, ItemId, RefusedItem, Result, SyncLimits, SyncReport, Transport};
+
+/// How often a waiting store looks for another connection's commit and for its stop flag (design §3.5).
+pub(crate) const POLL: Duration = Duration::from_millis(100);
+
+pub(crate) fn stopped(stop: Option<&AtomicBool>) -> bool {
+    stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
+}
 
 /// The remote a store syncs with, and when: what [`Store::sync_through`] attached.
 pub(crate) struct SyncTarget {
@@ -48,25 +56,74 @@ impl Store {
         Ok(())
     }
 
-    /// The items changed after `since`, each once, syncing first when a sync is due; and how syncing goes.
+    /// The items changed after `since`, each once, and how syncing goes: as soon as something changed, or when
+    /// `timeout` has passed. While it waits it syncs whenever a sync is due, and sees another store's writes to the
+    /// file, checking every 100 ms.
+    ///
+    /// It returns early for a change after `since` (a refusal included), for `since` older than the log keeps, and when
+    /// syncing starts or stops failing; a sync that brings nothing doesn't end the wait. At the timeout it returns all
+    /// the same: no items, the cursor as it was, the status as of now.
     ///
     /// With a zero `timeout` it returns at once, and a write this file has that no sync pushed is due at once (still
-    /// after a backoff): a short command calls it, or [`Store::sync_if_due`], before it exits. It first migrates what
-    /// an older application wrote in this file since the open (design §2.6). A failed sync doesn't fail the call:
+    /// after a backoff): a short command calls it, or [`Store::sync_if_due`], before it exits. Each pass first migrates
+    /// what an older application wrote in this file (design §2.6). A failed sync doesn't fail the call:
     /// [`SyncStatus::last_failure`] says what the transport said.
-    ///
-    /// Waiting for a change, with a timeout above zero, is SDB-36's: until then it returns at once too.
     ///
     /// # Errors
     /// The store's own errors: [`Error::Sqlite`], [`Error::Loro`], [`Error::MalformedDocument`], and a migration step's
     /// ([`Error::MigrationStep`], [`Error::MigrationWrite`]) on the open's pass.
     pub fn changes(&mut self, since: Since, timeout: Duration) -> Result<Changes> {
+        self.changes_until(since, timeout, None)
+    }
+
+    /// [`Store::changes`], returning as well once `stop` is set.
+    pub(crate) fn changes_until(
+        &mut self,
+        since: Since,
+        timeout: Duration,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Changes> {
         let (start, _) = db::log_bounds(&self.conn)?;
-        if self.read_only.is_none() {
-            migrate::migrate_all(&self.conn, &self.schema, self.committer())?;
-            self.sync_when_due(timeout.is_zero())?;
+        let millis = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
+        let deadline = self.clock.now_millis().saturating_add(millis);
+        let failing = db::schedule(&self.conn)?.failures > 0;
+        loop {
+            if self.read_only.is_none() {
+                migrate::migrate_all(&self.conn, &self.schema, self.committer())?;
+                self.sync_when_due(timeout.is_zero())?;
+            }
+            let changes = self.changes_after(since, start)?;
+            let now = self.clock.now_millis();
+            if timeout.is_zero()
+                || !changes.is_empty()
+                || !changes.complete
+                || (changes.sync.failures > 0) != failing
+                || now >= deadline
+                || stopped(stop)
+            {
+                return Ok(changes);
+            }
+            // A store that may not write never syncs: only the deadline and other stores' writes wake it
+            let due = changes.sync.next_due.filter(|_| self.read_only.is_none());
+            self.wait(due.map_or(deadline, |due| due.min(deadline)), stop)?;
         }
-        self.changes_after(since, start)
+    }
+
+    /// Waits until `until` (milliseconds since the epoch), another connection's commit to the file, or `stop`, looking
+    /// every [`POLL`].
+    fn wait(&self, until: i64, stop: Option<&AtomicBool>) -> Result<()> {
+        let version = db::data_version(&self.conn)?;
+        loop {
+            let now = self.clock.now_millis();
+            if now >= until || stopped(stop) {
+                return Ok(());
+            }
+            let left = u64::try_from(until - now).unwrap_or(u64::MAX);
+            self.clock.sleep(POLL.min(Duration::from_millis(left)));
+            if db::data_version(&self.conn)? != version {
+                return Ok(());
+            }
+        }
     }
 
     /// Syncs when one is due, and returns how syncing goes: the one call a short command makes before it exits. Sugar
@@ -89,6 +146,11 @@ impl Store {
 
     fn sync_when_scheduled(&mut self, remote: &mut SyncTarget, immediate: bool) -> Result<()> {
         let now = self.clock.now_millis();
+        // Read first without the write lock: a waiting store passes here at every other store's commit
+        let unlocked = db::schedule(&self.conn)?;
+        if now < changes::next_due(&remote.policy, &unlocked, self.replica, immediate) {
+            return Ok(());
+        }
         // Taken under the write lock: two processes finding it due at once make one sync
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let schedule = db::schedule(&tx)?;

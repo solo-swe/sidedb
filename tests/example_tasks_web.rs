@@ -18,11 +18,14 @@ struct Server {
 }
 
 impl Server {
-    fn start(db: &Path) -> Self {
+    /// The server on `db`, syncing through `folder`
+    fn start(db: &Path, folder: &Path) -> Self {
         let mut child = Command::new(example("tasks_web"))
             .arg("--db")
             .arg(db)
             .args(["--port", "0"])
+            .arg("--sync-folder")
+            .arg(folder)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -83,6 +86,20 @@ impl Server {
         self.send("GET", path, &[&self.host()], b"")
     }
 
+    /// `GET /api/live` until its body passes `done`: the server's watch runs on its own thread. Asked every 20 ms; the
+    /// limit only keeps a broken build from hanging
+    fn live_until(&self, done: impl Fn(&str) -> bool) -> String {
+        for _ in 0..1_500 {
+            let (status, body) = self.get("/api/live");
+            assert_eq!(status, 200, "{body}");
+            if done(&body) {
+                return body;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the live view never got there: {}", self.get("/api/live").1);
+    }
+
     fn json(&self, method: &str, path: &str, body: &str) -> (u16, String) {
         self.send(
             method,
@@ -115,7 +132,7 @@ fn string_field(body: &str, key: &str) -> String {
 fn every_endpoint_answers_over_http_and_refuses_what_it_should() {
     let dir = scratch("example-tasks-web");
     let db = dir.join("tasks.sqlite");
-    let server = Server::start(&db);
+    let server = Server::start(&db, &dir.join("shared"));
 
     // The page, which may load nothing from elsewhere nor be framed
     let (head, page) = server.exchange("GET", "/", &[&server.host()], b"");
@@ -211,9 +228,31 @@ fn every_endpoint_answers_over_http_and_refuses_what_it_should() {
     assert!(cli.status.success(), "{cli:?}");
     assert!(server.get("/api/tasks").1.contains("Added from the CLI"));
 
+    watches(&server, &db);
     refuses(&server);
     drop(server);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The watch on its own thread: it synced through the folder, and counts the changes it sees, the CLI's included
+fn watches(server: &Server, db: &Path) {
+    let synced = server.live_until(|body| body.contains("\"last_success\":1"));
+    assert!(synced.contains("\"syncing\":true"), "{synced}");
+    assert!(synced.contains("\"stopped\":null"), "{synced}");
+    let changes = |body: &str| -> i64 {
+        let start = body.find("\"changes\":").unwrap() + 10;
+        let end = start + body[start..].find(',').unwrap();
+        body[start..end].parse().unwrap()
+    };
+    let seen = changes(&synced);
+    let cli = Command::new(example("tasks"))
+        .arg("--db")
+        .arg(db)
+        .args(["add", "Seen by the watch"])
+        .output()
+        .unwrap();
+    assert!(cli.status.success(), "{cli:?}");
+    server.live_until(|body| changes(body) > seen);
 }
 
 /// Refusals over HTTP, each with its status; nothing refused is written

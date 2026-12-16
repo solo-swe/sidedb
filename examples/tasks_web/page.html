@@ -46,6 +46,12 @@
     padding: 18px 14px 24px;
     overflow-y: auto;
   }
+  .sync { display: flex; gap: 8px; align-items: baseline; margin: 26px 10px 0; font-size: 12.5px; color: var(--muted); line-height: 1.4; }
+  .sync-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); transform: translateY(-1px); }
+  .sync.ok .sync-dot { background: var(--accent); }
+  .sync.wait .sync-dot { background: var(--p2); }
+  .sync.bad { color: var(--p1); }
+  .sync.bad .sync-dot { background: var(--p1); }
   .brand { display: flex; align-items: center; gap: 10px; padding: 4px 8px 16px; font-weight: 650; font-size: 17px; letter-spacing: -0.01em; }
   .search {
     display: flex; align-items: center; gap: 8px;
@@ -220,6 +226,7 @@
     <ul class="nav" id="projects"></ul>
     <div class="section" id="labels-head">Labels</div>
     <ul class="nav" id="labels"></ul>
+    <div class="sync off" id="sync" role="status" aria-live="polite"></div>
   </aside>
   <main class="main">
     <div class="page">
@@ -775,8 +782,62 @@ document.addEventListener("keydown", (e) => {
 
 window.addEventListener("popstate", () => show(viewOfHash()));
 
+/* Live: the server watches the database on its own thread (sidedb's Store::watch), syncing when due. Every 2 s the
+   page asks what it has seen: the view reloads when anything changed (the CLI, another replica's sync), and the
+   status line says how syncing goes */
+
+const live = { changes: null, notice: null };
+
+function clockTime(ms) {
+  return new Date(ms).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+}
+
+function ago(ms) {
+  const minutes = Math.round((Date.now() - ms) / 60000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  return `at ${clockTime(ms)}`;
+}
+
+// The status line: its kind (ok, wait, bad, off) and its words
+function syncLine(json) {
+  if (json.stopped) return ["bad", `Not watching for changes: ${json.stopped}`];
+  if (!json.syncing) return ["off", "Kept on this computer; not syncing"];
+  const s = json.sync;
+  if (!s) return ["wait", "Syncing…"];
+  if (s.failures > 0) {
+    const retry = s.next_due ? `; trying again at ${clockTime(s.next_due)}` : "";
+    return ["bad", `Can't sync: ${s.failure || "the remote failed"}${retry}. Changes are kept here.`];
+  }
+  if (s.pending_writes) return ["wait", "Changes waiting to sync"];
+  if (s.last_success) return ["ok", `Synced ${ago(s.last_success)}`];
+  return ["wait", "Not synced yet"];
+}
+
+async function poll() {
+  try {
+    const json = await api("GET", "/api/live");
+    const [kind, words] = syncLine(json);
+    const line = $("sync");
+    line.className = `sync ${kind}`;
+    line.replaceChildren(el("span", { class: "sync-dot" }), el("span", { text: words }));
+    if (live.changes !== null && json.changes !== live.changes) {
+      await Promise.all([loadSidebar(), loadTasks()]);
+    }
+    live.changes = json.changes;
+    // A notice that came since the page loaded: shown once
+    const n = json.notice ? json.notice.n : 0;
+    if (live.notice !== null && n > live.notice) toast(json.notice.text, { error: true });
+    live.notice = n;
+  } catch {
+    // The server is away, or a reload failed: the next look tries again
+  }
+  setTimeout(poll, 2000);
+}
+
 state.view = viewOfHash();
 refresh();
+poll();
 </script>
 </body>
 </html>

@@ -457,6 +457,12 @@ pub(crate) fn log_bounds(conn: &Connection) -> Result<(i64, Option<i64>)> {
     )
 }
 
+/// A number SQLite changes when another connection commits to the file, and never for this one's own commits: how a
+/// waiting store learns of another process's write (design §3.5).
+pub(crate) fn data_version(conn: &Connection) -> Result<i64> {
+    Ok(conn.pragma_query_value(None, "data_version", |r| r.get(0))?)
+}
+
 /// The one row a query returns.
 fn one<T>(
     conn: &Connection,

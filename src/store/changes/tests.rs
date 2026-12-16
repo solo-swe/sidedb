@@ -5,7 +5,7 @@ use std::time::Duration;
 use rusqlite::Connection;
 
 use crate::changes::{ChangeSource, Since, SyncPolicy};
-use crate::clock::FakeClock;
+use crate::clock::{Clock, FakeClock};
 use crate::store::memory_transport_tests::SharedTransport;
 use crate::{
     Change, ConcurrentWrite, DerivedData, Error, FieldType, Hook, Item, KindSchema, Neighbor,
@@ -16,7 +16,7 @@ const START: u64 = 1_765_000_000_000;
 /// The clock's start, as the status gives a time
 const T0: i64 = 1_765_000_000_000;
 const NOW: Duration = Duration::ZERO;
-/// A timeout above zero: a store that stays open (it doesn't wait yet: SDB-36)
+/// A timeout above zero: a store that stays open, and waits
 const STAYS: Duration = Duration::from_secs(30);
 
 fn schema() -> Schema {
@@ -188,39 +188,42 @@ fn a_sync_is_taken_by_each_due_rule_and_not_otherwise() {
     let clock = clock();
     let remote = SharedTransport::default();
     let mut store = attached(&clock, &remote);
-    // Never synced: due at once
-    let first = store.changes(Since::Now, STAYS).unwrap();
+    let second = Duration::from_secs(1);
+    // Never synced: due at once. A sync that brings nothing doesn't end the wait
+    let first = store.changes(Since::Now, second).unwrap();
     assert_eq!(lists(&remote), 1);
     assert_eq!(first.sync.last_success, Some(T0));
     assert!(first.sync.next_due.unwrap() >= T0 + 60_000);
-    store.changes(Since::Now, STAYS).unwrap();
+    assert_eq!(clock.now_millis(), T0 + 1_000, "it waited out its timeout");
+    store.changes(Since::Now, second).unwrap();
     assert_eq!(lists(&remote), 1, "nothing due");
-    // A write, in a store that stays: due 5 s after it
+    // A write, in a store that stays: due 5 s after it (at 2 s), so not within a second
     add(&mut store, "One");
     assert!(
         store
-            .changes(Since::Now, STAYS)
+            .changes(Since::Now, second)
             .unwrap()
             .sync
             .pending_writes
     );
     assert_eq!(lists(&remote), 1);
-    clock.advance(Duration::from_secs(5));
+    // Waiting longer: pushed at 7 s, and the wait goes on to its end, the push being no change
     let pushed = store.changes(Since::Now, STAYS).unwrap();
     assert_eq!(lists(&remote), 2);
-    assert!(!pushed.sync.pending_writes);
+    assert!(pushed.is_empty() && !pushed.sync.pending_writes);
+    assert_eq!(pushed.sync.last_success, Some(T0 + 7_000));
+    assert_eq!(clock.now_millis(), T0 + 33_000);
     assert_eq!(remote.with(|t| t.items.len()), 1);
     // A write in a short command: due at once
     add(&mut store, "Two");
     store.sync_if_due().unwrap();
     assert_eq!(lists(&remote), 3);
-    // The interval, lengthened by up to 10%
-    clock.advance(Duration::from_secs(59));
-    store.changes(Since::Now, STAYS).unwrap();
+    // The interval from that attempt at 33 s, lengthened by up to 10%: due between 93 s and 99 s
+    store.changes(Since::Now, Duration::from_secs(59)).unwrap();
     assert_eq!(lists(&remote), 3);
-    clock.advance(Duration::from_secs(7));
-    store.changes(Since::Now, STAYS).unwrap();
+    store.changes(Since::Now, Duration::from_secs(7)).unwrap();
     assert_eq!(lists(&remote), 4);
+    assert_eq!(clock.now_millis(), T0 + 99_000);
 }
 
 #[test]
@@ -643,4 +646,153 @@ fn a_store_opened_read_only_reports_changes_and_never_syncs() {
     assert_eq!(attempts, 0);
     drop(conn);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The time since the clock's start, in milliseconds
+fn elapsed(clock: &FakeClock) -> i64 {
+    clock.now_millis() - T0
+}
+
+#[test]
+fn a_wait_with_nothing_changed_ends_at_its_timeout_with_the_cursor_as_it_was() {
+    let clock = clock();
+    let mut store = store_at(&clock);
+    add(&mut store, "Before");
+    let cursor = store.changes(Since::Now, NOW).unwrap().cursor;
+    let waited = store.changes(Since::After(cursor), STAYS).unwrap();
+    assert!(waited.is_empty() && waited.complete);
+    assert_eq!(waited.cursor, cursor);
+    assert_eq!(elapsed(&clock), 30_000);
+    // From now, too
+    assert!(store.changes(Since::Now, STAYS).unwrap().is_empty());
+    assert_eq!(elapsed(&clock), 60_000);
+    // A timeout too long to add to the time waits as long as it can, and the stop flag ends it
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stop.clone();
+    clock.schedule(Duration::from_secs(1), move || {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    store
+        .changes_until(Since::Now, Duration::MAX, Some(&stop))
+        .unwrap();
+    assert_eq!(elapsed(&clock), 61_000);
+}
+
+#[test]
+fn a_change_already_after_the_cursor_or_a_lost_cursor_returns_at_once() {
+    let clock = clock();
+    let mut store = store_at(&clock);
+    let cursor = store.changes(Since::Now, NOW).unwrap().cursor;
+    let id = add(&mut store, "Mine");
+    let changes = store.changes(Since::After(cursor), STAYS).unwrap();
+    assert_eq!(changes.items[0].id, id);
+    assert_eq!(elapsed(&clock), 0);
+    let lost = crate::Cursor {
+        replica: crate::ReplicaId::generate(),
+        seq: 1,
+    };
+    assert!(!store.changes(Since::After(lost), STAYS).unwrap().complete);
+    assert_eq!(elapsed(&clock), 0);
+}
+
+#[test]
+fn a_wait_is_woken_by_another_stores_write_to_the_file_within_a_poll() {
+    let dir = tempdir();
+    let path = dir.join("items.sqlite");
+    let clock = clock();
+    let open = || {
+        Store::open(&path, schema())
+            .unwrap()
+            .with_clock(clock.clone())
+    };
+    let mut waiting = open();
+    let mut author = open();
+    let mut reader = Store::open_read_only(&path)
+        .unwrap()
+        .with_clock(clock.clone());
+    let written = Arc::new(std::sync::Mutex::new(None));
+    let id = written.clone();
+    // At 3.05 s: between two of the waiting store's looks
+    clock.schedule(Duration::from_millis(3_050), move || {
+        *id.lock().unwrap() = Some(add(&mut author, "From the other store"));
+    });
+    let changes = waiting.changes(Since::Now, STAYS).unwrap();
+    assert_eq!(elapsed(&clock), 3_100, "seen at the next look");
+    let id = written.lock().unwrap().unwrap();
+    assert_eq!(changes.items[0].id, id);
+    assert_eq!(changes.items[0].sources, [ChangeSource::Write]);
+    // A store that may not write waits too, and only for other stores' writes
+    let since = reader.changes(Since::Now, NOW).unwrap().cursor;
+    let mut author = open();
+    clock.schedule(Duration::from_secs(2), move || {
+        add(&mut author, "Another");
+    });
+    let seen = reader.changes(Since::After(since), STAYS).unwrap();
+    assert_eq!(seen.items.len(), 1);
+    assert_eq!(elapsed(&clock), 5_100);
+    drop((waiting, reader));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_wait_syncs_when_due_and_returns_with_what_the_pull_brought() {
+    let clock = clock();
+    let remote = SharedTransport::default();
+    let mut waiting = attached(&clock, &remote);
+    let mut other = attached(&clock, &remote);
+    let since = waiting.changes(Since::Now, NOW).unwrap().cursor;
+    let id = add(&mut other, "From elsewhere");
+    other.sync_if_due().unwrap();
+    // Synced at 0: due again between 60 s and 66 s, when the pull brings it
+    let changes = waiting
+        .changes(Since::After(since), Duration::from_secs(600))
+        .unwrap();
+    assert_eq!(changes.items[0].id, id);
+    assert_eq!(changes.items[0].sources, [ChangeSource::Pull]);
+    assert!(
+        (60_000..66_000).contains(&elapsed(&clock)),
+        "{}",
+        elapsed(&clock)
+    );
+    assert_eq!(lists(&remote), 3);
+}
+
+#[test]
+fn a_wait_returns_when_syncing_starts_failing_and_when_it_stops() {
+    let clock = clock();
+    let remote = SharedTransport::default();
+    remote.with(|t| t.failing = true);
+    let mut store = attached(&clock, &remote);
+    let long = Duration::from_secs(3_600);
+    // Never synced, so due at once: it fails, and that ends the wait
+    let offline = store.changes(Since::Now, long).unwrap();
+    assert_eq!(offline.sync.failures, 1);
+    assert_eq!(elapsed(&clock), 0);
+    // Failing still: another failure isn't news, and the wait goes on to its end
+    let still = store.changes(Since::Now, Duration::from_secs(300)).unwrap();
+    assert!(still.sync.failures > 1, "{:?}", still.sync);
+    assert_eq!(elapsed(&clock), 300_000);
+    // Back online: the next attempt works, and that ends the wait
+    remote.with(|t| t.failing = false);
+    let online = store.changes(Since::Now, long).unwrap();
+    assert_eq!(online.sync.failures, 0);
+    assert!(elapsed(&clock) < 300_000 + 3_600_000);
+    assert_eq!(online.sync.last_success, Some(clock.now_millis()));
+}
+
+#[test]
+fn a_stop_flag_ends_a_wait_at_the_next_look() {
+    let clock = clock();
+    let mut store = store_at(&clock);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stop.clone();
+    clock.schedule(Duration::from_millis(2_030), move || {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let changes = store.changes_until(Since::Now, STAYS, Some(&stop)).unwrap();
+    assert!(changes.is_empty());
+    assert_eq!(elapsed(&clock), 2_100);
+    // Set before the call: it returns at once
+    store.changes_until(Since::Now, STAYS, Some(&stop)).unwrap();
+    assert_eq!(elapsed(&clock), 2_100);
 }

@@ -81,6 +81,36 @@
 //! - A failed sync doesn't fail the call: [`SyncStatus::last_failure`] says what the transport said.
 //! - A cursor from another file, or older than the log's last 10,000 rows, gives `complete: false`: read everything
 //!   again.
+//! - With a timeout above zero, `changes` waits: it returns as soon as something changed (another store's commit to
+//!   the file is seen within 100 ms), when syncing starts or stops failing, or at the timeout, syncing whenever one is
+//!   due meanwhile. sidedb starts no threads: the caller's thread waits.
+//!
+//! [`Store::watch`] runs that loop for an application that stays open, on its own thread, handing a closure one
+//! [`Update`] at a time: a [`Update::Reset`] and every item first, then each item to show or hide as it changes, the
+//! sync status when it changes, and a [`Notice`] to tell a person. [`Store::watching`] takes options: the kinds, the
+//! wait, a cursor to start from, and a flag that stops it.
+//!
+//! ```
+//! use std::sync::atomic::AtomicBool;
+//! use sidedb::{Change, FieldType, KindSchema, Schema, Store, Update, Value};
+//!
+//! let schema = Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar));
+//! let mut store = Store::in_memory(schema)?;
+//! store.put(Change::create("task").set("title", "Sign-in page"))?;
+//! let stop = AtomicBool::new(false);
+//! let mut titles = Vec::new();
+//! store.watching().until(&stop).watch(|update| match update {
+//!     Update::Show { item, .. } => {
+//!         if let Some(Value::Scalar(title)) = item.field("title") {
+//!             titles.push(format!("{title:?}"));
+//!         }
+//!         stop.store(true, std::sync::atomic::Ordering::Relaxed); // an application watches for as long as it runs
+//!     }
+//!     _ => {}
+//! })?;
+//! assert_eq!(titles, [r#"String("Sign-in page")"#]);
+//! # Ok::<(), sidedb::Error>(())
+//! ```
 //!
 //! # Trimming
 //!
@@ -153,7 +183,7 @@ pub use history::{Commit, CommitId, History, MalformedCommitId};
 pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
 pub use query::{Direction, Edge, Query};
 pub use schema::{FieldType, Kind, KindSchema, Schema};
-pub use store::{RevertReport, Store};
+pub use store::{Notice, RevertReport, Store, Update, Watch};
 pub use sync::{
     ConcurrentWrite, DataCommit, FolderTransport, GitDatabase, GitRepository, GitTransport,
     PastState, RefSource, Refusal, RefusedItem, RemoteItem, ReplicaRecord, RevisionRefusal,

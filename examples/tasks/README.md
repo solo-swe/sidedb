@@ -100,8 +100,17 @@ labels. The bar at the top adds a task in the view you're in. Anywhere in its te
 - `today`, `tomorrow` or `2026-12-31` sets the due date.
 
 Clicking a task opens it to edit, with its subtasks; completing or deleting one offers an undo. `q` focuses the bar,
-`/` the search, Esc closes the panel. The CLI may write the same file while the server runs: the page shows it when
-it next loads a view.
+`/` the search, Esc closes the panel.
+
+The page stays current. The server runs sidedb's `Store::watch` on a thread of its own, with a second store on the
+file, and the page asks it every 2 seconds what it has seen: a task the CLI adds appears without a reload. With
+`--sync-folder <folder>` or `--sync-git <clone>`, that watch also syncs whenever a sync is due, and the line at the
+foot of the sidebar says how it goes ("Synced just now", "Changes waiting to sync", "Can't sync: … Changes are kept
+here."). Changes another replica pushes appear once the watch pulls them, about a minute later.
+
+```sh
+cargo run --example tasks_web -- --sync-folder shared
+```
 
 ## Two replicas
 

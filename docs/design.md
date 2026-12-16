@@ -670,8 +670,9 @@ store.watch(|update| match update {
     Update::Show { item, writable, from_elsewhere, conflicts } => page.put(item, writable, from_elsewhere, conflicts),
     Update::Hide(id) => page.remove(id),
     Update::Reset => page.clear(), // every item comes again as Show after it
-    Update::Status(status) => page.status(status),
+    Update::Status { sync, .. } => page.status(sync),
     Update::Notice(notice) => page.banner(&notice.to_string()), // a sentence ready to show
+    _ => {} // non_exhaustive: a later sidedb may add an update
 })?; // Err only for the store's own errors
 ```
 
@@ -689,13 +690,18 @@ store.watch(|update| match update {
 - **`Update::Hide(id)`:** the item is deleted.
 - **`Update::Reset`:** the first call, and after the log lost track (`complete: false`): clear, and every item the
   store holds follows as `Show`. So an application never writes its own initial load either.
-- **`Update::Status(&SyncStatus)`:** after every call to `changes`, when it differs from the last one shown.
+- **`Update::Status { sync: &SyncStatus, cursor: Cursor }`:** after a call to `changes`, when the status or the cursor
+  differs from the last one shown. (Built as a struct variant, SDB-36: the cursor had to come with something, and a
+  status line redraws rarely enough that a moved cursor showing it again costs nothing.)
 - **`Update::Notice(Notice)`:** what a person should hear, with a `Display` sentence: `Notice::NewerVersion { items }`
-  (items a newer version changed: "update to edit them"), `Notice::NotTaken { item, reason }` (a refusal, a failing
+  (items a newer version changed: "2 items were changed by a newer version of this application: update it to edit
+  them"), `Notice::NotTaken { item, reason }` ("item … wasn't taken from the remote: " and the refusal, a failing
   migration step included).
 - **Its options,** on a builder for those who need them: `store.watching().kinds(["task"]).timeout(..).from(cursor)`
-  `.until(&stop).watch(...)`, and `Store::watch` uses the defaults (every kind, 30 s, from now with a `Reset` first). The cursor
-  is in each `Status`, for an application that keeps it.
+  `.until(&stop).watch(...)`, and `Store::watch` uses the defaults (every kind, 30 s, from now with a `Reset` first). The
+  builder is `Watch`. A cursor the store lost track of starts with a `Reset` all the same. The reset reads the log's end
+  before it reads the items, so a change made while they are read comes again after it; it doesn't sync (a pending write
+  waits for its delay, as for any store that stays).
 - **A short command** doesn't watch: `store.sync_if_due()?` is the one line it calls before it exits, sugar for
   `changes(Since::Now, Duration::ZERO)` returning the `SyncStatus`.
 
@@ -785,10 +791,19 @@ transport, waiting on what `changes` returns, never on time.
 **Untrusted input (§5):** nothing new is read from a remote; the log records what the merge already checked.
 
 **Built in SDB-35:** the log, the cursor, `changes`, `sync_through`, `sync_if_due`, the policy and its schedule, a
-failing step's refusal, and `Transport::last_commit` (the git transport's; `None` for the folder's). `changes` doesn't
-wait yet: with a timeout above zero it returns at once, the only difference being that a pending write waits for its
-delay. The wait, `watch` and `watching`, `Update` and `Notice` are SDB-36's. `SyncFailure` is the failure's time and
-the transport's message, without a kind.
+failing step's refusal, and `Transport::last_commit` (the git transport's; `None` for the folder's). `SyncFailure` is
+the failure's time and the transport's message, without a kind.
+
+**Built in SDB-36:** the wait, `watch`, `watching` and its `Watch` builder, `Update` and `Notice`.
+- **Each pass** of `changes` migrates what an older application marked, syncs when due, and reads the log. It returns
+  for a row after `since`, a lost cursor, or a change in whether syncing fails; otherwise it waits until the next due
+  sync or the timeout, whichever is first, looking at `data_version` (and the stop flag) every 100 ms, and passes again
+  when either has moved. A store that may not write never syncs, so only the timeout and other stores' commits wake it.
+- **A wake costs a read, not a lock:** the schedule is read first without the write lock, and the immediate transaction
+  is taken only when that read says a sync is due, so a store woken by every commit another process makes doesn't
+  contend with it.
+- **Tests:** the fake clock runs actions scheduled at a time (another store's write, the stop flag) when a sleep passes
+  it, so a test puts a write at 3.05 s into a wait and sees it at the 3.1 s look.
 
 ## 4. Storage and keeping it small
 

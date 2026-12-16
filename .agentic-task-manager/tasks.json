@@ -2647,7 +2647,7 @@
       "description": "Build the long poll and the facade on top of SDB-35, as [§3.5](docs/design.md#35-what-changed-and-when-to-sync) says (approved in CR-16). No threads in sidedb.\n\n## Change\n- `Store::changes(since, timeout)` with a real timeout. It waits until a sync is due, a change appears in the log (another connection's commit seen through `PRAGMA data_version`, checked every 100 ms), syncing starts or stops failing, or the timeout passes. On timeout it returns empty `Changes` with the same cursor. Waiting goes through the `Clock`.\n- **`Store::watch(|update| ...)`** and `Store::watching()` (`kinds`, `timeout`, `from(cursor)`, `until(&AtomicBool)`):\n  - `Update::Reset`, then every item as `Show`;\n  - `Show { item, writable, from_elsewhere, conflicts }` and `Hide(id)`;\n  - `Status` when it changes;\n  - `Notice` (`NewerVersion`, `NotTaken`) with `Display` sentences.\n  It runs until `Err` or the flag is set.\n- The README's *Syncing, and knowing what changed* matches what was built.\n- The `tasks_web` example uses `watch` on its own thread and shows live updates and the sync status in the page.\n\n## Tests\nUnit tests drive the wait with a fake clock, step by step, with no sleeps: a timeout with nothing changed; woken by a local write, by another store's write to the same file, and by a due sync that pulls; going offline and back; `until` stopping it. For `watch`: `Reset` and the initial `Show`s, `Show` for a migrated item, `writable: false` for a newer one, `Hide`, conflicts, `Notice`s, status only on change. An integration test runs two stores on one file in two threads, one watching and one writing, with the folder transport, and waits on the updates, never on time.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27ddc-804f-755b-a4f4-fb8e8a3ca53d",
         "01a27d37-f8bb-7372-9247-b95c19dc4be9",
@@ -2659,7 +2659,7 @@
         "src/changes.rs"
       ],
       "created_at": "2026-12-16T07:58:52Z",
-      "updated_at": "2026-12-16T08:43:03Z",
+      "updated_at": "2026-12-16T17:05:19Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -2669,7 +2669,13 @@
         }
       ],
       "sprint": "0.1",
-      "number": 36
+      "number": 36,
+      "started_at": "2026-12-16T17:05:19Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27e15-6662-76d2-9040-3a80ecda6b74",

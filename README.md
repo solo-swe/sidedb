@@ -84,8 +84,9 @@ store.watch(|update| {
         Update::Reset => page.clear(), // first, and if it lost track: every item follows as Show
         Update::Show { item, writable, from_elsewhere, conflicts } => page.put(item, writable, from_elsewhere, conflicts),
         Update::Hide(id) => page.remove(id),
-        Update::Status(status) => page.status(status), // last sync, offline since, writes not pushed yet
-        Update::Notice(notice) => page.banner(&notice.to_string()), // "some tasks need a newer version to edit"
+        Update::Status { sync, .. } => page.status(sync), // last sync, offline since, writes not pushed yet
+        Update::Notice(notice) => page.banner(&notice.to_string()), // "2 items were changed by a newer version…"
+        _ => {}
     }
 })?;
 ```
@@ -94,13 +95,19 @@ store.watch(|update| {
   newer version wrote arrives with `writable: false`; a field two replicas wrote differently is in `conflicts`.
 - **Writes** go through a second `Store` on the same file, from the request or UI thread: the watching one sees them.
 - **It runs until the store fails** (`Err`), or until a flag given to `store.watching().until(&stop)` is set, from
-  any thread, when the application shuts down.
+  any thread, when the application shuts down. `watching()` also takes `kinds([...])`, a `timeout` for each wait (30 s),
+  and `from(cursor)`: each `Status` carries the cursor, for an application that keeps it to start where it left off.
+- **It's quiet when nothing happens:** another process's commit to the file is seen within 100 ms, a sync runs when
+  one is due, and a `Status` comes only when the status changed.
 - **A short command** (a CLI) calls `store.sync_if_due()?` before it exits: it syncs if one is due, pushing a write
   the command just made, and returns at once.
 - **A failed sync isn't an error:** offline or rejected arrives as a `Status`, and the next try backs off.
   `store.sync(&mut transport)` still syncs right now, for a "sync" button.
 - **For more control,** `Store::changes(since, timeout)` is what `watch` is built on: it returns the changes after a
-  cursor, as soon as there are any, and the loop is the application's.
+  cursor, as soon as there are any (or when syncing starts or stops failing), and at the timeout all the same; the
+  loop is the application's.
+
+The web app in [`examples/tasks`](examples/tasks/README.md) runs `watch` on its own thread to keep its page current.
 
 The [design](docs/design.md#35-what-changed-and-when-to-sync) has the details: the cursor, the change log, the
 policy and its limits, and the loop `watch` runs, written out.
