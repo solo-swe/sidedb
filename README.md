@@ -66,45 +66,42 @@ prints their items as JSON (`sidedb export --json`), writing nothing.
 
 ## Syncing, and knowing what changed
 
-One call does both, for every application: `Store::changes` syncs whenever the policy says one is due, and returns
-as soon as something changed (a write here, one another process made to the same file, or one a sync pulled), or
-when its timeout passes. sidedb starts no threads: the application decides which thread waits.
+sidedb syncs on a schedule and tells the application what changed: a write here, one another process made to the
+same file, or one a sync pulled. It starts no threads: the application decides which thread waits.
 
 ```rust
-use std::time::Duration;
-use sidedb::{GitTransport, Since, Store, SyncPolicy};
+use std::ops::ControlFlow;
+use sidedb::{GitTransport, Store, SyncPolicy, Update};
 
 let mut store = Store::open("items.sqlite", schema)?;
 // Every minute, 5 s after a write, backing off while offline: the defaults
 store.sync_through(GitTransport::new(".", "origin", "refs/sidedb/items")?, SyncPolicy::default())?;
 
-let mut since = Since::Now;
-loop {
-    let changes = store.changes(since, Duration::from_secs(30))?; // returns early when anything changes
-    if !changes.complete {
-        reload_everything(&store)?; // away longer than the change log keeps
+// A long-running application (a server, an editor), on a thread of its own: this is the whole loop
+store.watch(|update| {
+    match update {
+        Update::Reset => page.clear(), // first, and if it lost track: every item follows as Show
+        Update::Show { item, writable, from_elsewhere, conflicts } => page.put(item, writable, from_elsewhere, conflicts),
+        Update::Hide(id) => page.remove(id),
+        Update::Status(status) => page.status(status), // last sync, offline since, writes not pushed yet
+        Update::Notice(notice) => page.banner(&notice.to_string()), // "some tasks need a newer version to edit"
     }
-    for item in &changes.items {
-        redraw(item.id, store.get(item.id)?); // IDs, not contents: read what you show
-        for conflict in &item.concurrent_writes {
-            flag(conflict); // a field two replicas wrote differently
-        }
-    }
-    show_status(&changes.sync); // last sync, offline since, writes not pushed yet
-    since = Since::After(changes.cursor);
-}
+    ControlFlow::Continue(())
+})?;
 ```
 
-- **A long-running application** (a server, an editor) runs this loop on a thread of its own, with a second `Store` on
-  the same file for its writes: the waiting one sees them.
-- **A short command** (a CLI) calls `store.changes(Since::Now, Duration::ZERO)` before it exits: it syncs if one is
-  due, pushing a write the command just made, and returns at once. A command that keeps the cursor (it reads and
-  writes as text) can say what changed since it last ran.
-- **A failed sync isn't an error:** offline or rejected shows in `changes.sync`, and the next call tries again, backing
-  off. `store.sync(&mut transport)` still syncs right now, for a "sync" button.
+- **Items come already read and checked:** a migrated item arrives in the shape this application knows; an item a
+  newer version wrote arrives with `writable: false`; a field two replicas wrote differently is in `conflicts`.
+- **Writes** go through a second `Store` on the same file, from the request or UI thread: the watching one sees them.
+- **A short command** (a CLI) calls `store.sync_if_due()?` before it exits: it syncs if one is due, pushing a write
+  the command just made, and returns at once.
+- **A failed sync isn't an error:** offline or rejected arrives as a `Status`, and the next try backs off.
+  `store.sync(&mut transport)` still syncs right now, for a "sync" button.
+- **For more control,** `Store::changes(since, timeout)` is what `watch` is built on: it returns the changes after a
+  cursor, as soon as there are any, and the loop is the application's.
 
 The [design](docs/design.md#35-what-changed-and-when-to-sync) has the details: the cursor, the change log, the
-policy and its limits.
+policy and its limits, and the loop `watch` runs, written out.
 
 ## Changing the schema
 
@@ -165,6 +162,9 @@ The rules a step keeps:
   nothing left to move. It reads nothing but the item: no clock, no randomness.
 - **It writes scalars, links and the tombstone,** never text, lists or counters: two replicas migrating one item would
   both insert the text, and the merge would keep it twice.
+- **It copies the old field, and never unsets it, while anyone may still run the older version.** An older replica's
+  edit made before it saw the migration is concurrent with the unset, and the merge keeps only one of the two: when
+  the unset wins, the edit is gone before the step can move it. Unset old fields in the contract step.
 - **New data goes into new fields,** never inside a value an older version rewrites whole (a list or an object held
   in one scalar): an older version's write replaces that value, and drops what the newer version put inside. A version
   that does so isn't `writable_from` the older one.

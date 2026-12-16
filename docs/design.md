@@ -361,6 +361,31 @@ as a field; version 2 adds a link `in_project`, keeps the field in step, and is 
 - **Over git** (`cargo make compose-test`): three replicas, one staying at version 1, converge.
 - **Fuzzing:** the import's targets with seeds holding versions and stamped messages.
 
+As built (SDB-30):
+- **Property** (`merge_props.rs`, `replicas_at_two_versions_converge_and_lose_no_edit`): an old replica (version 1,
+  writing `owner`) and two new ones (version 2, a step copying `owner` into `assignee`, writable from 1 or not) edit
+  and merge in any interleaving, then exchange until every replica holds the same changes (at most five rounds). They
+  converge; the old replica's last `owner` is the `assignee` everywhere; the new replica's `priority` is never lost;
+  the old application's write is refused exactly when version 2 isn't writable from 1. 4,096 cases in `cargo make
+  proptest`. The same test with a step that unsets `owner` fails in a few cases: the rule *A step copies; only a
+  contract step unsets* (above) comes from it, and its minimal case is kept in `proptest-regressions/`.
+- **Integration** (`tests/migration.rs`): 300 items a version 1 application wrote, opened by version 2, each migrated
+  once and found through the new index, and a second open calling no step; a version 1 process writing a migrated
+  item in a file a version 2 process holds open, refused without `writable_from(1)` with the message to upgrade,
+  written with it.
+- **Over git** (`tests/compose.rs`, `replicas_at_three_versions_converge_and_the_old_ones_edits_survive`): one replica
+  stays at 1 while two expand to 2 and later contract to 3. The old one's concurrent edit and its edit after the
+  migration both reach the new shape; after the contract it reads the items and is refused writing them.
+- **Fuzzing:** the fuzz schema's task is at version 2, writable from 1, with a step (`status` follows a string
+  `title`), so every fuzzed item below it, and every one bringing older commits, runs the step on hostile content.
+- **A gap it found** (for the user to decide): an older application writing an item on the *same file* as a newer
+  one (`writable_from` allows it) isn't migrated again: there is no merge, so no step sees the write. Nor does a later
+  merge: it looks only at the commits it brings, and that one is already in the document. The new field stays out
+  of step until someone writes the item again. Replicas elsewhere don't help either, unless one of them merges
+  the commit before its own copy has it. A way to close it: the
+  older writer marks the item's index row (`written_below = its version`), and the newer application's open, and its
+  `changes`, migrate marked items again from that version.
+
 ## 3. Sync
 
 ### 3.1 Push, pull, merge
@@ -615,7 +640,45 @@ SyncPolicy::default()                    // every 60 s; 5 s after a write; backo
   on a failing step: nothing there is from elsewhere, and going on would leave the file half migrated without a way
   to report it.
 
-**A whole loop, migrations included** (CR-16 c7). A task list's page, kept current from its own thread; the
+**The easy way: `Store::watch`** (CR-16 c9). The loop below is what most applications need, and too much to ask each
+to write without a mistake, so sidedb writes it once. `watch` runs it on the caller's thread and hands a closure one
+plain event at a time; `changes` stays public underneath for anyone who wants more.
+
+```rust
+use std::ops::ControlFlow;
+use sidedb::Update;
+
+store.watch(|update| {
+    match update {
+        Update::Show { item, writable, from_elsewhere, conflicts } => page.put(item, writable, from_elsewhere, conflicts),
+        Update::Hide(id) => page.remove(id),
+        Update::Reset => page.clear(), // every item comes again as Show after it
+        Update::Status(status) => page.status(status),
+        Update::Notice(notice) => page.banner(&notice.to_string()), // a sentence ready to show
+    }
+    ControlFlow::Continue(()) // Break(()) ends `watch`, which returns Ok
+})?; // Err only for the store's own errors
+```
+
+- **`Update::Show { item: &Item, writable: bool, from_elsewhere: bool, conflicts: &[ConcurrentWrite] }`:** an item
+  to show, new, changed or migrated, already read. `writable` is false for an item a newer application wrote and
+  this one may not write (its floor above the application's version, §2.6). `from_elsewhere` is true when a pull
+  changed it, not a migration alone.
+- **`Update::Hide(id)`:** the item is deleted.
+- **`Update::Reset`:** the first call, and after the log lost track (`complete: false`): clear, and every item the
+  store holds follows as `Show`. So an application never writes its own initial load either.
+- **`Update::Status(&SyncStatus)`:** after every call to `changes`, when it differs from the last one shown.
+- **`Update::Notice(Notice)`:** what a person should hear, with a `Display` sentence: `Notice::NewerVersion { items }`
+  (items a newer version changed: "update to edit them"), `Notice::NotTaken { item, reason }` (a refusal, a failing
+  migration step included).
+- **Its options,** on a builder for those who need them: `store.watching().kinds(["task"]).timeout(..).from(cursor)`
+  `.watch(...)`, and `Store::watch` uses the defaults (every kind, 30 s, from now with a `Reset` first). The cursor
+  is in each `Status`, for an application that keeps it.
+- **A short command** doesn't watch: `store.sync_if_due()?` is the one line it calls before it exits, sugar for
+  `changes(Since::Now, Duration::ZERO)` returning the `SyncStatus`.
+
+**A whole loop, migrations included** (CR-16 c7). What `watch` does, written out, for an application that wants to
+do it differently. A task list's page, kept current from its own thread; the
 application's version of `task` is 2. What migrations add is one `if` and one refusal: a migrated item is a change like
 any other, redrawn in its new shape.
 
@@ -1033,8 +1096,8 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   (SDB-28, SDB-29) `KindSchema::version` and `writable_from`, `Hook::migrate`, `Item::schema_version`, `Commit::schema_version`, and the
   errors `NewerItem` and `MigrationWrite` (§2.6). And (SDB-32, SDB-33) `GitRepository::log`, `database_at` and
   `past_state`, `Store::revert_to` and `revert_item`, and `Commit::id` (§4.5). And (SDB-35, SDB-36)
-  `Store::changes`, `sync_through`, `SyncPolicy`, `Since`, `Cursor`, `Changes`, `ItemChange`, `ChangeSource` and
-  `SyncStatus` (§3.5).
+  `Store::watch`, `watching`, `sync_if_due`, `Update` and `Notice`, over `Store::changes`, `sync_through`,
+  `SyncPolicy`, `Since`, `Cursor`, `Changes`, `ItemChange`, `ChangeSource` and `SyncStatus` (§3.5).
 - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
 
 ## 7. Implementation, in order
