@@ -1058,7 +1058,7 @@
       "description": "Coverage as an indicator of untested cases, not the goal. The rules are SDB-20's (CR-1, c7).\n\n## Change\n- `cargo make coverage`, with cargo-llvm-cov (a tool, not a crate dependency), on the **unit tests only**: a line covered only by an integration test counts as uncovered.\n- `cargo make check` fails when unit coverage falls below its threshold: close to 100%, well above 99%.\n- Each uncovered line is either tested (a case that was missed) or left with a reason (code that can't be reached, such as an error SQLite never returns there), written in the review.\n\n## Done when\nUnit coverage is above 99%, enforced, and every gap left has its reason.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [
         "01a27c42-3574-7555-8048-91acc2c76c5d",
         "01a27c42-3574-7555-8048-91ad08165ea0",
@@ -1070,7 +1070,7 @@
         "tests/"
       ],
       "created_at": "2026-12-16T00:30:43Z",
-      "updated_at": "2026-12-16T04:15:31Z",
+      "updated_at": "2026-12-16T04:20:31Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1088,7 +1088,7 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "commit": "f1fdc297267bdb06e53c99a4e36ecd0190c3fd8e",
+      "commit": "747532efb079a557f56d1b09087efe4f38d05002",
       "code_reviews": [
         {
           "id": "01a27d10-0305-76af-a764-d927eaecfd3e",
@@ -1096,15 +1096,39 @@
         }
       ],
       "review_requested_at": "2026-12-16T04:15:31Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-16T04:15:31Z",
           "kind": "review",
           "text": "CR-9: Unit coverage measured and enforced at 99%, its gaps closed",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-16T04:20:21Z",
+          "kind": "note",
+          "text": "Approved: in CR-9 (round 2)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-16T04:20:31Z",
+          "kind": "outcome",
+          "text": "Approved in CR-9, round 2: cargo make coverage, unit tests only, without property tests, at 99.21% with a 99% floor in check.",
+          "by": "claude:dfa9ff76"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-16T04:15:31Z",
+          "to": "2026-12-16T04:20:21Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-16T04:20:31Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27c42-3574-7555-8048-91af6d9cfccd",
