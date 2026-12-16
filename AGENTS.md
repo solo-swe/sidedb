@@ -52,7 +52,8 @@ From the repository root:
   about 40 GB of disk, kept in `~/.local/share/sidedb-windows`. The first `up` downloads and installs Windows and the
   build tools, an hour or more (watch it at http://127.0.0.1:18006); later starts take a minute. The machine is
   shared: the VM gets 4 CPUs, `up` refuses while another `sidedb-*` container runs, and `down` stops it when the
-  checks end
+  checks end. A shell started before its user joined the `docker` group lacks it: `sg docker -c 'ci/windows/vm.sh up'`
+- Tests that delete a file close what holds it open first: Windows doesn't delete an open file
 
 ## Testing conventions
 - **Unit or integration.** A unit test tests its unit alone: what it integrates with (git, the clock, the file system

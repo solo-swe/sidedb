@@ -101,6 +101,8 @@ fn concurrent_writes_found() {
     );
     b.sync(&mut transport).unwrap();
     assert_eq!(a.get(id).unwrap(), b.get(id).unwrap());
+    // Closed first: Windows doesn't delete a file that is open
+    drop((a, b));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -141,6 +143,7 @@ fn a_corrupt_blob_refused() {
     );
     assert_eq!(b.get(id).unwrap(), before);
     assert_eq!(status(&b, id), Some(Value::Scalar("todo".into())));
+    drop((b, writer));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -179,5 +182,6 @@ fn a_blob_of_another_item_under_an_items_name_is_refused() {
         "{report:?}"
     );
     assert_eq!(b.get(id).unwrap(), before);
+    drop((a, b));
     std::fs::remove_dir_all(dir).unwrap();
 }

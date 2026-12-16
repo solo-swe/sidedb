@@ -343,6 +343,8 @@ fn a_store_reopens_with_its_items() {
     let store = Store::open(&path, schema()).unwrap();
     assert_eq!(field(&store, id, "description"), text("kept"));
     assert_eq!(field(&store, id, "status"), scalar("done"));
+    // Closed first: Windows doesn't delete a file that is open
+    drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
