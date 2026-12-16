@@ -29,10 +29,10 @@ pub(crate) fn refresh(
         }
     }
     for id in targets {
-        let Some(item) = read(tx, id)? else {
+        let Some(item) = read(tx, schema, id)? else {
             continue;
         };
-        let neighbors = neighbors(tx, id)?;
+        let neighbors = neighbors(tx, schema, id)?;
         let derived = hook.derive(&item, &neighbors);
         index::write_derived(tx, id, schema.get(item.kind()), &derived)?;
     }
@@ -42,15 +42,16 @@ pub(crate) fn refresh(
 #[cfg(test)]
 mod tests;
 
-fn read(conn: &Connection, id: ItemId) -> Result<Option<Item>> {
+/// The item, read at `schema`'s version.
+fn read(conn: &Connection, schema: &Schema, id: ItemId) -> Result<Option<Item>> {
     db::load(conn, id)?
-        .map(|doc| Item::read(id, &doc))
+        .map(|doc| schema.read(id, &doc))
         .transpose()
 }
 
 /// The items one link away, in the order of their links: outgoing first, then incoming. A link to an item this replica
 /// doesn't have is left out.
-fn neighbors(conn: &Connection, id: ItemId) -> Result<Vec<Neighbor>> {
+fn neighbors(conn: &Connection, schema: &Schema, id: ItemId) -> Result<Vec<Neighbor>> {
     let mut neighbors = Vec::new();
     for direction in [Direction::Outgoing, Direction::Incoming] {
         for edge in index::links_of(conn, id, None, direction)? {
@@ -58,7 +59,7 @@ fn neighbors(conn: &Connection, id: ItemId) -> Result<Vec<Neighbor>> {
                 Direction::Outgoing => edge.to,
                 Direction::Incoming => edge.from,
             };
-            if let Some(item) = read(conn, other)? {
+            if let Some(item) = read(conn, schema, other)? {
                 neighbors.push(Neighbor { edge, item });
             }
         }

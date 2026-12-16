@@ -79,10 +79,7 @@ fn a_store_without_a_transport_reports_its_own_changes_and_syncs_nothing() {
     let changes = store.changes(Since::After(first.cursor), NOW).unwrap();
     assert_eq!(changes.items.len(), 1);
     let item = &changes.items[0];
-    assert_eq!(
-        (item.id, item.kind.as_str(), item.schema_version),
-        (id, "task", 0)
-    );
+    assert_eq!((item.id, item.kind.as_str()), (id, "task"));
     assert_eq!(item.sources, [ChangeSource::Write]);
     assert!(!item.deleted);
     assert!(changes.sync.pending_writes);
@@ -166,8 +163,8 @@ fn the_log_keeps_its_last_rows_and_never_reuses_a_number() {
         .conn
         .execute(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
-             INSERT INTO change_log (item, kind, version, deleted, source, time)
-             SELECT '01a27ddc-804f-755b-a4f4-fb8e8a3ca53d', 'task', 0, 0, 'write', 0 FROM n",
+             INSERT INTO change_log (item, kind, deleted, source, time)
+             SELECT '01a27ddc-804f-755b-a4f4-fb8e8a3ca53d', 'task', 0, 'write', 0 FROM n",
             [rows],
         )
         .unwrap();
@@ -213,7 +210,8 @@ fn a_sync_is_taken_by_each_due_rule_and_not_otherwise() {
     assert!(pushed.is_empty() && !pushed.sync.pending_writes);
     assert_eq!(pushed.sync.last_success, Some(T0 + 7_000));
     assert_eq!(clock.now_millis(), T0 + 33_000);
-    assert_eq!(remote.with(|t| t.items.len()), 1);
+    // The item, and the database's record with its schema versions
+    assert_eq!(remote.with(|t| t.items.len()), 2);
     // A write in a short command: due at once
     add(&mut store, "Two");
     store.sync_if_due().unwrap();
@@ -386,26 +384,15 @@ impl Hook for Both {
 }
 
 #[test]
-fn a_resolve_and_a_merges_migration_are_changes_with_their_source() {
+fn a_pull_and_a_resolve_are_changes_with_their_source() {
     let clock = clock();
     let remote = SharedTransport::default();
     let mut elsewhere = attached(&clock, &remote);
     let id = add(&mut elsewhere, "Shared");
     elsewhere.sync_if_due().unwrap();
-    // This store's task is version 1: what it pulls at version 0 is migrated in the merge
-    let mut store = Store::in_memory(
-        Schema::new()
-            .kind(
-                "task",
-                KindSchema::new()
-                    .field("title", FieldType::Scalar)
-                    .field("owner", FieldType::Scalar)
-                    .version(1),
-            )
-            .hook(Both),
-    )
-    .unwrap()
-    .with_clock(clock.clone());
+    let mut store = Store::in_memory(schema().hook(Both))
+        .unwrap()
+        .with_clock(clock.clone());
     store
         .sync_through(remote.clone(), SyncPolicy::default())
         .unwrap();
@@ -420,11 +407,7 @@ fn a_resolve_and_a_merges_migration_are_changes_with_their_source() {
     let all = store
         .changes(Since::After(crate::Cursor { seq: 0, ..since }), NOW)
         .unwrap();
-    assert_eq!(
-        all.items[0].sources,
-        [ChangeSource::Migration, ChangeSource::Pull]
-    );
-    assert_eq!(all.items[0].schema_version, 1);
+    assert_eq!(all.items[0].sources, [ChangeSource::Pull]);
     // Both write the owner; the hook's answer is this store's own change
     let since = all.cursor;
     elsewhere
@@ -442,7 +425,7 @@ fn a_resolve_and_a_merges_migration_are_changes_with_their_source() {
 }
 
 #[test]
-fn what_a_sync_refused_is_reported_and_a_failing_step_refuses_only_its_item() {
+fn what_a_sync_refused_is_reported_and_the_other_items_merge() {
     let clock = clock();
     let remote = SharedTransport::default();
     let mut elsewhere = attached(&clock, &remote);
@@ -460,66 +443,6 @@ fn what_a_sync_refused_is_reported_and_a_failing_step_refuses_only_its_item() {
     assert_eq!(changes.refused[0].item, broken);
     assert_eq!(changes.refused[0].reason, Refusal::Corrupt);
     assert!(!changes.is_empty());
-}
-
-#[derive(Debug)]
-struct FailingStep;
-
-impl Hook for FailingStep {
-    fn version(&self) -> &'static str {
-        "failing"
-    }
-
-    fn derive(&self, _: &Item, _: &[Neighbor]) -> DerivedData {
-        DerivedData::default()
-    }
-
-    fn migrate(&self, item: &Item, _: u32) -> Option<Change> {
-        // Only the item titled "Bad" trips the step: a field the kind lacks
-        (item.field("title") == Some(&crate::Value::Scalar("Bad".into())))
-            .then(|| Change::update(item.id()).set("nowhere", 1))
-    }
-}
-
-#[test]
-fn a_step_failing_in_a_sync_refuses_its_item_and_the_others_merge() {
-    let clock = clock();
-    let remote = SharedTransport::default();
-    let mut elsewhere = attached(&clock, &remote);
-    let good = add(&mut elsewhere, "Good");
-    let bad = add(&mut elsewhere, "Bad");
-    elsewhere.sync_if_due().unwrap();
-    let mut store = Store::in_memory(
-        Schema::new()
-            .kind(
-                "task",
-                KindSchema::new()
-                    .field("title", FieldType::Scalar)
-                    .field("owner", FieldType::Scalar)
-                    .version(1),
-            )
-            .hook(FailingStep),
-    )
-    .unwrap()
-    .with_clock(clock.clone());
-    store
-        .sync_through(remote.clone(), SyncPolicy::default())
-        .unwrap();
-    let changes = store.changes(Since::Now, NOW).unwrap();
-    assert_eq!(
-        changes.items.iter().map(|c| c.id).collect::<Vec<_>>(),
-        [good]
-    );
-    let [refused] = changes.refused.as_slice() else {
-        panic!("{changes:?}")
-    };
-    assert_eq!(refused.item, bad);
-    assert!(
-        matches!(&refused.reason, Refusal::Migration { step: 1, error } if error.contains("nowhere")),
-        "{refused:?}"
-    );
-    assert_eq!(changes.sync.failures, 0, "the sync went on");
-    assert!(store.get(bad).unwrap().is_none());
 }
 
 /// A hook whose answer to a concurrent write is a change the schema refuses: the application's bug

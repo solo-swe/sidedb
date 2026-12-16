@@ -305,7 +305,7 @@ fn the_server_going_down_during_a_push_is_recovered_by_the_next_sync() {
     assert_eq!(ok("b", case, &["get", &id, "status"]), "String(\"doing\")");
 }
 
-/// Runs the replica program at an application version (the migration case's schemas)
+/// Runs the replica program at an application version (the versions case's schemas)
 fn at(replica: &str, case: &str, version: u32, args: &[&str]) -> Result<String, String> {
     let version = version.to_string();
     let mut all = vec!["--schema-version", &version];
@@ -334,8 +334,8 @@ fn settle_at(case: &str, versions: [(&str, u32); 3], rounds: usize) {
 
 #[test]
 #[ignore = "run by cargo make compose-test"]
-fn replicas_at_three_versions_converge_and_the_old_ones_edits_survive() {
-    let case = "migration";
+fn replicas_at_three_versions_converge_and_each_reads_and_writes_at_its_own() {
+    let case = "versions";
     // All three at version 1, sharing a task owned by ada
     let id = ok_at("a", case, 1, &["create", "todo"]);
     ok_at("a", case, 1, &["set", &id, "owner", "ada"]);
@@ -343,19 +343,23 @@ fn replicas_at_three_versions_converge_and_the_old_ones_edits_survive() {
         ok_at(replica, case, 1, &["sync"]);
     }
 
-    // b and c upgrade to version 2 (expand, writable from 1): opening migrates; meanwhile a, still at 1 and not
-    // synced, reassigns the task, and b edits it too
+    // b and c run version 2, which calls the owner the assignee: their sync carries it to the database. Meanwhile a,
+    // still at 1 and not synced, reassigns the task, and b edits it too
     ok_at("b", case, 2, &["sync"]);
     ok_at("c", case, 2, &["sync"]);
     ok_at("a", case, 1, &["set", &id, "owner", "bob"]);
     ok_at("b", case, 2, &["set", &id, "title", "from b"]);
-    let expand = [("a", 1), ("b", 2), ("c", 2)];
-    settle_at(case, expand, 4);
-    let dump = assert_converged(case);
-    assert!(dump.contains("\"schema_version\":2"), "{dump}");
+    let renamed = [("a", 1), ("b", 2), ("c", 2)];
+    settle_at(case, renamed, 4);
+    assert_converged(case);
     for replica in ["a", "b", "c"] {
         assert_eq!(
             ok_at(replica, case, 2, &["get", &id, "assignee"]),
+            "String(\"bob\")",
+            "{replica}"
+        );
+        assert_eq!(
+            ok_at(replica, case, 1, &["get", &id, "owner"]),
             "String(\"bob\")",
             "{replica}"
         );
@@ -364,37 +368,48 @@ fn replicas_at_three_versions_converge_and_the_old_ones_edits_survive() {
         ok_at("c", case, 2, &["get", &id, "title"]),
         "String(\"from b\")"
     );
-
-    // a writes the migrated task, as version 2 allows: its edit, in the old shape, reaches the new one
-    ok_at("a", case, 1, &["set", &id, "owner", "cy"]);
-    settle_at(case, expand, 4);
-    assert_converged(case);
+    // And the other way: b's write by the new name, a's read by the old
+    ok_at("b", case, 2, &["set", &id, "assignee", "cy"]);
+    settle_at(case, renamed, 4);
     assert_eq!(
-        ok_at("c", case, 2, &["get", &id, "assignee"]),
+        ok_at("a", case, 1, &["get", &id, "owner"]),
         "String(\"cy\")"
     );
 
-    // b and c contract to version 3, without `writable_from`: owner is dropped, and a is refused from then on
+    // b and c run version 3, where the assignee is a list: not an addition, and a goes on writing
     ok_at("b", case, 3, &["sync"]);
     ok_at("c", case, 3, &["sync"]);
-    let contract = [("a", 1), ("b", 3), ("c", 3)];
-    settle_at(case, contract, 4);
-    let refused = at("a", case, 1, &["set", &id, "owner", "dee"]).unwrap_err();
-    assert!(
-        refused.contains("upgrade it to change the item"),
-        "{refused}"
+    let listed = [("a", 1), ("b", 3), ("c", 3)];
+    settle_at(case, listed, 4);
+    assert_eq!(
+        ok_at("c", case, 3, &["get", &id, "assignees"]),
+        "[String(\"cy\")]"
     );
+    // c adds an assignee; a, at version 1, reads the first
+    ok_at("c", case, 3, &["push", &id, "assignees", "dee"]);
+    settle_at(case, listed, 4);
+    assert_eq!(
+        ok_at("b", case, 3, &["get", &id, "assignees"]),
+        "[String(\"cy\"), String(\"dee\")]"
+    );
+    assert_eq!(
+        ok_at("a", case, 1, &["get", &id, "owner"]),
+        "String(\"cy\")"
+    );
+    // a reassigns it: version 3 reads that owner alone
+    ok_at("a", case, 1, &["set", &id, "owner", "eve"]);
+    settle_at(case, listed, 4);
     let dump = assert_converged(case);
-    assert!(dump.contains("\"schema_version\":3"), "{dump}");
+    assert!(dump.contains("\"schema_version\":\""), "{dump}");
     for replica in ["a", "b", "c"] {
         assert_eq!(
-            ok_at(replica, case, 1, &["get", &id, "owner"]),
-            "none",
+            ok_at(replica, case, 3, &["get", &id, "assignees"]),
+            "[String(\"eve\")]",
             "{replica}"
         );
         assert_eq!(
-            ok_at(replica, case, 3, &["get", &id, "assignee"]),
-            "String(\"cy\")",
+            ok_at(replica, case, 2, &["get", &id, "assignee"]),
+            "String(\"eve\")",
             "{replica}"
         );
     }

@@ -1,10 +1,24 @@
-//! Kinds and their schemas (design §2.3): what an application registers, and what a write is checked against.
+//! Kinds and their schemas (design §2.3, ADR-004): what an application declares, the chain of versions the database
+//! keeps, and how an item written under one version reads under another.
+//!
+//! Every field has a **physical key**, the name the document holds it under: the name it was created with, which a
+//! rename keeps. A conversion gives the field a new key and keeps the old one written too, so replicas on either
+//! version read the latest write; nothing is ever rewritten.
+
+mod chain;
+mod lens;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::Hook;
+use serde::{Deserialize, Serialize};
+
+pub(crate) use chain::{KindDecl, SchemaChain, VersionEntry};
+pub use chain::{MalformedVersionId, SchemaChange, VersionId};
+pub use lens::{Lens, Mapping};
+
+use crate::{Error, Hook, Item, ItemId, Result, Scalar, Value};
 
 /// The application's name for what an item is (atm: `task`, `review`): set when the item is created, never changed.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -35,7 +49,8 @@ impl From<&str> for Kind {
 }
 
 /// How a field merges when two replicas change it (design §2.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FieldType {
     /// Kept whole; the last writer wins, and a concurrent write is reported.
     Scalar,
@@ -47,16 +62,90 @@ pub enum FieldType {
     Counter,
 }
 
+/// A field as one version has it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FieldSpec {
+    pub(crate) ty: FieldType,
+    /// Where the document holds it.
+    pub(crate) key: String,
+    /// What an item without it reads, from the lens that added it.
+    pub(crate) default: Option<Scalar>,
+    /// The keys it was converted from, oldest first: each still written, mapped back, so older replicas read it.
+    pub(crate) lineage: Vec<Conversion>,
+}
+
+/// A key a field was converted from, and the mappings between it and the next key.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Conversion {
+    pub(crate) key: String,
+    pub(crate) ty: FieldType,
+    /// From this key's value to the next key's.
+    pub(crate) forward: Mapping,
+    /// From the next key's value to this key's.
+    pub(crate) backward: Mapping,
+}
+
+/// The value the document holds under `key`, when it is of type `ty`.
+pub(crate) fn held(raw: &BTreeMap<String, Value>, key: &str, ty: FieldType) -> Option<Value> {
+    raw.get(key)
+        .filter(|value| {
+            matches!(
+                (ty, value),
+                (FieldType::Scalar, Value::Scalar(_))
+                    | (FieldType::Text, Value::Text(_))
+                    | (FieldType::List, Value::List(_))
+                    | (FieldType::Counter, Value::Counter(_))
+            )
+        })
+        .cloned()
+}
+
+impl FieldSpec {
+    /// The field's value from what the document holds, by physical key. Along a conversion's keys, oldest first, a
+    /// key holds the latest write while its value maps back to the older key's; otherwise a replica that knows only
+    /// the older key wrote after it, and the older value, mapped forward, is the latest.
+    pub(crate) fn read(&self, raw: &BTreeMap<String, Value>) -> Option<Value> {
+        let Some(first) = self.lineage.first() else {
+            return held(raw, &self.key, self.ty);
+        };
+        let mut value = held(raw, &first.key, first.ty);
+        for (at, step) in self.lineage.iter().enumerate() {
+            let (key, ty) = self
+                .lineage
+                .get(at + 1)
+                .map_or((self.key.as_str(), self.ty), |next| {
+                    (next.key.as_str(), next.ty)
+                });
+            value = match held(raw, key, ty) {
+                Some(stored) if step.backward.map(&stored) == value => Some(stored),
+                _ => value.and_then(|v| step.forward.map(&v)),
+            };
+        }
+        value
+    }
+
+    /// The values to write under the older keys for `value`, the field's latest: each mapped back from the next.
+    pub(crate) fn older_values(&self, value: Option<Value>) -> Vec<(&Conversion, Option<Value>)> {
+        let mut values = Vec::new();
+        let mut value = value;
+        for step in self.lineage.iter().rev() {
+            value = value.and_then(|v| step.backward.map(&v));
+            values.push((step, value.clone()));
+        }
+        values
+    }
+}
+
 /// A kind's fields and link relations, and which fields the index answers queries and searches on.
 #[derive(Debug, Clone, Default)]
 pub struct KindSchema {
-    fields: BTreeMap<String, FieldType>,
-    links: BTreeMap<String, BTreeSet<Kind>>,
-    indexed: BTreeSet<String>,
-    searched: BTreeSet<String>,
-    derived: BTreeSet<String>,
-    version: u32,
-    writable_from: Option<u32>,
+    pub(crate) fields: BTreeMap<String, FieldSpec>,
+    pub(crate) links: BTreeMap<String, BTreeSet<Kind>>,
+    pub(crate) indexed: BTreeSet<String>,
+    pub(crate) searched: BTreeSet<String>,
+    pub(crate) derived: BTreeSet<String>,
+    /// The name its items record, which a rename keeps; `None` until a version resolves it.
+    pub(crate) key: Option<Kind>,
 }
 
 impl KindSchema {
@@ -65,40 +154,18 @@ impl KindSchema {
         Self::default()
     }
 
-    /// The kind's version (design §2.6), 0 when not set: written into every item of the kind sidedb creates or
-    /// migrates, and into every commit's message. Raise it when the kind's shape changes, with a
-    /// [`Hook::migrate`](crate::Hook) step to bring each item there.
-    #[must_use]
-    pub fn version(mut self, version: u32) -> Self {
-        self.version = version;
-        self
-    }
-
-    /// The oldest version of the kind that may still write an item at this version: the application's promise that
-    /// its migration steps absorb what that version writes (design §2.6). The version itself when not set, so an older
-    /// application writes no item a newer one wrote; a value above the version counts as the version.
-    #[must_use]
-    pub fn writable_from(mut self, version: u32) -> Self {
-        self.writable_from = Some(version);
-        self
-    }
-
-    /// The version set with [`KindSchema::version`].
-    #[must_use]
-    pub fn schema_version(&self) -> u32 {
-        self.version
-    }
-
-    /// The oldest version that may write an item at this version: [`KindSchema::writable_from`], at most the version.
-    #[must_use]
-    pub fn floor(&self) -> u32 {
-        self.writable_from
-            .map_or(self.version, |m| m.min(self.version))
-    }
-
     #[must_use]
     pub fn field(mut self, name: impl Into<String>, field_type: FieldType) -> Self {
-        self.fields.insert(name.into(), field_type);
+        let name = name.into();
+        self.fields.insert(
+            name.clone(),
+            FieldSpec {
+                ty: field_type,
+                key: name,
+                default: None,
+                lineage: Vec::new(),
+            },
+        );
         self
     }
 
@@ -155,12 +222,38 @@ impl KindSchema {
 
     #[must_use]
     pub fn field_type(&self, name: &str) -> Option<FieldType> {
-        self.fields.get(name).copied()
+        self.fields.get(name).map(|spec| spec.ty)
     }
 
     /// Every field it declares, by name.
     pub(crate) fn fields(&self) -> impl Iterator<Item = (&str, FieldType)> {
-        self.fields.iter().map(|(name, ty)| (name.as_str(), *ty))
+        self.fields
+            .iter()
+            .map(|(name, spec)| (name.as_str(), spec.ty))
+    }
+
+    pub(crate) fn spec(&self, name: &str) -> Option<&FieldSpec> {
+        self.fields.get(name)
+    }
+
+    /// The field whose own key is `key`, by name.
+    pub(crate) fn name_of_key(&self, key: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(_, spec)| spec.key == key)
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// Whether `key` is an older key of a converted field: written for older versions, never read as itself.
+    pub(crate) fn is_lineage_key(&self, key: &str) -> bool {
+        self.fields
+            .values()
+            .any(|spec| spec.lineage.iter().any(|step| step.key == key))
+    }
+
+    /// The name items of this kind record, `name` being its name at this version.
+    pub(crate) fn physical(&self, name: &Kind) -> Kind {
+        self.key.clone().unwrap_or_else(|| name.clone())
     }
 
     /// The kinds a link of `rel` may point to (empty: any), or `None` when the kind has no such relation.
@@ -170,11 +263,40 @@ impl KindSchema {
     }
 }
 
-/// Every kind an application registers, and its hook.
+/// The kinds at one version, and what resolving them needs to carry on: every physical name used so far, and the
+/// backwards defaults of the fields dropped.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct VersionKinds {
+    pub(crate) kinds: BTreeMap<Kind, KindSchema>,
+    pub(crate) used_kinds: BTreeSet<String>,
+    pub(crate) used_keys: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) dropped: BTreeMap<(Kind, String), Scalar>,
+}
+
+/// Every kind an application registers, the lenses that changed them since, and its hook (ADR-004).
+///
+/// The kinds given with [`Schema::kind`] are the database's first version; each [`Schema::lens`] makes the next, in
+/// order. The database keeps every version, and an item written under one reads under any other.
 #[derive(Debug, Clone, Default)]
 pub struct Schema {
-    kinds: BTreeMap<Kind, KindSchema>,
+    declared: BTreeMap<Kind, KindSchema>,
+    lenses: Vec<Lens>,
     hook: Option<Arc<dyn Hook>>,
+    /// [`Schema::stored`]: the database's own head, whatever it is.
+    stored: bool,
+    /// The kinds at [`Schema::version`], by name.
+    kinds: BTreeMap<Kind, KindSchema>,
+    version: Option<VersionId>,
+    /// The versions it declares, first to last.
+    entries: Vec<(VersionId, VersionEntry)>,
+    /// Why a lens was refused, when one was.
+    refused: Option<(String, usize, String)>,
+    /// Each kind's name by the name its items record.
+    by_key: BTreeMap<Kind, Kind>,
+    /// What a dropped field reads as for an older version, by the kind's and the field's physical names.
+    dropped: BTreeMap<(Kind, String), Scalar>,
+    /// [`Schema::version`] and every version before it.
+    known: BTreeSet<VersionId>,
 }
 
 impl Schema {
@@ -183,9 +305,30 @@ impl Schema {
         Self::default()
     }
 
+    /// The schema the database keeps: its head, as its last `setschema` or application left it. What the `sidedb`
+    /// command opens a database with; an application adds its [`Hook`] with [`Schema::hook`].
+    #[must_use]
+    pub fn stored() -> Self {
+        Self {
+            stored: true,
+            ..Self::default()
+        }
+    }
+
+    /// A kind of the first version.
     #[must_use]
     pub fn kind(mut self, kind: impl Into<Kind>, schema: KindSchema) -> Self {
-        self.kinds.insert(kind.into(), schema);
+        self.declared.insert(kind.into(), schema);
+        self.resolve();
+        self
+    }
+
+    /// The next version: this lens applied to the last. A lens that doesn't apply (a field it names isn't there, a
+    /// conversion it can't make) fails the open with [`Error::LensRefused`].
+    #[must_use]
+    pub fn lens(mut self, lens: Lens) -> Self {
+        self.lenses.push(lens);
+        self.resolve();
         self
     }
 
@@ -194,8 +337,13 @@ impl Schema {
         self.kinds.get(kind)
     }
 
-    /// The application's [`Hook`]: what it derives from its items, how it migrates them, and what it writes about
-    /// concurrent writes.
+    /// The version it opens a database at, `None` for a schema with no kinds.
+    #[must_use]
+    pub fn version(&self) -> Option<&VersionId> {
+        self.version.as_ref()
+    }
+
+    /// The application's [`Hook`]: what it derives from its items, and what it writes about concurrent writes.
     #[must_use]
     pub fn hook(mut self, hook: impl Hook + 'static) -> Self {
         self.hook = Some(Arc::new(hook));
@@ -206,17 +354,146 @@ impl Schema {
         self.hook.as_deref()
     }
 
-    /// Every kind, in name order.
-    pub(crate) fn kinds(&self) -> impl Iterator<Item = (&Kind, &KindSchema)> {
-        self.kinds.iter()
+    pub(crate) fn is_stored(&self) -> bool {
+        self.stored
     }
 
-    /// What the index's contents depend on: the indexed, searched and derived fields of every kind, and the hook's
-    /// version. The index is rebuilt when a store is opened with a schema whose signature differs from the one it was
-    /// built with.
+    /// The versions it declares, first to last, or why one of its lenses is refused.
+    pub(crate) fn entries(&self) -> Result<&[(VersionId, VersionEntry)]> {
+        match &self.refused {
+            Some((version, op, reason)) => Err(Error::LensRefused {
+                version: version.clone(),
+                op: *op,
+                reason: reason.clone(),
+            }),
+            None => Ok(&self.entries),
+        }
+    }
+
+    /// Resolves the declared kinds and lenses into the versions they make, and the kinds at the last. Run after a kind
+    /// or a lens is added, so there is a first version.
+    fn resolve(&mut self) {
+        self.entries.clear();
+        self.refused = None;
+        let first = VersionEntry {
+            parent: None,
+            kinds: Some(
+                self.declared
+                    .iter()
+                    .map(|(name, schema)| (name.as_str().to_owned(), KindDecl::of(schema)))
+                    .collect(),
+            ),
+            lens: None,
+        };
+        let mut id = first.id();
+        let mut kinds = chain::first_kinds(first.kinds.as_ref().expect("just set"));
+        self.entries.push((id.clone(), first));
+        for lens in &self.lenses {
+            let entry = VersionEntry {
+                parent: Some(id.clone()),
+                kinds: None,
+                lens: Some(lens.clone()),
+            };
+            let next_id = entry.id();
+            match lens.apply(&kinds, next_id.as_str()) {
+                Ok(next) => kinds = next,
+                Err((op, reason)) => {
+                    // At the last version that applied: the open refuses it all the same
+                    self.refused = Some((next_id.to_string(), op, reason));
+                    break;
+                }
+            }
+            id = next_id;
+            self.entries.push((id.clone(), entry));
+        }
+        self.dropped.clone_from(&kinds.dropped);
+        let known = self.entries.iter().map(|(id, _)| id.clone()).collect();
+        self.set_kinds(Some(id), kinds.kinds, known);
+    }
+
+    /// Puts the schema at version `id`, with its kinds; `known` is it and the versions before it.
+    pub(crate) fn set_kinds(
+        &mut self,
+        id: Option<VersionId>,
+        kinds: BTreeMap<Kind, KindSchema>,
+        known: BTreeSet<VersionId>,
+    ) {
+        self.by_key = kinds
+            .iter()
+            .map(|(name, schema)| (schema.physical(name), name.clone()))
+            .collect();
+        self.kinds = kinds;
+        self.version = id;
+        self.known = known;
+    }
+
+    /// Whether `version` is this schema's or one before it: an item another wrote may hold what this one doesn't know.
+    pub(crate) fn knows(&self, version: &VersionId) -> bool {
+        self.known.contains(version)
+    }
+
+    /// Adds what the database's chain says a dropped field reads as.
+    pub(crate) fn add_dropped(&mut self, dropped: BTreeMap<(Kind, String), Scalar>) {
+        self.dropped.extend(dropped);
+    }
+
+    /// The item `id` in `doc`, read at this version.
+    pub(crate) fn read(&self, id: ItemId, doc: &loro::LoroDoc) -> Result<Item> {
+        Ok(self.translate(Item::read(id, doc)?))
+    }
+
+    /// `item`, read by physical keys, at this version: its kind and fields by their names here, a field it lacks by
+    /// its default, and what the schema doesn't know as the document holds it. An item of a kind this version
+    /// doesn't have stays as it is.
+    pub(crate) fn translate(&self, item: Item) -> Item {
+        let Some(name) = self.by_key.get(item.kind()) else {
+            return item;
+        };
+        let schema = &self.kinds[name];
+        let physical = item.kind().clone();
+        let raw = item.raw_fields();
+        let mut fields = BTreeMap::new();
+        let mut known = BTreeSet::new();
+        for (field, spec) in &schema.fields {
+            known.insert(spec.key.as_str());
+            known.extend(spec.lineage.iter().map(|step| step.key.as_str()));
+            let value = spec
+                .read(raw)
+                .or_else(|| spec.default.clone().map(Value::Scalar))
+                .or_else(|| {
+                    self.dropped
+                        .get(&(physical.clone(), spec.key.clone()))
+                        .cloned()
+                        .map(Value::Scalar)
+                });
+            if let Some(value) = value {
+                fields.insert(field.clone(), value);
+            }
+        }
+        for (key, value) in raw {
+            if !known.contains(key.as_str()) && !schema.fields.contains_key(key) {
+                fields.insert(key.clone(), value.clone());
+            }
+        }
+        item.viewed_as(name.clone(), fields)
+    }
+
+    /// The name items of the kind called `name` here record.
+    pub(crate) fn physical_kind(&self, name: &Kind) -> Kind {
+        self.kinds
+            .get(name)
+            .map_or_else(|| name.clone(), |schema| schema.physical(name))
+    }
+
+    /// What the index's contents depend on: the version the items are read at, the indexed, searched and derived
+    /// fields of every kind, and the hook's version. The index is rebuilt when a store is opened with a schema whose
+    /// signature differs from the one it was built with.
     pub(crate) fn index_signature(&self) -> String {
         use std::fmt::Write as _;
-        let mut signature = String::new();
+        let mut signature = match &self.version {
+            Some(version) => format!("version {version}\n"),
+            None => String::new(),
+        };
         for (kind, schema) in &self.kinds {
             // Lengths first, so no name can run into the next
             let _ = write!(signature, "{}:{kind}", kind.as_str().len());
@@ -244,42 +521,4 @@ impl Schema {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_kind_schema_answers_for_its_fields_and_relations() {
-        let task = KindSchema::new()
-            .field("title", FieldType::Scalar)
-            .field("notes", FieldType::List)
-            .link("depends_on", ["task"])
-            .link("mentions", Vec::<Kind>::new());
-        assert_eq!(task.field_type("title"), Some(FieldType::Scalar));
-        assert_eq!(task.field_type("notes"), Some(FieldType::List));
-        assert_eq!(task.field_type("missing"), None);
-        assert_eq!(
-            task.link_targets("depends_on"),
-            Some(&BTreeSet::from([Kind::from("task")]))
-        );
-        assert_eq!(task.link_targets("mentions"), Some(&BTreeSet::new()));
-        assert_eq!(task.link_targets("blocks"), None);
-    }
-
-    #[test]
-    fn a_kinds_floor_is_its_writable_from_at_most_its_version() {
-        let floor = |schema: KindSchema| (schema.schema_version(), schema.floor());
-        assert_eq!(floor(KindSchema::new()), (0, 0));
-        assert_eq!(floor(KindSchema::new().version(3)), (3, 3));
-        assert_eq!(floor(KindSchema::new().version(3).writable_from(1)), (3, 1));
-        assert_eq!(floor(KindSchema::new().version(3).writable_from(3)), (3, 3));
-        assert_eq!(floor(KindSchema::new().version(3).writable_from(9)), (3, 3));
-        assert_eq!(floor(KindSchema::new().writable_from(0)), (0, 0));
-    }
-
-    #[test]
-    fn a_schema_finds_only_registered_kinds() {
-        let schema = Schema::new().kind("task", KindSchema::new());
-        assert!(schema.get(&Kind::from("task")).is_some());
-        assert!(schema.get(&Kind::from("review")).is_none());
-    }
-}
+mod tests;

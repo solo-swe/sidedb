@@ -1,0 +1,682 @@
+//! A lens (ADR-004): the declarative change from one schema version to the next, applied to the parent's kinds to
+//! give the version's. Every operation runs both ways, so replicas on either version read each other's writes; data is
+//! never rewritten.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use super::{Conversion, FieldSpec, KindSchema, VersionKinds};
+use crate::{FieldType, Kind, Scalar, Value};
+
+/// The change from one schema version to the next: operations applied in order (ADR-004). Built with its methods, or
+/// read from JSON as part of a [`SchemaChange`](crate::SchemaChange).
+///
+/// ```
+/// use sidedb::{FieldType, KindSchema, Lens, Schema};
+///
+/// let schema = Schema::new()
+///     .kind("task", KindSchema::new().field("title", FieldType::Scalar))
+///     .lens(Lens::new().rename_field("task", "title", "name").add_field("task", "due", FieldType::Scalar, None));
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Lens(pub(crate) Vec<LensOp>);
+
+/// How a converted field's value becomes the other type's, one way.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Mapping {
+    /// A scalar becomes a list holding it.
+    Wrap,
+    /// A list becomes its first entry; an empty list, no value.
+    Head,
+    /// A scalar becomes the value it's paired with; one the table doesn't list stays as it is.
+    Table(Vec<(Scalar, Scalar)>),
+}
+
+/// One operation of a lens, as the database keeps it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum LensOp {
+    AddKind {
+        kind: String,
+    },
+    DropKind {
+        kind: String,
+    },
+    RenameKind {
+        from: String,
+        to: String,
+    },
+    AddField {
+        kind: String,
+        field: String,
+        #[serde(rename = "type")]
+        ty: FieldType,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default: Option<JsonScalar>,
+    },
+    DropField {
+        kind: String,
+        field: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backwards_default: Option<JsonScalar>,
+    },
+    RenameField {
+        kind: String,
+        from: String,
+        to: String,
+    },
+    ConvertField {
+        kind: String,
+        field: String,
+        #[serde(rename = "type")]
+        ty: FieldType,
+        forward: Mapping,
+        backward: Mapping,
+    },
+    AddLink {
+        kind: String,
+        rel: String,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        targets: BTreeSet<String>,
+    },
+    DropLink {
+        kind: String,
+        rel: String,
+    },
+    Index {
+        kind: String,
+        field: String,
+    },
+    Unindex {
+        kind: String,
+        field: String,
+    },
+    Search {
+        kind: String,
+        field: String,
+    },
+    Unsearch {
+        kind: String,
+        field: String,
+    },
+    Derive {
+        kind: String,
+        field: String,
+    },
+    Underive {
+        kind: String,
+        field: String,
+    },
+}
+
+impl Lens {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn with(mut self, op: LensOp) -> Self {
+        self.0.push(op);
+        self
+    }
+
+    /// A new kind, with no fields yet.
+    #[must_use]
+    pub fn add_kind(self, kind: &str) -> Self {
+        self.with(LensOp::AddKind { kind: kind.into() })
+    }
+
+    /// The kind's items are no longer seen; their data stays.
+    #[must_use]
+    pub fn drop_kind(self, kind: &str) -> Self {
+        self.with(LensOp::DropKind { kind: kind.into() })
+    }
+
+    /// The kind's new name; its items keep the name they were created with, and read under the new one.
+    #[must_use]
+    pub fn rename_kind(self, from: &str, to: &str) -> Self {
+        self.with(LensOp::RenameKind {
+            from: from.into(),
+            to: to.into(),
+        })
+    }
+
+    /// A new field; `default`, for a scalar, is what an item without it reads.
+    #[must_use]
+    pub fn add_field(
+        self,
+        kind: &str,
+        field: &str,
+        ty: FieldType,
+        default: Option<Scalar>,
+    ) -> Self {
+        self.with(LensOp::AddField {
+            kind: kind.into(),
+            field: field.into(),
+            ty,
+            default: default.map(JsonScalar),
+        })
+    }
+
+    /// The field is no longer seen; its data stays. `backwards_default`, for a scalar, is what a replica on an older
+    /// version reads for an item written without it.
+    #[must_use]
+    pub fn drop_field(self, kind: &str, field: &str, backwards_default: Option<Scalar>) -> Self {
+        self.with(LensOp::DropField {
+            kind: kind.into(),
+            field: field.into(),
+            backwards_default: backwards_default.map(JsonScalar),
+        })
+    }
+
+    /// The field's new name: the same data, read under it.
+    #[must_use]
+    pub fn rename_field(self, kind: &str, from: &str, to: &str) -> Self {
+        self.with(LensOp::RenameField {
+            kind: kind.into(),
+            from: from.into(),
+            to: to.into(),
+        })
+    }
+
+    /// The field becomes of type `ty`: `forward` maps an older value to the new type, `backward` a newer one back.
+    /// Scalar to list is [`Mapping::Wrap`] and [`Mapping::Head`]; list to scalar, the other way round; scalar to scalar,
+    /// a [`Mapping::Table`] each way. A text or a counter field can't be converted.
+    #[must_use]
+    pub fn convert_field(
+        self,
+        kind: &str,
+        field: &str,
+        ty: FieldType,
+        forward: Mapping,
+        backward: Mapping,
+    ) -> Self {
+        self.with(LensOp::ConvertField {
+            kind: kind.into(),
+            field: field.into(),
+            ty,
+            forward,
+            backward,
+        })
+    }
+
+    /// A new link relation, and the kinds its target may be; none means any kind.
+    #[must_use]
+    pub fn add_link(self, kind: &str, rel: &str, targets: &[&str]) -> Self {
+        self.with(LensOp::AddLink {
+            kind: kind.into(),
+            rel: rel.into(),
+            targets: targets.iter().map(|t| (*t).to_owned()).collect(),
+        })
+    }
+
+    /// The relation can't be written any more; links of it stay, and read as before.
+    #[must_use]
+    pub fn drop_link(self, kind: &str, rel: &str) -> Self {
+        self.with(LensOp::DropLink {
+            kind: kind.into(),
+            rel: rel.into(),
+        })
+    }
+
+    /// As [`KindSchema::index`]: the index's business, no translation.
+    #[must_use]
+    pub fn index(self, kind: &str, field: &str) -> Self {
+        self.with(LensOp::Index {
+            kind: kind.into(),
+            field: field.into(),
+        })
+    }
+
+    #[must_use]
+    pub fn unindex(self, kind: &str, field: &str) -> Self {
+        self.with(LensOp::Unindex {
+            kind: kind.into(),
+            field: field.into(),
+        })
+    }
+
+    /// As [`KindSchema::search`].
+    #[must_use]
+    pub fn search(self, kind: &str, field: &str) -> Self {
+        self.with(LensOp::Search {
+            kind: kind.into(),
+            field: field.into(),
+        })
+    }
+
+    #[must_use]
+    pub fn unsearch(self, kind: &str, field: &str) -> Self {
+        self.with(LensOp::Unsearch {
+            kind: kind.into(),
+            field: field.into(),
+        })
+    }
+
+    /// As [`KindSchema::derived`].
+    #[must_use]
+    pub fn derive(self, kind: &str, field: &str) -> Self {
+        self.with(LensOp::Derive {
+            kind: kind.into(),
+            field: field.into(),
+        })
+    }
+
+    #[must_use]
+    pub fn underive(self, kind: &str, field: &str) -> Self {
+        self.with(LensOp::Underive {
+            kind: kind.into(),
+            field: field.into(),
+        })
+    }
+
+    /// The kinds after this lens, from `parent`'s; `version` names the version it makes, for a new physical key that
+    /// a name used before can't have. The first operation refused, by its position, and why.
+    pub(crate) fn apply(
+        &self,
+        parent: &VersionKinds,
+        version: &str,
+    ) -> Result<VersionKinds, (usize, String)> {
+        let mut kinds = parent.clone();
+        for (at, op) in self.0.iter().enumerate() {
+            kinds.apply(op, version).map_err(|reason| (at, reason))?;
+        }
+        Ok(kinds)
+    }
+}
+
+impl Mapping {
+    /// `value` mapped the other type's way; `None` for a value of the wrong shape, or an empty list's head.
+    pub(crate) fn map(&self, value: &Value) -> Option<Value> {
+        match (self, value) {
+            (Self::Wrap, Value::Scalar(s)) => Some(Value::List(vec![s.clone()])),
+            (Self::Head, Value::List(entries)) => entries.first().cloned().map(Value::Scalar),
+            (Self::Table(pairs), Value::Scalar(s)) => Some(Value::Scalar(
+                pairs
+                    .iter()
+                    .find(|(from, _)| from == s)
+                    .map_or_else(|| s.clone(), |(_, to)| to.clone()),
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// Why a field's conversion is refused, `None` when it's one a lens can make.
+fn conversion_refused(
+    from: FieldType,
+    to: FieldType,
+    forward: &Mapping,
+    backward: &Mapping,
+) -> Option<String> {
+    if matches!(from, FieldType::Text | FieldType::Counter)
+        || matches!(to, FieldType::Text | FieldType::Counter)
+    {
+        return Some(
+            "a text or a counter field can't be converted: no lens keeps how it merges; add a field and drop this one"
+                .into(),
+        );
+    }
+    let fits = matches!(
+        (from, to, forward, backward),
+        (
+            FieldType::Scalar,
+            FieldType::List,
+            Mapping::Wrap,
+            Mapping::Head
+        ) | (
+            FieldType::List,
+            FieldType::Scalar,
+            Mapping::Head,
+            Mapping::Wrap
+        ) | (
+            FieldType::Scalar,
+            FieldType::Scalar,
+            Mapping::Table(_),
+            Mapping::Table(_)
+        )
+    );
+    (!fits).then(|| {
+        format!(
+            "{from:?} to {to:?} takes a mapping each way: wrap and head between a scalar and a list, a table each way between scalars"
+        )
+    })
+}
+
+impl VersionKinds {
+    fn kind_mut(&mut self, kind: &str) -> Result<&mut KindSchema, String> {
+        self.kinds
+            .get_mut(&Kind::from(kind))
+            .ok_or_else(|| format!("no kind {kind}"))
+    }
+
+    /// A physical name never used before for a kind: the name itself, else the name and the version's.
+    fn fresh_kind(&mut self, name: &str, version: &str) -> Result<Kind, String> {
+        let key = fresh(&self.used_kinds, name, version)?;
+        self.used_kinds.insert(key.clone());
+        Ok(Kind::new(key))
+    }
+
+    /// A physical key never used before in the kind `physical`: the name itself, else the name and the version's.
+    fn fresh_key(&mut self, physical: &Kind, name: &str, version: &str) -> Result<String, String> {
+        let used = self
+            .used_keys
+            .entry(physical.as_str().to_owned())
+            .or_default();
+        let key = fresh(used, name, version)?;
+        used.insert(key.clone());
+        Ok(key)
+    }
+
+    fn apply(&mut self, op: &LensOp, version: &str) -> Result<(), String> {
+        match op {
+            LensOp::AddKind { kind } => {
+                if self.kinds.contains_key(&Kind::from(kind.as_str())) {
+                    return Err(format!("kind {kind} exists"));
+                }
+                let physical = self.fresh_kind(kind, version)?;
+                let mut schema = KindSchema::new();
+                schema.key = Some(physical);
+                self.kinds.insert(Kind::from(kind.as_str()), schema);
+            }
+            LensOp::DropKind { kind } => {
+                self.kind_mut(kind)?;
+                self.kinds.remove(&Kind::from(kind.as_str()));
+            }
+            LensOp::RenameKind { from, to } => self.rename_kind(from, to)?,
+            LensOp::AddField {
+                kind,
+                field,
+                ty,
+                default,
+            } => self.add_field(kind, field, *ty, default.as_ref(), version)?,
+            LensOp::DropField {
+                kind,
+                field,
+                backwards_default,
+            } => self.drop_field(kind, field, backwards_default.as_ref())?,
+            LensOp::RenameField { kind, from, to } => {
+                let schema = self.kind_mut(kind)?;
+                if schema.fields.contains_key(to) {
+                    return Err(format!("kind {kind} has a field {to}"));
+                }
+                let spec = schema
+                    .fields
+                    .remove(from)
+                    .ok_or_else(|| format!("kind {kind} has no field {from}"))?;
+                schema.fields.insert(to.clone(), spec);
+                for set in [&mut schema.indexed, &mut schema.searched] {
+                    if set.remove(from) {
+                        set.insert(to.clone());
+                    }
+                }
+            }
+            LensOp::ConvertField {
+                kind,
+                field,
+                ty,
+                forward,
+                backward,
+            } => self.convert_field(kind, field, *ty, (forward, backward), version)?,
+            LensOp::AddLink { kind, rel, targets } => {
+                let schema = self.kind_mut(kind)?;
+                if schema.links.contains_key(rel) {
+                    return Err(format!("kind {kind} has a link relation {rel}"));
+                }
+                schema.links.insert(
+                    rel.clone(),
+                    targets.iter().map(|t| Kind::from(t.as_str())).collect(),
+                );
+            }
+            LensOp::DropLink { kind, rel } => {
+                if self.kind_mut(kind)?.links.remove(rel).is_none() {
+                    return Err(format!("kind {kind} has no link relation {rel}"));
+                }
+            }
+            LensOp::Index { kind, field }
+            | LensOp::Search { kind, field }
+            | LensOp::Derive { kind, field } => {
+                let schema = self.kind_mut(kind)?;
+                if !matches!(op, LensOp::Derive { .. }) && !schema.fields.contains_key(field) {
+                    return Err(format!("kind {kind} has no field {field}"));
+                }
+                if !set_of(schema, op).insert(field.clone()) {
+                    return Err(format!("{field} is so already"));
+                }
+            }
+            LensOp::Unindex { kind, field }
+            | LensOp::Unsearch { kind, field }
+            | LensOp::Underive { kind, field } => {
+                let schema = self.kind_mut(kind)?;
+                if !set_of(schema, op).remove(field) {
+                    return Err(format!("{field} isn't so"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn rename_kind(&mut self, from: &str, to: &str) -> Result<(), String> {
+        let (from, to) = (Kind::from(from), Kind::from(to));
+        if self.kinds.contains_key(&to) {
+            return Err(format!("kind {to} exists"));
+        }
+        let schema = self
+            .kinds
+            .remove(&from)
+            .ok_or_else(|| format!("no kind {from}"))?;
+        self.kinds.insert(to.clone(), schema);
+        // Links name their targets' kinds by name
+        for schema in self.kinds.values_mut() {
+            for targets in schema.links.values_mut() {
+                if targets.remove(&from) {
+                    targets.insert(to.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn add_field(
+        &mut self,
+        kind: &str,
+        field: &str,
+        ty: FieldType,
+        default: Option<&JsonScalar>,
+        version: &str,
+    ) -> Result<(), String> {
+        if default.is_some() && ty != FieldType::Scalar {
+            return Err(format!("{field}: a default is for a scalar field"));
+        }
+        let schema = self.kind_mut(kind)?;
+        if schema.fields.contains_key(field) {
+            return Err(format!("kind {kind} has a field {field}"));
+        }
+        let physical = schema.physical(&Kind::from(kind));
+        let key = self.fresh_key(&physical, field, version)?;
+        self.kind_mut(kind)?.fields.insert(
+            field.to_owned(),
+            FieldSpec {
+                ty,
+                key,
+                default: default.map(|d| d.0.clone()),
+                lineage: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
+    fn drop_field(
+        &mut self,
+        kind: &str,
+        field: &str,
+        backwards_default: Option<&JsonScalar>,
+    ) -> Result<(), String> {
+        let schema = self.kind_mut(kind)?;
+        let spec = schema
+            .fields
+            .remove(field)
+            .ok_or_else(|| format!("kind {kind} has no field {field}"))?;
+        if backwards_default.is_some() && spec.ty != FieldType::Scalar {
+            return Err(format!(
+                "{field}: a backwards default is for a scalar field"
+            ));
+        }
+        schema.indexed.remove(field);
+        schema.searched.remove(field);
+        let physical = schema.physical(&Kind::from(kind));
+        if let Some(default) = backwards_default {
+            self.dropped.insert((physical, spec.key), default.0.clone());
+        }
+        Ok(())
+    }
+
+    fn convert_field(
+        &mut self,
+        kind: &str,
+        field: &str,
+        ty: FieldType,
+        (forward, backward): (&Mapping, &Mapping),
+        version: &str,
+    ) -> Result<(), String> {
+        let schema = self.kind_mut(kind)?;
+        let spec = schema
+            .fields
+            .get(field)
+            .ok_or_else(|| format!("kind {kind} has no field {field}"))?;
+        if let Some(reason) = conversion_refused(spec.ty, ty, forward, backward) {
+            return Err(format!("{field}: {reason}"));
+        }
+        let physical = schema.physical(&Kind::from(kind));
+        let key = self.fresh_key(&physical, field, version)?;
+        let schema = self.kind_mut(kind)?;
+        let spec = schema.fields.get_mut(field).expect("found above");
+        spec.lineage.push(Conversion {
+            key: std::mem::replace(&mut spec.key, key),
+            ty: spec.ty,
+            forward: forward.clone(),
+            backward: backward.clone(),
+        });
+        spec.ty = ty;
+        if ty != FieldType::Scalar {
+            spec.default = None;
+        }
+        Ok(())
+    }
+}
+
+/// The set of field names an index, search or derive operation changes.
+fn set_of<'a>(schema: &'a mut KindSchema, op: &LensOp) -> &'a mut BTreeSet<String> {
+    match op {
+        LensOp::Index { .. } | LensOp::Unindex { .. } => &mut schema.indexed,
+        LensOp::Search { .. } | LensOp::Unsearch { .. } => &mut schema.searched,
+        _ => &mut schema.derived,
+    }
+}
+
+fn fresh(used: &BTreeSet<String>, name: &str, version: &str) -> Result<String, String> {
+    if !used.contains(name) {
+        return Ok(name.to_owned());
+    }
+    let key = format!("{name}~{}", version.get(..8).unwrap_or(version));
+    if used.contains(&key) {
+        return Err(format!("{name} has no free physical key in this version"));
+    }
+    Ok(key)
+}
+
+/// A [`Scalar`] in JSON: a number with a fraction or an exponent is a float, any other an integer; an object, a map.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct JsonScalar(pub(crate) Scalar);
+
+impl Serialize for JsonScalar {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        to_json(&self.0).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for JsonScalar {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        from_json(&value)
+            .map(JsonScalar)
+            .ok_or_else(|| serde::de::Error::custom("a number past what a scalar holds"))
+    }
+}
+
+fn to_json(scalar: &Scalar) -> serde_json::Value {
+    use serde_json::Value as J;
+    match scalar {
+        Scalar::Null => J::Null,
+        Scalar::Bool(b) => J::Bool(*b),
+        Scalar::Int(i) => J::from(*i),
+        Scalar::Float(f) => serde_json::Number::from_f64(*f).map_or(J::Null, J::Number),
+        Scalar::String(s) => J::String(s.clone()),
+        Scalar::List(entries) => J::Array(entries.iter().map(to_json).collect()),
+        Scalar::Map(entries) => J::Object(
+            entries
+                .iter()
+                .map(|(k, v)| (k.clone(), to_json(v)))
+                .collect(),
+        ),
+    }
+}
+
+fn from_json(value: &serde_json::Value) -> Option<Scalar> {
+    use serde_json::Value as J;
+    Some(match value {
+        J::Null => Scalar::Null,
+        J::Bool(b) => Scalar::Bool(*b),
+        J::Number(n) => match n.as_i64() {
+            Some(i) => Scalar::Int(i),
+            None => Scalar::Float(n.as_f64()?),
+        },
+        J::String(s) => Scalar::String(s.clone()),
+        J::Array(entries) => Scalar::List(entries.iter().map(from_json).collect::<Option<_>>()?),
+        J::Object(entries) => Scalar::Map(
+            entries
+                .iter()
+                .map(|(k, v)| Some((k.clone(), from_json(v)?)))
+                .collect::<Option<BTreeMap<_, _>>>()?,
+        ),
+    })
+}
+
+/// A [`Mapping`] in JSON: `"wrap"`, `"head"`, or `{"table": [[from, to], …]}`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum MappingJson {
+    Wrap,
+    Head,
+    Table(Vec<(JsonScalar, JsonScalar)>),
+}
+
+impl Serialize for Mapping {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Wrap => MappingJson::Wrap,
+            Self::Head => MappingJson::Head,
+            Self::Table(pairs) => MappingJson::Table(
+                pairs
+                    .iter()
+                    .map(|(a, b)| (JsonScalar(a.clone()), JsonScalar(b.clone())))
+                    .collect(),
+            ),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Mapping {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match MappingJson::deserialize(deserializer)? {
+            MappingJson::Wrap => Self::Wrap,
+            MappingJson::Head => Self::Head,
+            MappingJson::Table(pairs) => {
+                Self::Table(pairs.into_iter().map(|(a, b)| (a.0, b.0)).collect())
+            }
+        })
+    }
+}

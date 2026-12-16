@@ -81,8 +81,6 @@ impl Changes {
 pub struct ItemChange {
     pub id: ItemId,
     pub kind: Kind,
-    /// Its kind's version: above the application's, it's read and may not be writable (design §2.6).
-    pub schema_version: u32,
     pub deleted: bool,
     /// Where its changes came from, each once, latest first.
     pub sources: Vec<ChangeSource>,
@@ -98,8 +96,6 @@ pub enum ChangeSource {
     Write,
     /// A merge of another replica's changes, from a sync.
     Pull,
-    /// A migration to the kind's version (design §2.6), on an open or in a merge.
-    Migration,
     /// The hook's answer to concurrent writes ([`Hook::resolve`](crate::Hook::resolve)).
     Resolve,
 }
@@ -109,16 +105,15 @@ impl ChangeSource {
         match self {
             Self::Write => "write",
             Self::Pull => "pull",
-            Self::Migration => "migration",
             Self::Resolve => "resolve",
         }
     }
 
     pub(crate) fn parse(text: &str) -> Option<Self> {
         Some(match text {
-            "write" => Self::Write,
+            // A code migration's, which a store before format 6 logged: its own write
+            "write" | "migration" => Self::Write,
             "pull" => Self::Pull,
-            "migration" => Self::Migration,
             "resolve" => Self::Resolve,
             _ => return None,
         })

@@ -211,21 +211,26 @@ t -C alice --sync add 'Water the plants'    # pushed
 
 ## Changing the schema
 
-A kind has a version, and an item records the one it was written at. When the shape of `task` changes, the example
-raises `TASK_VERSION` and writes a step in `Rules::migrate` (`model.rs`) that brings a task from the version before.
-sidedb runs the steps when a store opens and when a sync brings an older item. It runs a step again on a task an older
-build edited later, so a step reads the task as it is and returns `None` once it's in the new shape.
+The schema lives in the database ([ADR-004](../../docs/adr/ADR-004-the-schema-lives-in-the-database.md)): `schema()`
+in `model.rs` is its first version, and a later build adds a version with a lens, a list of changes such as
+`rename_field("task", "due", "deadline")` or `add_field("task", "estimate", FieldType::Scalar, None)`:
 
-Version 2 is the example: labels are kept in lower case, so `@Bills` and `@bills` are one label. The step lowercases
-a task's labels and merges the ones that become the same; tasks an older build made are migrated the first time
-this one opens them. `writable_from(0)` lets an older build go on writing tasks at version 2 (what it writes as
-typed is lowercased at the next open or merge); without it, an older build may not write a task a newer one
-migrated. The test `a_task_an_older_build_wrote_migrates_to_lower_case_labels_and_lists_by_them` in `tests.rs` walks
-through it.
+```rust
+model::schema().lens(Lens::new().rename_field("task", "due", "deadline"))
+```
+
+sidedb never rewrites a task for a new version: each build reads every task at its own version, through the lenses,
+and writes it at that version, so an older build and a newer one share the tasks and go on writing them.
+`sidedb setschema` adds a version to a database with no application at all.
+
+A rule a lens can't say is the application's to apply when it reads. Earlier builds of the example kept labels as
+typed; this one keeps them in lower case, so `@Bills` and `@bills` are one label, and it reads a task's labels that
+way, whichever build wrote them. The test `a_task_an_older_build_wrote_reads_with_lower_case_labels_and_lists_by_them`
+in `tests.rs` walks through it.
 
 ## The code
 
-- `examples/tasks/model.rs`: the schema, the hook, the migration step, and every read and write both apps make
+- `examples/tasks/model.rs`: the schema, the hook, and every read and write both apps make
 - `examples/tasks/main.rs`: the CLI (clap); `tests.rs` runs its commands on a store in memory
 - `examples/tasks_web/`: the server (`main.rs`, tiny_http), its JSON API (`api.rs`), the quick-add parser
   (`quick.rs`) and the page (`page.html`, one file, loading nothing from elsewhere)

@@ -6,8 +6,7 @@ use rusqlite::params_from_iter;
 use rusqlite::types::Value as SqlValue;
 
 use super::{
-    below_version_statement, event_counts_statement, events_statement, links_statement,
-    query_statement, search_statement,
+    event_counts_statement, events_statement, links_statement, query_statement, search_statement,
 };
 use crate::{Direction, EventQuery, FieldType, ItemId, KindSchema, Query, Scalar, Schema, Store};
 
@@ -65,23 +64,6 @@ fn assert_indexed(shapes: Vec<(&str, Statement, &str)>) {
             "{shape}: no step uses {index}: {plan:?}"
         );
     }
-}
-
-#[test]
-fn the_items_a_migration_is_due_for_are_found_from_an_index() {
-    let kind = "task".into();
-    assert_indexed(vec![
-        (
-            "the first page",
-            below_version_statement(&kind, 2, None, 256),
-            "item_index_version",
-        ),
-        (
-            "a later page",
-            below_version_statement(&kind, 2, Some(ItemId::generate()), 256),
-            "item_index_version",
-        ),
-    ]);
 }
 
 #[test]

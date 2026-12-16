@@ -272,9 +272,6 @@ pub enum Refusal {
     /// from the transport's record or never recorded, made changes before the trim. Neither copy is changed and
     /// nothing is lost: this store keeps its own, and doesn't push it over the transport's.
     TooFarBehind,
-    /// The application's migration step (design §2.6) failed on the item: a bug in the application, not in the data.
-    /// The item stays as it was here, and isn't pushed over the transport's; the other items sync on.
-    Migration { step: u32, error: String },
 }
 
 impl fmt::Display for Refusal {
@@ -291,9 +288,6 @@ impl fmt::Display for Refusal {
             Self::TooFarBehind => {
                 f.write_str("one side's history was trimmed past the other's changes")
             }
-            Self::Migration { step, error } => {
-                write!(f, "the migration to version {step} failed: {error}")
-            }
         }
     }
 }
@@ -306,7 +300,6 @@ impl Refusal {
             Self::Corrupt => "corrupt".to_owned(),
             Self::WrongItem => "wrong_item".to_owned(),
             Self::TooFarBehind => "too_far_behind".to_owned(),
-            Self::Migration { step, error } => format!("migration:{step}:{error}"),
         }
     }
 
@@ -321,10 +314,6 @@ impl Refusal {
             ("corrupt", None, None) => Self::Corrupt,
             ("wrong_item", None, None) => Self::WrongItem,
             ("too_far_behind", None, None) => Self::TooFarBehind,
-            ("migration", Some(step), Some(error)) => Self::Migration {
-                step: step.parse().ok()?,
-                error: error.to_owned(),
-            },
             _ => return None,
         })
     }

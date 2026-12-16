@@ -11,13 +11,15 @@ mod index;
 mod memory_transport_tests;
 #[cfg(test)]
 mod merge_props;
-mod migrate;
 mod revert;
 mod sync;
+mod versions;
 mod watch;
 
 pub use databases::DatabaseSummary;
-pub(crate) use databases::{delete_in, open_read_only_named, restore_in, summaries_in};
+pub(crate) use databases::{
+    delete_in, open_read_only_named, restore_in, set_schema_in, summaries_in,
+};
 pub use revert::RevertReport;
 pub use watch::{Notice, Update, Watch};
 
@@ -32,10 +34,14 @@ use crate::change::{ChangeTarget, FieldOp};
 use crate::changes::ChangeSource;
 use crate::clock::{Clock, SystemClock};
 use crate::item::{
-    self, COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, Link, SCHEMA, TEXT_PREFIX,
+    self, COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, Link, SCHEMA, TEXT_PREFIX, VERSION,
 };
 use crate::query::{Direction, Edge, Query};
-use crate::{Change, Error, Item, ItemId, Kind, KindSchema, Result, Schema};
+use crate::schema::{FieldSpec, held};
+use crate::{
+    Change, Error, FieldType, Item, ItemId, Kind, KindSchema, Result, Schema, SchemaChange, Value,
+    VersionId,
+};
 
 /// The most items a search returns.
 const SEARCH_LIMIT: u32 = 1_000;
@@ -64,6 +70,10 @@ pub struct Store {
     clock: Arc<dyn Clock>,
     /// The transport and policy it syncs through, once [`Store::sync_through`] attached them.
     remote: Option<changes::SyncTarget>,
+    /// Its schema's versions the database lacked when it opened (ADR-004): added to the database's record with its
+    /// first write or sync, after the sync's pull, so a replica that only reads writes nothing, and one that pulls them
+    /// first has nothing to add.
+    unpublished: Vec<(VersionId, crate::schema::VersionEntry)>,
 }
 
 /// Who writes a commit, and when: the store's peer, the time in seconds Loro keeps, and in milliseconds for the change
@@ -75,10 +85,24 @@ struct Committer {
     millis: i64,
 }
 
+impl Committer {
+    /// `peer`, at the time `clock` reads.
+    fn now(peer: u64, clock: &dyn Clock) -> Self {
+        let millis = clock.now_millis();
+        Self {
+            peer,
+            seconds: millis / 1000,
+            millis,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum ReadOnlyCause {
     /// A later Loro version wrote the store (design §4.3).
     NewerLoro(String),
+    /// The database keeps this many schema versions a later sidedb wrote (ADR-004).
+    NewerSchema(usize),
     /// [`Store::open_read_only`].
     Opened,
 }
@@ -90,17 +114,17 @@ impl Store {
     /// The folder's contents are sidedb's own: their names and their format are no API, and change between releases
     /// (design §4.1). Read and change a store through this type, never through its files.
     ///
-    /// The index is rebuilt from the documents when it's missing, or was built for a schema with other indexed or
-    /// searched fields. Items below their kind's [`version`](KindSchema::version) are migrated through the hook's
-    /// [`migrate`](crate::Hook::migrate) (design §2.6), 256 a transaction, and so are items an older application wrote
-    /// in this store since, from its version; a store already migrated does no work.
+    /// The store opens at the schema's version (ADR-004): every item, whatever version wrote it, reads at that one.
+    /// The schema's versions the database lacks are added to it, and sync to every replica; [`Schema::stored`] opens at
+    /// the database's own head. The index is rebuilt from the documents when it's missing, or was built for another
+    /// version, or other indexed or searched fields.
     ///
     /// # Errors
     /// - [`Error::Io`] when the folder can't be created;
     /// - [`Error::Sqlite`] when the store can't be opened or what the folder holds isn't one;
     /// - [`Error::NewerStoreFormat`] when a later sidedb wrote it in a format this one doesn't know;
-    /// - [`Error::MigrationWrite`] or [`Error::MigrationStep`] for a migration step's change: its batch isn't written,
-    ///   the batches before it are.
+    /// - [`Error::LensRefused`] for a lens of the schema's that doesn't apply;
+    /// - [`Error::SchemaNotInChain`] for a schema whose first version isn't the database's: a schema changes by a lens.
     pub fn open(folder: impl AsRef<Path>, schema: Schema) -> Result<Self> {
         let folder = folder.as_ref();
         std::fs::create_dir_all(folder)?;
@@ -128,13 +152,9 @@ impl Store {
         }
         let committer = self.committer();
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let back = deletion::apply(&tx, committer, source)?;
+        let back = deletion::apply(&tx, &self.schema, committer, source)?;
         deletion::bring_back(&tx, &self.schema, &back, source, committer.millis)?;
         tx.commit()?;
-        if !back.is_empty() {
-            // What came back may be below its kind's version
-            migrate::migrate_all(&self.conn, &self.schema, committer)?;
-        }
         Ok(())
     }
 
@@ -153,33 +173,57 @@ impl Store {
 
     fn with_connection(mut conn: Connection, schema: Schema) -> Result<Self> {
         db::prepare(&mut conn)?;
+        // Loro draws a new document's peer at random: the store takes that one
+        let peer = LoroDoc::new().peer_id();
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let replica = db::replica(&tx)?;
+        let newer_loro = db::newer_loro(&tx)?;
+        let settled = versions::settle(&tx, schema)?;
+        let read_only = match (newer_loro, settled.unreadable) {
+            (Some(found), _) => Some(ReadOnlyCause::NewerLoro(found)),
+            (None, 0) => None,
+            (None, unreadable) => Some(ReadOnlyCause::NewerSchema(unreadable)),
+        };
+        let schema = settled.schema;
         let indexed = index::ensure(&tx, &schema, |conn, id| {
             db::load(conn, id)?
-                .map(|doc| Item::read(id, &doc))
+                .map(|doc| schema.read(id, &doc))
                 .transpose()
         })?;
         derive::refresh(&tx, &schema, &indexed.into_iter().collect())?;
-        let replica = db::replica(&tx)?;
-        let newer_loro = db::newer_loro(&tx)?;
         tx.commit()?;
         let store = Self {
             schema,
-            // Loro draws a new document's peer at random: the store takes that one
-            peer: LoroDoc::new().peer_id(),
+            peer,
             replica,
             conn,
             trim_requests: BTreeSet::new(),
-            read_only: newer_loro.map(ReadOnlyCause::NewerLoro),
-            clock: Arc::new(SystemClock),
+            read_only,
+            clock,
             remote: None,
+            unpublished: settled.missing,
         };
-        // Items below their kind's version, migrated in batches (design §2.6); never in a store it may not write
         if store.read_only.is_none() {
             store.reconcile(ChangeSource::Write)?;
-            migrate::migrate_all(&store.conn, &store.schema, store.committer())?;
         }
         Ok(store)
+    }
+
+    /// Adds the schema's versions the database still lacks to its record, in `tx`. The caller clears `unpublished`
+    /// once `tx` commits: the record then holds every one.
+    fn publish_versions(&self, tx: &Transaction<'_>) -> Result<()> {
+        if self.unpublished.is_empty() {
+            return Ok(());
+        }
+        let chain = versions::stored(tx)?;
+        let missing: Vec<_> = self
+            .unpublished
+            .iter()
+            .filter(|(id, _)| !chain.entries.contains_key(id))
+            .cloned()
+            .collect();
+        versions::publish(tx, self.committer(), &missing)
     }
 
     /// The store, reading the time from `clock` instead of the system's.
@@ -190,18 +234,13 @@ impl Store {
     }
 
     fn committer(&self) -> Committer {
-        let millis = self.clock.now_millis();
-        Committer {
-            peer: self.peer,
-            seconds: millis / 1000,
-            millis,
-        }
+        Committer::now(self.peer, &*self.clock)
     }
 
-    /// Opens the store kept in `folder` (as [`Store::open`] keeps one) to read it, without its application's schema:
-    /// [`Store::get`], [`Store::history`], [`Store::export`] and the index's queries work, and nothing in the store
-    /// changes, not even its index. A write or a sync is refused with [`Error::ReadOnly`]; [`Store::derived`] is empty,
-    /// the hook being the application's.
+    /// Opens the store kept in `folder` (as [`Store::open`] keeps one) to read it, at the database's own schema
+    /// ([`Schema::stored`]), without its application's: [`Store::get`], [`Store::history`], [`Store::export`] and the
+    /// index's queries work, and nothing in the store changes, not even its index. A write or a sync is refused with
+    /// [`Error::ReadOnly`]; [`Store::derived`] is empty, the hook being the application's.
     ///
     /// # Errors
     /// - [`Error::Sqlite`] when the folder holds no store, or it can't be opened;
@@ -210,8 +249,9 @@ impl Store {
         let conn = db::open_read_only(&database_in(folder.as_ref()))?;
         // A store opened read-only never syncs: an ID drawn here is only ever reported
         let replica = db::kept_replica(&conn)?.unwrap_or_else(crate::ReplicaId::generate);
+        let schema = versions::settle(&conn, Schema::stored())?.schema;
         Ok(Self {
-            schema: Schema::new(),
+            schema,
             peer: LoroDoc::new().peer_id(),
             replica,
             conn,
@@ -219,6 +259,7 @@ impl Store {
             read_only: Some(ReadOnlyCause::Opened),
             clock: Arc::new(SystemClock),
             remote: None,
+            unpublished: Vec::new(),
         })
     }
 
@@ -230,9 +271,44 @@ impl Store {
                 found: found.clone(),
                 supported: crate::encoding::LORO_VERSION.to_owned(),
             }),
+            Some(ReadOnlyCause::NewerSchema(unreadable)) => Err(Error::NewerSchema(*unreadable)),
             Some(ReadOnlyCause::Opened) => Err(Error::ReadOnly),
             None => Ok(()),
         }
+    }
+
+    /// The schema version the store reads and writes at (ADR-004); `None` for a [`Schema::stored`] database that has
+    /// no schema yet.
+    #[must_use]
+    pub fn schema_version(&self) -> Option<&VersionId> {
+        self.schema.version()
+    }
+
+    /// Whether `version` is the store's schema version or one before it: `false` for one a newer application, or
+    /// another branch of the schema, wrote an item at. Such an item reads at the store's version all the same.
+    #[must_use]
+    pub fn knows_version(&self, version: &VersionId) -> bool {
+        self.schema.knows(version)
+    }
+
+    /// Adds a version to the database's schema (ADR-004): a write to its record like any other, which its next sync
+    /// carries to every replica. Stores open at it from then on with [`Schema::stored`]; this one stays at its own.
+    ///
+    /// # Errors
+    /// - [`Error::LensRefused`] for a lens that doesn't apply to its parent;
+    /// - [`Error::SchemaMismatch`] when it doesn't lead to the kinds the change gives;
+    /// - [`Error::UnknownSchemaVersion`], [`Error::SeveralSchemaHeads`] or [`Error::SchemaChangeRefused`] for a parent
+    ///   that isn't there, or that a change without one can't choose;
+    /// - [`Error::ReadOnly`], [`Error::NewerLoro`] or [`Error::NewerSchema`] for a store this one may not write.
+    pub fn set_schema(&mut self, change: &SchemaChange) -> Result<VersionId> {
+        self.writable()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        // Its own versions first: the change may start from one of them
+        self.publish_versions(&tx)?;
+        let id = versions::set(&tx, self.committer(), change)?;
+        tx.commit()?;
+        self.unpublished.clear();
+        Ok(id)
     }
 
     /// Writes every item as JSON to `out` (design §4.4), in creation order, deleted ones too: its fields, links and a
@@ -266,7 +342,7 @@ impl Store {
         let mut first = true;
         for id in chosen {
             if let Some(doc) = db::load(&self.conn, id)? {
-                let item = Item::read(id, &doc)?;
+                let item = self.schema.read(id, &doc)?;
                 crate::export::write_item(out, &item, &crate::History::of(&doc), first)?;
                 first = false;
             }
@@ -294,7 +370,7 @@ impl Store {
     /// - [`Error::Sqlite`] or [`Error::Loro`] when the store can't be read.
     pub fn get(&self, id: ItemId) -> Result<Option<Item>> {
         db::load(&self.conn, id)?
-            .map(|doc| Item::read(id, &doc))
+            .map(|doc| self.schema.read(id, &doc))
             .transpose()
     }
 
@@ -320,9 +396,8 @@ impl Store {
     /// - [`Error::UnknownRelation`] or [`Error::LinkTargetKind`] for a link the kind doesn't allow; a target this
     ///   replica doesn't have yet is allowed, since a sync may bring it;
     /// - [`Error::UnknownLink`] for removing a link the item doesn't have;
-    /// - [`Error::NewerItem`] for an item a newer application wrote, which this one's version of its kind may not
-    ///   write (design §2.6);
-    /// - [`Error::NewerLoro`] for a store a later Loro wrote: it's read, never written.
+    /// - [`Error::NewerLoro`] or [`Error::NewerSchema`] for a store a later Loro or sidedb wrote: it's read, never
+    ///   written.
     pub fn put(&mut self, change: Change) -> Result<ItemId> {
         let mut ids = self.put_all([change])?;
         Ok(ids.remove(0))
@@ -337,6 +412,7 @@ impl Store {
         // Immediate: the items are read and written under the write lock, so another process's write to one can't
         // land in between and be folded away
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.publish_versions(&tx)?;
         let ids = put_in_all(
             &tx,
             &self.schema,
@@ -344,18 +420,17 @@ impl Store {
             changes,
         )?;
         tx.commit()?;
+        self.unpublished.clear();
         Ok(ids)
     }
 
     /// Sets items back to what they were in `past` (design §4.5): each item in `ids`, or every item when `None`, gets
     /// one commit, `revert to <commit>`, that makes it what it was, merging with other replicas' changes like any edit.
-    /// An item created since `past` gets the tombstone; one this store lacks is imported as it was; one a newer
-    /// application wrote is left alone. A past item at a lower version is compared in today's shape, after the
-    /// migration's steps. All of it is one transaction.
+    /// An item created since `past` gets the tombstone; one this store lacks is imported as it was. A past item is
+    /// compared at the store's schema version, whatever version wrote it (ADR-004). All of it is one transaction.
     ///
     /// # Errors
-    /// - [`Error::MigrationStep`] or [`Error::MigrationWrite`] for a step's change on a past item: nothing is written;
-    /// - [`Error::ReadOnly`] or [`Error::NewerLoro`] for a store this one may not write;
+    /// - [`Error::ReadOnly`], [`Error::NewerLoro`] or [`Error::NewerSchema`] for a store this one may not write;
     /// - [`Error::Sqlite`] or [`Error::Loro`] when the store can't be read or written.
     pub fn revert_to(
         &mut self,
@@ -364,10 +439,12 @@ impl Store {
     ) -> Result<RevertReport> {
         self.writable()?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.publish_versions(&tx)?;
         let targets = revert::targets(&tx, past, ids)?;
         let message = format!("revert to {}", past.commit());
         let report = revert::revert(&tx, &self.schema, self.committer(), targets, &message)?;
         tx.commit()?;
+        self.unpublished.clear();
         Ok(report)
     }
 
@@ -384,6 +461,7 @@ impl Store {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let doc = db::load(&tx, id)?.ok_or(Error::ItemNotFound(id))?;
         let past = revert::past_of(&doc, id, commit)?;
+        self.publish_versions(&tx)?;
         let message = format!("revert to {commit}");
         let report = revert::revert(
             &tx,
@@ -393,6 +471,7 @@ impl Store {
             &message,
         )?;
         tx.commit()?;
+        self.unpublished.clear();
         Ok(report)
     }
 
@@ -514,62 +593,78 @@ fn put_in(
     change: Change,
     changed: &mut BTreeSet<ItemId>,
 ) -> Result<ItemId> {
-    let (id, doc, kind, current) = match &change.target {
+    let (id, doc, kind, held_before) = match &change.target {
         ChangeTarget::Create(kind) => (ItemId::generate(), LoroDoc::new(), kind.clone(), None),
         ChangeTarget::Update(id) => {
             let doc = db::load(tx, *id)?.ok_or(Error::ItemNotFound(*id))?;
-            let item = Item::read(*id, &doc)?;
-            (*id, doc, item.kind().clone(), Some(item))
+            let raw = Item::read(*id, &doc)?;
+            let kind = schema.translate(raw.clone()).kind().clone();
+            (*id, doc, kind, Some(raw))
         }
     };
     let kind_schema = schema
         .get(&kind)
         .ok_or_else(|| Error::UnknownKind(kind.clone()))?;
-    if let Some(item) = &current
-        && item.writable_from() > kind_schema.schema_version()
-    {
-        return Err(Error::NewerItem {
-            item: id,
-            kind,
-            item_version: item.schema_version(),
-            writable_from: item.writable_from(),
-            schema_version: kind_schema.schema_version(),
-        });
-    }
     check(tx, id, &kind, kind_schema, &doc, &change.ops)?;
-    // An older application writing a newer item, as its floor allows: a newer one runs its steps from this version
-    // again when it next opens the file, as a merge would for a write from elsewhere (design §2.6)
-    if let Some(item) = &current
-        && kind_schema.schema_version() < item.schema_version()
-    {
-        db::mark_written_below(tx, id, kind_schema.schema_version())?;
-    }
     let loaded = matches!(change.target, ChangeTarget::Update(_)).then(|| doc.oplog_vv());
 
     doc.set_peer_id(committer.peer)?;
     if matches!(change.target, ChangeTarget::Create(_)) {
         let meta = doc.get_map(ITEM);
         meta.insert("id", id.to_string())?;
-        meta.insert("kind", kind.as_str())?;
-        if kind_schema.schema_version() > 0 {
-            let (key, floor) =
-                item::version_entry(kind_schema.schema_version(), kind_schema.floor());
-            doc.get_map(SCHEMA).insert(&key, floor)?;
+        meta.insert("kind", schema.physical_kind(&kind).as_str())?;
+    }
+    // A converted field the change writes is first set, under the key this version writes, to its latest value: an
+    // older replica may have written only an older key since (ADR-004)
+    let mut converted: Vec<&FieldSpec> = Vec::new();
+    for (field, _) in change.ops.iter().filter_map(FieldOp::field) {
+        if let Some(spec) = kind_schema.spec(field)
+            && !spec.lineage.is_empty()
+            && !converted.contains(&spec)
+        {
+            converted.push(spec);
+        }
+    }
+    if let Some(raw) = &held_before {
+        for spec in &converted {
+            let latest = spec.read(raw.raw_fields());
+            let held = held(raw.raw_fields(), &spec.key, spec.ty);
+            if latest != held {
+                write_key(&doc, &spec.key, spec.ty, held.as_ref(), latest.as_ref())?;
+            }
         }
     }
     for op in change.ops {
+        let op = match op.field().and_then(|(field, _)| kind_schema.spec(field)) {
+            Some(spec) => op.on_key(&spec.key.clone()),
+            None => op,
+        };
         apply(&doc, op)?;
     }
-    // Every commit says which version of the kind wrote it, so a merge can tell an older writer's (design §2.6)
-    doc.set_next_commit_message(&crate::history::stamped(
-        kind_schema.schema_version(),
-        change.message.as_deref(),
-    ));
+    // ...then its older keys get its new value, mapped back, so replicas on older versions read it
+    if !converted.is_empty() {
+        let raw = Item::read(id, &doc)?;
+        for spec in converted {
+            let value = held(raw.raw_fields(), &spec.key, spec.ty);
+            for (step, older) in spec.older_values(value) {
+                let held = held(raw.raw_fields(), &step.key, step.ty);
+                if held != older {
+                    write_key(&doc, &step.key, step.ty, held.as_ref(), older.as_ref())?;
+                }
+            }
+        }
+    }
+    if let Some(version) = schema.version() {
+        doc.get_map(SCHEMA).insert(VERSION, version.as_str())?;
+    }
+    if let Some(message) = &change.message {
+        doc.set_next_commit_message(message);
+    }
     // Its time, for the history (to the second, as Loro keeps it), from the store's clock
     doc.set_record_timestamp(true);
     doc.set_next_commit_timestamp(committer.seconds);
     doc.commit();
-    let item = Item::read(id, &doc)?;
+    let item = schema.read(id, &doc)?;
     let former_targets = db::write(
         tx,
         &db::ItemRow {
@@ -619,7 +714,7 @@ fn check(
             FieldOp::InsertText(field, position, text) => {
                 let len = text_lens
                     .entry(field)
-                    .or_insert_with(|| doc.get_text(text_container(field)).len_unicode());
+                    .or_insert_with(|| text_len(doc, schema, field));
                 if *position > *len {
                     return Err(out_of_range(field, *position, *len));
                 }
@@ -628,7 +723,7 @@ fn check(
             FieldOp::DeleteText(field, position, count) => {
                 let len = text_lens
                     .entry(field)
-                    .or_insert_with(|| doc.get_text(text_container(field)).len_unicode());
+                    .or_insert_with(|| text_len(doc, schema, field));
                 let end = position.saturating_add(*count);
                 if end > *len {
                     return Err(out_of_range(field, end, *len));
@@ -724,8 +819,45 @@ fn apply(doc: &LoroDoc, op: FieldOp) -> Result<()> {
     Ok(())
 }
 
-fn text_container(field: &str) -> String {
-    format!("{TEXT_PREFIX}{field}")
+fn text_container(key: &str) -> String {
+    format!("{TEXT_PREFIX}{key}")
+}
+
+/// How long the text field `field` (a name the kind checked) is in `doc`, under its physical key.
+fn text_len(doc: &LoroDoc, schema: &KindSchema, field: &str) -> usize {
+    let key = schema.spec(field).map_or(field, |spec| spec.key.as_str());
+    doc.get_text(text_container(key)).len_unicode()
+}
+
+/// Sets what the document holds under a scalar or a list key from `held` to `value`: a list is rewritten whole. Only
+/// a converted field's keys are written so, and a text or a counter is never converted.
+fn write_key(
+    doc: &LoroDoc,
+    key: &str,
+    ty: FieldType,
+    held: Option<&Value>,
+    value: Option<&Value>,
+) -> Result<()> {
+    match (ty, value) {
+        (FieldType::Scalar, Some(Value::Scalar(scalar))) => {
+            doc.get_map(FIELDS)
+                .insert(key, LoroValue::from(scalar.clone()))?;
+        }
+        (FieldType::Scalar, _) => doc.get_map(FIELDS).delete(key)?,
+        (FieldType::List, value) => {
+            let list = doc.get_list(format!("{LIST_PREFIX}{key}"));
+            if let Some(Value::List(entries)) = held {
+                list.delete(0, entries.len())?;
+            }
+            if let Some(Value::List(entries)) = value {
+                for entry in entries {
+                    list.push(LoroValue::from(entry.clone()))?;
+                }
+            }
+        }
+        (FieldType::Text | FieldType::Counter, _) => {}
+    }
+    Ok(())
 }
 
 fn out_of_range(field: &str, position: usize, len: usize) -> Error {

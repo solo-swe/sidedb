@@ -59,11 +59,12 @@ fn a_change_source_reads_back_its_name() {
     for source in [
         ChangeSource::Write,
         ChangeSource::Pull,
-        ChangeSource::Migration,
         ChangeSource::Resolve,
     ] {
         assert_eq!(ChangeSource::parse(source.as_str()), Some(source));
     }
+    // A code migration's row, which a store before format 6 logged, was its own write
+    assert_eq!(ChangeSource::parse("migration"), Some(ChangeSource::Write));
     assert_eq!(ChangeSource::parse("refused"), None);
 }
 

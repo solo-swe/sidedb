@@ -1,8 +1,7 @@
 //! The index (design §2.4): derived from the documents, never synced, and rebuilt from them whenever it's missing or
 //! was built for another schema's indexed and searched fields.
 //!
-//! - `item_index`: each item's kind, tombstone and schema version (design §2.6), so the items a migration is due
-//!   for are one lookup;
+//! - `item_index`: each item's kind and tombstone, as the schema's version reads them (ADR-004);
 //! - `field_index`: one row per indexed field with a value;
 //! - `link_index`: each link, looked up from either end;
 //! - `search`: FTS5, contentless: it keeps the words' index but not the text, which the documents hold. Measured on
@@ -17,22 +16,20 @@ use rusqlite::{Connection, Transaction, params, params_from_iter};
 
 use crate::query::{Condition, Direction, Edge, Query};
 use crate::{
-    DerivedData, Event, EventQuery, Item, ItemId, Kind, KindSchema, Result, Scalar, Schema, Value,
+    DerivedData, Event, EventQuery, Item, ItemId, KindSchema, Result, Scalar, Schema, Value,
 };
 
 /// The index's own format: a change to its tables or to what it stores bumps it, and every index is rebuilt.
-const INDEX_FORMAT: u32 = 3;
+const INDEX_FORMAT: u32 = 4;
 
 const TABLES: &str = "
     CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
     CREATE TABLE item_index (
         id TEXT PRIMARY KEY REFERENCES items (id),
         kind TEXT NOT NULL,
-        deleted INTEGER NOT NULL,
-        version INTEGER NOT NULL
+        deleted INTEGER NOT NULL
     ) STRICT;
     CREATE INDEX item_index_kind ON item_index (kind, deleted, id);
-    CREATE INDEX item_index_version ON item_index (kind, version);
     CREATE TABLE field_index (
         item TEXT NOT NULL REFERENCES items (id),
         field TEXT NOT NULL,
@@ -147,15 +144,9 @@ pub(crate) fn write(
         tx.execute(&format!("DELETE FROM {table} WHERE item = ?1"), [&key])?;
     }
     tx.execute(
-        "INSERT INTO item_index (id, kind, deleted, version) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (id) DO UPDATE
-         SET kind = excluded.kind, deleted = excluded.deleted, version = excluded.version",
-        params![
-            key,
-            item.kind().as_str(),
-            item.is_deleted(),
-            item.schema_version()
-        ],
+        "INSERT INTO item_index (id, kind, deleted) VALUES (?1, ?2, ?3)
+         ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, deleted = excluded.deleted",
+        params![key, item.kind().as_str(), item.is_deleted()],
     )?;
     for (link, edge) in item.links() {
         tx.execute(
@@ -525,39 +516,6 @@ fn search_statement(fts: &str, limit: u32) -> (String, Vec<SqlValue>) {
          LIMIT {limit}"
     );
     (sql, vec![SqlValue::Text(fts.to_owned())])
-}
-
-/// Up to `limit` items of `kind` below `version`, after `after` in ID order: those a migration is due for (design §2.6).
-/// Paged by ID, so a pass visits each item once, whatever its migration does to its row.
-pub(crate) fn below_version(
-    conn: &Connection,
-    kind: &Kind,
-    version: u32,
-    after: Option<ItemId>,
-    limit: usize,
-) -> Result<Vec<ItemId>> {
-    let (sql, args) = below_version_statement(kind, version, after, limit);
-    ids(conn, &sql, args)
-}
-
-fn below_version_statement(
-    kind: &Kind,
-    version: u32,
-    after: Option<ItemId>,
-    limit: usize,
-) -> (String, Vec<SqlValue>) {
-    let sql = format!(
-        "SELECT id FROM item_index WHERE kind = ?1 AND version < ?2 AND id > ?3 ORDER BY id LIMIT {limit}"
-    );
-    let after = after.map(|id| id.to_string()).unwrap_or_default();
-    (
-        sql,
-        vec![
-            SqlValue::Text(kind.as_str().to_owned()),
-            SqlValue::Integer(i64::from(version)),
-            SqlValue::Text(after),
-        ],
-    )
 }
 
 #[cfg(test)]

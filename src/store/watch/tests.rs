@@ -7,29 +7,30 @@ use crate::changes::{Since, SyncPolicy};
 use crate::clock::FakeClock;
 use crate::store::memory_transport_tests::SharedTransport;
 use crate::{
-    Change, Cursor, FieldType, ItemId, KindSchema, Notice, Refusal, ReplicaId, Scalar, Schema,
-    Store, Update, Value,
+    Change, Cursor, FieldType, ItemId, KindSchema, Lens, Notice, Refusal, ReplicaId, Scalar,
+    Schema, Store, Update, Value,
 };
 
 const START: u64 = 1_765_000_000_000;
 
-fn schema(task_version: u32) -> Schema {
-    Schema::new()
-        .kind(
-            "task",
-            KindSchema::new()
-                .version(task_version)
-                .field("title", FieldType::Scalar),
-        )
-        .kind("note", KindSchema::new().field("title", FieldType::Scalar))
+/// The schema; `newer`, with a version after it that gives tasks an owner.
+fn schema(newer: bool) -> Schema {
+    let schema = Schema::new()
+        .kind("task", KindSchema::new().field("title", FieldType::Scalar))
+        .kind("note", KindSchema::new().field("title", FieldType::Scalar));
+    if newer {
+        schema.lens(Lens::new().add_field("task", "owner", FieldType::Scalar, None))
+    } else {
+        schema
+    }
 }
 
 fn clock() -> Arc<FakeClock> {
     Arc::new(FakeClock::at_millis(START))
 }
 
-fn attached(clock: &Arc<FakeClock>, remote: &SharedTransport, task_version: u32) -> Store {
-    let mut store = Store::in_memory(schema(task_version))
+fn attached(clock: &Arc<FakeClock>, remote: &SharedTransport, newer: bool) -> Store {
+    let mut store = Store::in_memory(schema(newer))
         .unwrap()
         .with_clock(clock.clone());
     store
@@ -82,12 +83,12 @@ fn line(update: &Update<'_>, names: &HashMap<ItemId, &str>) -> String {
 fn a_watch_resets_shows_every_item_then_each_change_as_it_comes_and_the_status_when_it_changes() {
     let clock = clock();
     let remote = SharedTransport::default();
-    let mut watcher = attached(&clock, &remote, 0);
+    let mut watcher = attached(&clock, &remote, false);
     add(&mut watcher, "task", "One");
     add(&mut watcher, "note", "Two");
     let gone = add(&mut watcher, "task", "Gone");
     watcher.put(Change::update(gone).delete()).unwrap();
-    let other = Arc::new(Mutex::new(attached(&clock, &remote, 0)));
+    let other = Arc::new(Mutex::new(attached(&clock, &remote, false)));
     let three = Arc::new(Mutex::new(None));
     let (writer, id) = (other.clone(), three.clone());
     // At 10 s another replica adds a task and pushes it: the watcher pulls it when due, between 60 s and 66 s
@@ -147,12 +148,12 @@ fn a_watch_resets_shows_every_item_then_each_change_as_it_comes_and_the_status_w
 fn a_watch_from_a_cursor_shows_what_changed_since_of_its_kinds_with_conflicts_and_newer_items() {
     let clock = clock();
     let remote = SharedTransport::default();
-    let mut watcher = attached(&clock, &remote, 1);
-    let mut other = attached(&clock, &remote, 1);
+    let mut watcher = attached(&clock, &remote, false);
+    let mut other = attached(&clock, &remote, false);
     let cursor = watcher.changes(Since::Now, Duration::ZERO).unwrap().cursor;
-    // A newer version's task, written before the shared one exists: a newer replica that pulled it would migrate it
-    // to its version, and the watcher could no longer write it
-    let mut newer = attached(&clock, &remote, 2);
+    // A newer version's task, written before the shared one exists: the watcher reads it at its own version, and may
+    // write it
+    let mut newer = attached(&clock, &remote, true);
     let future = add(&mut newer, "task", "From the future");
     newer.sync_if_due().unwrap();
     let shared = add(&mut watcher, "task", "Shared");
@@ -182,9 +183,9 @@ fn a_watch_from_a_cursor_shows_what_changed_since_of_its_kinds_with_conflicts_an
         lines,
         [
             // No reset: from the cursor, what changed since, by its latest change; the note isn't watched
-            "show Future re0",
+            "show Future we0",
             "show Shared w-0",
-            "1 item was changed by a newer version of this application: update it to edit the item",
+            "1 item was changed by a newer version of this application: update it to see all of it",
             "status",
             // Its write is pushed 5 s after it, and that sync pulls the other's: both wrote the title
             "show Shared we1",
@@ -197,7 +198,7 @@ fn a_watch_from_a_cursor_shows_what_changed_since_of_its_kinds_with_conflicts_an
 fn a_watch_tells_what_a_sync_didnt_take() {
     let clock = clock();
     let remote = SharedTransport::default();
-    let mut watcher = attached(&clock, &remote, 0);
+    let mut watcher = attached(&clock, &remote, false);
     let broken = ItemId::generate();
     let planted = remote.clone();
     clock.schedule(Duration::from_secs(10), move || {
@@ -224,7 +225,7 @@ fn a_watch_tells_what_a_sync_didnt_take() {
 #[test]
 fn a_cursor_the_store_lost_track_of_starts_with_a_reset() {
     let clock = clock();
-    let mut store = Store::in_memory(schema(0))
+    let mut store = Store::in_memory(schema(false))
         .unwrap()
         .with_clock(clock.clone());
     add(&mut store, "task", "Kept");
@@ -247,7 +248,7 @@ fn a_cursor_the_store_lost_track_of_starts_with_a_reset() {
 #[test]
 fn a_reset_shows_only_the_watched_kinds() {
     let clock = clock();
-    let mut store = Store::in_memory(schema(0))
+    let mut store = Store::in_memory(schema(false))
         .unwrap()
         .with_clock(clock.clone());
     add(&mut store, "note", "Not watched");
@@ -269,7 +270,7 @@ fn a_store_that_may_not_write_shows_its_items_read_only() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("store");
     {
-        let mut store = Store::open(&path, schema(0)).unwrap();
+        let mut store = Store::open(&path, schema(false)).unwrap();
         add(&mut store, "task", "Read me");
     }
     let clock = clock();
@@ -290,7 +291,7 @@ fn a_store_that_may_not_write_shows_its_items_read_only() {
 
 #[test]
 fn a_flag_set_before_ends_a_watch_before_its_first_update() {
-    let mut store = Store::in_memory(schema(0)).unwrap();
+    let mut store = Store::in_memory(schema(false)).unwrap();
     let stop = AtomicBool::new(true);
     let mut updates = 0;
     store
@@ -303,8 +304,7 @@ fn a_flag_set_before_ends_a_watch_before_its_first_update() {
     assert!(watch.starts_with("Watch {"), "{watch}");
 }
 
-/// A hook whose answer to concurrent writes is a change the schema refuses, and whose step to version 1 marks a task's
-/// title
+/// A hook whose answer to concurrent writes is a change the schema refuses
 #[derive(Debug)]
 struct Rules;
 
@@ -323,19 +323,10 @@ impl crate::Hook for Rules {
             .map(|w| Change::update(w.item).set("nowhere", 1))
             .collect()
     }
-
-    fn migrate(&self, item: &crate::Item, _: u32) -> Option<Change> {
-        match item.field("title") {
-            Some(Value::Scalar(Scalar::String(title))) if !title.ends_with(" (v1)") => {
-                Some(Change::update(item.id()).set("title", format!("{title} (v1)")))
-            }
-            _ => None,
-        }
-    }
 }
 
 fn ruled(clock: &Arc<FakeClock>, remote: &SharedTransport) -> Store {
-    let mut store = Store::in_memory(schema(1).hook(Rules))
+    let mut store = Store::in_memory(schema(false).hook(Rules))
         .unwrap()
         .with_clock(clock.clone());
     store
@@ -345,11 +336,11 @@ fn ruled(clock: &Arc<FakeClock>, remote: &SharedTransport) -> Store {
 }
 
 #[test]
-fn an_item_a_merge_migrated_is_shown_once_in_its_new_shape() {
+fn an_item_an_older_version_wrote_is_shown_at_the_watchers_version() {
     let clock = clock();
     let remote = SharedTransport::default();
-    let mut watcher = ruled(&clock, &remote);
-    let older = Arc::new(Mutex::new(attached(&clock, &remote, 0)));
+    let mut watcher = attached(&clock, &remote, true);
+    let older = Arc::new(Mutex::new(attached(&clock, &remote, false)));
     let writer = older.clone();
     clock.schedule(Duration::from_secs(10), move || {
         let mut store = writer.lock().unwrap();
@@ -363,14 +354,15 @@ fn an_item_a_merge_migrated_is_shown_once_in_its_new_shape() {
         .until(&stop)
         .watch(|update| lines.push(line(&update, &HashMap::new())))
         .unwrap();
-    assert_eq!(lines, ["reset", "status", "show Old (v1) we0", "status"]);
+    // Not a newer version's: no notice
+    assert_eq!(lines, ["reset", "status", "show Old we0", "status"]);
 }
 
 #[test]
 fn only_the_stores_own_error_ends_a_watch_without_a_flag() {
     let clock = clock();
     let remote = SharedTransport::default();
-    let mut elsewhere = attached(&clock, &remote, 1);
+    let mut elsewhere = attached(&clock, &remote, false);
     let id = add(&mut elsewhere, "task", "Shared (v1)");
     elsewhere.sync_if_due().unwrap();
     let mut watcher = ruled(&clock, &remote);
@@ -400,24 +392,20 @@ fn a_notice_reads_as_a_sentence() {
     let cases = [
         (
             Notice::NewerVersion { items: vec![id] },
-            "1 item was changed by a newer version of this application: update it to edit the item",
+            "1 item was changed by a newer version of this application: update it to see all of it",
         ),
         (
             Notice::NewerVersion {
                 items: vec![id, id, id],
             },
-            "3 items were changed by a newer version of this application: update it to edit them",
+            "3 items were changed by a newer version of this application: update it to see all of them",
         ),
         (
             Notice::NotTaken {
                 item: id,
-                reason: Refusal::Migration {
-                    step: 2,
-                    error: "no title".into(),
-                },
+                reason: Refusal::Corrupt,
             },
-            "item 0190f0e0-1111-7000-8000-0000aaaa0001 wasn't taken from the remote: the migration to version 2 \
-             failed: no title",
+            "item 0190f0e0-1111-7000-8000-0000aaaa0001 wasn't taken from the remote: its document is corrupt",
         ),
     ];
     for (notice, sentence) in cases {

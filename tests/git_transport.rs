@@ -5,7 +5,9 @@
 mod common;
 
 use common::{DATA_REF, Scratch, git, transport};
-use sidedb::{Change, GitTransport, Query, ReplicaRecord, Transport, TransportError, Value};
+use sidedb::{
+    Change, GitTransport, ItemId, Query, ReplicaRecord, Transport, TransportError, Value,
+};
 
 fn status(store: &sidedb::Store, id: sidedb::ItemId) -> Option<Value> {
     store.get(id).unwrap()?.field("status").cloned()
@@ -483,7 +485,12 @@ fn files_in_the_ref_that_arent_items_are_left_alone() {
 
     let mut to_b = transport(&scratch.clone_dir("b"), &bare);
     let listed = to_b.list().unwrap();
-    assert_eq!(listed.iter().map(|i| i.id).collect::<Vec<_>>(), [id]);
+    // The item, and the database's record holding its schema's version: none of the stray files
+    let database: ItemId = "00000000-0000-0000-0000-000000000000".parse().unwrap();
+    assert_eq!(
+        listed.iter().map(|i| i.id).collect::<Vec<_>>(),
+        [database, id]
+    );
     // A sync keeps them: it builds on the tree it fetched
     a.put(Change::update(id).set("status", "kept")).unwrap();
     a.sync(&mut transport(&clone_a, &bare)).unwrap();

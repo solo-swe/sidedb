@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    Change, Direction, Error, FieldType, ItemId, Kind, KindSchema, Query, Scalar, Schema, Store,
+    Change, Direction, Error, FieldType, ItemId, KindSchema, Query, Scalar, Schema, Store,
 };
 
 fn task_schema() -> KindSchema {
@@ -447,7 +447,11 @@ fn the_index_is_rebuilt_for_a_schema_with_other_indexed_fields() {
             )
             .unwrap()
     };
-    let more = Schema::new().kind("task", task_schema().index("title").search("secret"));
+    let more = schema().lens(
+        crate::Lens::new()
+            .index("task", "title")
+            .search("task", "secret"),
+    );
     let store = Store::open(&path, more).unwrap();
     assert_eq!(
         store
@@ -511,12 +515,12 @@ fn a_missing_index_is_rebuilt_from_the_documents() {
 fn items_of_a_kind_the_schema_lacks_are_indexed_by_kind_and_links() {
     let dir = tempdir();
     let path = dir.join("store");
-    let newer = schema().kind(
-        "comment",
-        KindSchema::new()
-            .field("body", FieldType::Text)
-            .search("body")
-            .link("on", Vec::<Kind>::new()),
+    let newer = schema().lens(
+        crate::Lens::new()
+            .add_kind("comment")
+            .add_field("comment", "body", FieldType::Text, None)
+            .search("comment", "body")
+            .add_link("comment", "on", &[]),
     );
     let (task_id, comment) = {
         let mut store = Store::open(&path, newer).unwrap();

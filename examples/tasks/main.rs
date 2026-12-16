@@ -379,12 +379,6 @@ fn revert_lines(report: &RevertReport, to: &str) -> Vec<String> {
         report.unchanged.len(),
         report.imported.len()
     )];
-    for id in &report.newer {
-        lines.push(format!(
-            "left {}: a newer version of tasks wrote it",
-            model::short_id(*id)
-        ));
-    }
     for refused in &report.refused {
         lines.push(format!(
             "refused {}: {}",

@@ -160,9 +160,16 @@ mkdir -p fuzz/corpus/pull
 cargo +nightly fuzz run pull fuzz/corpus/pull -- -max_total_time=${FUZZ_SECONDS} -max_len=4096 -len_control=0
 '''
 
+[tasks.fuzz-schema-record]
+description = "Fuzz the schema's versions a database's record brings (ADR-004): changes and forged versions"
+script = '''
+mkdir -p fuzz/corpus/schema_record
+cargo +nightly fuzz run schema_record fuzz/corpus/schema_record -- -max_total_time=${FUZZ_SECONDS} -max_len=8192 -len_control=0
+'''
+
 [tasks.fuzz]
 description = "Fuzz every target, FUZZ_SECONDS each"
-dependencies = ["fuzz-import-document", "fuzz-pull"]
+dependencies = ["fuzz-import-document", "fuzz-pull", "fuzz-schema-record"]
 
 [tasks.deny-fuzz]
 description = "Check the fuzz crate's dependencies (fuzz/deny.toml)"

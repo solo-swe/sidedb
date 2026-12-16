@@ -10,7 +10,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use super::deletion::{self, DeletionRecord};
 use super::{Committer, Store, database_in, db};
 use crate::clock::{Clock, SystemClock};
-use crate::{Error, ItemId, Result};
+use crate::{Error, ItemId, Result, SchemaChange, VersionId};
 
 /// The name an application opened its store with, in `meta`.
 pub(crate) const NAME: &str = "name";
@@ -126,6 +126,24 @@ pub(crate) fn restore_with(folder: &Path, name: &str, clock: &dyn Clock) -> Resu
         .ok_or_else(|| Error::DatabaseNotDeleted(name.to_owned()))?;
     tx.commit()?;
     Ok(restored)
+}
+
+/// Adds `change` to the schema of the database `name` keeps in `folder` (ADR-004); the version it names.
+pub(crate) fn set_schema_in(folder: &Path, name: &str, change: &SchemaChange) -> Result<VersionId> {
+    set_schema_with(folder, name, change, &SystemClock)
+}
+
+pub(crate) fn set_schema_with(
+    folder: &Path,
+    name: &str,
+    change: &SchemaChange,
+    clock: &dyn Clock,
+) -> Result<VersionId> {
+    let conn = open(folder, name)?;
+    let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+    let id = super::versions::set(&tx, committer(clock), change)?;
+    tx.commit()?;
+    Ok(id)
 }
 
 #[cfg(test)]

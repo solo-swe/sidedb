@@ -1,6 +1,5 @@
 id 01a27dc7-48a9-744c-ab7c-4584ebf0898c
 kind task
 deleted false
-schema 2 writable from 1
 field status Scalar(String("todo"))
 field title Scalar(String("Versioned"))

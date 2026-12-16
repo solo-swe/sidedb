@@ -28,10 +28,10 @@ An application that keeps its data next to a repository (tasks, reviews, notes) 
 - **A write is a set of operations, never a whole record:** set this field, unset that one, add a link, insert text.
   Fields a write doesn't name are left alone, so an older application updating an item keeps every field a newer one
   added, and is refused when it tries to write a field it doesn't know.
-- **Each kind has a version,** recorded in every item and every commit. The application's `migrate` hook moves an
-  item to the new shape when a store opens and when a sync brings an older item, and again when an older replica's
-  edit arrives after the item was migrated, so that edit isn't lost. An item newer than the application is read but
-  not written, unless the newer version declares the older one may still write it ([below](#changing-the-schema)).
+- **The schema lives in the database,** synced with it, as a chain of versions: each one after the first is a lens
+  from the one before (a field renamed, added, dropped, or converted to another type). An application reads and
+  writes at its own version, and every item is translated as it is read, never rewritten, so an old version and a new
+  one share the items and both go on writing them ([below](#changing-the-schema)).
 - **A local SQLite index** (with FTS5 search) answers lists, filters, link lookups and full-text search without
   loading every item, so 50,000 settled items cost what their index rows cost. Derived data comes from the
   application's own rules, after every change and merge.
@@ -59,7 +59,8 @@ let schema = Schema::new().kind(
 // The items of this git repository, for the application "myapp": sidedb keeps them, out of the working tree
 let mut store = Store::open_in_repository(".", "myapp", schema)?;
 let id = store.put(Change::create("task").set("title", "Sign-in page").message("add the sign-in task"))?;
-let report = store.sync(&mut GitTransport::new(".", "origin", "refs/sidedb/items")?)?;
+// Syncs the database "myapp" with every clone of the repository, through its remote
+let report = store.sync(&mut GitTransport::for_database(".", "myapp")?)?;
 ```
 
 An application names a repository, never a file. Where sidedb keeps the items, and in what form, is its own business
@@ -71,8 +72,8 @@ A whole application is in [`examples/tasks`](examples/tasks/README.md): a task m
 the same tasks, with demo tasks to try, and two clones syncing through git.
 The `sidedb` command (`cargo install sidedb-cli`) lists a clone's databases by name (`sidedb listdbs`), deletes and
 restores them (`sidedb deletedb tasks`, `sidedb restoredb tasks`: changes like any other, which sync carries
-everywhere; [ADR-003](docs/adr/ADR-003-deleting-and-restoring-a-database.md)), and prints the items a sync shared as
-JSON (`sidedb export --json`). A deletion sets items aside and never removes them, so it can be undone; nothing in
+everywhere; [ADR-003](docs/adr/ADR-003-deleting-and-restoring-a-database.md)), changes a database's schema
+(`sidedb setschema tasks lens.json`), and prints its items as JSON (`sidedb export --json`). A deletion sets items aside and never removes them, so it can be undone; nothing in
 sidedb purges data, which only rewriting the git history of every replica and remote could.
 
 ## Syncing, and knowing what changed
@@ -85,7 +86,7 @@ use sidedb::{GitTransport, Store, SyncPolicy, Update};
 
 let mut store = Store::open_in_repository(".", "myapp", schema)?;
 // Every minute, 5 s after a write, backing off while offline: the defaults
-store.sync_through(GitTransport::new(".", "origin", "refs/sidedb/items")?, SyncPolicy::default())?;
+store.sync_through(GitTransport::for_database(".", "myapp")?, SyncPolicy::default())?;
 
 // A long-running application (a server, an editor), on a thread of its own: this is the whole loop
 store.watch(|update| {
@@ -94,14 +95,14 @@ store.watch(|update| {
         Update::Show { item, writable, from_elsewhere, conflicts } => page.put(item, writable, from_elsewhere, conflicts),
         Update::Hide(id) => page.remove(id),
         Update::Status { sync, .. } => page.status(sync), // last sync, offline since, writes not pushed yet
-        Update::Notice(notice) => page.banner(&notice.to_string()), // "2 items were changed by a newer version…"
+        Update::Notice(notice) => page.banner(&notice.to_string()), // "2 items were changed by a newer version…: update it…"
         _ => {}
     }
 })?;
 ```
 
-- **Items come already read and checked:** a migrated item arrives in the shape this application knows; an item a
-  newer version wrote arrives with `writable: false`; a field two replicas wrote differently is in `conflicts`.
+- **Items come already read and checked:** every item arrives in the shape this application's version knows, whichever
+  version wrote it, and a notice says when a newer one did; a field two replicas wrote differently is in `conflicts`.
 - **Writes** go through a second `Store` on the same repository, from the request or UI thread: the watching one sees them.
 - **It runs until the store fails** (`Err`), or until a flag given to `store.watching().until(&stop)` is set, from
   any thread, when the application shuts down. `watching()` also takes `kinds([...])`, a `timeout` for each wait (30 s),
@@ -123,72 +124,48 @@ policy and its limits, and the loop `watch` runs, written out.
 
 ## Changing the schema
 
-Say version 1 of a task manager keeps a task's project as a field holding the project's ID, and version 2 makes it a
-link, so a project's tasks are one lookup. Some people upgrade today, some next week.
-
-**Version 2, the expand step:** it adds the link and keeps the old field in step with it, so version 1 can go on
-editing the task. Version 2 itself writes both when a task changes project.
+The schema lives in the database ([ADR-004](docs/adr/ADR-004-the-schema-lives-in-the-database.md)). Its first version
+is the kinds an application first opens it with; each later version is a **lens**: a list of changes from the version
+before it. Say version 1 of a task manager gives a task one owner, and version 2 lets it have several, and a priority.
+Some people upgrade today, some next week.
 
 ```rust
-use sidedb::{Change, FieldType, Hook, Item, KindSchema, Scalar, Value};
+use sidedb::{FieldType, Lens, Mapping, Scalar};
 
-let task = KindSchema::new()
-    .version(2)
-    .writable_from(1) // version 1 may still write a version 2 task: this step absorbs what it writes
-    .field("title", FieldType::Scalar)
-    .field("project", FieldType::Scalar) // kept until version 3
-    .link("in_project", ["project"]);
-
-impl Hook for Rules {
-    // … version and derive, as before
-    fn migrate(&self, item: &Item, to: u32) -> Option<Change> {
-        if item.kind().as_str() != "task" || to != 2 {
-            return None;
-        }
-        let Some(Value::Scalar(Scalar::String(project))) = item.field("project") else { return None };
-        let project = project.parse().ok()?;
-        if item.links().any(|(_, link)| link.rel == "in_project" && link.target == project) {
-            return None; // already in the new shape: a step runs on any item, migrated or not
-        }
-        let mut change = Change::update(item.id()).link("in_project", project);
-        for (id, _) in item.links().filter(|(_, link)| link.rel == "in_project") {
-            change = change.unlink(id); // the project was changed since: one link, to the field's project
-        }
-        Some(change.message("the project as a link"))
-    }
-}
+let version_2 = version_1().lens(
+    Lens::new()
+        // One owner becomes a list of them: an owner reads as a list of one, a list as its first owner
+        .convert_field("task", "owner", FieldType::List, Mapping::Wrap, Mapping::Head)
+        .rename_field("task", "owner", "owners")
+        .add_field("task", "priority", FieldType::Scalar, Some(Scalar::Int(4))),
+);
+let mut store = Store::open_in_repository(".", "myapp", version_2)?;
 ```
 
 What happens, machine by machine:
-- **Alice upgrades her laptop.** Opening the store migrates every task once, in batches; later opens do nothing.
-  The laptop's next sync pushes the migrated tasks.
-- **Her desktop still runs version 1.** It pulls the tasks at version 2 and reads them. It can still edit them,
-  because version 2 is `writable_from(1)`: it sets `project`, the only shape it knows, and never touches the link it
-  doesn't know about.
-- **That edit reaches the laptop** in a commit marked as version 1's. The laptop runs the step again on that task, and
-  the link follows the field. Nothing Alice did on the desktop is lost, and both machines converge.
-- **Two machines migrating the same task** before they sync write the same values and the same link (its ID is derived
-  from the task, the relation, the target and the version), so the merge holds one, and no conflict is reported.
+- **Alice upgrades her laptop.** Opening the store rewrites nothing: every task reads at version 2 as it is, through
+  the lens, and the index answers by version 2's names. Her first write adds version 2 to the database, and her next
+  sync shares it.
+- **Her desktop still runs version 1.** It reads every task at version 1, those the laptop wrote too, and goes on
+  writing them: it sets the owner, the only shape it knows. The laptop reads that owner as the list of one.
+- **The laptop adds a second owner;** the desktop reads the first. Each write goes under the version that made it, and
+  the reader translates; no write of either is lost, and both machines converge, as any two replicas do.
+- **A field one version drops** reads, at an older version, as what it last held, or as the default the drop gives
+  for an item written without it: `drop_field("task", "estimate", Some(Scalar::Int(0)))`.
 
-**Version 3, the contract step, weeks later,** once nobody runs version 1: `version(3)`, without `writable_from`,
-and a step that unsets `project`. Tag the data ref first (`git tag tasks-before-v3 refs/tasks/data`): the tag is a
-backup you can read (`sidedb export --at tasks-before-v3`) and set the data back to (`Store::revert_to`). From then on, a version 1 replica still reads every task but is refused
-(`Error::NewerItem`) when it writes one, and says to upgrade, so it can't write a field whose meaning has gone.
+A lens may add, drop and rename kinds and fields, add and drop links, change what is indexed, searched and derived, and
+convert a field from one type to another with a mapping each way (a scalar and a list, or a table of values).
+It needn't only add: nothing is rewritten, so an older version reads the data as it always did. A lens that doesn't
+apply to the version before it is refused when the store opens.
 
-The rules a step keeps:
-- **It reads the item as it is,** which may be half old and half new after a merge, and returns `None` when there is
-  nothing left to move. It reads nothing but the item: no clock, no randomness.
-- **It writes scalars, links and the tombstone,** never text, lists or counters: two replicas migrating one item would
-  both insert the text, and the merge would keep it twice.
-- **It copies the old field, and never unsets it, while anyone may still run the older version.** An older replica's
-  edit made before it saw the migration is concurrent with the unset, and the merge keeps only one of the two: when
-  the unset wins, the edit is gone before the step can move it. Unset old fields in the contract step.
-- **New data goes into new fields,** never inside a value an older version rewrites whole (a list or an object held
-  in one scalar): an older version's write replaces that value, and drops what the newer version put inside. A version
-  that does so isn't `writable_from` the older one.
+Without an application, `sidedb setschema tasks change.json` adds a version: `{"lens": [{"op": "rename_field",
+"kind": "task", "from": "owner", "to": "assignee"}]}`, or `{"kinds": {...}}` for a database with no schema yet.
+`Store::set_schema` does the same in a program. Before a change you may want to undo, tag the data ref
+(`git tag tasks-before-v3 refs/sidedb/db/tasks`): the tag is a backup you can read (`sidedb export --at
+tasks-before-v3`) and set the data back to (`Store::revert_to`).
 
-The [design](docs/design.md#26-schema-versions-and-migrations) has the details: where versions are kept, when steps
-run, and what is checked on data from a remote.
+The [design](docs/design.md#26-schema-versions) has the details: where versions are kept, how a field converted more
+than once is read, and what is checked on versions from a remote.
 
 ## Read more
 

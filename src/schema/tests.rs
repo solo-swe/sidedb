@@ -1,0 +1,887 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use loro::LoroDoc;
+
+use super::chain::MAX_VERSION_BYTES;
+use super::*;
+use crate::item::{FIELDS, ITEM, LIST_PREFIX};
+
+fn task() -> KindSchema {
+    KindSchema::new()
+        .field("title", FieldType::Scalar)
+        .field("notes", FieldType::Text)
+        .field("tags", FieldType::List)
+        .field("votes", FieldType::Counter)
+        .index("title")
+        .search("notes")
+        .derived("summary")
+        .link("blocks", ["task"])
+        .link("mentions", Vec::<Kind>::new())
+}
+
+fn first() -> Schema {
+    Schema::new().kind("task", task())
+}
+
+fn scalar(s: &str) -> Value {
+    Value::Scalar(Scalar::from(s))
+}
+
+fn list(entries: &[&str]) -> Value {
+    Value::List(entries.iter().map(|e| Scalar::from(*e)).collect())
+}
+
+/// The kinds of `schema` after `lens`, or the refusal
+fn after(schema: Schema, lens: Lens) -> Result<Schema> {
+    let schema = schema.lens(lens);
+    schema.entries()?;
+    Ok(schema)
+}
+
+fn spec<'a>(schema: &'a Schema, kind: &str, field: &str) -> &'a FieldSpec {
+    schema.get(&Kind::new(kind)).unwrap().spec(field).unwrap()
+}
+
+#[test]
+fn a_kind_schema_answers_for_its_fields_and_relations() {
+    let schema = task();
+    assert_eq!(schema.field_type("title"), Some(FieldType::Scalar));
+    assert_eq!(schema.field_type("missing"), None);
+    assert!(schema.is_indexed("title") && !schema.is_indexed("notes"));
+    assert!(schema.is_searched("notes") && !schema.is_searched("title"));
+    assert!(schema.is_derived("summary"));
+    // A derived name the kind also has as a field is the field's
+    assert!(!task().derived("title").is_derived("title"));
+    assert_eq!(
+        schema.link_targets("blocks"),
+        Some(&BTreeSet::from([Kind::new("task")]))
+    );
+    assert_eq!(schema.link_targets("mentions"), Some(&BTreeSet::new()));
+    assert_eq!(schema.link_targets("missing"), None);
+    let fields: Vec<_> = schema.fields().collect();
+    assert_eq!(
+        fields,
+        [
+            ("notes", FieldType::Text),
+            ("tags", FieldType::List),
+            ("title", FieldType::Scalar),
+            ("votes", FieldType::Counter)
+        ]
+    );
+    assert_eq!(Kind::from("task").to_string(), "task");
+}
+
+#[test]
+fn a_schema_is_its_kinds_first_version_whatever_order_they_are_declared_in() {
+    let one = Schema::new()
+        .kind("task", task())
+        .kind("note", KindSchema::new());
+    let other = Schema::new()
+        .kind("note", KindSchema::new())
+        .kind("task", task());
+    assert_eq!(one.version(), other.version());
+    assert_eq!(one.entries().unwrap().len(), 1);
+    assert!(one.get(&Kind::new("note")).is_some());
+    assert_eq!(Schema::new().version(), None);
+    assert_eq!(Schema::new().entries().unwrap().len(), 0);
+    assert!(Schema::stored().is_stored() && !first().is_stored());
+    // A different kind is a different version
+    assert_ne!(
+        first().version(),
+        Schema::new().kind("task", KindSchema::new()).version()
+    );
+}
+
+#[test]
+fn each_lens_is_a_version_after_the_last() {
+    let lens = Lens::new().add_field("task", "due", FieldType::Scalar, None);
+    let next = first().lens(lens.clone());
+    let entries = next.entries().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1].1.parent.as_ref(), Some(&entries[0].0));
+    assert_eq!(next.version(), Some(&entries[1].0));
+    // The same lens from the same parent is the same version
+    assert_eq!(first().lens(lens.clone()).version(), next.version());
+    // An empty lens is still a version
+    assert_ne!(first().lens(Lens::new()).version(), first().version());
+    assert!(next.knows(&entries[0].0) && next.knows(&entries[1].0));
+    assert!(!first().knows(&entries[1].0));
+}
+
+#[test]
+fn every_lens_operation_changes_the_kinds_as_it_says() {
+    let schema = after(
+        first(),
+        Lens::new()
+            .add_kind("note")
+            .add_field("note", "body", FieldType::Text, None)
+            .add_field(
+                "task",
+                "due",
+                FieldType::Scalar,
+                Some(Scalar::from("never")),
+            )
+            .rename_field("task", "title", "name")
+            .drop_field("task", "votes", None)
+            .add_link("note", "about", &["task"])
+            .drop_link("task", "mentions")
+            .unindex("task", "name")
+            .index("task", "due")
+            .unsearch("task", "notes")
+            .search("note", "body")
+            .underive("task", "summary")
+            .derive("note", "digest"),
+    )
+    .unwrap();
+    let task = schema.get(&Kind::new("task")).unwrap();
+    assert_eq!(task.field_type("name"), Some(FieldType::Scalar));
+    assert_eq!(task.spec("name").unwrap().key, "title");
+    assert_eq!(task.field_type("title"), None);
+    assert_eq!(task.field_type("votes"), None);
+    assert_eq!(
+        task.spec("due").unwrap().default,
+        Some(Scalar::from("never"))
+    );
+    assert!(task.is_indexed("due") && !task.is_indexed("name"));
+    assert!(!task.is_searched("notes") && !task.is_derived("summary"));
+    assert_eq!(task.link_targets("mentions"), None);
+    let note = schema.get(&Kind::new("note")).unwrap();
+    assert_eq!(note.field_type("body"), Some(FieldType::Text));
+    assert!(note.is_searched("body") && note.is_derived("digest"));
+    assert_eq!(
+        note.link_targets("about"),
+        Some(&BTreeSet::from([Kind::new("task")]))
+    );
+    assert_eq!(schema.physical_kind(&Kind::new("note")), Kind::new("note"));
+}
+
+#[test]
+fn a_renamed_kind_keeps_its_items_name_and_the_links_to_it_follow() {
+    let schema = after(first(), Lens::new().rename_kind("task", "todo")).unwrap();
+    assert!(schema.get(&Kind::new("task")).is_none());
+    let todo = schema.get(&Kind::new("todo")).unwrap();
+    assert_eq!(
+        todo.link_targets("blocks"),
+        Some(&BTreeSet::from([Kind::new("todo")]))
+    );
+    assert_eq!(schema.physical_kind(&Kind::new("todo")), Kind::new("task"));
+    // A kind this version doesn't have is its own name
+    assert_eq!(
+        schema.physical_kind(&Kind::new("other")),
+        Kind::new("other")
+    );
+    // A new kind of a dropped kind's name gets a name of its own
+    let again = after(first(), Lens::new().drop_kind("task").add_kind("task")).unwrap();
+    let physical = again.physical_kind(&Kind::new("task"));
+    assert!(physical.as_str().starts_with("task~"), "{physical}");
+}
+
+#[test]
+fn a_field_name_used_before_in_the_kind_gets_a_key_of_its_own() {
+    let schema = after(
+        first(),
+        Lens::new()
+            .drop_field("task", "title", None)
+            .add_field("task", "title", FieldType::Text, None)
+            .rename_field("task", "title", "heading")
+            .add_field("task", "title", FieldType::Scalar, None),
+    );
+    // The second re-use of one name in one version has no key left
+    assert!(
+        matches!(schema, Err(Error::LensRefused { op: 3, .. })),
+        "{schema:?}"
+    );
+    let schema = after(
+        first(),
+        Lens::new().drop_field("task", "title", None).add_field(
+            "task",
+            "title",
+            FieldType::Text,
+            None,
+        ),
+    )
+    .unwrap();
+    let key = spec(&schema, "task", "title").key.clone();
+    let version = schema.version().unwrap().as_str();
+    assert_eq!(key, format!("title~{}", &version[..8]));
+    // And in the version after, the name is used: another key again
+    let later = after(
+        schema,
+        Lens::new().drop_field("task", "title", None).add_field(
+            "task",
+            "title",
+            FieldType::Scalar,
+            None,
+        ),
+    )
+    .unwrap();
+    let later_key = &spec(&later, "task", "title").key;
+    assert_ne!(later_key, &key);
+    assert!(later_key.starts_with("title~"));
+}
+
+#[test]
+fn a_lens_operation_that_doesnt_apply_is_refused_with_its_position() {
+    let cases: Vec<(Lens, &str)> = vec![
+        (Lens::new().add_kind("task"), "kind task exists"),
+        (Lens::new().drop_kind("nowhere"), "no kind nowhere"),
+        (Lens::new().rename_kind("nowhere", "x"), "no kind nowhere"),
+        (
+            Lens::new().add_kind("note").rename_kind("note", "task"),
+            "kind task exists",
+        ),
+        (
+            Lens::new().add_field("task", "title", FieldType::Scalar, None),
+            "kind task has a field title",
+        ),
+        (
+            Lens::new().add_field("task", "x", FieldType::Text, Some(Scalar::from("d"))),
+            "x: a default is for a scalar field",
+        ),
+        (
+            Lens::new().add_field("nowhere", "x", FieldType::Scalar, None),
+            "no kind nowhere",
+        ),
+        (
+            Lens::new().drop_field("task", "x", None),
+            "kind task has no field x",
+        ),
+        (
+            Lens::new().drop_field("task", "notes", Some(Scalar::from("d"))),
+            "notes: a backwards default is for a scalar field",
+        ),
+        (
+            Lens::new().rename_field("task", "x", "y"),
+            "kind task has no field x",
+        ),
+        (
+            Lens::new().rename_field("task", "title", "notes"),
+            "kind task has a field notes",
+        ),
+        (
+            Lens::new().convert_field("task", "x", FieldType::List, Mapping::Wrap, Mapping::Head),
+            "kind task has no field x",
+        ),
+        (
+            Lens::new().add_link("task", "blocks", &[]),
+            "kind task has a link relation blocks",
+        ),
+        (
+            Lens::new().drop_link("task", "x"),
+            "kind task has no link relation x",
+        ),
+        (Lens::new().index("task", "x"), "kind task has no field x"),
+        (Lens::new().index("task", "title"), "title is so already"),
+        (Lens::new().unsearch("task", "title"), "title isn't so"),
+        (
+            Lens::new().derive("task", "summary"),
+            "summary is so already",
+        ),
+        (Lens::new().underive("task", "x"), "x isn't so"),
+    ];
+    for (lens, reason) in cases {
+        // The last operation is the one refused
+        let last = lens.0.len() - 1;
+        let schema = first().lens(lens);
+        match schema.entries() {
+            Err(Error::LensRefused {
+                version,
+                op,
+                reason: got,
+            }) => {
+                assert_eq!((op, got.as_str()), (last, reason));
+                assert!(version.parse::<VersionId>().is_ok());
+            }
+            other => panic!("{reason}: {other:?}"),
+        }
+        // A refused lens leaves the schema at the last version that applied
+        assert_eq!(schema.version(), first().version());
+    }
+}
+
+#[test]
+fn a_conversion_is_refused_unless_its_mappings_fit_its_types() {
+    let convert = |field: &str, ty, forward, backward| {
+        after(
+            first(),
+            Lens::new().convert_field("task", field, ty, forward, backward),
+        )
+    };
+    let table = || Mapping::Table(vec![]);
+    for (field, ty, forward, backward, fits) in [
+        ("title", FieldType::List, Mapping::Wrap, Mapping::Head, true),
+        (
+            "tags",
+            FieldType::Scalar,
+            Mapping::Head,
+            Mapping::Wrap,
+            true,
+        ),
+        ("title", FieldType::Scalar, table(), table(), true),
+        (
+            "title",
+            FieldType::List,
+            Mapping::Head,
+            Mapping::Wrap,
+            false,
+        ),
+        (
+            "title",
+            FieldType::Scalar,
+            Mapping::Wrap,
+            Mapping::Head,
+            false,
+        ),
+        ("tags", FieldType::List, table(), table(), false),
+        ("notes", FieldType::Scalar, table(), table(), false),
+        ("title", FieldType::Counter, table(), table(), false),
+        ("votes", FieldType::Scalar, table(), table(), false),
+    ] {
+        let result = convert(field, ty, forward.clone(), backward.clone());
+        assert_eq!(result.is_ok(), fits, "{field} to {ty:?}: {result:?}");
+    }
+}
+
+#[test]
+fn a_mapping_maps_the_values_of_its_shape_only() {
+    let table = Mapping::Table(vec![(Scalar::from("todo"), Scalar::from("open"))]);
+    let cases = [
+        (Mapping::Wrap, scalar("a"), Some(list(&["a"]))),
+        (Mapping::Wrap, list(&["a"]), None),
+        (Mapping::Head, list(&["a", "b"]), Some(scalar("a"))),
+        (Mapping::Head, list(&[]), None),
+        (Mapping::Head, scalar("a"), None),
+        (table.clone(), scalar("todo"), Some(scalar("open"))),
+        (table.clone(), scalar("done"), Some(scalar("done"))),
+        (table, Value::Text("todo".into()), None),
+    ];
+    for (mapping, value, want) in cases {
+        assert_eq!(mapping.map(&value), want, "{mapping:?} {value:?}");
+    }
+}
+
+fn raw(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+        .collect()
+}
+
+#[test]
+fn a_converted_field_reads_its_latest_write_along_its_keys() {
+    // title: a scalar, then a list, then a scalar again
+    let schema = after(
+        first(),
+        Lens::new().convert_field(
+            "task",
+            "title",
+            FieldType::List,
+            Mapping::Wrap,
+            Mapping::Head,
+        ),
+    )
+    .and_then(|s| {
+        after(
+            s,
+            Lens::new().convert_field(
+                "task",
+                "title",
+                FieldType::Scalar,
+                Mapping::Head,
+                Mapping::Wrap,
+            ),
+        )
+    })
+    .unwrap();
+    let spec = spec(&schema, "task", "title").clone();
+    let keys: Vec<&str> = spec
+        .lineage
+        .iter()
+        .map(|c| c.key.as_str())
+        .chain([spec.key.as_str()])
+        .collect();
+    assert_eq!(keys.len(), 3);
+    assert_eq!(keys[0], "title");
+    let (k0, k1, k2) = (keys[0], keys[1], keys[2]);
+    let cases = [
+        // Nothing written
+        (raw(&[]), None),
+        // Only the oldest key: mapped forward twice
+        (raw(&[(k0, scalar("a"))]), Some(scalar("a"))),
+        // Every key in step: the newest
+        (
+            raw(&[
+                (k0, scalar("a")),
+                (k1, list(&["a", "b"])),
+                (k2, scalar("a")),
+            ]),
+            Some(scalar("a")),
+        ),
+        // The oldest written after the middle one: the middle one is stale
+        (
+            raw(&[
+                (k0, scalar("c")),
+                (k1, list(&["a", "b"])),
+                (k2, scalar("a")),
+            ]),
+            Some(scalar("c")),
+        ),
+        // The middle one written after the newest
+        (
+            raw(&[(k0, scalar("b")), (k1, list(&["b"])), (k2, scalar("a"))]),
+            Some(scalar("b")),
+        ),
+        // A key of the wrong type reads as not written
+        (
+            raw(&[(k0, scalar("a")), (k1, scalar("x"))]),
+            Some(scalar("a")),
+        ),
+    ];
+    for (raw, want) in cases {
+        assert_eq!(spec.read(&raw), want, "{raw:?}");
+    }
+    // What a write of the newest key writes under the older ones
+    let older: Vec<(String, Option<Value>)> = spec
+        .older_values(Some(scalar("z")))
+        .into_iter()
+        .map(|(step, value)| (step.key.clone(), value))
+        .collect();
+    assert_eq!(
+        older,
+        [
+            (k1.to_owned(), Some(list(&["z"]))),
+            (k0.to_owned(), Some(scalar("z")))
+        ]
+    );
+    assert_eq!(
+        spec.older_values(None)
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect::<Vec<_>>(),
+        [None, None]
+    );
+    let task = schema.get(&Kind::new("task")).unwrap();
+    assert!(task.is_lineage_key(k0) && task.is_lineage_key(k1) && !task.is_lineage_key(k2));
+    assert_eq!(task.name_of_key(k2), Some("title"));
+    assert_eq!(task.name_of_key(k0), None);
+}
+
+fn document(kind: &str, fields: &[(&str, &str)]) -> (ItemId, LoroDoc) {
+    let id = ItemId::generate();
+    let doc = LoroDoc::new();
+    let meta = doc.get_map(ITEM);
+    meta.insert("id", id.to_string()).unwrap();
+    meta.insert("kind", kind).unwrap();
+    for (key, value) in fields {
+        doc.get_map(FIELDS).insert(key, *value).unwrap();
+    }
+    doc.commit();
+    (id, doc)
+}
+
+#[test]
+fn an_item_reads_by_its_versions_names_with_defaults_and_what_the_schema_doesnt_know() {
+    let schema = after(
+        first(),
+        Lens::new()
+            .rename_kind("task", "todo")
+            .rename_field("todo", "title", "name")
+            .add_field(
+                "todo",
+                "due",
+                FieldType::Scalar,
+                Some(Scalar::from("never")),
+            ),
+    )
+    .unwrap();
+    let (id, doc) = document("task", &[("title", "T"), ("extra", "kept")]);
+    let item = schema.read(id, &doc).unwrap();
+    assert_eq!(item.kind().as_str(), "todo");
+    assert_eq!(item.field("name"), Some(&scalar("T")));
+    assert_eq!(item.field("title"), None);
+    assert_eq!(item.field("due"), Some(&scalar("never")));
+    assert_eq!(item.field("extra"), Some(&scalar("kept")));
+    // A kind the version doesn't have reads as the document holds it
+    let (id, doc) = document("note", &[("title", "N")]);
+    let item = schema.read(id, &doc).unwrap();
+    assert_eq!(item.kind().as_str(), "note");
+    assert_eq!(item.field("title"), Some(&scalar("N")));
+    // A list key an older version wrote reads under the field's name
+    let (id, doc) = document("task", &[]);
+    doc.get_list(format!("{LIST_PREFIX}tags"))
+        .push("a")
+        .unwrap();
+    doc.commit();
+    assert_eq!(
+        schema.read(id, &doc).unwrap().field("tags"),
+        Some(&list(&["a"]))
+    );
+}
+
+#[test]
+fn a_dropped_fields_backwards_default_reads_for_an_older_version_only_where_unwritten() {
+    let mut old = first();
+    let mut dropped = BTreeMap::new();
+    dropped.insert(
+        (Kind::new("task"), "title".to_owned()),
+        Scalar::from("untitled"),
+    );
+    old.add_dropped(dropped);
+    let (id, doc) = document("task", &[]);
+    assert_eq!(
+        old.read(id, &doc).unwrap().field("title"),
+        Some(&scalar("untitled"))
+    );
+    let (id, doc) = document("task", &[("title", "T")]);
+    assert_eq!(
+        old.read(id, &doc).unwrap().field("title"),
+        Some(&scalar("T"))
+    );
+    // The version that dropped it names it too
+    let new = after(
+        first(),
+        Lens::new().drop_field("task", "title", Some(Scalar::from("untitled"))),
+    )
+    .unwrap();
+    assert_eq!(new.dropped, old.dropped);
+}
+
+#[test]
+fn the_index_signature_follows_the_version() {
+    let next = first().lens(Lens::new());
+    assert_ne!(first().index_signature(), next.index_signature());
+    assert!(first().index_signature().starts_with("version "));
+    assert!(!Schema::new().index_signature().starts_with("version "));
+}
+
+#[test]
+fn a_version_id_is_32_lower_case_hex_digits_and_the_hash_of_its_json() {
+    let id = VersionId::of(b"{}");
+    assert_eq!(id.as_str().len(), 32);
+    assert_eq!(id.to_string().parse::<VersionId>(), Ok(id.clone()));
+    assert_eq!(String::from(id.clone()), id.as_str());
+    assert_eq!(VersionId::try_from(id.to_string()), Ok(id.clone()));
+    assert_ne!(VersionId::of(b"{} "), id);
+    for wrong in [
+        "",
+        "0123456789abcdef0123456789abcde",
+        "0123456789abcdef0123456789abcdef0",
+        "0123456789ABCDEF0123456789abcdef",
+        "0123456789abcdeg0123456789abcdef",
+    ] {
+        assert_eq!(
+            wrong.parse::<VersionId>(),
+            Err(MalformedVersionId),
+            "{wrong}"
+        );
+    }
+    assert_eq!(
+        MalformedVersionId.to_string(),
+        "not a schema version: expected 32 lower-case hex digits"
+    );
+    let json: Result<VersionId, _> = serde_json::from_str("\"nope\"");
+    assert!(json.is_err());
+}
+
+#[test]
+fn a_version_reads_from_its_json_only_in_one_of_its_two_shapes() {
+    let entries = first()
+        .lens(Lens::new().index("task", "notes"))
+        .entries()
+        .unwrap()
+        .to_vec();
+    for (id, entry) in &entries {
+        let parsed = VersionEntry::parse(&entry.json()).unwrap();
+        assert_eq!(&parsed, entry);
+        assert_eq!(&parsed.id(), id);
+    }
+    let wrong = [
+        "",
+        "[]",
+        "{}",
+        r#"{"kinds":{},"lens":[]}"#,
+        r#"{"parent":"0123456789abcdef0123456789abcdef"}"#,
+        r#"{"lens":[]}"#,
+        r#"{"parent":"0123456789abcdef0123456789abcdef","lens":[{"op":"split_field"}]}"#,
+        r#"{"kinds":{"task":{"fields":{"title":"string"}}}}"#,
+        r#"{"kinds":{},"other":1}"#,
+    ];
+    for json in wrong {
+        assert!(
+            matches!(VersionEntry::parse(json), Err(Error::MalformedSchema(_))),
+            "{json}"
+        );
+    }
+    let large = format!(
+        r#"{{"kinds":{{"{}":{{}}}}}}"#,
+        "k".repeat(MAX_VERSION_BYTES)
+    );
+    assert!(matches!(
+        VersionEntry::parse(&large),
+        Err(Error::MalformedSchema(_))
+    ));
+}
+
+#[test]
+fn every_lens_operation_reads_back_from_its_json() {
+    let lens = Lens::new()
+        .add_kind("note")
+        .drop_kind("note")
+        .rename_kind("task", "todo")
+        .add_field("todo", "due", FieldType::Scalar, Some(Scalar::Float(1.5)))
+        .add_field("todo", "n", FieldType::Scalar, Some(Scalar::Int(-2)))
+        .add_field(
+            "todo",
+            "m",
+            FieldType::Scalar,
+            Some(Scalar::List(vec![Scalar::Null, Scalar::Bool(true)])),
+        )
+        .drop_field("todo", "votes", None)
+        .rename_field("todo", "title", "name")
+        .convert_field(
+            "todo",
+            "name",
+            FieldType::Scalar,
+            Mapping::Table(vec![(Scalar::from("a"), Scalar::from("b"))]),
+            Mapping::Table(vec![]),
+        )
+        .convert_field(
+            "todo",
+            "tags",
+            FieldType::Scalar,
+            Mapping::Head,
+            Mapping::Wrap,
+        )
+        .add_link("todo", "rel", &["todo"])
+        .drop_link("todo", "rel")
+        .index("todo", "due")
+        .unindex("todo", "due")
+        .search("todo", "due")
+        .unsearch("todo", "due")
+        .derive("todo", "x")
+        .underive("todo", "x");
+    let json = serde_json::to_string(&lens).unwrap();
+    let read: Lens = serde_json::from_str(&json).unwrap();
+    assert_eq!(read, lens);
+    assert!(after(first(), lens).is_ok());
+    // A map scalar too
+    let map = Scalar::Map(BTreeMap::from([("k".to_owned(), Scalar::from("v"))]));
+    let json = serde_json::to_string(&Lens::new().add_field(
+        "t",
+        "f",
+        FieldType::Scalar,
+        Some(map.clone()),
+    ))
+    .unwrap();
+    assert!(json.contains(r#"{"k":"v"}"#), "{json}");
+    let read: Lens = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        read,
+        Lens::new().add_field("t", "f", FieldType::Scalar, Some(map))
+    );
+    // A float that isn't finite has no JSON: it is written as null
+    let json = serde_json::to_string(&Lens::new().add_field(
+        "t",
+        "f",
+        FieldType::Scalar,
+        Some(Scalar::Float(f64::NAN)),
+    ))
+    .unwrap();
+    assert!(json.contains(r#""default":null"#), "{json}");
+    // A number past what a scalar holds isn't one
+    let huge = r#"[{"op":"add_field","kind":"t","field":"f","type":"scalar","default":1e999}]"#;
+    assert!(serde_json::from_str::<Lens>(huge).is_err());
+    let wrong_mapping = r#"[{"op":"convert_field","kind":"t","field":"f","type":"list","forward":"zip","backward":"head"}]"#;
+    assert!(serde_json::from_str::<Lens>(wrong_mapping).is_err());
+}
+
+#[test]
+fn a_schema_change_reads_from_json_as_first_kinds_or_a_lens() {
+    // The example in the command's README
+    let readme = SchemaChange::from_json(
+        r#"{"lens": [{"op": "rename_field", "kind": "task", "from": "owner", "to": "assignee"},
+            {"op": "add_field", "kind": "task", "field": "priority", "type": "scalar", "default": 4}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        readme,
+        SchemaChange::new(
+            Lens::new()
+                .rename_field("task", "owner", "assignee")
+                .add_field("task", "priority", FieldType::Scalar, Some(Scalar::Int(4)))
+        )
+    );
+    let kinds = SchemaChange::from_json(
+        r#"{"kinds":{"task":{"fields":{"title":"scalar"},"index":["title"]}}}"#,
+    )
+    .unwrap();
+    assert!(kinds.lens.is_none() && kinds.kinds.is_some());
+    let lens = SchemaChange::from_json(
+        r#"{"parent":"0123456789abcdef0123456789abcdef","lens":[{"op":"add_kind","kind":"note"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        lens,
+        SchemaChange::new(Lens::new().add_kind("note"))
+            .parent("0123456789abcdef0123456789abcdef".parse().unwrap())
+    );
+    for wrong in [
+        "{}",
+        r#"{"parent":"0123456789abcdef0123456789abcdef","kinds":{}}"#,
+        r#"{"lens":[],"other":1}"#,
+        r#"{"parent":"nope","lens":[]}"#,
+        "not json",
+    ] {
+        assert!(
+            matches!(
+                SchemaChange::from_json(wrong),
+                Err(Error::MalformedSchema(_))
+            ),
+            "{wrong}"
+        );
+    }
+    let large = format!(r#"{{"lens":[],"x":"{}"}}"#, "x".repeat(MAX_VERSION_BYTES));
+    assert!(matches!(
+        SchemaChange::from_json(&large),
+        Err(Error::MalformedSchema(_))
+    ));
+}
+
+/// The chain of `schema`'s versions, as a database's record holds them
+fn stored(schema: &Schema) -> Vec<(String, String)> {
+    schema
+        .entries()
+        .unwrap()
+        .iter()
+        .map(|(id, entry)| (id.to_string(), entry.json()))
+        .collect()
+}
+
+fn chain_of(versions: &[(String, String)]) -> SchemaChain {
+    SchemaChain::of(versions.iter().map(|(n, j)| (n.as_str(), j.as_str())))
+}
+
+#[test]
+fn a_chain_keeps_the_versions_that_read_and_counts_the_others() {
+    let two = first().lens(Lens::new().add_kind("note"));
+    let mut versions = stored(&two);
+    // A version under another's name, one that doesn't read, a name that isn't one
+    let (first_json, second_json) = (versions[0].1.clone(), versions[1].1.clone());
+    versions.push(("0123456789abcdef0123456789abcdef".into(), second_json));
+    versions.push((VersionId::of(b"x").to_string(), "x".into()));
+    versions.push(("nope".into(), first_json));
+    let chain = chain_of(&versions);
+    assert_eq!(chain.entries.len(), 2);
+    assert_eq!(chain.unreadable, 3);
+    assert_eq!(chain.heads(), [two.version().unwrap().clone()]);
+    let kinds = chain.kinds_at(two.version().unwrap()).unwrap();
+    assert!(kinds.kinds.contains_key(&Kind::new("note")));
+    assert_eq!(chain.lineage(two.version().unwrap()).len(), 2);
+    // A version the chain lacks
+    assert!(chain.kinds_at(&VersionId::of(b"y")).is_none());
+}
+
+#[test]
+fn concurrent_changes_make_several_heads_in_name_order() {
+    let a = first().lens(Lens::new().add_kind("a"));
+    let b = first().lens(Lens::new().add_kind("b"));
+    let mut versions = stored(&a);
+    versions.extend(stored(&b));
+    let chain = chain_of(&versions);
+    let mut heads = vec![a.version().unwrap().clone(), b.version().unwrap().clone()];
+    heads.sort();
+    assert_eq!(chain.entries.len(), 3);
+    assert_eq!(chain.heads(), heads);
+    assert_eq!(SchemaChain::default().heads(), Vec::<VersionId>::new());
+}
+
+fn lens_after(parent: &VersionId, lens: Lens) -> VersionEntry {
+    VersionEntry {
+        parent: Some(parent.clone()),
+        kinds: None,
+        lens: Some(lens),
+    }
+}
+
+fn named(entries: &[&VersionEntry]) -> Vec<(String, String)> {
+    entries
+        .iter()
+        .map(|entry| (entry.id().to_string(), entry.json()))
+        .collect()
+}
+
+#[test]
+fn a_version_whose_kinds_cant_be_reached_is_unreadable_and_so_is_every_one_after_it() {
+    let (root_id, root) = first().entries().unwrap()[0].clone();
+    let good = lens_after(&root_id, Lens::new().add_kind("note"));
+    // A lens that doesn't apply to its parent's kinds, and a version after it
+    let bad = lens_after(&root_id, Lens::new().drop_kind("nowhere"));
+    let after_bad = lens_after(&bad.id(), Lens::new());
+    // A parent the chain lacks, and a version after it
+    let orphan = lens_after(&VersionId::of(b"gone"), Lens::new());
+    let after_orphan = lens_after(&orphan.id(), Lens::new());
+    let chain = chain_of(&named(&[
+        &root,
+        &good,
+        &bad,
+        &after_bad,
+        &orphan,
+        &after_orphan,
+    ]));
+    assert_eq!(chain.unreadable, 4);
+    assert_eq!(
+        chain.entries.keys().cloned().collect::<BTreeSet<_>>(),
+        BTreeSet::from([root_id.clone(), good.id()])
+    );
+    assert_eq!(chain.heads(), [good.id()]);
+    assert!(chain.kinds_at(&root_id).is_some() && chain.kinds_at(&bad.id()).is_none());
+    // The same, met from the version after first: its ancestors are resolved and failed once
+    let chain = chain_of(&named(&[&after_bad, &bad, &root]));
+    assert_eq!((chain.entries.len(), chain.unreadable), (1, 2));
+}
+
+#[test]
+fn a_first_version_without_kinds_and_versions_whose_parents_loop_are_unreadable() {
+    // What only a forged name can make: `of` takes an entry under its hash alone
+    let (x, y) = (VersionId::of(b"x"), VersionId::of(b"y"));
+    let empty = VersionEntry {
+        parent: None,
+        kinds: None,
+        lens: None,
+    };
+    let chain = SchemaChain::of_entries(BTreeMap::from([
+        (x.clone(), lens_after(&y, Lens::new())),
+        (y.clone(), lens_after(&x, Lens::new())),
+        (VersionId::of(b"z"), empty),
+    ]));
+    assert!(chain.entries.is_empty());
+    assert_eq!(chain.unreadable, 3);
+    assert_eq!(chain.heads(), Vec::<VersionId>::new());
+    assert!(chain.kinds_at(&x).is_none());
+}
+
+#[test]
+fn a_store_at_the_databases_own_schema_opens_at_the_head_that_resolves() {
+    // A forged head names a parent the chain lacks: left out, the store opens at the real head
+    let real = first().lens(Lens::new().add_kind("note"));
+    let forged = lens_after(&VersionId::of(b"gone"), Lens::new());
+    let mut versions = stored(&real);
+    versions.extend(named(&[&forged]));
+    let chain = chain_of(&versions);
+    assert_eq!(chain.heads(), [real.version().unwrap().clone()]);
+    assert_eq!(chain.unreadable, 1);
+}
+
+#[test]
+fn a_chain_collects_every_drops_backwards_default() {
+    let dropped =
+        first().lens(Lens::new().drop_field("task", "title", Some(Scalar::from("untitled"))));
+    let chain = chain_of(&stored(&dropped));
+    assert_eq!(
+        chain.dropped(),
+        BTreeMap::from([(
+            (Kind::new("task"), "title".to_owned()),
+            Scalar::from("untitled")
+        )])
+    );
+}

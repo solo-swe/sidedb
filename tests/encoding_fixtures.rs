@@ -44,14 +44,9 @@ fn dump(item: &Item) -> String {
     let _ = writeln!(out, "id {}", item.id());
     let _ = writeln!(out, "kind {}", item.kind());
     let _ = writeln!(out, "deleted {}", item.is_deleted());
-    // Only for an item that records a version (design §2.6), so the fixtures written before versions read as they were
-    if item.schema_version() > 0 {
-        let _ = writeln!(
-            out,
-            "schema {} writable from {}",
-            item.schema_version(),
-            item.writable_from()
-        );
+    // Only for an item that records a version (ADR-004), so the fixtures written before versions read as they were
+    if let Some(version) = item.schema_version() {
+        let _ = writeln!(out, "schema {version}");
     }
     let fields: BTreeMap<&str, String> = item
         .fields()
@@ -296,14 +291,9 @@ fn write_the_versioned_fixture_for_the_pinned_loro() {
         !dir.join("versioned.loro").exists(),
         "the versioned fixture exists: fixtures are never rewritten"
     );
-    let versioned = Schema::new().kind(
-        "task",
-        KindSchema::new()
-            .field("title", FieldType::Scalar)
-            .field("status", FieldType::Scalar)
-            .version(2)
-            .writable_from(1),
-    );
+    let versioned = Schema::new()
+        .kind("task", KindSchema::new().field("title", FieldType::Scalar))
+        .lens(sidedb::Lens::new().add_field("task", "status", FieldType::Scalar, None));
     let mut store = Store::in_memory(versioned).unwrap();
     let id = store
         .put(

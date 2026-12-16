@@ -36,9 +36,12 @@
 //! - **A link** is a typed edge to another item, with its own [`LinkId`], so links two replicas add are both kept.
 //! - **A schema** ([`Schema`]) says which kinds exist and which fields and links each has, and which are indexed and
 //!   searched. A write it doesn't allow is refused. Fields a newer schema wrote are carried through untouched.
-//! - **A kind's version** ([`KindSchema::version`]) is recorded in every item and every commit sidedb writes. An item
-//!   a newer application wrote is read, and written only by an application at its floor or later
-//!   ([`KindSchema::writable_from`]); otherwise [`Error::NewerItem`].
+//! - **The schema lives in the database** (ADR-004): its versions are kept with the data and synced with it, each
+//!   version after the first a [`Lens`] from the one before (a kind or field added, dropped, renamed, or converted from
+//!   one type to another). An application opens the database at its own version, and every item reads at that
+//!   version, whichever wrote it: items are translated as they're read, never rewritten, so applications at different
+//!   versions share a database and all go on writing it. [`Store::set_schema`] and
+//!   [`Store::set_schema_in_repository`] add a version without one; [`Schema::stored`] opens at the database's own.
 //! - **A [`Change`]** is one commit: its fields, links and an optional message, kept in the item's [`History`].
 //! - **Derived data**: a [`Hook`] the application sets on the schema computes fields and [`Event`]s from an item and
 //!   its linked neighbors, after every write and merge. They're stored in the index, never in the document, so every
@@ -62,8 +65,8 @@
 //! # What changed, and when to sync
 //!
 //! [`Store::changes`] says which items changed after a [`Cursor`] (or [`Since::Now`]), and syncs first when the
-//! store's [`SyncPolicy`] says one is due, through the transport [`Store::sync_through`] attached. Every write, merge,
-//! migration and resolve goes in a change log in the store, so a store learns of another process's writes too.
+//! store's [`SyncPolicy`] says one is due, through the transport [`Store::sync_through`] attached. Every write, merge
+//! and resolve goes in a change log in the store, so a store learns of another process's writes too.
 //! A short command calls [`Store::sync_if_due`] before it exits: its own write is pushed at once.
 //!
 //! ```
@@ -160,17 +163,18 @@
 //!
 //! ```json
 //! {"sidedb_export":1,"items":[
-//! {"id":"…","kind":"task","deleted":false,"schema_version":2,"fields":{"title":"…","votes":2.0},"links":[{"id":"…","rel":"depends_on","target":"…","attrs":{}}],"history":{"commits":3,"peers":2,"first":1765843200000,"last":1765843260000,"trimmed":false}}
+//! {"id":"…","kind":"task","deleted":false,"schema_version":"0750c76c61e0ee80aea174a8425203e0","fields":{"title":"…","votes":2.0},"links":[{"id":"…","rel":"depends_on","target":"…","attrs":{}}],"history":{"commits":3,"peers":2,"first":1765843200000,"last":1765843260000,"trimmed":false}}
 //! ]}
 //! ```
 //!
 //! - Items come in creation order, deleted ones included.
 //! - A field's value is its JSON: a scalar as itself, text as a string, a list as an array, a counter as a number.
 //!   The schema says which. A float that isn't finite is `null`.
-//! - `schema_version` is the version of its kind the item was last written or migrated at, 0 when it records none.
+//! - Its fields are as the store's schema version reads them; `schema_version` is the version the item was last
+//!   written at ([`VersionId`]), `null` when it records none.
 //! - `first` and `last` are the history's first and last commit times in milliseconds since the Unix epoch, or `null`
-//!   when none was recorded. A change in a field's meaning would be a new `sidedb_export` number; a field added, as
-//!   `schema_version` was in 0.1, isn't.
+//!   when none was recorded. A change in a field's meaning would be a new `sidedb_export` number; a field added
+//!   isn't.
 
 mod change;
 mod changes;
@@ -197,7 +201,9 @@ pub use error::{Error, Result};
 pub use history::{Commit, CommitId, History, MalformedCommitId};
 pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
 pub use query::{Direction, Edge, Query};
-pub use schema::{FieldType, Kind, KindSchema, Schema};
+pub use schema::{
+    FieldType, Kind, KindSchema, Lens, MalformedVersionId, Mapping, Schema, SchemaChange, VersionId,
+};
 pub use store::{DatabaseSummary, Notice, RevertReport, Store, Update, Watch};
 pub use sync::{
     ConcurrentWrite, DataCommit, FolderTransport, GitDatabase, GitRepository, GitTransport,

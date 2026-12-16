@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{DatabaseSummary, delete_with, open_read_only_named, restore_with, summaries_in};
+use super::{
+    DatabaseSummary, delete_with, open_read_only_named, restore_with, set_schema_with, summaries_in,
+};
+use crate::SchemaChange;
 use crate::changes::Since;
 use crate::clock::SystemClock;
 use crate::{Change, Error, FieldType, KindSchema, Schema, Store};
@@ -115,7 +118,39 @@ fn a_database_no_application_opened_is_refused_by_name() {
         open_read_only_named(&folder, "ghost"),
         Err(Error::DatabaseNotFound(_))
     ));
+    assert!(matches!(
+        set_schema_with(&folder, "ghost", &rename(), &SystemClock),
+        Err(Error::DatabaseNotFound(_))
+    ));
     assert!(!folder.exists());
+}
+
+/// A change that renames the title
+fn rename() -> SchemaChange {
+    SchemaChange::new(crate::Lens::new().rename_field("task", "title", "name"))
+}
+
+#[test]
+fn a_databases_schema_is_changed_by_name_and_each_application_reads_at_its_version() {
+    let stores = tempdir();
+    let (folder, app) = named(&stores, "a", "tasks", 1);
+    drop(app);
+    let id = super::set_schema_in(&folder, "tasks", &rename()).unwrap();
+    // Read at its own schema, it is at the new version
+    let reader = open_read_only_named(&folder, "tasks").unwrap();
+    assert_eq!(reader.schema_version(), Some(&id));
+    let item = reader.query(&crate::Query::kind("task")).unwrap()[0];
+    assert!(reader.get(item).unwrap().unwrap().field("name").is_some());
+    drop(reader);
+    // The application still reads it at its own
+    let app = Store::open_named(&folder, "tasks", schema()).unwrap();
+    assert!(app.get(item).unwrap().unwrap().field("title").is_some());
+    drop(app);
+    // The same change again starts from the new head: the title is gone there
+    assert!(matches!(
+        set_schema_with(&folder, "tasks", &rename(), &SystemClock),
+        Err(Error::LensRefused { .. })
+    ));
 }
 
 #[test]

@@ -10,14 +10,6 @@ fn a_refusal_reads_back_its_text_and_other_text_reads_as_none() {
         Refusal::Corrupt,
         Refusal::WrongItem,
         Refusal::TooFarBehind,
-        Refusal::Migration {
-            step: 3,
-            error: "no field: owner: the kind task has none".to_owned(),
-        },
-        Refusal::Migration {
-            step: 1,
-            error: String::new(),
-        },
     ];
     for refusal in refusals {
         assert_eq!(
@@ -34,9 +26,10 @@ fn a_refusal_reads_back_its_text_and_other_text_reads_as_none() {
         "too_large:1",
         "too_large:x:1",
         "too_large:1:-1",
+        // A code migration's refusal, which a store before format 6 logged: no longer one
         "migration",
         "migration:1",
-        "migration:x:error",
+        "migration:3:no field",
     ] {
         assert_eq!(Refusal::decode(wrong), None, "{wrong:?}");
     }
@@ -57,13 +50,6 @@ fn a_refusal_says_why_in_words() {
         (
             Refusal::TooFarBehind,
             "one side's history was trimmed past the other's changes",
-        ),
-        (
-            Refusal::Migration {
-                step: 2,
-                error: "boom".to_owned(),
-            },
-            "the migration to version 2 failed: boom",
         ),
     ] {
         assert_eq!(refusal.to_string(), says);

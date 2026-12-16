@@ -8,8 +8,8 @@ use std::collections::HashMap;
 
 use loro::{LoroDoc, LoroValue};
 use sidedb::{
-    Change, DerivedData, FieldType, Hook, Item, ItemId, KindSchema, Neighbor, Query, RemoteItem,
-    Scalar, Schema, Store, SyncLimits, Transport, TransportError, Value, Version,
+    FieldType, ItemId, KindSchema, Lens, Mapping, Query, RemoteItem, Scalar, Schema, Store,
+    SyncLimits, Transport, TransportError, Version,
 };
 
 /// The fixtures written by the pinned Loro (S8): real documents a store already holds before the fuzzed ones arrive,
@@ -19,56 +19,53 @@ pub const FIXTURES: [&[u8]; 5] = [
     include_bytes!("../../tests/fixtures/loro-1.21.1/concurrent.loro"),
     include_bytes!("../../tests/fixtures/loro-1.21.1/deleted.loro"),
     include_bytes!("../../tests/fixtures/loro-1.21.1/shallow.loro"),
-    // An item at version 2 (design §2.6): its `schema` map and stamped commits, newer than the schema below
+    // An item that records an integer schema version, as sidedb wrote before ADR-004: it reads as recording none
     include_bytes!("../../tests/fixtures/loro-1.21.1/versioned.loro"),
 ];
 
+/// The fixtures' kinds, then a second version (ADR-004) whose lens renames, converts and adds fields: every fuzzed
+/// item is read through it, along each converted field's keys.
 pub fn schema() -> Schema {
-    Schema::new().kind(
-        "task",
-        KindSchema::new()
-            .field("title", FieldType::Scalar)
-            .field("estimate", FieldType::Scalar)
-            .field("done", FieldType::Scalar)
-            .field("tags", FieldType::Scalar)
-            .field("meta", FieldType::Scalar)
-            .field("status", FieldType::Scalar)
-            .field("description", FieldType::Text)
-            .field("notes", FieldType::List)
-            .field("votes", FieldType::Counter)
-            .link("depends_on", ["task"])
-            .index("status")
-            .index("estimate")
-            .search("description")
-            .version(2)
-            .writable_from(1),
-    )
-    .hook(Steps)
-}
-
-/// Version 2's step (design §2.6), run on every fuzzed item below it and on every one bringing commits stamped below
-/// it: whatever a document holds, it reads it as data and writes only what the schema takes, so a step never fails
-/// the sync. `status` follows a string `title`.
-#[derive(Debug)]
-pub struct Steps;
-
-impl Hook for Steps {
-    fn version(&self) -> &'static str {
-        "1"
-    }
-
-    fn derive(&self, _: &Item, _: &[Neighbor]) -> DerivedData {
-        DerivedData::new()
-    }
-
-    fn migrate(&self, item: &Item, to: u32) -> Option<Change> {
-        let title = item.field("title")?;
-        let Value::Scalar(scalar @ Scalar::String(_)) = title else {
-            return None;
-        };
-        (to == 2 && item.field("status") != Some(title))
-            .then(|| Change::update(item.id()).set("status", scalar.clone()))
-    }
+    let table = |pairs: &[(&str, &str)]| {
+        Mapping::Table(
+            pairs
+                .iter()
+                .map(|(from, to)| (Scalar::from(*from), Scalar::from(*to)))
+                .collect(),
+        )
+    };
+    Schema::new()
+        .kind(
+            "task",
+            KindSchema::new()
+                .field("title", FieldType::Scalar)
+                .field("estimate", FieldType::Scalar)
+                .field("done", FieldType::Scalar)
+                .field("tags", FieldType::Scalar)
+                .field("meta", FieldType::Scalar)
+                .field("status", FieldType::Scalar)
+                .field("description", FieldType::Text)
+                .field("notes", FieldType::List)
+                .field("votes", FieldType::Counter)
+                .link("depends_on", ["task"])
+                .index("status")
+                .index("estimate")
+                .search("description"),
+        )
+        .lens(
+            Lens::new()
+                .rename_field("task", "title", "name")
+                .convert_field(
+                    "task",
+                    "status",
+                    FieldType::Scalar,
+                    table(&[("todo", "open")]),
+                    table(&[("open", "todo")]),
+                )
+                .convert_field("task", "tags", FieldType::List, Mapping::Wrap, Mapping::Head)
+                .add_field("task", "priority", FieldType::Scalar, Some(Scalar::Int(4)))
+                .index("task", "priority"),
+        )
 }
 
 /// One document a transport lists: under an ID and a version it chose, neither of which need be true.
@@ -97,6 +94,12 @@ impl MemoryTransport {
             transport.documents.insert(listed.id, listed.document);
         }
         transport
+    }
+
+    /// What it holds for `id`, served or pushed.
+    #[must_use]
+    pub fn document(&self, id: ItemId) -> Option<&[u8]> {
+        self.documents.get(&id).map(Vec::as_slice)
     }
 }
 

@@ -6,7 +6,6 @@
 //!   snapshot, and every `FOLD_AT` of them are folded into a new snapshot;
 //! - `meta`: what the store keeps about itself (its replica's ID, the Loro that last wrote it, the name its application
 //!   opens it by, the deletions it applied);
-//! - `remigrate`: items an older application wrote, for the newer one's steps to run on again (design §2.6);
 //! - `change_log`, `change_conflicts` and `sync_state`: what changed, by whom, and the sync schedule every process on
 //!   the file shares (design §3.5);
 //! - `set_aside`: the database's record, and the items a deletion in force set aside (design §3.6);
@@ -26,8 +25,9 @@ use crate::{
 
 /// The file's format, in SQLite's `user_version`; a later sidedb that changes it migrates from every earlier one.
 /// 2 added `meta`, with the replica's ID; 3 added `remigrate`; 4 added the change log and the sync schedule; 5 added
-/// `set_aside`, for deleting a database (design §3.6).
-pub(crate) const FORMAT: i64 = 5;
+/// `set_aside`, for deleting a database (design §3.6); 6 dropped `remigrate` and the change log's `version`, which
+/// only the code migrations ADR-004 replaced used.
+pub(crate) const FORMAT: i64 = 6;
 
 /// The most rows the change log keeps: a write past it drops the oldest.
 pub(crate) const LOG_ROWS: i64 = 10_000;
@@ -56,9 +56,7 @@ const SCHEMA: &str = "
 /// Format 2's addition: what the store keeps about itself.
 const META: &str = "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;";
 
-/// Format 3's addition: items an application below their version wrote in this file, each with the lowest version
-/// that wrote it since, so a newer application runs its steps from there again (design §2.6). Kept apart from the
-/// index, which is rebuilt at will: no document says which of its writes are still to migrate.
+/// Format 3's addition, which format 6 drops: items an older application wrote, for a newer one's code migration.
 const REMIGRATE: &str = "
     CREATE TABLE remigrate (
         item TEXT PRIMARY KEY REFERENCES items (id),
@@ -66,7 +64,7 @@ const REMIGRATE: &str = "
     ) STRICT;
 ";
 
-/// Format 4's addition (design §3.5): a row per item a write, a merge, a migration or a resolve wrote, and per item a
+/// Format 4's addition (design §3.5): a row per item a write, a merge or a resolve wrote, and per item a
 /// sync refused (its `reason`); the concurrent writes a merge found, against its row; and the sync schedule, one row.
 /// `AUTOINCREMENT`, so a number is never used twice, also after rows are dropped.
 const CHANGES: &str = "
@@ -112,6 +110,12 @@ const SET_ASIDE: &str = "
     ) STRICT;
 ";
 
+/// Format 6's change: what only the code migrations used goes (ADR-004).
+const NO_MIGRATIONS: &str = "
+    DROP TABLE remigrate;
+    ALTER TABLE change_log DROP COLUMN version;
+";
+
 /// Opens the connection's database, creating the tables in an empty one.
 pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -123,9 +127,9 @@ pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let found: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     match found {
-        0..=4 => {
-            // Each format's additions, from the file's on
-            let additions = [SCHEMA, META, REMIGRATE, CHANGES, SET_ASIDE];
+        0..=5 => {
+            // Each format's changes, from the file's on
+            let additions = [SCHEMA, META, REMIGRATE, CHANGES, SET_ASIDE, NO_MIGRATIONS];
             let from = usize::try_from(found).unwrap_or(0);
             for sql in &additions[from..] {
                 tx.execute_batch(sql)?;
@@ -197,56 +201,6 @@ pub(crate) fn newer_loro(conn: &Connection) -> Result<Option<String>> {
             Ok(None)
         }
     }
-}
-
-/// Records that an application at `version`, below the item's, wrote it; the lowest such version is kept.
-pub(crate) fn mark_written_below(tx: &Transaction<'_>, id: ItemId, version: u32) -> Result<()> {
-    tx.execute(
-        "INSERT INTO remigrate (item, from_version) VALUES (?1, ?2)
-         ON CONFLICT (item) DO UPDATE SET from_version = min(from_version, excluded.from_version)",
-        params![id.to_string(), version],
-    )?;
-    Ok(())
-}
-
-/// Items of `kind` an application below `version` wrote, after `after`, in ID order, at most `limit`: each with the
-/// lowest version that wrote it.
-pub(crate) fn written_below(
-    conn: &Connection,
-    kind: &Kind,
-    version: u32,
-    after: Option<ItemId>,
-    limit: usize,
-) -> Result<Vec<(ItemId, u32)>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT r.item, r.from_version FROM remigrate r JOIN items i ON i.id = r.item
-         WHERE i.kind = ?1 AND r.from_version < ?2 AND r.item > ?3 ORDER BY r.item LIMIT ?4",
-    )?;
-    let after = after.map(|id| id.to_string()).unwrap_or_default();
-    let rows = stmt.query_map(
-        params![
-            kind.as_str(),
-            version,
-            after,
-            i64::try_from(limit).unwrap_or(i64::MAX)
-        ],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)),
-    )?;
-    let mut marked = Vec::new();
-    for row in rows {
-        let (id, from) = row?;
-        // Only sidedb writes the table, with IDs it formatted; one that doesn't parse is skipped, as the index does
-        if let Ok(id) = id.parse() {
-            marked.push((id, from));
-        }
-    }
-    Ok(marked)
-}
-
-/// Forgets the item's mark: its steps ran again from the version it named.
-pub(crate) fn clear_written_below(tx: &Transaction<'_>, id: ItemId) -> Result<()> {
-    tx.execute("DELETE FROM remigrate WHERE item = ?1", [id.to_string()])?;
-    Ok(())
 }
 
 /// Replaces the item's stored document with `doc` whole, its pending updates folded in: how a trimmed document
@@ -369,20 +323,13 @@ pub(crate) fn remove_item(
 ) -> Result<()> {
     let key = item.id().to_string();
     index::remove(tx, item.id())?;
-    tx.execute("DELETE FROM remigrate WHERE item = ?1", [&key])?;
     tx.execute("DELETE FROM updates WHERE item = ?1", [&key])?;
     tx.execute("DELETE FROM items WHERE id = ?1", [&key])?;
     let seq = tx
         .prepare_cached(
-            "INSERT INTO change_log (item, kind, version, deleted, source, time) VALUES (?1, ?2, ?3, 1, ?4, ?5)",
+            "INSERT INTO change_log (item, kind, deleted, source, time) VALUES (?1, ?2, 1, ?3, ?4)",
         )?
-        .insert(params![
-            key,
-            item.kind().as_str(),
-            item.schema_version(),
-            source.as_str(),
-            time
-        ])?;
+        .insert(params![key, item.kind().as_str(), source.as_str(), time])?;
     trim_log(tx, seq)
 }
 
@@ -481,12 +428,11 @@ pub(crate) fn log_change(
     // Cached: every write runs it
     let seq = tx
         .prepare_cached(
-            "INSERT INTO change_log (item, kind, version, deleted, source, time) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO change_log (item, kind, deleted, source, time) VALUES (?1, ?2, ?3, ?4, ?5)",
         )?
         .insert(params![
             item.id().to_string(),
             item.kind().as_str(),
-            item.schema_version(),
             item.is_deleted(),
             source.as_str(),
             time
@@ -504,7 +450,7 @@ pub(crate) fn log_refusal(
     time: i64,
 ) -> Result<()> {
     tx.execute(
-        "INSERT INTO change_log (item, kind, version, deleted, source, reason, time) VALUES (?1, ?2, 0, 0, ?3, ?4, ?5)",
+        "INSERT INTO change_log (item, kind, deleted, source, reason, time) VALUES (?1, ?2, 0, ?3, ?4, ?5)",
         params![
             id.to_string(),
             kind.map_or("", Kind::as_str),
@@ -591,7 +537,6 @@ pub(crate) struct LogRow {
     pub seq: i64,
     pub item: ItemId,
     pub kind: Kind,
-    pub version: u32,
     pub deleted: bool,
     /// What changed it; `Err` with the refusal for a row of an item a sync refused.
     pub source: std::result::Result<ChangeSource, Refusal>,
@@ -601,22 +546,21 @@ pub(crate) struct LogRow {
 /// or a reason it doesn't know) is left out.
 pub(crate) fn log_after(conn: &Connection, after: i64) -> Result<Vec<LogRow>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT seq, item, kind, version, deleted, source, reason FROM change_log WHERE seq > ?1 ORDER BY seq",
+        "SELECT seq, item, kind, deleted, source, reason FROM change_log WHERE seq > ?1 ORDER BY seq",
     )?;
     let rows = stmt.query_map([after], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
-            r.get::<_, u32>(3)?,
-            r.get::<_, bool>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, Option<String>>(6)?,
+            r.get::<_, bool>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(5)?,
         ))
     })?;
     let mut found = Vec::new();
     for row in rows {
-        let (seq, item, kind, version, deleted, source, reason) = row?;
+        let (seq, item, kind, deleted, source, reason) = row?;
         let source = if source == REFUSED {
             reason.as_deref().and_then(Refusal::decode).map(Err)
         } else {
@@ -627,7 +571,6 @@ pub(crate) fn log_after(conn: &Connection, after: i64) -> Result<Vec<LogRow>> {
                 seq,
                 item,
                 kind: Kind::new(kind),
-                version,
                 deleted,
                 source,
             });

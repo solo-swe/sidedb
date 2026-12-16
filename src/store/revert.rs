@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use loro::{ExportMode, Frontiers, LoroDoc};
 use rusqlite::Transaction;
 
-use super::{Committer, db, derive, migrate, put_in, sync};
+use super::{Committer, db, derive, put_in, sync};
 use crate::change::{ChangeTarget, FieldOp};
 use crate::{
     Change, CommitId, Error, FieldType, Item, ItemId, KindSchema, PastState, RefusedItem, Result,
@@ -30,8 +30,6 @@ pub struct RevertReport {
     pub unchanged: Vec<ItemId>,
     /// Items this store lacked, imported as they were.
     pub imported: Vec<ItemId>,
-    /// Items a newer application wrote, which this one may not write (design §2.6): left alone.
-    pub newer: Vec<ItemId>,
     /// Items of a kind the schema doesn't have: left alone.
     pub unknown_kind: Vec<ItemId>,
     /// Items with fields or link relations the schema doesn't know (a newer application's) that differed from the past:
@@ -126,19 +124,17 @@ pub(super) fn revert(
             }
             continue;
         };
-        let current = Item::read(id, &doc)?;
+        let current = schema.read(id, &doc)?;
         let Some(kind_schema) = schema.get(current.kind()) else {
             report.unknown_kind.push(id);
             continue;
         };
-        if current.writable_from() > kind_schema.schema_version() {
-            report.newer.push(id);
-            continue;
-        }
         let (ops, created_since) = match past {
             None => (tombstone(true, current.is_deleted()), true),
             Some(past) => {
-                let past = today_shape(tx, schema, kind_schema, id, past)?;
+                // At the store's version, whatever version wrote it (ADR-004): a field a lens renamed or converted
+                // since is compared under its name now
+                let past = schema.read(id, past)?;
                 if past.kind() != current.kind() {
                     report.refused.push(RefusedItem {
                         item: id,
@@ -177,31 +173,6 @@ pub(super) fn revert(
     }
     derive::refresh(tx, schema, &touched)?;
     Ok(report)
-}
-
-/// The past item in today's shape: read from a fork of its document, never the store's, after the migration's steps
-/// from its version (design §2.6), so a field a later version moved is compared where it is now.
-fn today_shape(
-    tx: &Transaction<'_>,
-    schema: &Schema,
-    kind_schema: &KindSchema,
-    id: ItemId,
-    past: &LoroDoc,
-) -> Result<Item> {
-    let scratch = past.fork();
-    let read = Item::read(id, &scratch)?;
-    if read.schema_version() < kind_schema.schema_version() {
-        migrate::run_steps(
-            tx,
-            &scratch,
-            id,
-            (schema, kind_schema),
-            read.schema_version(),
-        )?;
-        scratch.commit();
-        return Item::read(id, &scratch);
-    }
-    Ok(read)
 }
 
 /// The operations that make `current` what `past` was, and whether something the schema doesn't know differed.

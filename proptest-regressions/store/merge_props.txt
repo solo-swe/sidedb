@@ -6,3 +6,5 @@
 # everyone who runs the test benefits from these saved cases.
 cc 38c2bef43369f07d8f4df44290e62f6a80b4b69f57d8c7306fce9f8880667e1b # shrinks to (actions, writable) = ([Edit(0, Owner(2)), Edit(0, Priority(0)), Merge { into: 0, from: 0 }, Merge { into: 0, from: 1 }], false)
 cc 80a037418e939397821f21308078da1f8c3a9059c97a932353c54670d0883d10 # shrinks to (actions, writable) = ([SharedFile(1)], true)
+cc feb690c0545eef57129db4dbe39a57de7837695a1acdf7834c390fb2ca1d8328 # shrinks to actions = [Edit(1, Priority(0))]
+cc 1e398b93e4cdaa2c981c40d2842cd40a54957786a2462d64c0b13a889b4270b9 # shrinks to actions = [SharedFile(1), Edit(1, Owner(0)), SharedFile(1)]

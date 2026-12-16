@@ -8,7 +8,7 @@ use std::time::Duration;
 use super::Store;
 use super::changes::stopped;
 use crate::changes::{ChangeSource, Cursor, ItemChange, Since, SyncStatus};
-use crate::{ConcurrentWrite, Item, ItemId, Kind, KindSchema, Query, Refusal, Result};
+use crate::{ConcurrentWrite, Item, ItemId, Kind, Query, Refusal, Result};
 
 /// One thing for a watching application to do, handed to [`Store::watch`]'s closure.
 #[derive(Debug, Clone)]
@@ -17,13 +17,12 @@ pub enum Update<'a> {
     /// Clear what is shown: every item the store holds follows as [`Update::Show`]. First, and again after the store
     /// lost track of what changed (away longer than its log keeps).
     Reset,
-    /// An item to show, new, changed or migrated, already read; never a deleted one.
+    /// An item to show, new or changed, already read at the store's schema version; never a deleted one.
     Show {
         item: &'a Item,
-        /// `false` for an item a newer version of the application wrote and this one may not write (design §2.6), and
-        /// in a store that may not write.
+        /// `false` in a store that may not write; any item is writable in one that may (ADR-004).
         writable: bool,
-        /// A pull changed it: someone else's edit, not this file's own or a migration alone.
+        /// A pull changed it: someone else's edit, not this file's own.
         from_elsewhere: bool,
         /// What two replicas wrote differently, found by the merges since it was last shown (design §3.3).
         conflicts: &'a [ConcurrentWrite],
@@ -44,9 +43,10 @@ pub enum Update<'a> {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Notice {
-    /// Items a newer version of the application changed: shown, maybe not writable.
+    /// Items a newer schema version wrote (ADR-004): shown and writable as this version reads them, though they may
+    /// hold fields it doesn't show.
     NewerVersion { items: Vec<ItemId> },
-    /// What a sync didn't take from the remote, and why (a migration step failing included).
+    /// What a sync didn't take from the remote, and why.
     NotTaken { item: ItemId, reason: Refusal },
 }
 
@@ -54,11 +54,11 @@ impl fmt::Display for Notice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NewerVersion { items } if items.len() == 1 => f.write_str(
-                "1 item was changed by a newer version of this application: update it to edit the item",
+                "1 item was changed by a newer version of this application: update it to see all of it",
             ),
             Self::NewerVersion { items } => write!(
                 f,
-                "{} items were changed by a newer version of this application: update it to edit them",
+                "{} items were changed by a newer version of this application: update it to see all of them",
                 items.len()
             ),
             Self::NotTaken { item, reason } => {
@@ -160,7 +160,7 @@ impl<'a> Watch<'a> {
                     if let Some(item) = store.get(id)?
                         && kinds.as_ref().is_none_or(|k| k.contains(item.kind()))
                     {
-                        let writable = store.may_write(&item);
+                        let writable = store.may_write();
                         update(Update::Show {
                             item: &item,
                             writable,
@@ -183,11 +183,12 @@ impl<'a> Watch<'a> {
                 for change in &watched {
                     store.show(change, &mut update)?;
                 }
-                let newer: Vec<ItemId> = watched
-                    .iter()
-                    .filter(|c| store.newer_than_mine(c))
-                    .map(|c| c.id)
-                    .collect();
+                let mut newer = Vec::new();
+                for change in &watched {
+                    if store.newer_than_mine(change.id)? {
+                        newer.push(change.id);
+                    }
+                }
                 if !newer.is_empty() {
                     update(Update::Notice(Notice::NewerVersion { items: newer }));
                 }
@@ -224,7 +225,7 @@ impl Store {
         match self.get(change.id)? {
             Some(item) if !item.is_deleted() => update(Update::Show {
                 item: &item,
-                writable: self.may_write(&item),
+                writable: self.may_write(),
                 from_elsewhere: change.sources.contains(&ChangeSource::Pull),
                 conflicts: &change.concurrent_writes,
             }),
@@ -233,23 +234,18 @@ impl Store {
         Ok(())
     }
 
-    /// Whether this store may write the item: it may write at all, and the item's floor isn't above the application's
-    /// version of its kind (design §2.6).
-    fn may_write(&self, item: &Item) -> bool {
+    /// Whether this store may write the item: any item is, at any version (ADR-004), when the store may write at all.
+    fn may_write(&self) -> bool {
         self.read_only.is_none()
-            && item.writable_from()
-                <= self
-                    .schema
-                    .get(item.kind())
-                    .map_or(0, KindSchema::schema_version)
     }
 
-    /// Whether a newer version of the application than this one wrote the change: its kind is the application's, at a
-    /// lower version.
-    fn newer_than_mine(&self, change: &ItemChange) -> bool {
-        self.schema
-            .get(&change.kind)
-            .is_some_and(|kind| change.schema_version > kind.schema_version())
+    /// Whether a schema version this one doesn't know, a later one, last wrote the item: it may hold what this
+    /// application doesn't show.
+    fn newer_than_mine(&self, id: ItemId) -> Result<bool> {
+        Ok(self
+            .get(id)?
+            .and_then(|item| item.schema_version().cloned())
+            .is_some_and(|version| !self.knows_version(&version)))
     }
 }
 

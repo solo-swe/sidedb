@@ -35,6 +35,9 @@ include = ["src/**", "README.md", "LICENSE", "Cargo.toml"]
 loro = "=1.21.1"
 # Bundled SQLite, built with FTS5 (design §2.4)
 rusqlite = { version = "0.44", features = ["bundled"] }
+# The schema's JSON form (ADR-004): a schema file `sidedb setschema` reads, and the versions the database keeps
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 # Item and link IDs: UUID v7 (design §2.1)
 uuid = { version = "1", default-features = false, features = ["v7", "std"] }

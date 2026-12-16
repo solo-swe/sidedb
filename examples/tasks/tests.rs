@@ -589,7 +589,7 @@ fn two_stores_sync_through_a_folder_and_report_what_both_changed() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
-/// What a build before version 2 wrote: labels as typed.
+/// What an earlier build of the example wrote: labels as typed.
 fn add_as_typed(store: &mut Store, title: &str, labels: &[&str]) -> ItemId {
     store
         .put(
@@ -610,31 +610,30 @@ fn labels_of(store: &Store, id: ItemId) -> Vec<String> {
 }
 
 #[test]
-fn a_task_an_older_build_wrote_migrates_to_lower_case_labels_and_lists_by_them() {
+fn a_task_an_older_build_wrote_reads_with_lower_case_labels_and_lists_by_them() {
     let folder = std::env::temp_dir().join(format!(
-        "sidedb-example-migrate-{}",
+        "sidedb-example-labels-{}",
         model::short_id(add(&mut store(), "x"))
     ));
     let path = folder.to_str().unwrap().to_owned();
-    let mut old = Store::in_memory(model::schema_at(0)).unwrap();
+    let mut old = store();
     let mixed = add_as_typed(&mut old, "Pay the bills", &["Bills", "bills", "Home"]);
     let lower = add_as_typed(&mut old, "Read", &["reading"]);
     let none = add_as_typed(&mut old, "Rest", &[]);
-    assert_eq!(labels_of(&old, mixed), ["Bills", "bills", "Home"]);
     lines(&mut old, &["sync", "--folder", &path]);
 
-    // The current build pulls them: each is migrated as the merge brings it
+    // The current build pulls them, and reads their labels as it writes them; the documents keep what was typed
     let mut new = store();
     lines(&mut new, &["sync", "--folder", &path]);
     assert_eq!(labels_of(&new, mixed), ["bills", "home"]);
     assert_eq!(labels_of(&new, lower), ["reading"]);
     assert!(labels_of(&new, none).is_empty());
-    for id in [mixed, lower, none] {
-        assert_eq!(
-            new.get(id).unwrap().unwrap().schema_version(),
-            model::TASK_VERSION
-        );
-    }
+    assert_eq!(
+        new.get(mixed).unwrap().unwrap().field("labels"),
+        Some(&sidedb::Value::Scalar(Scalar::List(
+            ["Bills", "bills", "Home"].map(Scalar::from).to_vec()
+        )))
+    );
     assert_eq!(
         lines(&mut new, &["labels"]),
         ["@bills  1", "@home  1", "@reading  1"]
@@ -661,7 +660,7 @@ fn a_task_an_older_build_wrote_migrates_to_lower_case_labels_and_lists_by_them()
     );
     assert_eq!(labels_of(&new, mixed), ["bills", "urgent"]);
 
-    // The older build may still write a task at version 2: what it writes as typed is lowercased at the next merge
+    // The older build may still write the task: what it writes as typed reads in lower case
     lines(&mut new, &["sync", "--folder", &path]);
     lines(&mut old, &["sync", "--folder", &path]);
     assert_eq!(labels_of(&old, mixed), ["bills", "urgent"]);
@@ -792,7 +791,6 @@ fn a_revert_report_says_what_changed_and_what_was_left() {
     let mut report = RevertReport::default();
     report.changed = vec![id, id];
     report.deleted = vec![id];
-    report.newer = vec![id];
     report.refused = vec![sidedb::RefusedItem {
         item: id,
         reason: sidedb::Refusal::WrongItem,
@@ -801,7 +799,6 @@ fn a_revert_report_says_what_changed_and_what_was_left() {
         revert_lines(&report, "v1"),
         [
             "back to v1: 2 changed, 1 removed (created since), 0 as they were, 0 brought in",
-            "left aaaa0001: a newer version of tasks wrote it",
             "refused aaaa0001: its document holds another item",
             "sync to share it"
         ]

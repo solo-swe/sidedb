@@ -4,6 +4,7 @@
 //! - `sidedb listdbs [--include-deleted]` lists the clone's databases;
 //! - `sidedb deletedb <NAME>` deletes one, and `sidedb restoredb <NAME>` undoes its latest deletion: changes like any
 //!   other, which its next sync carries to every replica;
+//! - `sidedb setschema <NAME> <FILE>` adds a version to its schema (ADR-004), shared the same way;
 //! - `sidedb export --json [--db <NAME>] [ID ...]` prints its items; with `--at <commit or tag>`, as they were at a
 //!   commit its syncs shared (§4.5), which `sidedb log [--db <NAME>] [--limit N]` lists.
 
@@ -13,7 +14,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use sidedb::{DatabaseSummary, GitDatabase, GitRepository, ItemId, Store};
+use sidedb::{DatabaseSummary, GitDatabase, GitRepository, ItemId, SchemaChange, Store};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -46,6 +47,14 @@ enum Command {
     Restoredb {
         /// The database's name, as listdbs --include-deleted lists it
         name: String,
+    },
+    /// Add a version to a database's schema, from a JSON file: its first kinds, or a lens from its latest version. Each
+    /// application goes on reading it at its own version; its next sync shares the new one with every replica
+    Setschema {
+        /// The database's name, as listdbs lists it
+        name: String,
+        /// The schema change, JSON: {"kinds": {...}}, or {"lens": [...]} with an optional "parent" version
+        file: PathBuf,
     },
     /// Print a database's items as JSON, deleted ones too: their fields, links and a summary of their history
     Export {
@@ -119,6 +128,20 @@ fn run(folder: &Path, command: Command, out: &mut dyn Write) -> anyhow::Result<E
                 .with_context(|| format!("restoring {name}"))?;
             writeln!(out, "restored {name}: {} back", items(restored))
                 .context("writing to stdout")?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Setschema { name, file } => {
+            let json = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let change = SchemaChange::from_json(&json)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let version = Store::set_schema_in_repository(folder, &name, &change)
+                .with_context(|| format!("changing the schema of {name}"))?;
+            writeln!(
+                out,
+                "set the schema of {name}: version {version}, shared by its next sync"
+            )
+            .context("writing to stdout")?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Export {

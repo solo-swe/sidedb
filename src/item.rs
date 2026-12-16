@@ -7,9 +7,10 @@
 //!   containers, not containers inside `fields`: two replicas creating the same child container concurrently would
 //!   keep only one of them, and a root container is the same container on every replica;
 //! - the root map `links`: link ID → `{rel, target, attrs}`, kept whole, so two replicas adding links keep both;
-//! - the root map `schema` (design §2.6): one key per version of its kind the item was written or migrated at, its
-//!   decimal number, with that version's floor (the oldest version that may still write it) as the value. Keys only
-//!   accumulate, so a merge keeps the highest; an item without the map is at version 0.
+//! - the root map `schema` (ADR-004): `version`, the schema version its last write was made under.
+//!
+//! Fields are held under their physical keys (ADR-004): [`Item::read`] reads them so, and the store reads an item at
+//! its schema's version, by name ([`Schema::read`](crate::Schema)).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -18,7 +19,7 @@ use std::str::FromStr;
 use loro::{LoroDoc, LoroValue};
 use uuid::Uuid;
 
-use crate::{Error, Kind, Result, Scalar, Value};
+use crate::{Error, Kind, Result, Scalar, Value, VersionId};
 
 pub(crate) const ITEM: &str = "item";
 pub(crate) const FIELDS: &str = "fields";
@@ -37,30 +38,9 @@ impl ItemId {
     pub(crate) const DATABASE: Self = Self(Uuid::nil());
 }
 
-/// A link's own ID, a UUID v7, so links two replicas add concurrently never collide; a UUID v8 for a link a migration
-/// adds, the same on every replica (design §2.6).
+/// A link's own ID, a UUID v7, so links two replicas add concurrently never collide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LinkId(Uuid);
-
-impl LinkId {
-    /// The ID of the link a migration step to version `step` adds from `item` to `target`: derived from those, so two
-    /// replicas migrating the same item add one link. Two FNV-1a hashes of them make its 128 bits; no secret is at
-    /// stake, only that different links get different IDs.
-    pub(crate) fn of_migration(item: ItemId, rel: &str, target: ItemId, step: u32) -> Self {
-        let named = format!("{item}\0{rel}\0{target}\0{step}");
-        let hash = |seed: &[u8]| {
-            seed.iter()
-                .chain(named.as_bytes())
-                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-                    (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-                })
-        };
-        let mut bytes = [0; 16];
-        bytes[..8].copy_from_slice(&hash(b"").to_be_bytes());
-        bytes[8..].copy_from_slice(&hash(b"sidedb link\0").to_be_bytes());
-        Self(uuid::Builder::from_custom_bytes(bytes).into_uuid())
-    }
-}
 
 macro_rules! uuid_id {
     ($name:ident) => {
@@ -108,10 +88,10 @@ pub struct Link {
     pub attrs: BTreeMap<String, Scalar>,
 }
 
-/// An item as read from its document: a copy, which later writes don't change.
+/// An item as read from its document, at the store's schema version: a copy, which later writes don't change.
 ///
-/// Every field the document holds is here, also those the application's schema doesn't know (written by a newer
-/// version of it): sidedb carries them through untouched.
+/// Every field the document holds is here, by its name at that version; one the version doesn't know (a newer
+/// version's), by the key the document holds it under: sidedb carries it through untouched.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
     id: ItemId,
@@ -119,23 +99,28 @@ pub struct Item {
     deleted: bool,
     fields: BTreeMap<String, Value>,
     links: BTreeMap<LinkId, Link>,
-    version: u32,
-    floor: u32,
+    version: Option<VersionId>,
 }
 
 impl Item {
-    /// The version of its kind it was last written or migrated at (design §2.6); 0 for an item that records none.
+    /// The schema version its last write was made under (ADR-004); `None` for an item that records none.
     #[must_use]
-    pub fn schema_version(&self) -> u32 {
-        self.version
+    pub fn schema_version(&self) -> Option<&VersionId> {
+        self.version.as_ref()
     }
 
-    /// The oldest version of its kind that may write it: its version's floor, as the application that wrote that
-    /// version declared it ([`KindSchema::writable_from`](crate::KindSchema::writable_from)).
-    #[must_use]
-    pub fn writable_from(&self) -> u32 {
-        self.floor
+    /// Its fields by physical key, as the document holds them, before it's read at a version.
+    pub(crate) fn raw_fields(&self) -> &BTreeMap<String, Value> {
+        &self.fields
     }
+
+    /// The item read at a version: its kind's name and its fields there.
+    pub(crate) fn viewed_as(mut self, kind: Kind, fields: BTreeMap<String, Value>) -> Self {
+        self.kind = kind;
+        self.fields = fields;
+        self
+    }
+
     #[must_use]
     pub fn id(&self) -> ItemId {
         self.id
@@ -183,10 +168,13 @@ impl Item {
         }
         let kind = Kind::new(meta.get("kind").and_then(as_str).ok_or_else(malformed)?);
         let deleted = matches!(meta.get("deleted"), Some(LoroValue::Bool(true)));
-        let (version, floor) = match roots.get(SCHEMA) {
-            None => (0, 0),
-            Some(value) => read_versions(value).ok_or_else(malformed)?,
-        };
+        // A version that doesn't read is no version: the item reads as any other, by its keys
+        let version = roots
+            .get(SCHEMA)
+            .and_then(as_map)
+            .and_then(|schema| schema.get(VERSION))
+            .and_then(as_str)
+            .and_then(|version| version.parse().ok());
 
         let mut fields = BTreeMap::new();
         for (name, value) in roots.iter() {
@@ -227,36 +215,12 @@ impl Item {
             fields,
             links,
             version,
-            floor,
         })
     }
 }
 
-/// The item's version and its floor from its `schema` map: the highest key, and that key's value. `None` when the map
-/// isn't one, or holds a key that isn't a version written as sidedb writes it (decimal, no sign, no leading zero) or a
-/// value that isn't a version at most its key: data from a remote, checked before it's trusted (design §5).
-fn read_versions(value: &LoroValue) -> Option<(u32, u32)> {
-    let mut highest = (0, 0);
-    for (key, floor) in as_map(value)?.iter() {
-        let version: u32 = key.parse().ok()?;
-        if version.to_string() != *key {
-            return None;
-        }
-        let LoroValue::I64(floor) = floor else {
-            return None;
-        };
-        let floor = u32::try_from(*floor).ok().filter(|f| *f <= version)?;
-        if version >= highest.0 {
-            highest = (version, floor);
-        }
-    }
-    Some(highest)
-}
-
-/// The `schema` map's entry for `version` with its `floor`, as [`read_versions`] reads it back.
-pub(crate) fn version_entry(version: u32, floor: u32) -> (String, LoroValue) {
-    (version.to_string(), LoroValue::I64(i64::from(floor)))
-}
+/// The `schema` map's key for the version a write was made under.
+pub(crate) const VERSION: &str = "version";
 
 pub(crate) fn link_value(link: &Link) -> LoroValue {
     let attrs = Scalar::Map(link.attrs.clone());
@@ -313,24 +277,6 @@ mod tests {
         assert_eq!(id.to_string().parse::<ItemId>().unwrap(), id);
         let link = LinkId::generate();
         assert_eq!(link.to_string().parse::<LinkId>().unwrap(), link);
-    }
-
-    #[test]
-    fn a_migrations_link_id_is_the_same_for_the_same_link_and_differs_otherwise() {
-        let (item, target, other) = (ItemId::generate(), ItemId::generate(), ItemId::generate());
-        let id = LinkId::of_migration(item, "owner", target, 2);
-        assert_eq!(LinkId::of_migration(item, "owner", target, 2), id);
-        let others = [
-            LinkId::of_migration(target, "owner", item, 2),
-            LinkId::of_migration(item, "owners", target, 2),
-            LinkId::of_migration(item, "owner", other, 2),
-            LinkId::of_migration(item, "owner", target, 3),
-        ];
-        let mut all: std::collections::BTreeSet<LinkId> = others.into_iter().collect();
-        all.insert(id);
-        assert_eq!(all.len(), 5);
-        // Its text parses back, as any link's ID does
-        assert_eq!(id.to_string().parse::<LinkId>().unwrap(), id);
     }
 
     #[test]
@@ -446,98 +392,42 @@ mod tests {
         }
     }
 
-    /// A task's document whose `schema` map holds `entries`
-    /// A `schema` map's entries, as a test writes them
-    type Entries<'a> = &'a [(&'a str, LoroValue)];
-
-    fn versioned(id: ItemId, entries: Entries) -> LoroDoc {
-        let doc = LoroDoc::new();
-        let meta = doc.get_map(ITEM);
-        meta.insert("id", id.to_string()).unwrap();
-        meta.insert("kind", "task").unwrap();
-        let schema = doc.get_map(SCHEMA);
-        for (key, value) in entries {
-            schema.insert(key, value.clone()).unwrap();
-        }
-        doc
-    }
-
     #[test]
-    fn an_items_version_is_its_highest_key_and_its_floor_that_keys_value() {
+    fn an_items_version_is_the_one_its_schema_map_names_and_anything_else_is_none() {
         let id = ItemId::generate();
-        let cases: [(Entries, (u32, u32)); 6] = [
-            (&[], (0, 0)),
-            (&[("0", LoroValue::I64(0))], (0, 0)),
-            (&[("1", LoroValue::I64(1))], (1, 1)),
-            (&[("3", LoroValue::I64(1))], (3, 1)),
-            // Keys accumulate as an item is migrated: the highest decides, compared as numbers, not as text
+        let version = "0123456789abcdef0123456789abcdef";
+        let doc_with = |schema: Option<LoroValue>| {
+            let doc = LoroDoc::new();
+            let meta = doc.get_map(ITEM);
+            meta.insert("id", id.to_string()).unwrap();
+            meta.insert("kind", "task").unwrap();
+            match schema {
+                Some(LoroValue::List(_)) => {
+                    doc.get_list(SCHEMA).push(version).unwrap();
+                }
+                Some(value) => {
+                    doc.get_map(SCHEMA).insert(VERSION, value).unwrap();
+                }
+                None => {}
+            }
+            doc
+        };
+        let cases: [(&str, Option<LoroValue>, Option<&str>); 6] = [
+            ("none recorded", None, None),
+            ("a version", Some(version.into()), Some(version)),
+            ("not a version's name", Some("v2".into()), None),
+            ("upper-case hex", Some(version.to_uppercase().into()), None),
+            ("not text", Some(LoroValue::I64(2)), None),
+            // Read as data from a remote: the item still reads, by its keys
             (
-                &[
-                    ("1", LoroValue::I64(1)),
-                    ("10", LoroValue::I64(4)),
-                    ("9", LoroValue::I64(9)),
-                ],
-                (10, 4),
-            ),
-            (&[("4294967295", LoroValue::I64(0))], (u32::MAX, 0)),
-        ];
-        for (entries, want) in cases {
-            let item = Item::read(id, &versioned(id, entries)).unwrap();
-            assert_eq!(
-                (item.schema_version(), item.writable_from()),
-                want,
-                "{entries:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_schema_map_that_isnt_as_sidedb_writes_it_is_malformed() {
-        let id = ItemId::generate();
-        let cases: [(&str, Entries); 12] = [
-            ("a key that isn't a number", &[("two", LoroValue::I64(1))]),
-            ("an empty key", &[("", LoroValue::I64(0))]),
-            ("a negative key", &[("-1", LoroValue::I64(0))]),
-            ("a signed key", &[("+2", LoroValue::I64(1))]),
-            ("a leading zero", &[("02", LoroValue::I64(1))]),
-            ("a key past u32", &[("4294967296", LoroValue::I64(1))]),
-            (
-                "a value that isn't a number",
-                &[("2", LoroValue::Bool(true))],
-            ),
-            ("a value as text", &[("2", LoroValue::String("1".into()))]),
-            ("a float value", &[("2", LoroValue::Double(1.0))]),
-            ("a negative value", &[("2", LoroValue::I64(-1))]),
-            ("a value above its key", &[("2", LoroValue::I64(3))]),
-            (
-                "one bad key among good ones",
-                &[("1", LoroValue::I64(1)), ("x", LoroValue::I64(1))],
+                "a list for the map",
+                Some(LoroValue::List(vec![].into())),
+                None,
             ),
         ];
-        let read: Vec<&str> = cases
-            .into_iter()
-            // Reading fails only as `MalformedDocument`: the other tests above say so
-            .filter(|(_, entries)| Item::read(id, &versioned(id, entries)).is_ok())
-            .map(|(case, _)| case)
-            .collect();
-        assert_eq!(read, Vec::<&str>::new(), "read as an item");
-        // The root holds a list named `schema`, not a map
-        let doc = LoroDoc::new();
-        let meta = doc.get_map(ITEM);
-        meta.insert("id", id.to_string()).unwrap();
-        meta.insert("kind", "task").unwrap();
-        doc.get_list(SCHEMA).push(1).unwrap();
-        assert!(matches!(
-            Item::read(id, &doc),
-            Err(Error::MalformedDocument(_))
-        ));
-    }
-
-    #[test]
-    fn a_version_entry_reads_back() {
-        let id = ItemId::generate();
-        let (key, value) = version_entry(7, 2);
-        let item = Item::read(id, &versioned(id, &[(&key, value)])).unwrap();
-        assert_eq!((item.schema_version(), item.writable_from()), (7, 2));
+        for (case, schema, want) in cases {
+            let item = Item::read(id, &doc_with(schema)).unwrap();
+            assert_eq!(item.schema_version().map(VersionId::as_str), want, "{case}");
+        }
     }
 }

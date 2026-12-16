@@ -58,6 +58,11 @@ fn the_database_commands_take_a_name_and_listdbs_may_include_deleted_ones() {
     assert!(matches!(cli.command, Command::Deletedb { name } if name == "tasks"));
     let cli = Cli::try_parse_from(["sidedb", "restoredb", "tasks"]).unwrap();
     assert!(matches!(cli.command, Command::Restoredb { name } if name == "tasks"));
+    let cli = Cli::try_parse_from(["sidedb", "setschema", "tasks", "change.json"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Command::Setschema { name, file } if name == "tasks" && file == Path::new("change.json")
+    ));
 }
 
 #[test]
@@ -166,8 +171,11 @@ fn a_time_reads_as_its_utc_date_and_time() {
 
 #[test]
 fn wrong_arguments_are_refused() {
-    let cases: [&[&str]; 20] = [
+    let cases: [&[&str]; 23] = [
         &["sidedb"],
+        &["sidedb", "setschema"],
+        &["sidedb", "setschema", "tasks"],
+        &["sidedb", "setschema", "tasks", "a.json", "b.json"],
         &["sidedb", "deletedb"],
         &["sidedb", "restoredb"],
         &["sidedb", "deletedb", "a", "b"],

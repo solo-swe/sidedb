@@ -33,5 +33,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "schema_record"
+path = "fuzz_targets/schema_record.rs"
+test = false
+doc = false
+bench = false
+
 [profile.release]
 debug = 1

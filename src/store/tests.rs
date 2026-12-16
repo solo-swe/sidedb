@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::clock::FakeClock;
-use crate::{FieldType, LinkId, Scalar, Value};
+use crate::{FieldType, Lens, LinkId, Mapping, Scalar, Value};
 
 fn schema() -> Schema {
     Schema::new()
@@ -378,24 +378,25 @@ fn a_store_keeps_its_replica_across_opens_and_each_file_has_its_own() {
 
 #[test]
 fn a_store_of_an_earlier_format_is_migrated() {
-    // What each format lacked: 1 had no meta table, 2 no remigrate table, 3 no change log or sync schedule, 4 no
-    // set-aside documents
+    // What each format had or lacked: 1 had no meta table, 2 no remigrate table, 3 no change log or sync schedule, 4
+    // no set-aside documents; 3 to 5 had the remigrate table and 4 and 5 the change log's version, which 6 dropped
+    const REMIGRATE: &str = "CREATE TABLE remigrate (item TEXT PRIMARY KEY REFERENCES items (id), \
+                             from_version INTEGER NOT NULL) STRICT;";
+    const VERSION: &str = "ALTER TABLE change_log ADD COLUMN version INTEGER NOT NULL DEFAULT 0;";
     const CHANGES: &str = "DROP TABLE set_aside; DROP TABLE change_conflicts; DROP TABLE change_log; \
                            DROP TABLE sync_state;";
     let earlier = [
+        (5, format!("{REMIGRATE} {VERSION} PRAGMA user_version = 5;")),
         (
             4,
-            "DROP TABLE set_aside; PRAGMA user_version = 4;".to_owned(),
+            format!("{REMIGRATE} {VERSION} DROP TABLE set_aside; PRAGMA user_version = 4;"),
         ),
         (
             1,
-            format!("{CHANGES} DROP TABLE remigrate; DROP TABLE meta; PRAGMA user_version = 1;"),
+            format!("{CHANGES} DROP TABLE meta; PRAGMA user_version = 1;"),
         ),
-        (
-            2,
-            format!("{CHANGES} DROP TABLE remigrate; PRAGMA user_version = 2;"),
-        ),
-        (3, format!("{CHANGES} PRAGMA user_version = 3;")),
+        (2, format!("{CHANGES} PRAGMA user_version = 2;")),
+        (3, format!("{CHANGES} {REMIGRATE} PRAGMA user_version = 3;")),
     ];
     for (format, undo) in earlier {
         let dir = tempdir();
@@ -420,11 +421,17 @@ fn a_store_of_an_earlier_format_is_migrated() {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(found, db::FORMAT, "format {format}");
-        let marks: i64 = conn
-            .query_row("SELECT count(*) FROM remigrate", [], |r| r.get(0))
+        // What only the code migrations used is gone
+        let gone: i64 = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE name = 'remigrate')
+                      + (SELECT count(*) FROM pragma_table_info('change_log') WHERE name = 'version')",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(marks, 0, "format {format}");
-        // A log made by the migration starts empty, one of format 4 keeps its write; no sync yet either way
+        assert_eq!(gone, 0, "format {format}");
+        // A log made by the migration starts empty, one of format 4 or 5 keeps its write; no sync yet either way
         let (logged, attempt): (i64, Option<i64>) = conn
             .query_row(
                 "SELECT (SELECT count(*) FROM change_log), last_attempt FROM sync_state",
@@ -432,7 +439,7 @@ fn a_store_of_an_earlier_format_is_migrated() {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        let kept = i64::from(format == 4);
+        let kept = i64::from(format >= 4);
         assert_eq!((logged, attempt), (kept, None), "format {format}");
         drop(conn);
         assert_eq!(Store::open(&path, schema()).unwrap().replica(), replica);
@@ -707,16 +714,10 @@ fn the_message_is_kept_in_the_history() {
     let change = doc
         .get_change(doc.oplog_frontiers().as_single().unwrap())
         .unwrap();
-    // In the document, after sidedb's line with the writer's version; in the history, the application's alone
-    assert_eq!(
-        change.message.as_deref(),
-        Some("sidedb:v0\ncreate the task")
-    );
+    // The application's message, as it gave it, in the document and in the history
+    assert_eq!(change.message.as_deref(), Some("create the task"));
     let commit = &store.history(id).unwrap().unwrap().commits[0];
-    assert_eq!(
-        (commit.schema_version, commit.message.as_deref()),
-        (0, Some("create the task"))
-    );
+    assert_eq!(commit.message.as_deref(), Some("create the task"));
 }
 
 #[test]
@@ -898,8 +899,9 @@ fn the_history_holds_each_write_with_its_message_and_time() {
         .collect();
     assert_eq!(messages, [Some("create"), Some("start"), Some("finish")]);
     let operations: Vec<_> = history.commits.iter().map(|c| c.operations).collect();
-    // id, kind and title; status; status and the note
-    assert_eq!(operations, [3, 1, 2]);
+    // id, kind, title and the writer's schema version; status; status and the note (the version, the same, isn't
+    // written again)
+    assert_eq!(operations, [4, 1, 2]);
     for commit in &history.commits {
         assert_eq!(commit.peer, store.peer);
     }
@@ -1000,6 +1002,7 @@ fn every_item_is_exported_with_its_fields_links_and_history() {
     assert_eq!(lines.len(), 5, "{out}");
     assert_eq!(lines[0], "{\"sidedb_export\":1,\"items\":[");
     assert_eq!(lines[4], "]}");
+    let version = store.schema_version().unwrap();
     let history = |id| {
         let h = store.history(id).unwrap().unwrap();
         let times: Vec<i64> = h.commits.iter().filter_map(|c| c.time).collect();
@@ -1013,21 +1016,21 @@ fn every_item_is_exported_with_its_fields_links_and_history() {
     assert_eq!(
         lines[1],
         format!(
-            "{{\"id\":\"{first}\",\"kind\":\"task\",\"deleted\":false,\"schema_version\":0,\"fields\":{{\"description\":\"Line one\\nline two\",\"status\":\"todo\",\"title\":\"Say \\\"hi\\\"\"}},\"links\":[],{},",
+            "{{\"id\":\"{first}\",\"kind\":\"task\",\"deleted\":false,\"schema_version\":\"{version}\",\"fields\":{{\"description\":\"Line one\\nline two\",\"status\":\"todo\",\"title\":\"Say \\\"hi\\\"\"}},\"links\":[],{},",
             history(first)
         )
     );
     assert_eq!(
         lines[2],
         format!(
-            "{{\"id\":\"{second}\",\"kind\":\"task\",\"deleted\":true,\"schema_version\":0,\"fields\":{{\"notes\":[7],\"title\":\"Second\",\"votes\":2.5}},\"links\":[{{\"id\":\"{link}\",\"rel\":\"depends_on\",\"target\":\"{first}\",\"attrs\":{{}}}}],{},",
+            "{{\"id\":\"{second}\",\"kind\":\"task\",\"deleted\":true,\"schema_version\":\"{version}\",\"fields\":{{\"notes\":[7],\"title\":\"Second\",\"votes\":2.5}},\"links\":[{{\"id\":\"{link}\",\"rel\":\"depends_on\",\"target\":\"{first}\",\"attrs\":{{}}}}],{},",
             history(second)
         )
     );
     assert_eq!(
         lines[3],
         format!(
-            "{{\"id\":\"{review}\",\"kind\":\"review\",\"deleted\":false,\"schema_version\":0,\"fields\":{{\"title\":\"R\"}},\"links\":[],{}",
+            "{{\"id\":\"{review}\",\"kind\":\"review\",\"deleted\":false,\"schema_version\":\"{version}\",\"fields\":{{\"title\":\"R\"}},\"links\":[],{}",
             history(review)
         )
     );
@@ -1139,203 +1142,553 @@ fn a_read_only_open_refuses_what_it_cant_read_as_is() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// The test schema's task kind at `version`, writable from `floor` (`None`: not set)
-fn task_schema_at(version: u32, floor: Option<u32>) -> Schema {
-    let mut task = KindSchema::new()
-        .field("title", FieldType::Scalar)
-        .field("status", FieldType::Scalar)
-        .version(version);
-    if let Some(floor) = floor {
-        task = task.writable_from(floor);
-    }
-    Schema::new().kind("task", task)
+/// The tasks of the first version: a title and a status
+fn first_version() -> Schema {
+    Schema::new().kind(
+        "task",
+        KindSchema::new()
+            .field("title", FieldType::Scalar)
+            .field("status", FieldType::Scalar),
+    )
 }
 
-fn versions(store: &Store, id: ItemId) -> (u32, u32) {
-    let item = store.get(id).unwrap().unwrap();
-    (item.schema_version(), item.writable_from())
+/// The next version: the status is called a state, and a task gets a priority
+fn second_version() -> Schema {
+    first_version().lens(
+        Lens::new()
+            .rename_field("task", "status", "state")
+            .add_field("task", "priority", FieldType::Scalar, None),
+    )
 }
 
-fn index_version(store: &Store, id: ItemId) -> i64 {
-    store
-        .conn
-        .query_row(
-            "SELECT version FROM item_index WHERE id = ?1",
-            [id.to_string()],
-            |r| r.get(0),
-        )
-        .unwrap()
+/// The version the item's last write recorded
+fn written_at(store: &Store, id: ItemId) -> Option<VersionId> {
+    store.get(id).unwrap().unwrap().schema_version().cloned()
 }
 
 #[test]
-fn a_created_item_records_its_kinds_version_and_floor() {
-    let cases: [(u32, Option<u32>, (u32, u32)); 5] = [
-        (0, None, (0, 0)),
-        (1, None, (1, 1)),
-        (3, None, (3, 3)),
-        (3, Some(1), (3, 1)),
-        (3, Some(7), (3, 3)),
-    ];
-    for (version, floor, want) in cases {
-        let mut store = memory(task_schema_at(version, floor));
-        let id = store.put(Change::create("task").set("title", "T")).unwrap();
-        assert_eq!(versions(&store, id), want, "{version} {floor:?}");
-        assert_eq!(index_version(&store, id), i64::from(want.0));
-    }
-    // Version 0 writes no map at all: the document is as sidedb wrote it before versions
-    let mut store = memory(task_schema_at(0, None));
-    let id = store.put(Change::create("task")).unwrap();
-    let doc = load(&store.snapshot(id)).unwrap();
-    let LoroValue::Map(roots) = doc.get_deep_value() else {
-        panic!()
-    };
-    assert!(roots.get(SCHEMA).is_none());
-}
-
-#[test]
-fn every_commit_records_the_writers_version() {
-    let mut store = memory(task_schema_at(2, None));
-    let id = store
-        .put(Change::create("task").set("title", "T").message("add"))
-        .unwrap();
-    store.put(Change::update(id).set("status", "done")).unwrap();
-    let commits: Vec<(u32, Option<String>)> = store
-        .history(id)
-        .unwrap()
-        .unwrap()
-        .commits
-        .into_iter()
-        .map(|c| (c.schema_version, c.message))
-        .collect();
-    assert_eq!(commits, [(2, Some("add".to_owned())), (2, None)]);
-}
-
-#[test]
-fn an_update_leaves_the_items_version_as_it_was() {
-    // An item at version 3 writable from 1, updated by an application at version 2: only a migration moves an item's
-    // version (an item below the writer's version is migrated when it arrives, `migrate`'s tests)
-    let mut new = memory(task_schema_at(3, Some(1)));
+fn every_write_records_the_writers_version_in_the_item() {
+    let mut new = memory(second_version());
     let id = new.put(Change::create("task").set("title", "T")).unwrap();
-    let mut old = replica_of(&new, id, task_schema_at(2, None));
-    old.put(Change::update(id).set("status", "done")).unwrap();
-    assert_eq!(versions(&old, id), (3, 1));
-    let last = old.history(id).unwrap().unwrap().commits.pop().unwrap();
-    assert_eq!(last.schema_version, 2);
-}
-
-#[test]
-fn an_item_is_written_only_by_an_application_at_its_floor_or_later() {
-    // (the item's version, its floor; the writer's version, whether its write is refused)
-    let cases: [((u32, Option<u32>), u32, bool); 7] = [
-        ((2, None), 1, true),
-        ((2, None), 2, false),
-        ((2, None), 3, false),
-        ((2, Some(1)), 1, false),
-        ((2, Some(1)), 0, true),
-        ((3, Some(2)), 1, true),
-        ((0, None), 0, false),
-    ];
-    for ((version, floor), writer, refused) in cases {
-        let mut newer = memory(task_schema_at(version, floor));
-        let id = newer.put(Change::create("task").set("title", "T")).unwrap();
-        let mut older = replica_of(&newer, id, task_schema_at(writer, None));
-        let result = older.put(Change::update(id).set("status", "done"));
-        assert_eq!(result.is_err(), refused, "{version} {floor:?} by {writer}");
-        if refused {
-            let item_floor = floor.unwrap_or(version);
-            assert!(
-                matches!(
-                    result,
-                    Err(Error::NewerItem { item, ref kind, item_version, writable_from, schema_version })
-                        if item == id && kind.as_str() == "task" && item_version == version
-                            && writable_from == item_floor && schema_version == writer
-                ),
-                "{result:?}"
-            );
-            assert_eq!(field(&older, id, "status"), None, "nothing written");
-        }
-    }
-}
-
-#[test]
-fn a_refusal_names_both_versions_and_says_to_upgrade() {
-    let mut newer = memory(task_schema_at(3, Some(2)));
-    let id = newer.put(Change::create("task")).unwrap();
-    let mut older = replica_of(&newer, id, task_schema_at(1, None));
-    let message = older
-        .put(Change::update(id).delete())
-        .unwrap_err()
-        .to_string();
+    assert_eq!(written_at(&new, id).as_ref(), new.schema_version());
+    let doc = load(&new.snapshot(id)).unwrap();
     assert_eq!(
-        message,
-        format!(
-            "item {id} is a task at version 3, writable from version 2: this application's task is version 1; upgrade it to change the item"
-        )
+        doc.get_map(SCHEMA)
+            .get(VERSION)
+            .map(|v| v.into_value().unwrap()),
+        Some(LoroValue::from(new.schema_version().unwrap().as_str()))
     );
+    // An older application's write is its version's: the item reads at each one's
+    let mut old = replica_of(&new, id, first_version());
+    old.put(Change::update(id).set("status", "done")).unwrap();
+    assert_eq!(written_at(&old, id).as_ref(), old.schema_version());
+    assert_ne!(old.schema_version(), new.schema_version());
+    new.merge(id, &old.snapshot(id)).unwrap().unwrap();
+    assert_eq!(field(&new, id, "state"), scalar("done"));
+    assert_eq!(field(&new, id, "status"), None);
+    // The commit holds the application's message alone
+    let commits = new.history(id).unwrap().unwrap().commits;
+    assert!(commits.iter().all(|c| c.message.is_none()), "{commits:?}");
 }
 
 #[test]
-fn a_refused_newer_item_refuses_the_whole_batch() {
-    let mut newer = memory(task_schema_at(2, None));
-    let id = newer.put(Change::create("task")).unwrap();
-    let mut older = replica_of(&newer, id, task_schema_at(1, None));
-    let result = older.put_all([
-        Change::create("task").set("title", "written first"),
-        Change::update(id).set("title", "refused"),
-    ]);
-    assert!(matches!(result, Err(Error::NewerItem { .. })));
-    assert_eq!(older.query(&Query::kind("task")).unwrap(), [id]);
-}
-
-#[test]
-fn an_item_newer_than_the_application_is_read_queried_and_merged() {
-    let indexed = |version| {
-        Schema::new().kind(
-            "task",
-            KindSchema::new()
-                .field("title", FieldType::Scalar)
-                .field("status", FieldType::Scalar)
-                .index("status")
-                .search("title")
-                .version(version),
+fn an_item_another_version_wrote_is_written_by_this_one() {
+    let mut new = memory(second_version());
+    let id = new
+        .put(
+            Change::create("task")
+                .set("state", "todo")
+                .set("priority", 2),
         )
-    };
-    let mut newer = memory(indexed(2));
-    let id = newer
+        .unwrap();
+    let mut old = replica_of(&new, id, first_version());
+    // A newer version wrote it: the older store doesn't know that version; the newer one knows both
+    let written = new
+        .get(id)
+        .unwrap()
+        .unwrap()
+        .schema_version()
+        .cloned()
+        .unwrap();
+    assert!(!old.knows_version(&written) && new.knows_version(&written));
+    assert!(new.knows_version(old.schema_version().unwrap()));
+    // The older application sees the state as its status, not the priority, and writes the item all the same
+    assert_eq!(field(&old, id, "status"), scalar("todo"));
+    assert_eq!(field(&old, id, "priority"), scalar(2));
+    old.put(Change::update(id).set("status", "done").delete())
+        .unwrap();
+    new.merge(id, &old.snapshot(id)).unwrap().unwrap();
+    let item = new.get(id).unwrap().unwrap();
+    assert!(item.is_deleted());
+    assert_eq!(item.field("state"), scalar("done").as_ref());
+    assert_eq!(item.field("priority"), scalar(2).as_ref());
+}
+
+#[test]
+fn an_item_is_indexed_and_queried_by_the_names_of_the_stores_version() {
+    let indexed =
+        |schema: Schema| schema.lens(Lens::new().index("task", "status").search("task", "title"));
+    let mut old = memory(indexed(first_version()));
+    let id = old
         .put(
             Change::create("task")
                 .set("title", "Upgrade")
                 .set("status", "todo"),
         )
         .unwrap();
-    let mut older = replica_of(&newer, id, indexed(1));
-    assert_eq!(versions(&older, id), (2, 2));
+    // The newer version renames the indexed field: its index has it under its own name
+    let renamed =
+        indexed(first_version()).lens(Lens::new().rename_field("task", "status", "state"));
+    let mut new = replica_of(&old, id, renamed);
     assert_eq!(
-        older
-            .query(&Query::kind("task").eq("status", "todo"))
+        new.query(&Query::kind("task").eq("state", "todo")).unwrap(),
+        [id]
+    );
+    assert_eq!(
+        new.query(&Query::kind("task").eq("status", "todo"))
+            .unwrap(),
+        Vec::<ItemId>::new()
+    );
+    assert_eq!(new.search("upgrade").unwrap(), [id]);
+    // Each writes on, and the other merges it
+    new.put(Change::update(id).set("state", "done")).unwrap();
+    old.merge(id, &new.snapshot(id)).unwrap().unwrap();
+    assert_eq!(
+        old.query(&Query::kind("task").eq("status", "done"))
             .unwrap(),
         [id]
     );
-    assert_eq!(older.search("upgrade").unwrap(), [id]);
-    assert_eq!(index_version(&older, id), 2);
-    // The newer replica writes on, and the older one merges it
-    newer.put(Change::update(id).set("status", "done")).unwrap();
-    older.merge(id, &newer.snapshot(id)).unwrap().unwrap();
-    assert_eq!(field(&older, id, "status"), scalar("done"));
 }
 
 #[test]
-fn a_document_with_a_malformed_schema_map_is_refused_on_merge() {
-    let mut store = memory(task_schema_at(1, None));
+fn a_document_with_a_malformed_version_is_merged_and_records_none() {
+    let mut store = memory(first_version());
     let id = store.put(Change::create("task")).unwrap();
     let doc = load(&store.snapshot(id)).unwrap();
-    doc.get_map(SCHEMA).insert("1", "not a version").unwrap();
+    doc.get_map(SCHEMA)
+        .insert(VERSION, "not a version")
+        .unwrap();
     doc.commit();
     let bytes = doc.export(loro::ExportMode::snapshot()).unwrap();
-    let mut other = memory(task_schema_at(1, None));
+    let mut other = memory(first_version());
+    assert!(other.merge(id, &bytes).unwrap().is_ok());
+    assert_eq!(written_at(&other, id), None);
+}
+
+fn chain(store: &Store) -> crate::schema::SchemaChain {
+    versions::stored(&store.conn).unwrap()
+}
+
+#[test]
+fn a_store_adds_its_schemas_versions_to_the_database_with_its_first_write_once() {
+    let dir = tempdir();
+    let path = dir.join("db");
+    let ids: BTreeSet<VersionId> = second_version()
+        .entries()
+        .unwrap()
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    let record = |store: &Store| {
+        db::load_set_aside(&store.conn, ItemId::DATABASE)
+            .unwrap()
+            .map(|doc| doc.oplog_vv())
+    };
+    // Opened, it writes nothing
+    let mut store = Store::open(&path, second_version()).unwrap();
+    assert!(chain(&store).entries.is_empty());
+    assert_eq!(record(&store), None);
+    // Its first write adds them, in one commit of the database's record
+    store.put(Change::create("task")).unwrap();
     assert_eq!(
-        other.merge(id, &bytes).unwrap(),
-        Err(crate::Refusal::WrongItem)
+        chain(&store)
+            .entries
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        ids
     );
-    assert!(other.get(id).unwrap().is_none());
+    let written = record(&store);
+    store.put(Change::create("task")).unwrap();
+    assert_eq!(record(&store), written);
+    drop(store);
+    // A store opened on it again has nothing to add
+    let mut again = Store::open(&path, second_version()).unwrap();
+    again.put(Change::create("task")).unwrap();
+    assert_eq!(record(&again), written);
+    drop(again);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_database_opens_only_with_a_schema_that_starts_from_its_first_version() {
+    let dir = tempdir();
+    let path = dir.join("db");
+    let write = |schema: Schema| {
+        let mut store = Store::open(&path, schema).unwrap();
+        store.put(Change::create("task")).unwrap();
+        store.schema_version().cloned()
+    };
+    write(first_version());
+    // A later version of the same schema opens it, and adds its version with its first write
+    let head = write(second_version());
+    // An older one too: the database keeps every version
+    drop(Store::open(&path, first_version()).unwrap());
+    // Another first version doesn't: a schema changes by a lens
+    let other = Schema::new().kind("note", KindSchema::new());
+    let first = other.entries().unwrap()[0].0.clone();
+    assert!(matches!(
+        Store::open(&path, other),
+        Err(Error::SchemaNotInChain { version }) if version == first
+    ));
+    // A schema with no version at all opens, adds none, and knows no kind
+    let mut empty = Store::open(&path, Schema::new()).unwrap();
+    assert_eq!(empty.schema_version(), None);
+    assert!(matches!(
+        empty.put(Change::create("task")),
+        Err(Error::UnknownKind(_))
+    ));
+    drop(empty);
+    // The database's own schema is its head
+    let stored = Store::open(&path, Schema::stored()).unwrap();
+    assert_eq!(stored.schema_version().cloned(), head);
+    assert!(
+        stored
+            .schema
+            .get(&Kind::new("task"))
+            .unwrap()
+            .spec("state")
+            .is_some()
+    );
+    drop(stored);
+    let reader = Store::open_read_only(&path).unwrap();
+    assert_eq!(reader.schema_version().cloned(), head);
+    drop(reader);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_record_that_does_not_read_holds_no_versions() {
+    let mut store = memory(first_version());
+    let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
+    db::write_set_aside(&tx, ItemId::DATABASE, &LoroDoc::new()).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(chain(&store).entries.len(), 0);
+    // Writes go on; what the store publishes into it reads no better (a sync refuses such a record, which names no
+    // item, so only a damaged file holds one)
+    store.put(Change::create("task")).unwrap();
+    assert_eq!(chain(&store).entries.len(), 0);
+}
+
+#[test]
+fn a_schema_whose_lens_does_not_apply_is_refused_when_opened() {
+    let schema = first_version().lens(Lens::new().rename_field("task", "nowhere", "x"));
+    assert!(matches!(
+        Store::in_memory(schema),
+        Err(Error::LensRefused { op: 0, .. })
+    ));
+}
+
+#[test]
+fn a_database_with_a_version_this_sidedb_cant_read_is_read_and_never_written() {
+    let dir = tempdir();
+    let path = dir.join("db");
+    let id = {
+        let mut store = Store::open(&path, first_version()).unwrap();
+        let id = store.put(Change::create("task").set("title", "T")).unwrap();
+        // A later sidedb's version, with an operation this one doesn't know
+        let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
+        let json = r#"{"parent":null,"lens":[{"op":"split_field"}]}"#;
+        let name = VersionId::of(json.as_bytes());
+        deletion::write_record(&tx, store.committer(), "later", |fields| {
+            fields.insert(&format!("schema:{name}"), json)?;
+            Ok(())
+        })
+        .unwrap();
+        tx.commit().unwrap();
+        // A store open before the version came (another process wrote it, or a sync brought it) builds no version on
+        // a chain it can't read
+        assert!(matches!(
+            store.set_schema(&SchemaChange::new(Lens::new())),
+            Err(Error::NewerSchema(1))
+        ));
+        id
+    };
+    let mut store = Store::open(&path, first_version()).unwrap();
+    assert_eq!(field(&store, id, "title"), scalar("T"));
+    assert!(matches!(
+        store.put(Change::update(id).set("title", "U")),
+        Err(Error::NewerSchema(1))
+    ));
+    assert!(matches!(
+        store.set_schema(&SchemaChange::new(Lens::new())),
+        Err(Error::NewerSchema(1))
+    ));
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_schema_change_adds_a_version_after_its_parent() {
+    let dir = tempdir();
+    let path = dir.join("db");
+    let mut store = Store::open(&path, first_version()).unwrap();
+    let first = store.schema_version().unwrap().clone();
+    let lens = Lens::new().rename_field("task", "status", "state");
+    let id = store.set_schema(&SchemaChange::new(lens.clone())).unwrap();
+    assert_eq!(chain(&store).heads(), std::slice::from_ref(&id));
+    // This store stays at its own version
+    assert_eq!(store.schema_version(), Some(&first));
+    // The same change again is the same version: nothing new
+    assert_eq!(
+        store
+            .set_schema(&SchemaChange::new(lens).parent(first.clone()))
+            .unwrap(),
+        id
+    );
+    assert_eq!(chain(&store).entries.len(), 2);
+    // A change from the first version again makes a second head; a change without a parent can't choose then
+    let other = Lens::new().add_field("task", "due", FieldType::Scalar, None);
+    let second = store
+        .set_schema(&SchemaChange::new(other).parent(first.clone()))
+        .unwrap();
+    let mut heads = vec![id, second];
+    heads.sort();
+    assert_eq!(chain(&store).heads(), heads);
+    assert!(matches!(
+        store.set_schema(&SchemaChange::new(Lens::new())),
+        Err(Error::SeveralSchemaHeads(found)) if found == heads
+    ));
+    // A store of the database's own schema opens at the last head
+    drop(store);
+    let reader = Store::open(&path, Schema::stored()).unwrap();
+    assert_eq!(reader.schema_version(), heads.last());
+    drop(reader);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_schema_change_is_refused_for_what_it_cannot_be() {
+    let mut empty = memory(Schema::stored());
+    let lens = || Lens::new().add_field("task", "due", FieldType::Scalar, None);
+    // No schema yet: its kinds first, then lenses
+    assert!(matches!(
+        empty.set_schema(&SchemaChange::new(lens())),
+        Err(Error::SchemaChangeRefused(_))
+    ));
+    let kinds =
+        SchemaChange::from_json(r#"{"kinds":{"task":{"fields":{"title":"scalar"}}}}"#).unwrap();
+    let first = empty.set_schema(&kinds).unwrap();
+    assert_eq!(chain(&empty).heads(), std::slice::from_ref(&first));
+    assert!(matches!(
+        empty.set_schema(&kinds),
+        Err(Error::SchemaChangeRefused(_))
+    ));
+    // A parent the database lacks, a lens that doesn't apply, kinds it doesn't lead to
+    let unknown: VersionId = "0123456789abcdef0123456789abcdef".parse().unwrap();
+    assert!(matches!(
+        empty.set_schema(&SchemaChange::new(lens()).parent(unknown.clone())),
+        Err(Error::UnknownSchemaVersion(found)) if found == unknown
+    ));
+    assert!(matches!(
+        empty.set_schema(&SchemaChange::new(
+            Lens::new().drop_field("task", "nowhere", None)
+        )),
+        Err(Error::LensRefused { op: 0, .. })
+    ));
+    let expected = SchemaChange::from_json(
+        r#"{"lens":[{"op":"add_field","kind":"task","field":"due","type":"scalar"}],"kinds":{"task":{"fields":{"title":"scalar"}}}}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        empty.set_schema(&expected),
+        Err(Error::SchemaMismatch(_))
+    ));
+    let matching = SchemaChange::from_json(
+        r#"{"lens":[{"op":"add_field","kind":"task","field":"due","type":"scalar"}],"kinds":{"task":{"fields":{"due":"scalar","title":"scalar"}}}}"#,
+    )
+    .unwrap();
+    assert!(empty.set_schema(&matching).is_ok());
+    // Never in a store that may not write
+    let dir = tempdir();
+    drop(Store::open(dir.join("db"), first_version()).unwrap());
+    let mut reader = Store::open_read_only(dir.join("db")).unwrap();
+    assert!(matches!(
+        reader.set_schema(&SchemaChange::new(lens())),
+        Err(Error::ReadOnly)
+    ));
+    drop(reader);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_new_field_with_a_dropped_fields_name_never_reads_its_data() {
+    let mut old = memory(first_version());
+    let id = old
+        .put(Change::create("task").set("status", "old data"))
+        .unwrap();
+    let schema = first_version().lens(
+        Lens::new()
+            .drop_field("task", "status", Some("unknown".into()))
+            .add_field("task", "status", FieldType::Scalar, None),
+    );
+    let mut new = replica_of(&old, id, schema);
+    assert_eq!(field(&new, id, "status"), None);
+    new.put(Change::update(id).set("status", "new data"))
+        .unwrap();
+    assert_eq!(field(&new, id, "status"), scalar("new data"));
+    // The older version reads its own status, as it was
+    old.merge(id, &new.snapshot(id)).unwrap().unwrap();
+    assert_eq!(field(&old, id, "status"), scalar("old data"));
+}
+
+#[test]
+fn an_item_written_without_a_dropped_field_reads_its_backwards_default_at_an_older_version() {
+    let dir = tempdir();
+    let path = dir.join("db");
+    let dropped =
+        first_version().lens(Lens::new().drop_field("task", "status", Some("unknown".into())));
+    let (created, kept) = {
+        let mut new = Store::open(&path, dropped).unwrap();
+        let created = new.put(Change::create("task")).unwrap();
+        (created, new.put(Change::create("task")).unwrap())
+    };
+    // The older version learns the default from the database's versions
+    let mut old = Store::open(&path, first_version()).unwrap();
+    assert_eq!(field(&old, created, "status"), scalar("unknown"));
+    // An item it writes the field of reads its value
+    old.put(Change::update(kept).set("status", "set")).unwrap();
+    assert_eq!(field(&old, kept, "status"), scalar("set"));
+    // An application of the first version alone doesn't know it
+    assert_eq!(
+        field(
+            &replica_of(&old, created, first_version()),
+            created,
+            "status"
+        ),
+        None
+    );
+    drop(old);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_renamed_kinds_items_keep_the_name_they_were_created_with() {
+    let mut old = memory(first_version());
+    let id = old.put(Change::create("task").set("title", "T")).unwrap();
+    let renamed = first_version().lens(Lens::new().rename_kind("task", "todo"));
+    let mut new = replica_of(&old, id, renamed);
+    let item = new.get(id).unwrap().unwrap();
+    assert_eq!(item.kind().as_str(), "todo");
+    assert_eq!(new.query(&Query::kind("todo")).unwrap(), [id]);
+    // A new item is created as the kind's first name, so the older version reads it too
+    let created = new.put(Change::create("todo").set("title", "N")).unwrap();
+    let doc = load(&new.snapshot(created)).unwrap();
+    assert_eq!(
+        doc.get_map(ITEM)
+            .get("kind")
+            .map(|v| v.into_value().unwrap()),
+        Some(LoroValue::from("task"))
+    );
+    old.merge(created, &new.snapshot(created)).unwrap().unwrap();
+    assert_eq!(field(&old, created, "title"), scalar("N"));
+}
+
+#[test]
+fn a_renamed_text_field_is_edited_by_its_new_name() {
+    let schema = || Schema::new().kind("task", KindSchema::new().field("body", FieldType::Text));
+    let mut old = memory(schema());
+    let id = old
+        .put(Change::create("task").set_text("body", "abc"))
+        .unwrap();
+    let mut new = replica_of(
+        &old,
+        id,
+        schema().lens(Lens::new().rename_field("task", "body", "text")),
+    );
+    new.put(Change::update(id).insert_text("text", 3, "d"))
+        .unwrap();
+    assert!(matches!(
+        new.put(Change::update(id).insert_text("text", 9, "x")),
+        Err(Error::TextOutOfRange { .. })
+    ));
+    old.merge(id, &new.snapshot(id)).unwrap().unwrap();
+    assert_eq!(field(&old, id, "body"), text("abcd"));
+}
+
+/// The first version, whose owner becomes a list of owners in the next
+fn converted() -> (Schema, Schema) {
+    let old = Schema::new().kind("task", KindSchema::new().field("owner", FieldType::Scalar));
+    let new = old.clone().lens(Lens::new().convert_field(
+        "task",
+        "owner",
+        FieldType::List,
+        Mapping::Wrap,
+        Mapping::Head,
+    ));
+    (old, new)
+}
+
+fn list(entries: &[&str]) -> Value {
+    Value::List(entries.iter().map(|e| Scalar::from(*e)).collect())
+}
+
+#[test]
+fn a_converted_field_reads_the_latest_write_at_either_version() {
+    let (old_schema, new_schema) = converted();
+    let mut old = memory(old_schema);
+    let id = old.put(Change::create("task").set("owner", "ada")).unwrap();
+    let mut new = replica_of(&old, id, new_schema);
+    // Written at the older version only: wrapped
+    assert_eq!(field(&new, id, "owner"), Some(list(&["ada"])));
+    // Written at the newer: the older reads its first entry
+    new.put(Change::update(id).push("owner", "bob")).unwrap();
+    assert_eq!(field(&new, id, "owner"), Some(list(&["ada", "bob"])));
+    old.merge(id, &new.snapshot(id)).unwrap().unwrap();
+    assert_eq!(field(&old, id, "owner"), scalar("ada"));
+    // The older writes after: its value is the latest, and the newer reads it wrapped
+    old.put(Change::update(id).set("owner", "cy")).unwrap();
+    new.merge(id, &old.snapshot(id)).unwrap().unwrap();
+    assert_eq!(field(&new, id, "owner"), Some(list(&["cy"])));
+    // The newer writes on from what it reads: the list it held is replaced before its push
+    new.put(Change::update(id).push("owner", "dee")).unwrap();
+    assert_eq!(field(&new, id, "owner"), Some(list(&["cy", "dee"])));
+    old.merge(id, &new.snapshot(id)).unwrap().unwrap();
+    assert_eq!(field(&old, id, "owner"), scalar("cy"));
+    // An unset at the older version reads as no list at the newer
+    old.put(Change::update(id).unset("owner")).unwrap();
+    new.merge(id, &old.snapshot(id)).unwrap().unwrap();
+    assert_eq!(field(&new, id, "owner"), None);
+}
+
+#[test]
+fn a_concurrent_write_to_a_converted_field_is_reported_by_its_name_once() {
+    let old = Schema::new().kind("task", KindSchema::new().field("status", FieldType::Scalar));
+    let table = |pairs: &[(&str, &str)]| {
+        Mapping::Table(
+            pairs
+                .iter()
+                .map(|(a, b)| (Scalar::from(*a), Scalar::from(*b)))
+                .collect(),
+        )
+    };
+    let new = old.lens(Lens::new().convert_field(
+        "task",
+        "status",
+        FieldType::Scalar,
+        table(&[("todo", "open")]),
+        table(&[("open", "todo")]),
+    ));
+    let mut a = memory(new.clone());
+    let id = a.put(Change::create("task").set("status", "open")).unwrap();
+    let mut b = replica_of(&a, id, new);
+    a.put(Change::update(id).set("status", "closed")).unwrap();
+    b.put(Change::update(id).set("status", "done")).unwrap();
+    let writes = a.merge(id, &b.snapshot(id)).unwrap().unwrap();
+    // Both wrote the field's own key and the older one: one write, by the field's name
+    let fields: Vec<&str> = writes.iter().map(|w| w.field.as_str()).collect();
+    assert_eq!(fields, ["status"]);
+    let kept = writes[0].kept.clone().map(Value::Scalar);
+    assert_eq!(field(&a, id, "status"), kept);
 }

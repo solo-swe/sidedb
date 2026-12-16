@@ -33,44 +33,49 @@ pub enum Error {
         item: ItemId,
         commit: crate::CommitId,
     },
-    /// A change to an item a newer application wrote, whose version only an application at `writable_from` or later
-    /// may write (design §2.6): it's read, and synced, never written by this one.
+    /// A lens (ADR-004) whose operation number `op`, from 0, doesn't apply to the version before it, as `reason` says.
+    #[error("schema version {version}: the lens's operation {op} is refused: {reason}")]
+    LensRefused {
+        version: String,
+        op: usize,
+        reason: String,
+    },
+    /// A schema file, or a version a remote holds, that isn't one: JSON that doesn't parse as a schema change, or too
+    /// large.
+    #[error("not a schema: {0}")]
+    MalformedSchema(String),
+    /// An application's schema whose versions don't lead from the database's (ADR-004): a schema changes by a
+    /// [`Lens`](crate::Lens) from the one the database has, never by declaring other kinds.
     #[error(
-        "item {item} is a {kind} at version {item_version}, writable from version {writable_from}: this application's {kind} is version {schema_version}; upgrade it to change the item"
+        "the schema's first version {version} isn't the database's: change the schema with a lens from the one it has"
     )]
-    NewerItem {
-        item: ItemId,
-        kind: Kind,
-        item_version: u32,
-        writable_from: u32,
-        schema_version: u32,
-    },
-    /// A migration step (design §2.6) wrote what a step may not: text, a list entry or a counter change, which two
-    /// replicas migrating the same item would each write, or another item than its own. The open or the sync failed,
-    /// and nothing of it was written.
-    #[error("migrating item {item}, a {kind}, to version {step}: a step may not write {write}")]
-    MigrationWrite {
-        item: ItemId,
-        kind: Kind,
-        step: u32,
-        write: String,
-    },
-    /// A migration step's change the schema refuses, as `cause` says: a field the kind lacks, a mismatched type, a link
-    /// the kind doesn't allow. The open or the sync failed, and nothing of it was written.
-    #[error("migrating item {item}, a {kind}, to version {step}: {cause}")]
-    MigrationStep {
-        item: ItemId,
-        kind: Kind,
-        step: u32,
-        cause: Box<Error>,
-    },
+    SchemaNotInChain { version: crate::VersionId },
+    /// A schema change naming a parent version the database doesn't have.
+    #[error("the database has no schema version {0}")]
+    UnknownSchemaVersion(crate::VersionId),
+    /// A schema change without a parent, on a database whose schema has several heads (concurrent changes): it names
+    /// the one it changes.
+    #[error("the database's schema has several heads, {}: name the parent", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))]
+    SeveralSchemaHeads(Vec<crate::VersionId>),
+    /// A lens for a database with no schema yet, or a first schema for one that has one.
+    #[error("{0}")]
+    SchemaChangeRefused(String),
+    /// A schema change whose lens doesn't lead to the kinds it says it does.
+    #[error("the lens leads to other kinds than the change gives: {0}")]
+    SchemaMismatch(String),
+    /// The database keeps schema versions this sidedb can't read, a later one's: it reads the database at the versions
+    /// it knows, and never writes it (ADR-004).
+    #[error(
+        "the database's schema has {0} version(s) a later sidedb wrote: it's read, never written; upgrade sidedb to write to it"
+    )]
+    NewerSchema(usize),
     #[error("text field {field} is {len} characters long: {position} is past its end")]
     TextOutOfRange {
         field: String,
         position: usize,
         len: usize,
     },
-    #[error("item {0}'s document has no valid ID, kind or schema versions")]
+    #[error("item {0}'s document has no valid ID or kind")]
     MalformedDocument(ItemId),
     #[error("Loro refused the change: {0}")]
     Loro(#[from] loro::LoroError),

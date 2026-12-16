@@ -244,8 +244,8 @@ proptest! {
     }
 
     #[test]
-    fn replicas_at_two_versions_converge_and_lose_no_edit((actions, writable) in versions_case()) {
-        replicas_at_two_versions(&actions, writable)?;
+    fn replicas_at_two_versions_converge_and_lose_no_edit(actions in versions_case()) {
+        replicas_at_two_versions(&actions)?;
     }
 
     #[test]
@@ -346,68 +346,39 @@ fn exchange(stores: &mut [Store], id: ItemId) {
     }
 }
 
-// Migrations (design §2.6): one replica keeps version 1 of the application, where a task has an `owner`; two run
-// version 2, which adds `assignee` (its step copies `owner` into it: expand, the old field kept) and `priority`. They
-// edit and merge in any order, then go on exchanging documents until no merge changes anything.
+// Schema versions (ADR-004): one replica keeps version 1 of the application, where a task has one `owner`; two run
+// version 2, whose lens makes `owner` a list and adds `priority`. They edit and merge in any order, then exchange
+// documents; each reads the item at its own version, and nothing is ever rewritten.
 
 const OWNERS: [&str; 3] = ["ada", "bob", "cy"];
 
-fn task_at(version: u32) -> KindSchema {
-    let kind = KindSchema::new()
-        .field("title", FieldType::Scalar)
-        .field("owner", FieldType::Scalar)
-        .field("description", FieldType::Text)
-        .index("owner")
-        .version(version);
-    if version < 2 {
-        return kind;
-    }
-    kind.field("assignee", FieldType::Scalar)
-        .field("priority", FieldType::Scalar)
-        .index("assignee")
-}
-
-/// Version 2's step: `assignee` follows `owner`. It copies, never unsets `owner`: an old replica's concurrent write to
-/// `owner` could lose to the unset by Lamport time, and the step would never see it
-#[derive(Debug)]
-struct OwnerToAssignee;
-
-impl crate::Hook for OwnerToAssignee {
-    fn version(&self) -> &'static str {
-        "1"
-    }
-
-    fn derive(&self, _: &Item, _: &[crate::derive::Neighbor]) -> crate::DerivedData {
-        crate::DerivedData::new()
-    }
-
-    fn migrate(&self, item: &Item, to: u32) -> Option<Change> {
-        let Some(Value::Scalar(owner)) = item.field("owner") else {
-            return None;
-        };
-        let current = item.field("assignee");
-        (to == 2 && current != item.field("owner"))
-            .then(|| Change::update(item.id()).set("assignee", owner.clone()))
-    }
-}
-
 fn old_schema() -> Schema {
-    Schema::new().kind("task", task_at(1))
+    Schema::new().kind(
+        "task",
+        KindSchema::new()
+            .field("title", FieldType::Scalar)
+            .field("owner", FieldType::Scalar)
+            .field("description", FieldType::Text)
+            .index("owner"),
+    )
 }
 
-fn new_schema(writable_from_old: bool) -> Schema {
-    let kind = task_at(2);
-    let kind = if writable_from_old {
-        kind.writable_from(1)
-    } else {
-        kind
-    };
-    Schema::new().kind("task", kind).hook(OwnerToAssignee)
+fn new_schema() -> Schema {
+    old_schema().lens(
+        crate::Lens::new()
+            .convert_field(
+                "task",
+                "owner",
+                FieldType::List,
+                crate::Mapping::Wrap,
+                crate::Mapping::Head,
+            )
+            .add_field("task", "priority", FieldType::Scalar, None),
+    )
 }
 
-/// An edit at either version: the old replica writes `owner`, the new ones `priority` (replica 1 only, so its last
-/// value is known), all of them the title and the text. No edit unsets `owner`: the step copies what `owner` holds when
-/// it runs, so an unset after a set it hasn't seen yet would leave `assignee` at an earlier value, as designed
+/// An edit at either version: an owner (one at version 1, a list of one at version 2), `priority` (replica 1 only, so
+/// its last value is known), the title and the text
 #[derive(Debug, Clone)]
 enum VersionedEdit {
     Owner(usize),
@@ -434,56 +405,49 @@ enum Action {
     SharedFile(usize),
 }
 
-/// Actions in any order, and whether version 2 is writable from 1
-fn versions_case() -> impl Strategy<Value = (Vec<Action>, bool)> {
+fn versions_case() -> impl Strategy<Value = Vec<Action>> {
     let action = prop_oneof![
         4 => (0..3_usize, versioned_edit()).prop_map(|(n, edit)| Action::Edit(n, edit)),
         4 => (0..3_usize, 0..3_usize).prop_map(|(into, from)| Action::Merge { into, from }),
         1 => (0..OWNERS.len()).prop_map(Action::SharedFile),
     ];
-    (prop::collection::vec(action, 0..16), any::<bool>())
+    prop::collection::vec(action, 0..16)
 }
 
 /// Applies `edit` as replica `n` may: only an edit its version knows, and `priority` only on replica 1. Whether it was
-/// written: the old replica's write to a migrated item is refused unless version 2 is writable from 1.
+/// written: every item is writable at every version.
 fn apply_versioned(store: &mut Store, n: usize, id: ItemId, edit: &VersionedEdit) -> bool {
     let change = Change::update(id);
     let change = match (n, edit) {
         (0, VersionedEdit::Owner(owner)) => change.set("owner", OWNERS[*owner]),
+        (_, VersionedEdit::Owner(owner)) => change.push("owner", OWNERS[*owner]),
         (1, VersionedEdit::Priority(p)) => change.set("priority", i64::try_from(*p).unwrap()),
         (_, VersionedEdit::Title(t)) => change.set("title", STATUSES[*t]),
         (_, VersionedEdit::Text(text)) => change.insert_text("description", 0, text.clone()),
         _ => return false,
     };
-    match store.put(change) {
-        Ok(_) => true,
-        Err(crate::Error::NewerItem { .. }) if n == 0 => false,
-        Err(e) => panic!("{e}"),
-    }
+    store.put(change).unwrap();
+    true
 }
 
-/// The old application writes `owner` in the shared file; then version 2 opens it again, and its steps run on what the
-/// old one wrote, before any merge. The store opened again, or `None` when the write was refused.
-fn written_in_shared_file(
-    shared: &str,
-    id: ItemId,
-    owner: &str,
-    writable: bool,
-) -> Result<Option<Store>, TestCaseError> {
+/// The old application writes `owner` in the shared file; then version 2 opens it again and reads it at its own
+/// version, before any merge: the store opened again.
+fn written_in_shared_file(shared: &str, id: ItemId, owner: &str) -> Result<Store, TestCaseError> {
     let mut old_app = Store::open_database(shared, old_schema()).unwrap();
-    match old_app.put(Change::update(id).set("owner", owner)) {
-        Ok(_) => {}
-        Err(crate::Error::NewerItem { .. }) if !writable => return Ok(None),
-        Err(e) => panic!("{e}"),
-    }
+    old_app.put(Change::update(id).set("owner", owner)).unwrap();
     drop(old_app);
-    let reopened = Store::open_database(shared, new_schema(writable)).unwrap();
+    let reopened = Store::open_database(shared, new_schema()).unwrap();
     let item = reopened.get(id).unwrap().unwrap();
-    prop_assert_eq!(item.field("assignee"), Some(&Value::Scalar(owner.into())));
-    Ok(Some(reopened))
+    // Its list starts with that owner: the list as it was, when it started with it already (an old write of the same
+    // owner changes nothing the old version sees), or that owner alone
+    let Some(Value::List(owners)) = item.field("owner") else {
+        return Err(TestCaseError::fail("owner is no list"));
+    };
+    prop_assert_eq!(owners.first(), Some(&Scalar::from(owner)));
+    Ok(reopened)
 }
 
-fn replicas_at_two_versions(actions: &[Action], writable: bool) -> Result<(), TestCaseError> {
+fn replicas_at_two_versions(actions: &[Action]) -> Result<(), TestCaseError> {
     let mut old = Store::in_memory(old_schema()).unwrap();
     let id = old
         .put(
@@ -500,33 +464,30 @@ fn replicas_at_two_versions(actions: &[Action], writable: bool) -> Result<(), Te
     let mut stores = vec![old];
     for n in 1..3 {
         let mut store = if n == 1 {
-            Store::open_database(&shared, new_schema(writable)).unwrap()
+            Store::open_database(&shared, new_schema()).unwrap()
         } else {
-            Store::in_memory(new_schema(writable)).unwrap()
+            Store::in_memory(new_schema()).unwrap()
         };
         store.merge(id, &stores[0].snapshot(id)).unwrap().unwrap();
         stores.push(store);
     }
-    // What each property expects: the old replica's last owner, and replica 1's last priority. Once the old
-    // application also wrote in replica 1's file, two old writers' owners race by Lamport time: only that `assignee`
-    // follows whichever won is expected then
-    let mut owner = OWNERS[0];
-    let mut shared_writes = false;
+    // What each property expects: the old replica's last owner while it alone writes one, and replica 1's last
+    // priority. Once another replica writes an owner too, they race by Lamport time: either may win
+    let mut owner = Some(OWNERS[0]);
     let mut priority = None;
     for action in actions {
         match action {
             Action::SharedFile(o) => {
-                if let Some(reopened) = written_in_shared_file(&shared, id, OWNERS[*o], writable)? {
-                    stores[1] = reopened;
-                    shared_writes = true;
-                }
+                stores[1] = written_in_shared_file(&shared, id, OWNERS[*o])?;
+                owner = None;
             }
             Action::Edit(n, edit) => {
                 if !apply_versioned(&mut stores[*n], *n, id, edit) {
                     continue;
                 }
                 match (n, edit) {
-                    (0, VersionedEdit::Owner(o)) => owner = OWNERS[*o],
+                    (0, VersionedEdit::Owner(o)) if owner.is_some() => owner = Some(OWNERS[*o]),
+                    (_, VersionedEdit::Owner(_)) => owner = None,
                     (1, VersionedEdit::Priority(p)) => priority = Some(i64::try_from(*p).unwrap()),
                     _ => {}
                 }
@@ -538,58 +499,49 @@ fn replicas_at_two_versions(actions: &[Action], writable: bool) -> Result<(), Te
             Action::Merge { .. } => {}
         }
     }
-    // Then every replica merges every other's document until nothing changes: a merge may migrate, which is a change
-    // the others don't have yet
-    for round in 0.. {
-        prop_assert!(round < 5, "still changing after {} rounds", round);
-        for into in 0..3 {
-            for from in (0..3).filter(|from| *from != into) {
-                let document = stores[from].snapshot(id);
-                stores[into].merge(id, &document).unwrap().unwrap();
-            }
-        }
-        let versions: Vec<_> = stores
-            .iter()
-            .map(|s| {
-                crate::sync::checked_document(id, &s.snapshot(id))
-                    .unwrap()
-                    .0
-                    .oplog_vv()
-            })
-            .collect();
-        // Every replica holds the same changes: merging again brings nothing, so nothing migrates
-        if versions.windows(2).all(|pair| pair[0] == pair[1]) {
-            break;
+    // Then every replica merges every other's document: a merge writes nothing, so one round brings them level
+    for into in 0..3 {
+        for from in (0..3).filter(|from| *from != into) {
+            let document = stores[from].snapshot(id);
+            stores[into].merge(id, &document).unwrap().unwrap();
         }
     }
+    let versions: Vec<_> = stores
+        .iter()
+        .map(|s| {
+            crate::sync::checked_document(id, &s.snapshot(id))
+                .unwrap()
+                .0
+                .oplog_vv()
+        })
+        .collect();
+    prop_assert!(versions.windows(2).all(|pair| pair[0] == pair[1]));
 
-    // They converge
-    let item = stores[0].get(id).unwrap().unwrap();
-    for store in &stores[1..] {
-        prop_assert_eq!(&store.get(id).unwrap().unwrap(), &item);
+    // The two new replicas read the same item; the old one the same at its version: its owner is the list's first
+    let old = stores[0].get(id).unwrap().unwrap();
+    let new = stores[1].get(id).unwrap().unwrap();
+    prop_assert_eq!(&stores[2].get(id).unwrap().unwrap(), &new);
+    for field in ["title", "description"] {
+        prop_assert_eq!(old.field(field), new.field(field));
     }
-    prop_assert_eq!(
-        (item.schema_version(), item.writable_from()),
-        (2, if writable { 1 } else { 2 })
-    );
-    // No edit the old replica made is lost: its last owner is the assignee, in the new shape
-    let scalar = |field: &str| match item.field(field) {
+    let held = match old.field("owner") {
         Some(Value::Scalar(scalar)) => Some(scalar.clone()),
         _ => None,
     };
-    if shared_writes {
-        prop_assert_eq!(scalar("assignee"), scalar("owner"));
-    } else {
-        prop_assert_eq!(scalar("owner"), Some(Scalar::from(owner)));
-        prop_assert_eq!(scalar("assignee"), Some(Scalar::from(owner)));
+    let first = match new.field("owner") {
+        Some(Value::List(list)) => list.first().cloned(),
+        _ => None,
+    };
+    prop_assert_eq!(&first, &held);
+    // No edit is lost: the old replica's last owner while it alone wrote one; replica 1's last priority, which the old
+    // version carries as a field it doesn't know
+    if let Some(owner) = owner {
+        prop_assert_eq!(held, Some(Scalar::from(owner)));
     }
-    // Every field a new replica wrote is still there, whatever the old one did
-    prop_assert_eq!(scalar("priority"), priority.map(Scalar::from));
-    // The old application writes the migrated item only when version 2 is writable from 1
-    let refused = matches!(
-        stores[0].put(Change::update(id).set("title", "x")),
-        Err(crate::Error::NewerItem { .. })
-    );
-    prop_assert_eq!(refused, !writable);
+    let priority = priority.map(|p| Value::Scalar(Scalar::from(p)));
+    prop_assert_eq!(new.field("priority"), priority.as_ref());
+    prop_assert_eq!(old.field("priority"), priority.as_ref());
+    // Every replica writes the item, at its own version
+    prop_assert!(stores[0].put(Change::update(id).set("title", "x")).is_ok());
     Ok(())
 }

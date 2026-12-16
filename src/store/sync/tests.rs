@@ -352,6 +352,14 @@ fn items_past_the_pull_limit_wait_for_the_next_sync() {
     };
 
     let mut b = store();
+    // The database's record comes first, alone within its size; the items wait
+    let record = transport.items[&ItemId::DATABASE].0.len();
+    let first = SyncLimits {
+        pull_bytes: record,
+        ..limits
+    };
+    let report = b.sync_with(&mut transport, first).unwrap();
+    assert_eq!((report.pulled.len(), report.deferred.len()), (0, 3));
     let report = b.sync_with(&mut transport, limits).unwrap();
     assert_eq!(report.pulled.len(), 1);
     assert_eq!(report.deferred.len(), 2);

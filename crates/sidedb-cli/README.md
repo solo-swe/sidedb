@@ -10,12 +10,13 @@ sidedb listdbs                                  # tasks	28 items
 sidedb deletedb tasks                           # deleted tasks: 28 items set aside; …
 sidedb listdbs --include-deleted                # tasks	deleted	28 items to restore
 sidedb restoredb tasks                          # restored tasks: 28 items back
+sidedb setschema tasks rename.json              # set the schema of tasks: version 0750c76c…, shared by its next sync
 sidedb export --json > items.json               # every item
 sidedb log                                      # each sync's commit: ID, time, author, items, message
 sidedb export --json --at v1.2 > then.json      # every item as it was at a tag, or at a commit `log` lists
 ```
 
-It runs in a git clone, and never takes a file's path. `-C <folder>` runs it in another folder, as git's `-C` does.
+It runs in a git clone, and never takes a database's path: a database is named. `-C <folder>` runs it in another folder, as git's `-C` does.
 Every command works on the clone's own copy of its databases, without the network.
 
 ## The clone's databases
@@ -33,6 +34,23 @@ or several fail, saying so.
   when the application next opens, syncs or looks for changes, and its next sync restores them in every replica.
 - **No purge:** data that went into sidedb can't be erased with sidedb's commands. It stays in the replicas, the remote
   and the git history sync shares; erasing it means rewriting that history in every replica and remote.
+
+## Its schema
+
+The schema lives in the database, as a chain of versions synced with it
+([ADR-004](https://github.com/solo-swe/sidedb/blob/main/docs/adr/ADR-004-the-schema-lives-in-the-database.md)).
+
+- `sidedb setschema <name> <file>` adds a version from a JSON file: a lens from the latest version, a list of
+  operations, or the first kinds of a database with no schema yet:
+
+  ```json
+  {"lens": [{"op": "rename_field", "kind": "task", "from": "owner", "to": "assignee"},
+            {"op": "add_field", "kind": "task", "field": "priority", "type": "scalar", "default": 4}]}
+  ```
+
+  A lens that doesn't apply is refused, naming the operation. Nothing is rewritten: each application goes on reading
+  and writing the database at its own version, and the commands here read it at its latest. The application's next
+  sync shares the version with every replica.
 
 ## Reading a database
 

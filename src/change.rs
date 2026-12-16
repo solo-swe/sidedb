@@ -65,6 +65,23 @@ impl FieldOp {
             Self::Link { .. } | Self::Unlink(_) | Self::Delete | Self::Restore => None,
         }
     }
+
+    /// The operation on the field's physical key instead of its name (ADR-004): what the document holds.
+    pub(crate) fn on_key(mut self, key: &str) -> Self {
+        match &mut self {
+            Self::Set(f, _)
+            | Self::Unset(f)
+            | Self::SetText(f, _)
+            | Self::InsertText(f, ..)
+            | Self::DeleteText(f, ..)
+            | Self::Push(f, _)
+            | Self::ListInsert(f, ..)
+            | Self::ListDelete(f, _)
+            | Self::Increment(f, _) => key.clone_into(f),
+            Self::Link { .. } | Self::Unlink(_) | Self::Delete | Self::Restore => {}
+        }
+        self
+    }
 }
 
 impl Change {

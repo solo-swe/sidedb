@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use rusqlite::{Transaction, TransactionBehavior};
 
-use super::{Store, db, migrate};
+use super::{Store, db};
 use crate::changes::{
     self, Changes, Cursor, ItemChange, Since, SyncFailure, SyncPolicy, SyncStatus,
 };
@@ -65,13 +65,11 @@ impl Store {
     /// the same: no items, the cursor as it was, the status as of now.
     ///
     /// With a zero `timeout` it returns at once, and a write this file has that no sync pushed is due at once (still
-    /// after a backoff): a short command calls it, or [`Store::sync_if_due`], before it exits. Each pass first migrates
-    /// what an older application wrote in this file (design §2.6). A failed sync doesn't fail the call:
-    /// [`SyncStatus::last_failure`] says what the transport said.
+    /// after a backoff): a short command calls it, or [`Store::sync_if_due`], before it exits. A failed sync doesn't
+    /// fail the call: [`SyncStatus::last_failure`] says what the transport said.
     ///
     /// # Errors
-    /// The store's own errors: [`Error::Sqlite`], [`Error::Loro`], [`Error::MalformedDocument`], and a migration step's
-    /// ([`Error::MigrationStep`], [`Error::MigrationWrite`]) on the open's pass.
+    /// The store's own errors: [`Error::Sqlite`], [`Error::Loro`], [`Error::MalformedDocument`].
     pub fn changes(&mut self, since: Since, timeout: Duration) -> Result<Changes> {
         self.changes_until(since, timeout, None)
     }
@@ -91,7 +89,6 @@ impl Store {
             if self.read_only.is_none() {
                 // A deletion or restore another process wrote (design §3.6), as any of its writes
                 self.reconcile(crate::changes::ChangeSource::Write)?;
-                migrate::migrate_all(&self.conn, &self.schema, self.committer())?;
                 self.sync_when_due(timeout.is_zero())?;
             }
             let changes = self.changes_after(since, start)?;
@@ -223,7 +220,6 @@ impl Store {
                             ItemChange {
                                 id: row.item,
                                 kind: row.kind.clone(),
-                                schema_version: row.version,
                                 deleted: row.deleted,
                                 sources: Vec::new(),
                                 concurrent_writes: Vec::new(),
@@ -232,7 +228,6 @@ impl Store {
                     });
                     entry.0 = row.seq;
                     entry.1.kind = row.kind;
-                    entry.1.schema_version = row.version;
                     entry.1.deleted = row.deleted;
                     // Each source once, latest first
                     entry.1.sources.retain(|s| *s != source);

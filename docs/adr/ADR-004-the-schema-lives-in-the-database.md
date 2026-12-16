@@ -1,6 +1,6 @@
 # ADR-004: The schema lives in the database, and sidedb migrates by lenses
 
-- **Status:** accepted, 2026-12-16 (Hakan, in CR-25); not built yet. Replaces the design's §2.6 migrations by
+- **Status:** accepted, 2026-12-16 (Hakan, in CR-25); built in CR-25 (below, *As built*). Replaces the design's §2.6 migrations by
   application code (`Hook::migrate`, SDB-27 to SDB-30) and [ADR-001](ADR-001-the-model-sync-and-storage.md)'s
   "kinds, rules and hooks are the application's" for the schema's declarative part
 - **Design:** §2.3, §2.6, §3.6, §4.4, §5, §6, §8 decision 7
@@ -118,3 +118,30 @@ table and `Error::NewerItem` go: the chain and its lenses replace them.
   `Store::set_schema` is new.
 - **Work:** the schema document and its chain; the lens operations and their checks; translation on read; the index
   by version; `setschema`; removing §2.6's code migrations and their tests (SDB-28 to SDB-30). Then the command's sync.
+
+## As built (CR-25)
+
+The design's §2.6 has it in full. Where the build differs from the decision above, and why:
+
+- **The chain is in the database's record** (ADR-003's document), one field per version, `schema:<id>`, not in a
+  document of its own. The record already syncs with the items and is set aside from them; a second reserved
+  document would have added nothing but another ID.
+- **A version's id** is 32 hex digits from two 64-bit FNV-1a hashes of its JSON: no new dependency. It isn't a
+  cryptographic hash, so it guards against mistakes, not against a forger (§5).
+- **A converted field isn't read by the latest write's Lamport time:** Loro doesn't expose a map key's write time to
+  compare two keys by. Instead each converted field keeps its lineage of keys, and a newer key holds the value only
+  while its backward mapping gives what the older keys hold; a writer writes its own key and every older one, mapped
+  back. A write at any version is read at every other, and the last of two sequential writes wins, as for a scalar.
+- **Reading isn't through a common ancestor:** fields are keyed by their physical keys, so a reader reads any item
+  by its own version's keys and lineages; a key its version doesn't know is carried through. Concurrent heads are
+  allowed; `Schema::stored()` opens at the greatest.
+- **An application's schema** is the chain in code (`Schema::new().kind(...)` then `.lens(...)`), and must start from
+  the database's first version. Its versions the chain lacks are added with the store's first write or sync, not when
+  it opens, so a store that only reads writes nothing.
+- **A version a remote sends that can't be resolved** (it doesn't parse, its name isn't its hash, its parent is
+  missing, a lens on its path doesn't apply) is counted, and the store reads and never writes
+  (`Error::NewerSchema`): the decision's "refuses to write under that chain", for every such case.
+- **No required fields:** sidedb has none, so "optional to required" doesn't arise.
+- **A kind has a physical name too,** recorded in each item at creation, so a kind rename touches only the schema.
+- **Each item records the version it was last written at,** `schema.version` in its document; the watch tells an
+  application when items were written at a version its schema doesn't know (`Notice::NewerVersion`).

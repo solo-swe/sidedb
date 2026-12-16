@@ -176,6 +176,24 @@ impl crate::Store {
         let folder = super::store_folder(&GitCommandLine { repo: repo.into() }, name)?;
         crate::store::restore_in(&folder, name)
     }
+
+    /// Adds a version to the schema of the database `name` of the clone at `repo` (ADR-004), as
+    /// [`Store::set_schema`](crate::Store::set_schema) does for an open store: no application needed. Its next sync
+    /// carries it to every replica, and each application reads the database at its own version still. Returns the
+    /// version it adds.
+    ///
+    /// # Errors
+    /// [`Error::DatabaseNotFound`](crate::Error::DatabaseNotFound) for a name no application opened there; otherwise
+    /// as [`Store::set_schema`](crate::Store::set_schema) and
+    /// [`Store::open_in_repository`](crate::Store::open_in_repository).
+    pub fn set_schema_in_repository(
+        repo: impl Into<PathBuf>,
+        name: &str,
+        change: &crate::SchemaChange,
+    ) -> crate::Result<crate::VersionId> {
+        let folder = super::store_folder(&GitCommandLine { repo: repo.into() }, name)?;
+        crate::store::set_schema_in(&folder, name, change)
+    }
 }
 
 impl GitRepository {

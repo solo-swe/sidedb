@@ -8,14 +8,14 @@ use loro::{
 use rusqlite::{Transaction, TransactionBehavior};
 
 use super::deletion::{self, DeletionRecord};
-use super::{Committer, Store, db, derive, migrate, put_in_all};
+use super::{Committer, Store, db, derive, put_in_all};
 use crate::changes::ChangeSource;
 use crate::item::FIELDS;
 use crate::sync::{
     ConcurrentWrite, Refusal, RefusedItem, ReplicaRecord, SyncLimits, SyncReport, Transport,
     TransportError, Version,
 };
-use crate::{Error, Item, ItemId, Result, Scalar, Schema, Value};
+use crate::{Item, ItemId, KindSchema, Result, Scalar, Schema, Value};
 
 /// How many times a sync pulls and pushes again when another replica's push beats its own.
 const PUSH_ATTEMPTS: u32 = 3;
@@ -221,6 +221,11 @@ impl Store {
             }
         }
 
+        // The schema's versions the remote didn't bring, pushed with the rest
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.publish_versions(&tx)?;
+        tx.commit()?;
+        self.unpublished.clear();
         self.log_refusals(&report.refused)?;
         self.resolve(&report.concurrent_writes)?;
         let merged_all = report.refused.is_empty() && report.deferred.is_empty();
@@ -306,13 +311,9 @@ fn trimmed_document(
 #[cfg(test)]
 mod tests;
 
-/// Merges another replica's document of item `id` into the store: checked first, then imported, migrated (design
-/// §2.6), written with its index rows, and its concurrent writes found. `Ok(Err(_))` when it's refused, with nothing
-/// written.
-///
-/// The migration runs from the item's version when it's below its kind's, and from the lowest version among the
-/// commits this import brought when that is lower: an older writer's edit made after the migration, which the steps
-/// move into the new shape. The migration's commit is `committer`'s, so the sync pushes it.
+/// Merges another replica's document of item `id` into the store: checked first, then imported, written with its index
+/// rows, read at the store's schema version, and its concurrent writes found. `Ok(Err(_))` when it's refused, with
+/// nothing written. Whatever version wrote it, nothing is written back: it's translated on read (ADR-004).
 pub(crate) fn merge_document(
     tx: &Transaction<'_>,
     schema: &Schema,
@@ -347,37 +348,10 @@ pub(crate) fn merge_document(
         doc = incoming;
         loaded = None;
     }
-    let pulled = Item::read(id, &doc)?;
-    let version = pulled.schema_version();
-    let mut migrated = false;
-    if let Some(kind_schema) = schema.get(pulled.kind())
-        && version <= kind_schema.schema_version()
-    {
-        let from = migrate::lowest_stamp(&doc, before.as_ref())
-            .map_or(version, |lowest| lowest.min(version));
-        // A step failing is the application's bug: that item is refused, and the sync goes on (design §3.5). The steps
-        // ran on the document in memory, so nothing of it is written
-        migrated = match migrate::migrate(tx, &doc, id, (schema, kind_schema), from, committer) {
-            Ok(migrated) => migrated,
-            Err(Error::MigrationStep { step, cause, .. }) => {
-                return Ok(Err(Refusal::Migration {
-                    step,
-                    error: cause.to_string(),
-                }));
-            }
-            Err(Error::MigrationWrite { step, write, .. }) => {
-                return Ok(Err(Refusal::Migration {
-                    step,
-                    error: format!("a step may not write {write}"),
-                }));
-            }
-            Err(e) => return Err(e),
-        };
-    }
-    let item = Item::read(id, &doc)?;
+    let item = schema.read(id, &doc)?;
     let writes = match &before {
         Some(before) if !before.includes_vv(&theirs) && !theirs.includes_vv(before) => {
-            concurrent_writes(&doc, &item, before, &theirs)?
+            concurrent_writes(&doc, &item, schema.get(item.kind()), before, &theirs)?
         }
         _ => Vec::new(),
     };
@@ -393,9 +367,6 @@ pub(crate) fn merge_document(
         },
     )?;
     db::log_conflicts(tx, id, &writes)?;
-    if migrated {
-        db::log_change(tx, &item, ChangeSource::Migration, committer.millis)?;
-    }
     let mut changed: BTreeSet<ItemId> = former_targets.into_iter().collect();
     changed.insert(id);
     derive::refresh(tx, schema, &changed)?;
@@ -404,10 +375,12 @@ pub(crate) fn merge_document(
 
 /// The scalar fields both sides wrote since they last agreed (design §3.3), to different values: one side's changes are
 /// those in its version but not in the other's, read from the merged document's history. Both sides writing the same
-/// value, as two replicas migrating one item do (§2.6), is agreement, not a conflict.
+/// value is agreement, not a conflict. Fields are named as `kind` (the item's kind's schema) names their keys; an
+/// older key a converted field writes for older versions isn't one of its own (ADR-004), and isn't reported.
 fn concurrent_writes(
     doc: &LoroDoc,
     item: &Item,
+    kind: Option<&KindSchema>,
     ours: &VersionVector,
     theirs: &VersionVector,
 ) -> Result<Vec<ConcurrentWrite>> {
@@ -415,11 +388,19 @@ fn concurrent_writes(
     let their_writes = field_writes(doc, ours, theirs)?;
     Ok(our_writes
         .into_iter()
-        .filter_map(|(field, our_value)| {
-            let their_value = their_writes.get(&field)?.clone();
+        .filter_map(|(key, our_value)| {
+            let their_value = their_writes.get(&key)?.clone();
             if their_value == our_value {
                 return None;
             }
+            let field = match kind {
+                Some(kind) => match kind.name_of_key(&key) {
+                    Some(name) => name.to_owned(),
+                    None if kind.is_lineage_key(&key) => return None,
+                    None => key,
+                },
+                None => key,
+            };
             let kept = match item.field(&field) {
                 Some(Value::Scalar(scalar)) => Some(scalar.clone()),
                 _ => None,

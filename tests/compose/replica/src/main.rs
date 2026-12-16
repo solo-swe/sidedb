@@ -9,8 +9,8 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use sidedb::{
-    Change, DerivedData, FieldType, GitTransport, Hook, Item, ItemId, KindSchema, Neighbor, Schema,
-    Store, SyncLimits, Value,
+    Change, FieldType, GitTransport, ItemId, KindSchema, Lens, Mapping, Schema, Store, SyncLimits,
+    Value,
 };
 
 #[derive(Parser)]
@@ -22,8 +22,7 @@ struct Cli {
     /// The git server's address
     #[arg(long, default_value = "git://git/data.git")]
     remote: String,
-    /// The application's version, for the migration case: 0, the other cases' schema; 1 to 3, a task with an owner,
-    /// then an assignee copied from it (2, writable from 1), then the owner dropped (3)
+    /// The application's version (`schema`): 0, the other cases' schema; 1 to 3, the versions case's
     #[arg(long, default_value_t = 0)]
     schema_version: u32,
     #[command(subcommand)]
@@ -40,9 +39,15 @@ enum Action {
         field: String,
         value: String,
     },
+    /// Adds to a list field
+    Push {
+        id: ItemId,
+        field: String,
+        value: String,
+    },
     /// Makes `count` edits to the title, each its own commit
     Edits { id: ItemId, count: usize },
-    /// Prints a scalar field, or `none`
+    /// Prints a scalar or list field, or `none`
     Get { id: ItemId, field: String },
     /// Syncs; prints what it did
     Sync {
@@ -54,71 +59,39 @@ enum Action {
         #[arg(long)]
         trim: Option<ItemId>,
     },
-    /// Prints every item, as the export's JSON
+    /// Prints every item, as the export's JSON, at the database's own schema: the same on every replica, whatever
+    /// version it runs
     Dump,
 }
 
+/// The application's schema at `version`: 0 for the other cases. For the versions case (ADR-004), 1 is a task with an
+/// owner; 2 renames it the assignee; 3 makes it a list, the assignees.
 fn schema(version: u32) -> Schema {
     let task = KindSchema::new()
         .field("title", FieldType::Scalar)
         .field("status", FieldType::Scalar)
         .index("status");
-    match version {
-        0 => Schema::new().kind("task", task),
-        1 => Schema::new().kind("task", task.field("owner", FieldType::Scalar).version(1)),
-        2 => Schema::new()
-            .kind(
-                "task",
-                task.field("owner", FieldType::Scalar)
-                    .field("assignee", FieldType::Scalar)
-                    .version(2)
-                    .writable_from(1),
-            )
-            .hook(Steps),
-        _ => Schema::new()
-            .kind(
-                "task",
-                task.field("owner", FieldType::Scalar)
-                    .field("assignee", FieldType::Scalar)
-                    .version(3),
-            )
-            .hook(Steps),
+    if version == 0 {
+        return Schema::new().kind("task", task);
     }
-}
-
-/// The migration case's steps. 2, expand: `assignee` follows `owner`, which stays (version 1 may still write it).
-/// 3, contract: `owner` is moved into `assignee` a last time and unset.
-#[derive(Debug)]
-struct Steps;
-
-impl Hook for Steps {
-    fn version(&self) -> &'static str {
-        "1"
+    let mut schema = Schema::new().kind("task", task.field("owner", FieldType::Scalar));
+    if version >= 2 {
+        schema = schema.lens(Lens::new().rename_field("task", "owner", "assignee"));
     }
-
-    fn derive(&self, _: &Item, _: &[Neighbor]) -> DerivedData {
-        DerivedData::new()
+    if version >= 3 {
+        schema = schema.lens(
+            Lens::new()
+                .convert_field(
+                    "task",
+                    "assignee",
+                    FieldType::List,
+                    Mapping::Wrap,
+                    Mapping::Head,
+                )
+                .rename_field("task", "assignee", "assignees"),
+        );
     }
-
-    fn migrate(&self, item: &Item, to: u32) -> Option<Change> {
-        let owner = item.field("owner")?;
-        let Value::Scalar(scalar) = owner else {
-            return None;
-        };
-        let change = Change::update(item.id());
-        let change = if item.field("assignee") == Some(owner) {
-            change
-        } else {
-            change.set("assignee", scalar.clone())
-        };
-        match to {
-            2 if item.field("assignee") != Some(owner) => {
-                Some(change.message("assignee follows owner"))
-            }
-            3 => Some(change.unset("owner").message("owner dropped")),
-            _ => None,
-        }
-    }
+    schema
 }
 
 fn main() -> anyhow::Result<()> {
@@ -136,8 +109,13 @@ fn main() -> anyhow::Result<()> {
             bail!("git init: {status}");
         }
     }
-    let mut store = Store::open_in_repository(&clone, "replica", schema(cli.schema_version))
-        .context("opening the store")?;
+    let schema = if matches!(cli.command, Action::Dump) {
+        Schema::stored()
+    } else {
+        schema(cli.schema_version)
+    };
+    let mut store =
+        Store::open_in_repository(&clone, "replica", schema).context("opening the store")?;
     match cli.command {
         Action::Create { status } => {
             let id = store.put(Change::create("task").set("status", status))?;
@@ -145,6 +123,9 @@ fn main() -> anyhow::Result<()> {
         }
         Action::Set { id, field, value } => {
             store.put(Change::update(id).set(field, value))?;
+        }
+        Action::Push { id, field, value } => {
+            store.put(Change::update(id).push(field, value))?;
         }
         Action::Edits { id, count } => {
             for n in 0..count {
@@ -155,6 +136,7 @@ fn main() -> anyhow::Result<()> {
             let item = store.get(id)?.with_context(|| format!("no item {id}"))?;
             match item.field(&field) {
                 Some(Value::Scalar(value)) => println!("{value:?}"),
+                Some(Value::List(values)) => println!("{values:?}"),
                 _ => println!("none"),
             }
         }

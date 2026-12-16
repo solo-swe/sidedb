@@ -128,7 +128,7 @@ impl DeletionRecord {
 }
 
 /// Writes to the database's record, as one commit of the store's peer: the record is created the first time.
-fn write_record(
+pub(crate) fn write_record(
     tx: &Transaction<'_>,
     committer: Committer,
     message: &str,
@@ -165,7 +165,9 @@ pub(crate) fn delete(tx: &Transaction<'_>, committer: Committer) -> Result<Optio
         fields.insert(&format!("{DELETION}{deletion}"), committer.millis)?;
         Ok(())
     })?;
-    apply(tx, committer, ChangeSource::Write)?;
+    // Without the application's schema: its items are logged as the database's own reads them
+    let schema = super::versions::settle(tx, Schema::stored())?.schema;
+    apply(tx, &schema, committer, ChangeSource::Write)?;
     Ok(Some(held))
 }
 
@@ -214,12 +216,12 @@ pub(crate) fn due(conn: &Connection) -> Result<bool> {
         .any(|(id, _)| *id != ItemId::DATABASE && !set_aside.contains(id)))
 }
 
-/// Brings the store in line with its record, as far as it can without the application's schema: for each deletion in
-/// force it hasn't applied, the record names every item it holds; every item a deletion in force names is set aside,
-/// logged as deleted by `source`. Returns the set-aside items no deletion in force names: restored, for the
-/// application's store to bring back.
+/// Brings the store in line with its record: for each deletion in force it hasn't applied, the record names every item
+/// it holds; every item a deletion in force names is set aside, logged as deleted by `source`, of its kind as `schema`
+/// reads it. Returns the set-aside items no deletion in force names: restored, for [`bring_back`].
 pub(crate) fn apply(
     tx: &Transaction<'_>,
+    schema: &Schema,
     committer: Committer,
     source: ChangeSource,
 ) -> Result<Vec<ItemId>> {
@@ -252,7 +254,7 @@ pub(crate) fn apply(
         if set_aside.contains(&id)
             && let Some(doc) = db::load(tx, id)?
         {
-            let item = Item::read(id, &doc)?;
+            let item = schema.read(id, &doc)?;
             db::write_set_aside(tx, id, &doc)?;
             db::remove_item(tx, &item, source, committer.millis)?;
         }
@@ -276,7 +278,7 @@ pub(crate) fn bring_back(
     let mut changed = BTreeSet::new();
     for id in ids {
         if let Some(doc) = db::load_set_aside(tx, *id)? {
-            let item = Item::read(*id, &doc)?;
+            let item = schema.read(*id, &doc)?;
             let row = db::ItemRow {
                 item: &item,
                 doc: &doc,

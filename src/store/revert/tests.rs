@@ -7,12 +7,12 @@ use crate::change::FieldOp;
 use crate::derive::{DerivedData, Neighbor};
 use crate::item::ITEM;
 use crate::{
-    Change, CommitId, Error, FieldType, Hook, Item, ItemId, Kind, KindSchema, PastState, Refusal,
-    RefusedItem, RevertReport, Scalar, Schema, Store, Value,
+    Change, CommitId, Error, FieldType, Hook, Item, ItemId, Kind, KindSchema, Lens, PastState,
+    Refusal, RefusedItem, RevertReport, Scalar, Schema, Store, Value,
 };
 
-/// A task kind with a field of each type and a link relation, at `version`
-fn task(version: u32) -> KindSchema {
+/// A task kind with a field of each type and a link relation
+fn task() -> KindSchema {
     KindSchema::new()
         .field("title", FieldType::Scalar)
         .field("owner", FieldType::Scalar)
@@ -22,7 +22,6 @@ fn task(version: u32) -> KindSchema {
         .field("votes", FieldType::Counter)
         .derived("summary")
         .link("blocks", Vec::<Kind>::new())
-        .version(version)
 }
 
 /// Derives `summary` from the title, so a revert can be seen to derive again
@@ -44,7 +43,7 @@ impl Hook for Summary {
 }
 
 fn schema() -> Schema {
-    Schema::new().kind("task", task(0)).hook(Summary)
+    Schema::new().kind("task", task()).hook(Summary)
 }
 
 fn store() -> Store {
@@ -119,19 +118,12 @@ fn assert_same(got: &Item, want: &Item) {
     };
     assert_eq!(present(got), present(want), "{got:?}\n{want:?}");
     assert_eq!(
-        (
-            got.id(),
-            got.kind(),
-            got.is_deleted(),
-            got.schema_version(),
-            got.writable_from()
-        ),
+        (got.id(), got.kind(), got.is_deleted(), got.schema_version()),
         (
             want.id(),
             want.kind(),
             want.is_deleted(),
-            want.schema_version(),
-            want.writable_from()
+            want.schema_version()
         )
     );
     assert_eq!(
@@ -494,29 +486,17 @@ fn a_past_document_of_another_kind_or_item_is_refused() {
 }
 
 #[test]
-fn an_item_a_newer_application_wrote_or_of_an_unknown_kind_is_left_alone() {
-    let newer_schema = Schema::new()
-        .kind("task", task(2).writable_from(2))
+fn an_item_of_an_unknown_kind_is_left_alone() {
+    let other_schema = Schema::new()
+        .kind("task", task())
         .kind("note", KindSchema::new().field("title", FieldType::Scalar));
-    let mut newer = Store::in_memory(newer_schema).unwrap();
-    let task = newer
-        .put(Change::create("task").set("title", "v2"))
-        .unwrap();
-    let note = newer.put(Change::create("note").set("title", "n")).unwrap();
-    let at = (last_commit(&newer, task), last_commit(&newer, note));
+    let mut other = Store::in_memory(other_schema).unwrap();
+    let note = other.put(Change::create("note").set("title", "n")).unwrap();
+    let at = last_commit(&other, note);
     let mut store = store();
-    for id in [task, note] {
-        store.merge(id, &newer.snapshot(id)).unwrap().unwrap();
-    }
+    store.merge(note, &other.snapshot(note)).unwrap().unwrap();
     assert_eq!(
-        store.revert_item(task, at.0).unwrap(),
-        RevertReport {
-            newer: vec![task],
-            ..report()
-        }
-    );
-    assert_eq!(
-        store.revert_item(note, at.1).unwrap(),
+        store.revert_item(note, at).unwrap(),
         RevertReport {
             unknown_kind: vec![note],
             ..report()
@@ -528,7 +508,7 @@ fn an_item_a_newer_application_wrote_or_of_an_unknown_kind_is_left_alone() {
 fn what_the_schema_doesnt_know_is_kept() {
     let newer_schema = Schema::new().kind(
         "task",
-        task(0)
+        task()
             .field("extra", FieldType::Scalar)
             .link("follows", Vec::<Kind>::new()),
     );
@@ -569,36 +549,6 @@ fn what_the_schema_doesnt_know_is_kept() {
     assert_eq!(item.links().count(), 0);
 }
 
-/// The hook of the application at version 2: step 2 copies `owner` into `assignee`; `fail` makes it write a field the
-/// schema doesn't have
-#[derive(Debug)]
-struct CopyOwner {
-    fail: bool,
-}
-
-impl Hook for CopyOwner {
-    fn version(&self) -> &'static str {
-        "2"
-    }
-
-    fn derive(&self, _: &Item, _: &[Neighbor]) -> DerivedData {
-        DerivedData::new()
-    }
-
-    fn migrate(&self, item: &Item, to: u32) -> Option<Change> {
-        if to != 2 {
-            return None;
-        }
-        if self.fail {
-            return Some(Change::update(item.id()).set("nope", 1));
-        }
-        let Some(Value::Scalar(owner)) = item.field("owner") else {
-            return None;
-        };
-        Some(Change::update(item.id()).set("assignee", owner.clone()))
-    }
-}
-
 fn tempfile() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sidedb-test-{}", ItemId::generate()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -606,10 +556,10 @@ fn tempfile() -> PathBuf {
 }
 
 #[test]
-fn a_past_item_at_a_lower_version_is_compared_in_todays_shape() {
+fn a_past_item_an_older_version_wrote_is_compared_at_the_stores_version() {
     let path = tempfile();
     let (id, at) = {
-        let mut old = Store::open(&path, Schema::new().kind("task", task(1))).unwrap();
+        let mut old = Store::open(&path, schema()).unwrap();
         let id = old
             .put(Change::create("task").set("title", "t").set("owner", "ada"))
             .unwrap();
@@ -617,47 +567,25 @@ fn a_past_item_at_a_lower_version_is_compared_in_todays_shape() {
         old.put(Change::update(id).set("owner", "bob")).unwrap();
         (id, at)
     };
-    let schema = Schema::new()
-        .kind("task", task(2))
-        .hook(CopyOwner { fail: false });
-    let mut store = Store::open(&path, schema).unwrap();
+    // The next version calls the owner an assignee: the same field, by another name
+    let newer = schema().lens(
+        Lens::new()
+            .drop_field("task", "assignee", None)
+            .rename_field("task", "owner", "assignee"),
+    );
+    let mut store = Store::open(&path, newer).unwrap();
     assert_eq!(
         get(&store, id).field("assignee"),
         Some(&Value::Scalar("bob".into()))
     );
 
-    store.revert_item(id, at).unwrap();
+    let report = store.revert_item(id, at).unwrap();
+    assert_eq!(report.changed, [id]);
+    assert_eq!(report.unknown_kept, Vec::<ItemId>::new());
     let item = get(&store, id);
-    assert_eq!(item.field("owner"), Some(&Value::Scalar("ada".into())));
+    assert_eq!(item.field("owner"), None);
     assert_eq!(item.field("assignee"), Some(&Value::Scalar("ada".into())));
-    assert_eq!(item.schema_version(), 2);
-    drop(store);
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-}
-
-#[test]
-fn a_failing_step_on_a_past_item_writes_nothing() {
-    let path = tempfile();
-    let (id, at) = {
-        let mut old = Store::open(&path, Schema::new().kind("task", task(1))).unwrap();
-        let id = create(&mut old, "t");
-        let at = last_commit(&old, id);
-        old.put(Change::update(id).set("title", "u")).unwrap();
-        (id, at)
-    };
-    // Opened without the hook, so the open migrates nothing; the revert's steps fail
-    let commits = {
-        let store = Store::open(&path, Schema::new().kind("task", task(2))).unwrap();
-        commit_ids(&store, id)
-    };
-    let schema = Schema::new()
-        .kind("task", task(2))
-        .hook(CopyOwner { fail: true });
-    // Every item is at version 2 already, so the open has no step to run
-    let mut store = Store::open(&path, schema).unwrap();
-    let err = store.revert_item(id, at).unwrap_err();
-    assert!(matches!(err, Error::MigrationStep { step: 2, .. }), "{err}");
-    assert_eq!(commit_ids(&store, id), commits);
+    assert_eq!(item.schema_version(), store.schema_version());
     drop(store);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

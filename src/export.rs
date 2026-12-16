@@ -30,8 +30,12 @@ pub(crate) fn write_item(
     string(out, &item.id().to_string())?;
     out.write_all(b",\"kind\":")?;
     string(out, item.kind().as_str())?;
-    let (deleted, version) = (item.is_deleted(), item.schema_version());
-    write!(out, ",\"deleted\":{deleted},\"schema_version\":{version}")?;
+    write!(out, ",\"deleted\":{}", item.is_deleted())?;
+    match item.schema_version() {
+        // A version ID is 32 hex digits: nothing in it needs escaping
+        Some(version) => write!(out, ",\"schema_version\":\"{version}\"")?,
+        None => write!(out, ",\"schema_version\":null")?,
+    }
     out.write_all(b",\"fields\":{")?;
     for (n, (name, value)) in item.fields().enumerate() {
         if n > 0 {

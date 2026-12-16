@@ -515,6 +515,62 @@ fn a_database_is_listed_deleted_and_restored_by_name_and_sync_carries_both() {
 }
 
 #[test]
+fn setschema_adds_a_version_that_sync_shares_and_each_application_reads_at_its_own() {
+    let scratch = Scratch::new("setschema");
+    let (a, b) = (scratch.clone_dir("a"), scratch.clone_dir("b"));
+    add(&a, NAME, &["one"]);
+    sync(&a, NAME, "sync");
+    sync(&b, NAME, "sync");
+    let file = scratch.0.join("rename.json");
+    std::fs::write(
+        &file,
+        r#"{"lens": [{"op": "rename_field", "kind": "task", "from": "title", "to": "name"}]}"#,
+    )
+    .unwrap();
+
+    let set = sidedb(&a, &["setschema", NAME, file.to_str().unwrap()]);
+    assert!(set.status.success(), "{}", stderr(&set));
+    let said = stdout(&set);
+    assert!(
+        said.starts_with("set the schema of tasks: version ")
+            && said.ends_with(", shared by its next sync\n"),
+        "{said}"
+    );
+    // The database reads at the new version; the application at its own
+    let json = stdout(&sidedb(&a, &["export", "--json"]));
+    assert!(json.contains("\"fields\":{\"name\":\"one\"}"), "{json}");
+    assert_eq!(titles_in(&app(&a, NAME)), ["one"]);
+    // The application's next sync shares it
+    sync(&a, NAME, "sync");
+    sync(&b, NAME, "sync");
+    let json = stdout(&sidedb(&b, &["export", "--json"]));
+    assert!(json.contains("\"fields\":{\"name\":\"one\"}"), "{json}");
+
+    // The same lens again starts from the new version, which has no title
+    let again = sidedb(&b, &["setschema", NAME, file.to_str().unwrap()]);
+    assert_eq!(again.status.code(), Some(1));
+    assert!(
+        stderr(&again).starts_with("Error: changing the schema of tasks: "),
+        "{}",
+        stderr(&again)
+    );
+    let missing = sidedb(&b, &["setschema", NAME, "missing.json"]);
+    assert!(
+        stderr(&missing).starts_with("Error: reading missing.json: "),
+        "{}",
+        stderr(&missing)
+    );
+    std::fs::write(&file, "{}").unwrap();
+    let malformed = sidedb(&b, &["setschema", NAME, file.to_str().unwrap()]);
+    assert!(
+        stderr(&malformed).contains("a schema change is either kinds, or a lens"),
+        "{}",
+        stderr(&malformed)
+    );
+    assert_eq!(git(&a, &["status", "--porcelain", "--ignored"]), "");
+}
+
+#[test]
 fn wrong_arguments_print_the_usage() {
     let cases: [&[&str]; 6] = [
         &[],
