@@ -70,7 +70,6 @@ sidedb syncs on a schedule and tells the application what changed: a write here,
 same file, or one a sync pulled. It starts no threads: the application decides which thread waits.
 
 ```rust
-use std::ops::ControlFlow;
 use sidedb::{GitTransport, Store, SyncPolicy, Update};
 
 let mut store = Store::open("items.sqlite", schema)?;
@@ -86,13 +85,14 @@ store.watch(|update| {
         Update::Status(status) => page.status(status), // last sync, offline since, writes not pushed yet
         Update::Notice(notice) => page.banner(&notice.to_string()), // "some tasks need a newer version to edit"
     }
-    ControlFlow::Continue(())
 })?;
 ```
 
 - **Items come already read and checked:** a migrated item arrives in the shape this application knows; an item a
   newer version wrote arrives with `writable: false`; a field two replicas wrote differently is in `conflicts`.
 - **Writes** go through a second `Store` on the same file, from the request or UI thread: the watching one sees them.
+- **It runs until the store fails** (`Err`), or until a flag given to `store.watching().until(&stop)` is set, from
+  any thread, when the application shuts down.
 - **A short command** (a CLI) calls `store.sync_if_due()?` before it exits: it syncs if one is due, pushing a write
   the command just made, and returns at once.
 - **A failed sync isn't an error:** offline or rejected arrives as a `Status`, and the next try backs off.

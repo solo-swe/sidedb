@@ -645,20 +645,23 @@ to write without a mistake, so sidedb writes it once. `watch` runs it on the cal
 plain event at a time; `changes` stays public underneath for anyone who wants more.
 
 ```rust
-use std::ops::ControlFlow;
 use sidedb::Update;
 
-store.watch(|update| {
-    match update {
-        Update::Show { item, writable, from_elsewhere, conflicts } => page.put(item, writable, from_elsewhere, conflicts),
-        Update::Hide(id) => page.remove(id),
-        Update::Reset => page.clear(), // every item comes again as Show after it
-        Update::Status(status) => page.status(status),
-        Update::Notice(notice) => page.banner(&notice.to_string()), // a sentence ready to show
-    }
-    ControlFlow::Continue(()) // Break(()) ends `watch`, which returns Ok
+store.watch(|update| match update {
+    Update::Show { item, writable, from_elsewhere, conflicts } => page.put(item, writable, from_elsewhere, conflicts),
+    Update::Hide(id) => page.remove(id),
+    Update::Reset => page.clear(), // every item comes again as Show after it
+    Update::Status(status) => page.status(status),
+    Update::Notice(notice) => page.banner(&notice.to_string()), // a sentence ready to show
 })?; // Err only for the store's own errors
 ```
+
+- **It runs until the store fails, or it's told to stop** (CR-16 c11): the closure returns nothing, since nearly every
+  application watches for as long as it runs. One that stops (a server shutting down, a page closed) passes a flag:
+  `store.watching().until(&stop).watch(...)`, an `&AtomicBool` set from any thread, checked between events and on
+  every 100 ms of waiting; `watch` then returns `Ok`.
+  - *Not chosen:* a `ControlFlow` returned by the closure. Every caller would write `Continue(())` for the few that
+    stop, and a stop from another thread would still need a flag.
 
 - **`Update::Show { item: &Item, writable: bool, from_elsewhere: bool, conflicts: &[ConcurrentWrite] }`:** an item
   to show, new, changed or migrated, already read. `writable` is false for an item a newer application wrote and
@@ -672,7 +675,7 @@ store.watch(|update| {
   (items a newer version changed: "update to edit them"), `Notice::NotTaken { item, reason }` (a refusal, a failing
   migration step included).
 - **Its options,** on a builder for those who need them: `store.watching().kinds(["task"]).timeout(..).from(cursor)`
-  `.watch(...)`, and `Store::watch` uses the defaults (every kind, 30 s, from now with a `Reset` first). The cursor
+  `.until(&stop).watch(...)`, and `Store::watch` uses the defaults (every kind, 30 s, from now with a `Reset` first). The cursor
   is in each `Status`, for an application that keeps it.
 - **A short command** doesn't watch: `store.sync_if_due()?` is the one line it calls before it exits, sugar for
   `changes(Since::Now, Duration::ZERO)` returning the `SyncStatus`.
