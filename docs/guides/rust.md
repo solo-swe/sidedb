@@ -81,6 +81,9 @@ The rules in [AGENTS.md](../../AGENTS.md) (Naming and types), as they apply in R
   reads well as a whole; when they hurt its readability, they move to `foo/tests.rs`, declared with
   `#[cfg(test)] mod tests;`.
 - **Integration tests** are in `tests/`, one file per area (`tests/sync.rs`, `tests/git_transport.rs`).
+- **Unit tests mock what their unit works with** (`mockall`, or a hand-written fake when simpler), and they alone
+  count for coverage. All of them run in about 1 s; the integration tests in 10 s at most (AGENTS.md, Testing
+  conventions, has the budgets and the tasks that time them).
 - **About 400 lines is a guideline for when a file reads badly, not a threshold.**
 - **Property tests** with `proptest` for the merge and anything algebraic.
 - **No test asserts on time,** and none waits on a timer: a test checks what code does (the query plan, the objects

@@ -64,6 +64,13 @@ From the repository root:
 - **Unit or integration.** A unit test tests its unit alone: what it integrates with (git, the clock, the file system
   beyond a folder of its own, a process, the network) is replaced by a fake behind a trait that names something real.
   A test through real git, a real SQLite file shared by processes, or timing is an integration test, in `tests/`.
+- **Coverage counts unit tests only:** a line only an integration test runs is uncovered. Unit coverage stays close
+  to 100%, well above 99% (SDB-16 enforces it).
+- **Time budgets:** all unit tests together run in about 1 s, and all integration tests and doctests together in
+  10 s at most, 5 s as the aim. `cargo make unit` and `cargo make integration` time each suite, leaving the build out,
+  and fail past `UNIT_BUDGET_MS` (1,500: cargo's own start counts) or `INTEGRATION_BUDGET_MS` (10,000); `cargo make
+  test` and `check` run both. Windows has its own budgets for now, 3,000 and 40,000: it starts a process several
+  times slower, and the git tests start many. A slow case gets smaller data or a mock, never a longer budget.
 - **Every case, not a coverage number:** happy paths, each failure and refusal, each class of input (empty, one, many;
   missing, malformed, too large; at and past each limit), each state, and where two meet. Tables of cases for one rule
   over many inputs.

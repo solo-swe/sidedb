@@ -23,10 +23,58 @@ description = "Run clippy on every target, warnings as errors"
 command = "cargo"
 args = ["clippy", "--all-targets", "--", "-D", "warnings"]
 
+# The tests, in two suites with a time budget each (AGENTS.md, Testing conventions): the unit tests (`--lib --bins`,
+# in src/) and the integration tests (tests/, and the doctests). Each is built first, untimed, then run and timed; a
+# suite past its budget fails the check. The budgets, in milliseconds, are UNIT_BUDGET_MS and INTEGRATION_BUDGET_MS.
 [tasks.test]
-description = "Run the tests"
+description = "Run the unit and the integration tests, each within its time budget"
+clear = true # cargo-make's own test task would run every test again
+dependencies = ["unit", "integration"]
+
+[tasks.build-tests]
+description = "Build every test, so the suites' times leave the build out"
 command = "cargo"
-args = ["test"]
+args = ["test", "--workspace", "--no-run"]
+
+[tasks.unit]
+description = "The unit tests (src/), within UNIT_BUDGET_MS"
+dependencies = ["build-tests"]
+script_runner = "@duckscript"
+script = '''
+start = current_time
+exec --fail-on-error cargo test --workspace --lib --bins --quiet
+end = current_time
+took = calc ${end} - ${start}
+echo "unit tests: ${took} ms of ${UNIT_BUDGET_MS}"
+if greater_than ${took} ${UNIT_BUDGET_MS}
+    trigger_error "the unit tests took ${took} ms, past their budget of ${UNIT_BUDGET_MS} ms"
+end
+'''
+
+# Windows starts a process several times slower than Linux: cargo's own start takes about 1.1 s there (0.3 on Linux),
+# and the git tests start many processes, about 32 s where Linux takes 2. Its budgets are these until SDB-20's review
+# decides otherwise
+[tasks.unit.windows]
+env = { UNIT_BUDGET_MS = "3000" }
+
+[tasks.integration.windows]
+env = { INTEGRATION_BUDGET_MS = "40000" }
+
+[tasks.integration]
+description = "The integration tests (tests/) and the doctests, within INTEGRATION_BUDGET_MS"
+dependencies = ["build-tests"]
+script_runner = "@duckscript"
+script = '''
+start = current_time
+exec --fail-on-error cargo test --workspace --test * --quiet
+exec --fail-on-error cargo test --workspace --doc --quiet
+end = current_time
+took = calc ${end} - ${start}
+echo "integration tests: ${took} ms of ${INTEGRATION_BUDGET_MS}"
+if greater_than ${took} ${INTEGRATION_BUDGET_MS}
+    trigger_error "the integration tests took ${took} ms, past their budget of ${INTEGRATION_BUDGET_MS} ms"
+end
+'''
 
 [tasks.deny]
 description = "Check dependencies' licenses, advisories, bans and sources (deny.toml)"
@@ -36,6 +84,7 @@ args = ["deny", "check"]
 
 [tasks.check]
 description = "Every check CI runs"
+clear = true # cargo-make's own check task would add a `cargo check`
 dependencies = ["fmt-check", "type-names", "lint", "test", "deny"]
 
 [tasks.dev]
@@ -47,6 +96,9 @@ dependencies = ["fmt", "type-names", "lint", "test", "deny"]
 # fuzz/artifacts/<target>/, and `cargo +nightly fuzz run <target> <file>` replays it.
 [env]
 FUZZ_SECONDS = { value = "300", condition = { env_not_set = ["FUZZ_SECONDS"] } }
+# The suites' budgets (see the test task); the time includes cargo's own start, about 0.3 s
+UNIT_BUDGET_MS = { value = "1500", condition = { env_not_set = ["UNIT_BUDGET_MS"] } }
+INTEGRATION_BUDGET_MS = { value = "10000", condition = { env_not_set = ["INTEGRATION_BUDGET_MS"] } }
 
 [tasks.fuzz-import-document]
 description = "Fuzz the import of one document, seeded with the encoding fixtures"
