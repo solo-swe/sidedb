@@ -267,7 +267,7 @@ fn a_reset_shows_only_the_watched_kinds() {
 fn a_store_that_may_not_write_shows_its_items_read_only() {
     let dir = std::env::temp_dir().join(format!("sidedb-watch-{}", ItemId::generate()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     {
         let mut store = Store::open(&path, schema(0)).unwrap();
         add(&mut store, "task", "Read me");

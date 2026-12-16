@@ -1,9 +1,9 @@
-//! The task manager as a web app: `cargo run --example tasks_web -- [--db tasks.sqlite] [--port 8080]`, then open
-//! the address it prints. It shares its model, and so its database, with the `tasks` CLI.
+//! The task manager as a web app: `cargo run --example tasks_web -- [-C REPO] [--port 8080]`, then open the address
+//! it prints. It shares its model, and so a repository's tasks, with the `tasks` CLI.
 //!
 //! It serves `127.0.0.1` only, and answers one request at a time from one store. Its JSON API is in `api.rs`. A
-//! second store on the file watches it on its own thread (`watch.rs`): it syncs when due, through `--sync-folder` or
-//! `--sync-git`, and the page asks it what changed.
+//! second store on the same tasks watches them on its own thread (`watch.rs`): it syncs when due, through `--sync` or
+//! `--sync-folder`, and the page asks it what changed.
 
 mod api;
 mod json;
@@ -24,37 +24,37 @@ use tiny_http::{Header, Request, Server};
 #[derive(Debug, Parser)]
 #[command(name = "tasks_web", about = "The task manager on sidedb, as a web app")]
 struct Cli {
-    /// The database file, shared with the tasks CLI
-    #[arg(long, value_name = "FILE", default_value = "tasks.sqlite")]
-    db: PathBuf,
+    /// The git repository the tasks belong to (any folder in it), as the tasks CLI's `-C`
+    #[arg(short = 'C', value_name = "REPO", default_value = ".")]
+    repo: PathBuf,
     /// The port on 127.0.0.1; 0 picks a free one
     #[arg(long, default_value_t = 8080)]
     port: u16,
+    /// Sync through the repository's `origin` and `refs/tasks/data` whenever a sync is due
+    #[arg(long, conflicts_with = "sync_folder")]
+    sync: bool,
     /// Sync through this shared folder whenever a sync is due
-    #[arg(long, value_name = "FOLDER", conflicts_with = "sync_git")]
+    #[arg(long, value_name = "FOLDER")]
     sync_folder: Option<PathBuf>,
-    /// Sync through this clone's `origin` and `refs/tasks/data` whenever a sync is due
-    #[arg(long, value_name = "CLONE")]
-    sync_git: Option<PathBuf>,
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let mut store = model::open(&cli.db)?;
-    let target = match (cli.sync_folder, cli.sync_git) {
-        (Some(folder), _) => Some(watch::SyncTarget::Folder(folder)),
-        (None, Some(clone)) => Some(watch::SyncTarget::Git(clone)),
-        (None, None) => None,
+    let mut store = model::open(&cli.repo)?;
+    let target = match (cli.sync, cli.sync_folder) {
+        (true, _) => Some(watch::SyncTarget::Git),
+        (false, Some(folder)) => Some(watch::SyncTarget::Folder(folder)),
+        (false, None) => None,
     };
     let state = Arc::new(Mutex::new(watch::WatchState {
         syncing: target.is_some(),
         ..watch::WatchState::default()
     }));
     {
-        let (db, state) = (cli.db.clone(), state.clone());
+        let (repo, state) = (cli.repo.clone(), state.clone());
         std::thread::spawn(move || {
-            if let Err(e) = watch::run(&db, target, &state) {
-                eprintln!("watching {}: {e:#}", db.display());
+            if let Err(e) = watch::run(&repo, target, &state) {
+                eprintln!("watching the tasks of {}: {e:#}", repo.display());
                 if let Ok(mut state) = state.lock() {
                     state.stopped = Some(format!("{e:#}"));
                 }
@@ -69,7 +69,10 @@ fn main() -> anyhow::Result<()> {
         .to_ip()
         .context("a TCP address")?
         .port();
-    println!("serving {} on http://127.0.0.1:{port}", cli.db.display());
+    println!(
+        "serving the tasks of {} on http://127.0.0.1:{port}",
+        cli.repo.display()
+    );
     std::io::stdout().flush()?;
     for request in server.incoming_requests() {
         if let Err(e) = answer(&mut store, &state, port, request) {

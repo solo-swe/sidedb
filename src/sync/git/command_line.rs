@@ -84,6 +84,27 @@ impl GitTransport {
     }
 }
 
+impl crate::Store {
+    /// Opens the store of the application named `name` (one store per name and clone), creating it when there is
+    /// none, for the git clone at `repo` (or any folder in one): what a store syncs through [`GitTransport`]. sidedb
+    /// chooses where it is kept, in the clone's git folder, never committed and shared by the clone's worktrees; the
+    /// place and what it holds are sidedb's own, and change between releases. Opening is as [`Store::open`] says.
+    ///
+    /// [`Store::open`]: crate::Store::open
+    ///
+    /// # Errors
+    /// [`Error::Transport`](crate::Error::Transport) when `repo` isn't in a git clone or git can't run; otherwise as
+    /// [`Store::open`].
+    pub fn open_in_repository(
+        repo: impl Into<PathBuf>,
+        name: &str,
+        schema: crate::Schema,
+    ) -> crate::Result<Self> {
+        let folder = super::store_folder(&GitCommandLine { repo: repo.into() }, name)?;
+        Self::open(folder, schema)
+    }
+}
+
 impl GitRepository {
     /// The databases of the git repository at `repo` (a clone, or any folder in one), read from `source`.
     pub fn new(repo: impl Into<PathBuf>, source: RefSource) -> Self {

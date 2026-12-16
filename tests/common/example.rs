@@ -1,4 +1,6 @@
-//! What the examples' end-to-end tests share: the examples' binaries, and folders of their own.
+//! What the examples' end-to-end tests share: the examples' binaries, folders and repositories of their own.
+
+#![allow(dead_code, reason = "each test file uses its own part")]
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -22,6 +24,34 @@ pub fn example(name: &str) -> PathBuf {
     profile_dir
         .join("examples")
         .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Runs git in `dir`, panicking with its stderr when it fails
+pub fn git(dir: &std::path::Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A new git repository `name` in `dir`, whose `origin` is `remote` when one is given
+pub fn repository(dir: &std::path::Path, name: &str, remote: Option<&std::path::Path>) -> PathBuf {
+    let repo = dir.join(name);
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "--quiet"]);
+    if let Some(remote) = remote {
+        git(
+            &repo,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+    }
+    repo
 }
 
 /// A folder of the test's own, emptied first

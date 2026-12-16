@@ -66,7 +66,7 @@ impl Scratch {
     }
 
     pub fn store(&self, name: &str) -> Store {
-        Store::open(self.0.join(format!("{name}.sqlite")), schema()).unwrap()
+        Store::open(self.0.join(format!("store-{name}")), schema()).unwrap()
     }
 }
 

@@ -44,7 +44,7 @@ fn a_store_watching_on_its_own_thread_sees_another_stores_writes_and_stops_when_
     let dir = std::env::temp_dir().join(format!("sidedb-watch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let mut writer = Store::open(&path, schema()).unwrap();
     let first = writer
         .put(Change::create("task").set("title", "Before the watch"))

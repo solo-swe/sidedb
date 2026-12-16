@@ -1,6 +1,6 @@
 # tasks: a task manager on sidedb
 
-Two examples on one database: `tasks`, a command-line task manager, and `tasks_web`, the same tasks as a web app.
+Two examples on the same tasks: `tasks`, a command-line task manager, and `tasks_web`, the same tasks as a web app.
 They show what an application brings to sidedb and what sidedb does with it:
 
 | sidedb | In the example |
@@ -10,34 +10,32 @@ They show what an application brings to sidedb and what sidedb does with it:
 | **A hook** | `Rules` derives each task's open subtasks and a `completed` event; both live in the index, so every replica derives the same |
 | **Search** | `find` runs a full-text query (SQLite FTS5) over titles and descriptions |
 | **History** | every change is a commit: `history` lists a task's, `undo` and `revert` go back |
-| **Sync** | two files merge through a shared folder or a git ref, and report what both sides changed |
+| **Sync** | two clones merge through a ref of their remote (or a shared folder), and report what both sides changed |
 | **Migrations** | version 2 of `task` keeps labels in lower case, and a step brings older tasks there |
 
-Each task is a sidedb item (a Loro document), kept in the SQLite file that `--db` names: `tasks.sqlite` in the current
-folder by default.
+The tasks belong to a git repository: the one the command runs in, or the one `-C` names. sidedb keeps them for the
+repository, out of its working tree and out of its commits, and syncs them through a ref of its remote. Each clone
+has its own copy, which is what a replica is. Where and how sidedb keeps them is its own business: an application
+only names the repository.
 
 ## Try it
 
-From the repository's root:
+From sidedb's root, in a repository of its own (any git repository will do):
 
 ```sh
-examples/tasks/seed.sh                 # tasks.sqlite: 3 projects and 25 tasks, due dates relative to today
+git init ../try-tasks
+examples/tasks/seed.sh ../try-tasks      # 3 projects and 25 tasks, due dates relative to today
+t() { cargo run --quiet --example tasks -- -C ../try-tasks "$@"; }
 ```
 
-`seed.sh other.sqlite` writes another file; it refuses to overwrite one. To start again from a fresh database, stop
-the web app if it runs, and remove the file with the two SQLite keeps next to it while it's open (git ignores all
-three):
-
-```sh
-rm -f tasks.sqlite tasks.sqlite-wal tasks.sqlite-shm
-```
-
-A short ID (a task ID's last 8 characters) differs in every database, so use the ones your own `list` prints.
+`seed.sh` refuses a repository that has tasks already. To start again, remove the repository and seed a new one: its
+tasks go with it. A short ID (a task ID's last 8 characters) differs in every repository, so use the ones your own
+`list` prints.
 
 ### The command line
 
 ```console
-$ cargo run --example tasks -- list --due today
+$ t list --due today
 [ ] 7b011dde  p3  2026-12-13  Answer the support emails  #Work  @email
 [ ] a656ec08  p4  2026-12-14  Return the library books
 [ ] ec0db561  p2  2026-12-15  Pay the electricity bill  #Home  @bills
@@ -45,23 +43,23 @@ $ cargo run --example tasks -- list --due today
 [ ] 594871f3  p2  2026-12-16  Review the pull requests  #Work  @code
 [ ] 9c56b4bb  p4  2026-12-16  Buy groceries  #Home  @errand
 
-$ cargo run --example tasks -- find 'report OR invoice'
+$ t find 'report OR invoice'
 [x] ff12ec35  p1  2026-12-12  Send the invoice  #Work  @bills
 [ ] a7b4c7a4  p1  2026-12-21  Write the quarterly report  #Work  @writing
 
-$ cargo run --example tasks -- projects
+$ t projects
 Inbox  4
 Home  9  #c8553d
 Side project  3  #5f8a3a
 Work  5  #3d7ea6
 
-$ cargo run --example tasks -- add 'Call the plumber' -p Home -P 1 --due +2 -l errand
+$ t add 'Call the plumber' -p Home -P 1 --due +2 -l errand
 added 6c2da252
 
-$ cargo run --example tasks -- complete 6c2da252
+$ t complete 6c2da252
 completed 6c2da252
 
-$ cargo run --example tasks -- show 6c2da252
+$ t show 6c2da252
 Call the plumber  (done)
 id        01a27fce-47cb-705c-afd5-952c6c2da252
 project   Home
@@ -70,31 +68,31 @@ due       2026-12-18
 labels    @errand
 history   2 commits
 
-$ cargo run --example tasks -- history 6c2da252
+$ t history 6c2da252
 2026-12-16 17:02:34  2953416376933742882:8  add  (9 ops)
 2026-12-16 17:02:37  11958524213220997175:1  complete  (2 ops)
 
-$ cargo run --example tasks -- log
+$ t log
 2026-12-16  6c2da252  Call the plumber
 2026-12-16  ff12ec35  Send the invoice
 2026-12-16  0cb65ae3  Send the standup notes
 2026-12-16  6428ac66  Sell the old bikes
 
-$ cargo run --example tasks -- undo 6c2da252
+$ t undo 6c2da252
 6c2da252 is back as it was after 2953416376933742882:8
 ```
 
-`list --due today` includes what is overdue. A commit in `history` is named by the replica that wrote it (each
-process on a file is its own) and a counter. `log` lists the `completed` events the hook derived.
+`list --due today` includes what is overdue. A commit in `history` is named by the writer that made it (each run of
+a command is its own) and a counter. `log` lists the `completed` events the hook derived.
 
-`cargo run --example tasks -- help` lists every command: `add`, `list`, `find`, `show`, `update`, `complete`,
+`t help` lists every command: `add`, `list`, `find`, `show`, `update`, `complete`,
 `reopen`, `remove`, `restore`, `projects`, `project-add`, `labels`, `history`, `undo`, `revert`, `log` and `sync`;
 `help <command>` shows its options. A task is named by its short ID, more of its ID's end, or its whole ID.
 
 ### The web app
 
 ```sh
-cargo run --example tasks_web          # serves tasks.sqlite; --db names another file, --port another port
+cargo run --example tasks_web -- -C ../try-tasks    # --port changes the port
 ```
 
 Then open <http://127.0.0.1:8080> in a browser. It listens on `127.0.0.1` only.
@@ -110,22 +108,17 @@ Clicking a task opens it to edit, with its subtasks; completing or deleting one 
 `/` the search, Esc closes the panel.
 
 The page stays current. The server runs sidedb's `Store::watch` on a thread of its own, with a second store on the
-file, and the page asks it every 2 seconds what it has seen: a task the CLI adds appears without a reload. With
-`--sync-folder <folder>` or `--sync-git <clone>`, that watch also syncs whenever a sync is due, and the line at the
-foot of the sidebar says how it goes ("Synced just now", "Changes waiting to sync", "Can't sync: … Changes are kept
-here."). Changes another replica pushes appear once the watch pulls them, about a minute later.
-
-```sh
-cargo run --example tasks_web -- --sync-folder shared
-```
+same tasks, and the page asks it every 2 seconds what it has seen: a task the CLI adds appears without a reload. With
+`--sync` (the repository's `origin`) or `--sync-folder <folder>`, that watch also syncs whenever a sync is due, and
+the line at the foot of the sidebar says how it goes ("Synced just now", "Changes waiting to sync", "Can't sync: …
+Changes are kept here."). Changes another clone pushes appear once the watch pulls them, about a minute later.
 
 ## Two replicas
 
-Two database files are two replicas. Each edits on its own, and `sync` merges them through a git ref or a folder they
-share. A git ref keeps the tasks in a repository, away from its branches: `refs/tasks/data` in the clone's `origin`
-(`--remote` and `--ref` change them).
+Two clones of a repository are two replicas. Each edits on its own, and `sync` merges them through a ref of their
+remote, away from its branches: `refs/tasks/data` in `origin` (`--remote` and `--ref` change them).
 
-Through git, with a bare repository and two clones of it, one per replica:
+With a bare repository and two clones of it, one per person:
 
 ```console
 $ git init --bare shared.git
@@ -133,36 +126,36 @@ $ git clone shared.git alice
 $ git clone shared.git bob
 $ t() { cargo run --quiet --example tasks -- "$@"; }
 
-$ t --db alice.sqlite add 'Plan the trip' -l travel
-added 74023e9d
-$ t --db alice.sqlite sync --git alice
+$ t -C alice add 'Plan the trip' -l travel
+added 533428e3
+$ t -C alice sync
 pulled 0, pushed 1
-$ t --db bob.sqlite sync --git bob
+$ t -C bob sync
 pulled 1, pushed 0
-$ t --db bob.sqlite list
-[ ] 74023e9d  p4              Plan the trip  @travel
+$ t -C bob list
+[ ] 533428e3  p4              Plan the trip  @travel
 ```
 
 Now both change the title before they sync, and Bob also sets a due date:
 
 ```console
-$ t --db alice.sqlite update 74023e9d --title 'Plan the trip to Lisbon'
-updated 74023e9d
-$ t --db bob.sqlite update 74023e9d --title 'Plan the trip to Porto' --due +7
-updated 74023e9d
+$ t -C alice update 533428e3 --title 'Plan the trip to Lisbon'
+updated 533428e3
+$ t -C bob update 533428e3 --title 'Plan the trip to Porto' --due +7
+updated 533428e3
 
-$ t --db alice.sqlite sync --git alice
+$ t -C alice sync
 pulled 0, pushed 1
-$ t --db bob.sqlite sync --git bob
+$ t -C bob sync
 pulled 1, pushed 1
-both changed title of 74023e9d: ours "Plan the trip to Porto", theirs "Plan the trip to Lisbon", kept "Plan the trip to Lisbon"
-$ t --db alice.sqlite sync --git alice
+both changed title of 533428e3: ours "Plan the trip to Porto", theirs "Plan the trip to Lisbon", kept "Plan the trip to Lisbon"
+$ t -C alice sync
 pulled 1, pushed 0
 
-$ t --db alice.sqlite list
-[ ] 74023e9d  p4  2026-12-23  Plan the trip to Lisbon  @travel
-$ t --db bob.sqlite list
-[ ] 74023e9d  p4  2026-12-23  Plan the trip to Lisbon  @travel
+$ t -C alice list
+[ ] 533428e3  p4  2026-12-23  Plan the trip to Lisbon  @travel
+$ t -C bob list
+[ ] 533428e3  p4  2026-12-23  Plan the trip to Lisbon  @travel
 ```
 
 The due date only Bob changed merges in. For the title both changed, the merge keeps one value, the same on every
@@ -170,24 +163,23 @@ replica, and the sync that saw both writes reports them, so the application can 
 own (sidedb's `Hook::resolve`). Every replica decides which one by the same rule, from the edits themselves, so in
 your run it may be the other title.
 
-Through a folder, the same commands with `--folder`:
+Without a shared remote, `sync --folder` merges through a folder both reach instead:
 
 ```sh
-t --db a.sqlite add 'Pay rent'
-t --db a.sqlite sync --folder shared       # pushed 1: creates the folder
-t --db b.sqlite sync --folder shared       # b has the task
+t -C a add 'Pay rent'
+t -C a sync --folder shared       # pushed 1: creates the folder
+t -C b sync --folder shared       # b has the task
 ```
 
 ### Syncing on its own
 
-With `--sync-folder <folder>` or `--sync-git <clone>`, any command syncs before it exits when a sync is due. A change
-it made is pushed at once; otherwise it syncs once a minute. When the remote fails, the change stays in the file and
-the command still succeeds, saying so on stderr; it then tries again less often, up to every 15 minutes, until a sync
-works. Every process on the file shares that schedule, which is kept in the file: that is `sidedb`'s
-`Store::sync_if_due`.
+With `--sync` (or `--sync-folder <folder>`), any command syncs before it exits when a sync is due. A change it made
+is pushed at once; otherwise it syncs once a minute. When the remote fails, the change is kept and the command still
+succeeds, saying so on stderr; it then tries again less often, up to every 15 minutes, until a sync works. Every
+process on the clone's tasks shares that schedule: that is `sidedb`'s `Store::sync_if_due`.
 
 ```sh
-t --db a.sqlite --sync-folder shared add 'Water the plants'    # pushed
+t -C alice --sync add 'Water the plants'    # pushed
 ```
 
 ## Changing the schema
@@ -198,8 +190,8 @@ sidedb runs the steps when a store opens and when a sync brings an older item. I
 build edited later, so a step reads the task as it is and returns `None` once it's in the new shape.
 
 Version 2 is the example: labels are kept in lower case, so `@Bills` and `@bills` are one label. The step lowercases
-a task's labels and merges the ones that become the same; a database made by an older build is migrated the first
-time this one opens it. `writable_from(0)` lets an older build go on writing tasks at version 2 (what it writes as
+a task's labels and merges the ones that become the same; tasks an older build made are migrated the first time
+this one opens them. `writable_from(0)` lets an older build go on writing tasks at version 2 (what it writes as
 typed is lowercased at the next open or merge); without it, an older build may not write a task a newer one
 migrated. The test `a_task_an_older_build_wrote_migrates_to_lower_case_labels_and_lists_by_them` in `tests.rs` walks
 through it.
@@ -210,5 +202,5 @@ through it.
 - `examples/tasks/main.rs`: the CLI (clap); `tests.rs` runs its commands on a store in memory
 - `examples/tasks_web/`: the server (`main.rs`, tiny_http), its JSON API (`api.rs`), the quick-add parser
   (`quick.rs`) and the page (`page.html`, one file, loading nothing from elsewhere)
-- `examples/tasks/seed.sh`: the demo database
+- `examples/tasks/seed.sh`: the demo tasks
 - `tests/example_tasks.rs` and `tests/example_tasks_web.rs`: both built binaries, run as a user runs them

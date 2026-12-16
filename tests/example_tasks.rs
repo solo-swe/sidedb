@@ -1,5 +1,5 @@
 //! The task manager example (`examples/tasks`), end to end: its built binary through a whole session, as a person would
-//! run it, and a sync between two databases through a folder.
+//! run it, and syncs between two clones through their remote and through a folder.
 
 #[path = "common/example.rs"]
 mod common;
@@ -7,18 +7,17 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common::{example, scratch};
+use common::{example, git, repository, scratch};
 
 struct Session {
     bin: PathBuf,
-    db: PathBuf,
+    repo: PathBuf,
 }
 
 impl Session {
     fn output(&self, args: &[&str]) -> Output {
         Command::new(&self.bin)
-            .arg("--db")
-            .arg(&self.db)
+            .current_dir(&self.repo)
             .args(args)
             .output()
             .unwrap()
@@ -67,25 +66,71 @@ fn titles(listing: &str) -> Vec<String> {
         .collect()
 }
 
-fn session(bin: &Path, dir: &Path, name: &str) -> Session {
+/// A clone `name` in `dir`, whose `origin` is `remote`, and the task manager run in it
+fn session(bin: &Path, dir: &Path, name: &str, remote: &Path) -> Session {
     Session {
         bin: bin.to_path_buf(),
-        db: dir.join(format!("{name}.sqlite")),
+        repo: repository(dir, name, Some(remote)),
     }
 }
 
 #[test]
-fn a_whole_session_and_a_sync_through_a_folder() {
+fn a_whole_session_and_syncs_through_the_remote_and_a_folder() {
     let bin = example("tasks");
     let dir = scratch("example-tasks");
-    let a = session(&bin, &dir, "a");
+    let remote = dir.join("remote.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    git(&remote, &["init", "--bare", "--quiet"]);
+    let a = session(&bin, &dir, "a", &remote);
     let tasks = adds(&a);
     lists_and_finds(&a, &tasks);
     changes(&a, &tasks);
-    let b = session(&bin, &dir, "b");
+    // The tasks are the repository's, kept out of its working tree; and found from any folder in it
+    let status = a.run_git(&["status", "--porcelain", "--ignored"]);
+    assert_eq!(status, "", "the working tree has {status}");
+    let inner = a.repo.join("src");
+    std::fs::create_dir_all(&inner).unwrap();
+    let from_inner = Session {
+        bin: bin.clone(),
+        repo: inner,
+    };
+    assert_eq!(from_inner.run(&["list"]), a.run(&["list"]));
+    let b = session(&bin, &dir, "b", &remote);
+    assert_eq!(b.run(&["list"]), "no tasks\n");
+    through_the_remote(&a, &b, &tasks);
     syncs(&a, &b, &dir.join("shared"), &tasks);
     drop((a, b));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+impl Session {
+    /// Runs git in the session's repository; what it printed
+    fn run_git(&self, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(&self.repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+}
+
+/// Two clones of one remote: `sync` pushes one's tasks and pulls them into the other
+fn through_the_remote(a: &Session, b: &Session, Tasks { report, .. }: &Tasks) {
+    assert!(a.run(&["sync"]).starts_with("pulled 0, pushed "));
+    assert!(b.run(&["sync"]).starts_with("pulled "));
+    assert_eq!(titles(&b.run(&["list"])), titles(&a.run(&["list"])));
+    // --sync pushes a command's write before it exits
+    b.run(&[
+        "update",
+        report,
+        "--title",
+        "Write the report today",
+        "--sync",
+    ]);
+    assert!(a.run(&["sync"]).starts_with("pulled 1,"));
+    assert!(a.run(&["list"]).contains("Write the report today"));
 }
 
 /// The short IDs of the tasks [`adds`] adds

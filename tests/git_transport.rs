@@ -72,6 +72,65 @@ fn two_clones_converge_offline_edits_included() {
 }
 
 #[test]
+fn a_store_opened_in_a_repository_is_kept_out_of_the_working_tree_one_per_name() {
+    let scratch = Scratch::new("in-repository");
+    let clone = scratch.clone_dir("clone");
+    let id = {
+        let mut store =
+            sidedb::Store::open_in_repository(&clone, "tasks", common::schema()).unwrap();
+        store
+            .put(Change::create("task").set("title", "kept"))
+            .unwrap()
+    };
+    // Nothing in the working tree, nothing for git to commit, and no name that says what it is
+    assert_eq!(git(&clone, &["status", "--porcelain", "--ignored"]), "");
+    let mut kept = Vec::new();
+    let mut folders = vec![clone.join(".git").join("sidedb")];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            kept.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            if path.is_dir() {
+                folders.push(path);
+            }
+        }
+    }
+    assert!(
+        kept.iter()
+            .all(|name| !name.contains("tasks") && !name.contains("sqlite")),
+        "{kept:?}"
+    );
+    // Found again from any folder in the clone, and from a worktree of it
+    let deeper = clone.join("a").join("b");
+    std::fs::create_dir_all(&deeper).unwrap();
+    let again = sidedb::Store::open_in_repository(&deeper, "tasks", common::schema()).unwrap();
+    assert!(again.get(id).unwrap().is_some());
+    drop(again);
+    git(
+        &clone,
+        &["commit", "--allow-empty", "--quiet", "-m", "first"],
+    );
+    let worktree = scratch.0.join("worktree");
+    git(
+        &clone,
+        &["worktree", "add", "--quiet", worktree.to_str().unwrap()],
+    );
+    let from_worktree =
+        sidedb::Store::open_in_repository(&worktree, "tasks", common::schema()).unwrap();
+    assert!(from_worktree.get(id).unwrap().is_some());
+    // Another name is another store
+    let other = sidedb::Store::open_in_repository(&clone, "notes", common::schema()).unwrap();
+    assert_eq!(other.get(id).unwrap(), None);
+    // Outside a clone, git's refusal
+    let outside = scratch.0.join("not-a-clone");
+    std::fs::create_dir_all(&outside).unwrap();
+    assert!(matches!(
+        sidedb::Store::open_in_repository(&outside, "tasks", common::schema()),
+        Err(sidedb::Error::Transport(TransportError::Git { .. }))
+    ));
+}
+
+#[test]
 fn a_remote_ref_deleted_is_pushed_back() {
     let scratch = Scratch::new("deleted");
     let bare = scratch.bare("remote.git");

@@ -436,7 +436,7 @@ fn tempdir() -> std::path::PathBuf {
 #[test]
 fn the_index_is_rebuilt_for_a_schema_with_other_indexed_fields() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let id = {
         let mut store = Store::open(&path, schema()).unwrap();
         store
@@ -474,7 +474,7 @@ fn the_index_is_rebuilt_for_a_schema_with_other_indexed_fields() {
 #[test]
 fn a_missing_index_is_rebuilt_from_the_documents() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let (a, b) = {
         let mut store = Store::open(&path, schema()).unwrap();
         let a = task(&mut store, "todo", "S1");
@@ -487,7 +487,7 @@ fn a_missing_index_is_rebuilt_from_the_documents() {
             .unwrap();
         (a, b)
     };
-    rusqlite::Connection::open(&path)
+    rusqlite::Connection::open(crate::store::database_in(&path))
         .unwrap()
         .execute_batch(super::DROP)
         .unwrap();
@@ -510,7 +510,7 @@ fn a_missing_index_is_rebuilt_from_the_documents() {
 #[test]
 fn items_of_a_kind_the_schema_lacks_are_indexed_by_kind_and_links() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let newer = schema().kind(
         "comment",
         KindSchema::new()

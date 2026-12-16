@@ -101,8 +101,8 @@ pub enum Error {
     /// A [`SyncPolicy`](crate::SyncPolicy) [`Store::sync_through`](crate::Store::sync_through) refused, and why.
     #[error("invalid sync policy: {0}")]
     InvalidPolicy(String),
-    /// Writing the export failed.
-    #[error("writing the export: {0}")]
+    /// Creating a store's folder, or writing the export, failed.
+    #[error("{0}")]
     Io(#[from] std::io::Error),
 }
 

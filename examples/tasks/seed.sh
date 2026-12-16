@@ -1,30 +1,31 @@
 #!/bin/sh
-# Creates a database to try the task manager with: examples/tasks/seed.sh [file], tasks.sqlite by default.
-# Run it from the repository's root. It refuses to overwrite a file. Due dates are relative to the day it runs.
+# Adds tasks to try the task manager with, to a git repository: examples/tasks/seed.sh [repository], the one it runs
+# in by default. Run it from sidedb's root. It refuses a repository that has tasks already. Due dates are relative to
+# the day it runs.
 set -eu
 
-db=${1:-tasks.sqlite}
-if [ -e "$db" ]; then
-    echo "seed.sh: $db already exists; give another file, or remove it first:" >&2
-    echo "  rm -f $db $db-wal $db-shm" >&2
-    exit 1
-fi
+repo=${1:-.}
 
 cargo build --quiet --example tasks
-bin=target/debug/examples/tasks
+bin=$PWD/target/debug/examples/tasks
 if [ -x "$bin.exe" ]; then
     bin=$bin.exe
 fi
 
-# Runs the task manager on the database
+# Runs the task manager on the repository
 t() {
-    "$bin" --db "$db" "$@"
+    "$bin" -C "$repo" "$@"
 }
 
 # Adds a task and prints its short ID
 add() {
     t add "$@" | sed 's/^added //'
 }
+
+if [ "$(t list --all)" != "no tasks" ]; then
+    echo "seed.sh: $repo has tasks already; give another repository" >&2
+    exit 1
+fi
 
 t project-add Home --color '#c8553d' >/dev/null
 t project-add Work --color '#3d7ea6' >/dev/null
@@ -69,7 +70,7 @@ t complete "$standup" >/dev/null
 t complete "$invoice" >/dev/null
 t remove "$old" >/dev/null
 
-echo "seed.sh: $db is ready. Try:"
-echo "  cargo run --example tasks -- --db $db list"
-echo "  cargo run --example tasks -- --db $db list --due today"
-echo "  cargo run --example tasks -- --db $db show $garage"
+echo "seed.sh: $repo has tasks to try. Try:"
+echo "  cargo run --example tasks -- -C $repo list"
+echo "  cargo run --example tasks -- -C $repo list --due today"
+echo "  cargo run --example tasks -- -C $repo show $garage"

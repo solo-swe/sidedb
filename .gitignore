@@ -1,5 +1,1 @@
 /target/
-# The task manager example's default database (examples/tasks/README.md), and SQLite's files beside it
-/tasks.sqlite
-/tasks.sqlite-wal
-/tasks.sqlite-shm

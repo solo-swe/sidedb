@@ -32,8 +32,8 @@ fn setup(name: &str) -> Setup {
     let dir = std::env::temp_dir().join(format!("sidedb-sync-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let mut a = Store::open(dir.join("a.sqlite"), schema()).unwrap();
-    let mut b = Store::open(dir.join("b.sqlite"), schema()).unwrap();
+    let mut a = Store::open(dir.join("a"), schema()).unwrap();
+    let mut b = Store::open(dir.join("b"), schema()).unwrap();
     let mut transport = FolderTransport::new(dir.join("shared"));
     let id = a
         .put(
@@ -121,7 +121,7 @@ fn a_corrupt_blob_refused() {
     bytes[middle] ^= 0xff;
     std::fs::write(&path, &bytes).unwrap();
     // A version that claims changes b lacks, so b fetches the broken document
-    let mut writer = Store::open(dir.join("c.sqlite"), schema()).unwrap();
+    let mut writer = Store::open(dir.join("c"), schema()).unwrap();
     let mut other_transport = FolderTransport::new(dir.join("other"));
     let other = writer.put(Change::create("task")).unwrap();
     writer.sync(&mut other_transport).unwrap();

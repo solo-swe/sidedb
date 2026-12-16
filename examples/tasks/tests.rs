@@ -31,15 +31,28 @@ fn titles(tasks: &[Task]) -> Vec<&str> {
 fn lines(store: &mut Store, args: &[&str]) -> Vec<String> {
     let mut argv = vec!["tasks"];
     argv.extend(args);
-    run(store, Cli::try_parse_from(argv).unwrap().command).unwrap()
+    run(
+        store,
+        Path::new(REPO),
+        Cli::try_parse_from(argv).unwrap().command,
+    )
+    .unwrap()
 }
+
+/// The repository a command runs for: only git commands read it, and no unit test runs git
+const REPO: &str = ".";
 
 fn fails(store: &mut Store, args: &[&str]) -> String {
     let mut argv = vec!["tasks"];
     argv.extend(args);
     format!(
         "{:#}",
-        run(store, Cli::try_parse_from(argv).unwrap().command).unwrap_err()
+        run(
+            store,
+            Path::new(REPO),
+            Cli::try_parse_from(argv).unwrap().command
+        )
+        .unwrap_err()
     )
 }
 
@@ -798,16 +811,18 @@ fn a_revert_report_says_what_changed_and_what_was_left() {
 #[test]
 fn the_arguments_parse_and_wrong_ones_are_refused() {
     let cli = Cli::try_parse_from(["tasks", "list"]).unwrap();
-    assert_eq!(cli.db, PathBuf::from("tasks.sqlite"));
-    let cli = Cli::try_parse_from(["tasks", "sync", "--git", ".", "--db", "x.sqlite"]).unwrap();
-    assert_eq!(cli.db, PathBuf::from("x.sqlite"));
+    assert_eq!((cli.repo, cli.sync), (PathBuf::from("."), false));
+    let cli = Cli::try_parse_from(["tasks", "sync", "-C", "elsewhere"]).unwrap();
+    assert_eq!(cli.repo, PathBuf::from("elsewhere"));
     let Command::Sync(sync) = cli.command else {
         panic!()
     };
     assert_eq!(
-        (sync.remote.as_str(), sync.data_ref.as_str()),
-        ("origin", "refs/tasks/data")
+        (sync.remote.as_str(), sync.data_ref.as_str(), sync.folder),
+        ("origin", "refs/tasks/data", None)
     );
+    let cli = Cli::try_parse_from(["tasks", "add", "x", "--sync"]).unwrap();
+    assert!(cli.sync);
     // A due date before today starts with a hyphen, and is a value, not a flag
     let cli = Cli::try_parse_from(["tasks", "add", "x", "--due", "-2"]).unwrap();
     let Command::Add(add) = cli.command else {
@@ -824,9 +839,10 @@ fn the_arguments_parse_and_wrong_ones_are_refused() {
         &["tasks"][..],
         &["tasks", "add"],
         &["tasks", "add", "x", "--due", "soon"],
-        &["tasks", "sync"],
-        &["tasks", "sync", "--git", ".", "--folder", "."],
         &["tasks", "sync", "--folder", ".", "--remote", "x"],
+        &["tasks", "sync", "--folder", ".", "--ref", "refs/x"],
+        &["tasks", "list", "--sync", "--sync-folder", "."],
+        &["tasks", "list", "--db", "x.sqlite"],
         &["tasks", "list", "--project", "a", "--inbox"],
     ] {
         assert!(Cli::try_parse_from(wrong).is_err(), "{wrong:?}");

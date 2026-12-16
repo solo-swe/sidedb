@@ -286,7 +286,7 @@ fn a_push_left_for_later_or_failing_keeps_the_writes_pending() {
 #[test]
 fn two_stores_on_one_file_make_one_sync_and_see_each_others_changes() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let clock = clock();
     let remote = SharedTransport::default();
     let open = || {
@@ -329,7 +329,7 @@ fn two_stores_on_one_file_make_one_sync_and_see_each_others_changes() {
 #[test]
 fn conflicts_a_merge_found_are_seen_by_another_store_on_the_file() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let clock = clock();
     let remote = SharedTransport::default();
     let mut elsewhere = attached(&clock, &remote);
@@ -619,7 +619,7 @@ fn a_sync_by_hand_counts_as_one_and_the_status_names_the_remotes_commit() {
 #[test]
 fn a_store_opened_read_only_reports_changes_and_never_syncs() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let id = {
         let mut store = Store::open(&path, schema()).unwrap();
         add(&mut store, "One")
@@ -639,7 +639,7 @@ fn a_store_opened_read_only_reports_changes_and_never_syncs() {
     assert_eq!(all.sync.next_due, None);
     drop(reader);
     // Nothing was written: the file reads the same
-    let conn = Connection::open(&path).unwrap();
+    let conn = Connection::open(crate::store::database_in(&path)).unwrap();
     let attempts: i64 = conn
         .query_row("SELECT attempts FROM sync_state", [], |r| r.get(0))
         .unwrap();
@@ -698,7 +698,7 @@ fn a_change_already_after_the_cursor_or_a_lost_cursor_returns_at_once() {
 #[test]
 fn a_wait_is_woken_by_another_stores_write_to_the_file_within_a_poll() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let clock = clock();
     let open = || {
         Store::open(&path, schema())

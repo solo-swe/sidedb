@@ -98,12 +98,19 @@ fn read_document(id: ItemId, bytes: &[u8]) -> Item {
     item
 }
 
-/// Every item of a store file, read from a copy of it
+/// The database in a store's folder: sidedb's own name for it, no API. The fixtures keep a store's database as it was
+/// written, so these tests follow the name when it changes.
+fn database_in(folder: &Path) -> PathBuf {
+    folder.join("0")
+}
+
+/// Every item of a store's database, read from a copy of it in a store's folder
 fn read_store(file: &Path) -> String {
     let dir = temp("store");
-    let copy = dir.join("items.sqlite");
-    std::fs::copy(file, &copy).unwrap();
-    let store = Store::open(&copy, schema()).unwrap();
+    let folder = dir.join("store");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::copy(file, database_in(&folder)).unwrap();
+    let store = Store::open(&folder, schema()).unwrap();
     let out = dump_store(&store);
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
@@ -194,7 +201,7 @@ fn write_fixtures_for_the_pinned_loro() {
     let shared = work.join("shared");
     let mut folder = FolderTransport::new(&shared);
 
-    let mut a = Store::open(dir.join("store.sqlite"), schema()).unwrap();
+    let mut a = Store::open(work.join("store"), schema()).unwrap();
     let mut b = Store::in_memory(schema()).unwrap();
     let dependency = a
         .put(Change::create("task").set("title", "A dependency"))
@@ -276,6 +283,7 @@ fn write_fixtures_for_the_pinned_loro() {
 
     let all = dump_store(&a);
     drop(a);
+    std::fs::copy(database_in(&work.join("store")), dir.join("store.sqlite")).unwrap();
     std::fs::write(dir.join("store.txt"), all).unwrap();
     std::fs::remove_dir_all(work).unwrap();
 }

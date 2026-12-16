@@ -400,7 +400,7 @@ fn two_replicas_derive_the_same() {
 #[test]
 fn a_rebuilt_index_derives_the_same() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let before = {
         let mut store = Store::open(&path, schema()).unwrap();
         let dependency = task(&mut store, "todo");

@@ -681,6 +681,22 @@ impl GitTransport {
     }
 }
 
+/// The folder the store of the application named `name` is kept in, for the clone `git` runs in: in the clone's git
+/// folder (shared by its worktrees), never committed and never in the working tree, under a hash of the name, so that
+/// nothing there names what it holds (design §4.1).
+fn store_folder(git: &dyn Git, name: &str) -> Result<PathBuf, TransportError> {
+    let git_dir = text(&checked(
+        git,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        None,
+        &[],
+    )?);
+    let hash = fnv1a(format!("sidedb store\0{name}").as_bytes());
+    Ok(PathBuf::from(git_dir)
+        .join("sidedb")
+        .join(format!("{hash:016x}")))
+}
+
 /// Runs git; a failure is [`TransportError::Git`] with its stderr.
 fn checked(
     git: &dyn Git,

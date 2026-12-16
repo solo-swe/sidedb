@@ -81,8 +81,10 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// The index's versions, read past the store: its database's name in the folder is sidedb's own, no API, and this
+/// test follows it when it changes
 fn index_versions(path: &Path) -> Vec<i64> {
-    let conn = rusqlite::Connection::open(path).unwrap();
+    let conn = rusqlite::Connection::open(path.join("0")).unwrap();
     let mut statement = conn.prepare("SELECT version FROM item_index").unwrap();
     statement
         .query_map([], |r| r.get(0))
@@ -94,7 +96,7 @@ fn index_versions(path: &Path) -> Vec<i64> {
 #[test]
 fn a_file_version_1_wrote_is_migrated_once_when_version_2_opens_it() {
     let dir = scratch("open");
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     {
         let mut store = Store::open(&path, version_1()).unwrap();
         store
@@ -169,7 +171,7 @@ fn run_version_1(path: &Path, id: ItemId) -> String {
 fn two_processes_at_two_versions_share_one_file() {
     for writable in [false, true] {
         let dir = scratch(if writable { "writable" } else { "refused" });
-        let path = dir.join("items.sqlite");
+        let path = dir.join("store");
         let id = {
             let mut store = Store::open(&path, version_1()).unwrap();
             store

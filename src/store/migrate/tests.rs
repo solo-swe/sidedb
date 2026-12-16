@@ -163,7 +163,7 @@ fn commits(store: &Store, id: ItemId) -> Vec<(u32, Option<String>)> {
 }
 
 fn index_versions(path: &Path) -> Vec<i64> {
-    let conn = Connection::open(path).unwrap();
+    let conn = Connection::open(crate::store::database_in(path)).unwrap();
     let mut statement = conn
         .prepare("SELECT version FROM item_index ORDER BY id")
         .unwrap();
@@ -203,7 +203,7 @@ fn a_store_with_nothing_below_its_version_runs_no_step() {
     let dir = tempdir();
     // A kind at version 0 has nothing to migrate to; and an item at its kind's version, nothing to migrate
     for version in [0, 1] {
-        let path = dir.join(format!("{version}.sqlite"));
+        let path = dir.join(format!("store-{version}"));
         let id = {
             let (schema, _) = new(version, None, owner_to_assignee);
             let mut store = Store::open(&path, schema).unwrap();
@@ -222,7 +222,7 @@ fn a_store_with_nothing_below_its_version_runs_no_step() {
 #[test]
 fn an_open_migrates_an_old_item_in_one_commit_and_the_next_open_does_nothing() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let id = old_task(&path, "ada");
     let (schema, count) = new(2, None, owner_to_assignee);
     let store = Store::open(&path, schema).unwrap();
@@ -255,7 +255,7 @@ fn an_open_migrates_an_old_item_in_one_commit_and_the_next_open_does_nothing() {
 #[test]
 fn steps_run_in_order_each_reading_the_last_ones_result() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let id = old_task(&path, "ada");
     let (schema, count) = new(3, None, two_steps);
     let store = Store::open(&path, schema).unwrap();
@@ -281,7 +281,7 @@ fn an_item_no_step_changes_still_gets_its_versions_recorded() {
         ((3, Some(2)), (3, 2)),
     ];
     for (n, ((version, floor), want)) in cases.into_iter().enumerate() {
-        let path = dir.join(format!("{n}.sqlite"));
+        let path = dir.join(format!("store-{n}"));
         let id = old_task(&path, "ada");
         let (schema, count) = new(version, floor, no_step);
         let store = Store::open(&path, schema).unwrap();
@@ -337,7 +337,7 @@ fn a_hook_without_steps_and_a_schema_without_a_hook_record_the_versions() {
 #[test]
 fn a_step_the_schema_refuses_fails_the_open_and_leaves_the_item_as_it_was() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let id = old_task(&path, "ada");
     let (schema, _) = new(2, None, unknown_field);
     let error = Store::open(&path, schema).unwrap_err();
@@ -446,7 +446,7 @@ fn a_failure_in_a_later_batch_keeps_the_batches_before_it_and_a_fixed_hook_finis
         Some(Change::update(item.id()).set("status", "migrated"))
     }
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let mut ids = {
         let mut store = Store::open(&path, old()).unwrap();
         store
@@ -484,7 +484,7 @@ fn a_failure_in_a_later_batch_keeps_the_batches_before_it_and_a_fixed_hook_finis
 #[test]
 fn a_deleted_item_is_migrated_too() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let id = old_task(&path, "ada");
     {
         let mut store = Store::open(&path, old()).unwrap();
@@ -504,9 +504,9 @@ fn a_deleted_item_is_migrated_too() {
 #[test]
 fn a_store_a_later_loro_wrote_is_not_migrated() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let id = old_task(&path, "ada");
-    Connection::open(&path)
+    Connection::open(crate::store::database_in(&path))
         .unwrap()
         .execute("UPDATE meta SET value = '99.0.0' WHERE key = 'loro'", [])
         .unwrap();
@@ -722,7 +722,7 @@ fn write_owner(path: &Path, id: ItemId, version: u32, floor: Option<u32>, owner:
 }
 
 fn marks(path: &Path) -> Vec<(String, i64)> {
-    let conn = Connection::open(path).unwrap();
+    let conn = Connection::open(crate::store::database_in(path)).unwrap();
     let mut statement = conn
         .prepare("SELECT item, from_version FROM remigrate ORDER BY item")
         .unwrap();
@@ -736,7 +736,7 @@ fn marks(path: &Path) -> Vec<(String, i64)> {
 #[test]
 fn an_older_apps_write_in_the_same_file_is_migrated_again_at_the_next_open() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let id = old_task(&path, "ada");
     let (schema, count) = new(2, Some(1), copy_owner);
     drop(Store::open(&path, schema).unwrap());
@@ -768,7 +768,7 @@ fn an_older_apps_write_in_the_same_file_is_migrated_again_at_the_next_open() {
 #[test]
 fn a_write_at_the_items_version_marks_nothing() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let id = old_task(&path, "ada");
     let (schema, _) = new(2, Some(1), copy_owner);
     drop(Store::open(&path, schema).unwrap());
@@ -780,7 +780,7 @@ fn a_write_at_the_items_version_marks_nothing() {
 #[test]
 fn the_lowest_older_version_is_kept_and_the_steps_run_from_it() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let id = old_task(&path, "ada");
     let (schema, _) = new(3, Some(1), counted);
     drop(Store::open(&path, schema).unwrap());
@@ -800,7 +800,7 @@ fn the_lowest_older_version_is_kept_and_the_steps_run_from_it() {
 #[test]
 fn a_mark_is_left_for_the_newer_application_it_was_made_for() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let id = old_task(&path, "ada");
     let (schema, _) = new(3, Some(1), counted);
     drop(Store::open(&path, schema).unwrap());
@@ -822,7 +822,7 @@ fn a_mark_is_left_for_the_newer_application_it_was_made_for() {
 #[test]
 fn a_step_failing_on_a_marked_item_fails_the_open_and_keeps_the_mark() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let id = old_task(&path, "ada");
     let (schema, _) = new(2, Some(1), copy_owner);
     drop(Store::open(&path, schema).unwrap());
@@ -844,7 +844,7 @@ fn a_step_failing_on_a_marked_item_fails_the_open_and_keeps_the_mark() {
 #[test]
 fn many_marked_items_are_migrated_a_batch_at_a_time() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     // Created at version 2 already, so no open has anything to migrate before the old application writes
     let ids: Vec<ItemId> = {
         let (schema, _) = new(2, Some(1), copy_owner);

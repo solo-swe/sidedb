@@ -36,7 +36,7 @@ impl fmt::Debug for SyncTarget {
 
 impl Store {
     /// Attaches the transport the store syncs through, and when: [`Store::changes`] and [`Store::sync_if_due`] then
-    /// sync whenever `policy` says one is due. Every process on the file shares one schedule, kept in it.
+    /// sync whenever `policy` says one is due. Every process on the store shares one schedule, kept in it.
     ///
     /// # Errors
     /// [`Error::InvalidPolicy`] for an interval under [`SyncPolicy::MIN_INTERVAL`], a delay after a write over the

@@ -36,9 +36,14 @@ use crate::{Change, Error, Item, ItemId, Kind, KindSchema, Result, Schema};
 /// The most items a search returns.
 const SEARCH_LIMIT: u32 = 1_000;
 
-/// A replica's items, in one SQLite file.
+/// The database in a store's folder. Its name says nothing on purpose: the folder's contents are sidedb's own.
+pub(crate) fn database_in(folder: &Path) -> std::path::PathBuf {
+    folder.join("0")
+}
+
+/// A replica's items, kept where sidedb chooses ([`Store::open_in_repository`]).
 ///
-/// Several processes may open the same file: a write is one transaction, and waits up to 5 seconds for another
+/// Several processes may open the same store: a write is one transaction, and waits up to 5 seconds for another
 /// process's. Each store writes as a fresh random Loro peer, drawn when it opens and never stored: two writers
 /// sharing a peer would corrupt a document (design §3.4).
 #[derive(Debug)]
@@ -75,19 +80,32 @@ enum ReadOnlyCause {
 }
 
 impl Store {
-    /// Opens the store at `path`, creating the file when there is none. The index is rebuilt from the documents when
-    /// it's missing, or was built for a schema with other indexed or searched fields. Items below their kind's
-    /// [`version`](KindSchema::version) are migrated through the hook's [`migrate`](crate::Hook::migrate) (design
-    /// §2.6), 256 a transaction, and so are items an older application wrote in this file since, from its version;
-    /// a store already migrated does no work.
+    /// Opens the store kept in `folder`, creating both when there are none. Most applications want
+    /// [`Store::open_in_repository`] instead, which keeps the store where sidedb chooses.
+    ///
+    /// The folder's contents are sidedb's own: their names and their format are no API, and change between releases
+    /// (design §4.1). Read and change a store through this type, never through its files.
+    ///
+    /// The index is rebuilt from the documents when it's missing, or was built for a schema with other indexed or
+    /// searched fields. Items below their kind's [`version`](KindSchema::version) are migrated through the hook's
+    /// [`migrate`](crate::Hook::migrate) (design §2.6), 256 a transaction, and so are items an older application wrote
+    /// in this store since, from its version; a store already migrated does no work.
     ///
     /// # Errors
-    /// - [`Error::Sqlite`] when the file can't be opened or isn't a SQLite database;
+    /// - [`Error::Io`] when the folder can't be created;
+    /// - [`Error::Sqlite`] when the store can't be opened or what the folder holds isn't one;
     /// - [`Error::NewerStoreFormat`] when a later sidedb wrote it in a format this one doesn't know;
     /// - [`Error::MigrationWrite`] or [`Error::MigrationStep`] for a migration step's change: its batch isn't written,
     ///   the batches before it are.
-    pub fn open(path: impl AsRef<Path>, schema: Schema) -> Result<Self> {
-        Self::with_connection(Connection::open(path)?, schema)
+    pub fn open(folder: impl AsRef<Path>, schema: Schema) -> Result<Self> {
+        let folder = folder.as_ref();
+        std::fs::create_dir_all(folder)?;
+        Self::open_database(database_in(folder), schema)
+    }
+
+    /// [`Store::open`] of the database itself: a path, or one of SQLite's `file:` URIs.
+    pub(crate) fn open_database(database: impl AsRef<Path>, schema: Schema) -> Result<Self> {
+        Self::with_connection(Connection::open(database)?, schema)
     }
 
     /// A store in memory, gone when it is dropped.
@@ -144,16 +162,17 @@ impl Store {
         }
     }
 
-    /// Opens the store at `path` to read it, without its application's schema: [`Store::get`], [`Store::history`],
-    /// [`Store::export`] and the index's queries work, and nothing in the file changes, not even its index. A write or
-    /// a sync is refused with [`Error::ReadOnly`]; [`Store::derived`] is empty, the hook being the application's.
+    /// Opens the store kept in `folder` (as [`Store::open`] keeps one) to read it, without its application's schema:
+    /// [`Store::get`], [`Store::history`], [`Store::export`] and the index's queries work, and nothing in the store
+    /// changes, not even its index. A write or a sync is refused with [`Error::ReadOnly`]; [`Store::derived`] is empty,
+    /// the hook being the application's.
     ///
     /// # Errors
-    /// - [`Error::Sqlite`] when the file doesn't exist, can't be opened or isn't a SQLite database;
-    /// - [`Error::NewerStoreFormat`] or [`Error::OlderStoreFormat`] for a file in another format than this sidedb's.
-    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+    /// - [`Error::Sqlite`] when the folder holds no store, or it can't be opened;
+    /// - [`Error::NewerStoreFormat`] or [`Error::OlderStoreFormat`] for a store in another format than this sidedb's.
+    pub fn open_read_only(folder: impl AsRef<Path>) -> Result<Self> {
         let conn = Connection::open_with_flags(
-            path,
+            database_in(folder.as_ref()),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         db::check_read_only(&conn)?;
@@ -221,7 +240,7 @@ impl Store {
     ///
     /// # Errors
     /// - [`Error::MalformedDocument`] when its document doesn't hold an item;
-    /// - [`Error::Sqlite`] or [`Error::Loro`] when the file can't be read.
+    /// - [`Error::Sqlite`] or [`Error::Loro`] when the store can't be read.
     pub fn get(&self, id: ItemId) -> Result<Option<Item>> {
         db::load(&self.conn, id)?
             .map(|doc| Item::read(id, &doc))
@@ -232,7 +251,7 @@ impl Store {
     /// replica has no such item.
     ///
     /// # Errors
-    /// [`Error::Sqlite`] or [`Error::Loro`] when the file can't be read.
+    /// [`Error::Sqlite`] or [`Error::Loro`] when the store can't be read.
     pub fn history(&self, id: ItemId) -> Result<Option<crate::History>> {
         Ok(db::load(&self.conn, id)?.map(|doc| crate::History::of(&doc)))
     }
@@ -286,7 +305,7 @@ impl Store {
     /// # Errors
     /// - [`Error::MigrationStep`] or [`Error::MigrationWrite`] for a step's change on a past item: nothing is written;
     /// - [`Error::ReadOnly`] or [`Error::NewerLoro`] for a store this one may not write;
-    /// - [`Error::Sqlite`] or [`Error::Loro`] when the file can't be read or written.
+    /// - [`Error::Sqlite`] or [`Error::Loro`] when the store can't be read or written.
     pub fn revert_to(
         &mut self,
         past: &crate::PastState,
@@ -330,7 +349,7 @@ impl Store {
     /// schema's [`Hook`](crate::Hook) last derived them. Empty for an item this replica doesn't have.
     ///
     /// # Errors
-    /// [`Error::Sqlite`] when the file can't be read.
+    /// [`Error::Sqlite`] when the store can't be read.
     pub fn derived(&self, id: ItemId) -> Result<BTreeMap<String, crate::Scalar>> {
         let Some(kind) = db::kind_of(&self.conn, id)? else {
             return Ok(BTreeMap::new());
@@ -344,7 +363,7 @@ impl Store {
     /// The events the query matches, by time, then item, then the order the hook gave them in.
     ///
     /// # Errors
-    /// [`Error::Sqlite`] when the file can't be read.
+    /// [`Error::Sqlite`] when the store can't be read.
     pub fn events(&self, query: &crate::EventQuery) -> Result<Vec<(ItemId, crate::Event)>> {
         index::events(&self.conn, query)
     }
@@ -353,7 +372,7 @@ impl Store {
     /// at a multiple of `width`, and only those with events are given, by time.
     ///
     /// # Errors
-    /// [`Error::Sqlite`] when the file can't be read.
+    /// [`Error::Sqlite`] when the store can't be read.
     pub fn event_counts(
         &self,
         query: &crate::EventQuery,
@@ -366,7 +385,7 @@ impl Store {
     /// The items the query matches, in ID order.
     ///
     /// # Errors
-    /// [`Error::Sqlite`] when the file can't be read.
+    /// [`Error::Sqlite`] when the store can't be read.
     pub fn query(&self, query: &Query) -> Result<Vec<ItemId>> {
         index::query(&self.conn, query)
     }
@@ -374,7 +393,7 @@ impl Store {
     /// The item's links of relation `rel` (any relation for `None`): those it holds, or those pointing to it.
     ///
     /// # Errors
-    /// [`Error::Sqlite`] when the file can't be read.
+    /// [`Error::Sqlite`] when the store can't be read.
     pub fn links_of(
         &self,
         id: ItemId,
@@ -389,7 +408,7 @@ impl Store {
     /// `OR`, `NOT`, `"a phrase"` and `prefix*` work.
     ///
     /// # Errors
-    /// [`Error::Sqlite`] for a query FTS5 can't parse, or when the file can't be read.
+    /// [`Error::Sqlite`] for a query FTS5 can't parse, or when the store can't be read.
     pub fn search(&self, fts: &str) -> Result<Vec<ItemId>> {
         index::search(&self.conn, fts, SEARCH_LIMIT)
     }

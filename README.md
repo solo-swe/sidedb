@@ -55,26 +55,31 @@ let schema = Schema::new().kind(
     "task",
     KindSchema::new().field("title", FieldType::Scalar).field("description", FieldType::Text).search("description"),
 );
-let mut store = Store::open("items.sqlite", schema)?;
+// The items of this git repository, for the application "myapp": sidedb keeps them, out of the working tree
+let mut store = Store::open_in_repository(".", "myapp", schema)?;
 let id = store.put(Change::create("task").set("title", "Sign-in page").message("add the sign-in task"))?;
 let report = store.sync(&mut GitTransport::new(".", "origin", "refs/sidedb/items")?)?;
 ```
 
+An application names a repository, never a file. Where sidedb keeps the items, and in what form, is its own business
+and changes between releases ([ADR-002](docs/adr/ADR-002-sidedb-keeps-the-store.md)): read them through the
+application or `sidedb export`.
+
 The model, the merge, trimming and the encoding caveat are in the [crate's docs](https://docs.rs/sidedb).
 A whole application is in [`examples/tasks`](examples/tasks/README.md): a task manager as a CLI and as a web app on
-one database, with a demo database to try, and two replicas syncing through git.
+the same tasks, with demo tasks to try, and two clones syncing through git.
 The `sidedb` command (`cargo install sidedb-cli`) lists the databases among a clone's git refs (`sidedb listdbs`) and
 prints their items as JSON (`sidedb export --json`), writing nothing.
 
 ## Syncing, and knowing what changed
 
 sidedb syncs on a schedule and tells the application what changed: a write here, one another process made to the
-same file, or one a sync pulled. It starts no threads: the application decides which thread waits.
+same store, or one a sync pulled. It starts no threads: the application decides which thread waits.
 
 ```rust
 use sidedb::{GitTransport, Store, SyncPolicy, Update};
 
-let mut store = Store::open("items.sqlite", schema)?;
+let mut store = Store::open_in_repository(".", "myapp", schema)?;
 // Every minute, 5 s after a write, backing off while offline: the defaults
 store.sync_through(GitTransport::new(".", "origin", "refs/sidedb/items")?, SyncPolicy::default())?;
 
@@ -93,11 +98,11 @@ store.watch(|update| {
 
 - **Items come already read and checked:** a migrated item arrives in the shape this application knows; an item a
   newer version wrote arrives with `writable: false`; a field two replicas wrote differently is in `conflicts`.
-- **Writes** go through a second `Store` on the same file, from the request or UI thread: the watching one sees them.
+- **Writes** go through a second `Store` on the same repository, from the request or UI thread: the watching one sees them.
 - **It runs until the store fails** (`Err`), or until a flag given to `store.watching().until(&stop)` is set, from
   any thread, when the application shuts down. `watching()` also takes `kinds([...])`, a `timeout` for each wait (30 s),
   and `from(cursor)`: each `Status` carries the cursor, for an application that keeps it to start where it left off.
-- **It's quiet when nothing happens:** another process's commit to the file is seen within 100 ms, a sync runs when
+- **It's quiet when nothing happens:** another process's write to the store is seen within 100 ms, a sync runs when
   one is due, and a `Status` comes only when the status changed.
 - **A short command** (a CLI) calls `store.sync_if_due()?` before it exits: it syncs if one is due, pushing a write
   the command just made, and returns at once.

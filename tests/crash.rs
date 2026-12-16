@@ -59,11 +59,17 @@ fn crash_writer() {
     }
 }
 
+/// The database in a store's folder: sidedb's own name for it, no API. This test reads past the store to check what a
+/// kill left, so it follows the name when it changes.
+fn database_in(folder: &Path) -> std::path::PathBuf {
+    folder.join("0")
+}
+
 #[test]
 fn a_killed_write_leaves_both_or_neither() {
     let dir = std::env::temp_dir().join(format!("sidedb-crash-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let exe = std::env::current_exe().unwrap();
     for round in 0..ROUNDS {
         let mut writer = Command::new(&exe)
@@ -93,7 +99,7 @@ fn a_killed_write_leaves_both_or_neither() {
         );
         check(&path, round);
     }
-    let written: i64 = rusqlite::Connection::open(&path)
+    let written: i64 = rusqlite::Connection::open(database_in(&path))
         .unwrap()
         .query_row("SELECT count(*) FROM items", [], |r| r.get(0))
         .unwrap();
@@ -107,7 +113,7 @@ fn a_killed_write_leaves_both_or_neither() {
 /// The file after a kill: every item has its index row and no index row lacks its item, every document loads, and
 /// the index's kind, tombstone and version agree with it
 fn check(path: &Path, round: u32) {
-    let db = rusqlite::Connection::open(path).unwrap();
+    let db = rusqlite::Connection::open(database_in(path)).unwrap();
     let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
     let items = count("SELECT count(*) FROM items");
     assert_eq!(

@@ -235,6 +235,52 @@ fn a_ref_git_refuses_a_folder_that_isnt_a_clone_and_a_missing_git_fail_the_open(
 }
 
 #[test]
+fn a_store_is_kept_in_the_git_folder_under_a_hash_of_its_name() {
+    let folder_of = |name: &str| {
+        let git = ScriptedGit::default();
+        git.expect(
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            prints("/repo/.git\n"),
+        );
+        let folder = store_folder(&git, name).unwrap();
+        git.assert_done();
+        folder
+    };
+    let tasks = folder_of("tasks");
+    assert_eq!(tasks.parent().unwrap(), Path::new("/repo/.git/sidedb"));
+    let hash = tasks.file_name().unwrap().to_str().unwrap();
+    assert!(
+        hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{hash}"
+    );
+    // The same name finds the same store; another name another; and no name shows in the path
+    assert_eq!(folder_of("tasks"), tasks);
+    for other in ["notes", "", "Tasks", "tasks "] {
+        assert_ne!(folder_of(other), tasks, "{other:?}");
+    }
+    assert!(!tasks.to_str().unwrap().contains("tasks"));
+    // A folder outside a clone, or no git, is the transport's error
+    let git = ScriptedGit::default();
+    git.expect(
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        Answer::Fails("fatal: not a git repository"),
+    );
+    assert!(matches!(
+        store_folder(&git, "tasks"),
+        Err(TransportError::Git { command, .. }) if command == "rev-parse"
+    ));
+    let git = ScriptedGit::default();
+    git.expect(
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        Answer::Unstartable,
+    );
+    assert!(matches!(
+        store_folder(&git, "tasks"),
+        Err(TransportError::Io(_))
+    ));
+}
+
+#[test]
 fn each_remote_has_its_own_tracking_ref_outside_the_data_ref() {
     let dir = GitDir::new();
     let origin = open(&ScriptedGit::default(), &dir);

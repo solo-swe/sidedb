@@ -470,14 +470,14 @@ fn written_in_shared_file(
     owner: &str,
     writable: bool,
 ) -> Result<Option<Store>, TestCaseError> {
-    let mut old_app = Store::open(shared, old_schema()).unwrap();
+    let mut old_app = Store::open_database(shared, old_schema()).unwrap();
     match old_app.put(Change::update(id).set("owner", owner)) {
         Ok(_) => {}
         Err(crate::Error::NewerItem { .. }) if !writable => return Ok(None),
         Err(e) => panic!("{e}"),
     }
     drop(old_app);
-    let reopened = Store::open(shared, new_schema(writable)).unwrap();
+    let reopened = Store::open_database(shared, new_schema(writable)).unwrap();
     let item = reopened.get(id).unwrap().unwrap();
     prop_assert_eq!(item.field("assignee"), Some(&Value::Scalar(owner.into())));
     Ok(Some(reopened))
@@ -500,7 +500,7 @@ fn replicas_at_two_versions(actions: &[Action], writable: bool) -> Result<(), Te
     let mut stores = vec![old];
     for n in 1..3 {
         let mut store = if n == 1 {
-            Store::open(&shared, new_schema(writable)).unwrap()
+            Store::open_database(&shared, new_schema(writable)).unwrap()
         } else {
             Store::in_memory(new_schema(writable)).unwrap()
         };

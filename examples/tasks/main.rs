@@ -1,13 +1,14 @@
 //! A task manager on sidedb: `cargo run --example tasks -- <command>`. Its README is `examples/tasks/README.md`.
 //!
-//! Each task is a sidedb item (a Loro document), indexed in the SQLite file `--db` names. `sync` merges it with
-//! another replica's through a git ref or a shared folder; two people's concurrent edits merge, and a field both
-//! changed is reported.
+//! The tasks belong to a git repository: the one it runs in, or `-C` names. Each task is a sidedb item (a Loro
+//! document) that sidedb keeps for the repository, out of its working tree. `sync` merges them with other clones'
+//! through a ref of the repository's `origin` (or a shared folder); two people's concurrent edits merge, and a field
+//! both changed is reported.
 
 mod model;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -21,22 +22,12 @@ use sidedb::{
 #[derive(Debug, Parser)]
 #[command(name = "tasks", about = "A task manager on sidedb")]
 struct Cli {
-    /// The database file
-    #[arg(
-        long,
-        value_name = "FILE",
-        default_value = "tasks.sqlite",
-        global = true
-    )]
-    db: PathBuf,
-    /// Sync through this clone's `origin` and `refs/tasks/data` whenever a sync is due, after each command
-    #[arg(
-        long,
-        value_name = "CLONE",
-        global = true,
-        conflicts_with = "sync_folder"
-    )]
-    sync_git: Option<PathBuf>,
+    /// The git repository the tasks belong to (any folder in it)
+    #[arg(short = 'C', value_name = "REPO", default_value = ".", global = true)]
+    repo: PathBuf,
+    /// Sync through the repository's `origin` and `refs/tasks/data` whenever a sync is due, after each command
+    #[arg(long, global = true, conflicts_with = "sync_folder")]
+    sync: bool,
     /// Sync through this shared folder whenever a sync is due, after each command
     #[arg(long, value_name = "FOLDER", global = true)]
     sync_folder: Option<PathBuf>,
@@ -87,7 +78,7 @@ enum Command {
     Revert(RevertArgs),
     /// The tasks completed, newest first
     Log,
-    /// Merge with another replica through a git ref or a shared folder
+    /// Merge with the other clones through a ref of the repository's remote, or through a shared folder
     Sync(SyncArgs),
 }
 
@@ -152,33 +143,26 @@ struct UpdateArgs {
 }
 
 #[derive(Debug, Args)]
-#[group(required = true, multiple = false, id = "through")]
 struct SyncArgs {
-    /// A clone of the git repository to sync through
-    #[arg(long, value_name = "CLONE", group = "through")]
-    git: Option<PathBuf>,
-    /// The remote of the clone, by name or URL
-    #[arg(long, default_value = "origin", requires = "git")]
+    /// The repository's remote to sync through, by name or URL
+    #[arg(long, default_value = "origin", conflicts_with = "folder")]
     remote: String,
     /// The ref the tasks are kept in
     #[arg(
         long = "ref",
         value_name = "REF",
         default_value = "refs/tasks/data",
-        requires = "git"
+        conflicts_with = "folder"
     )]
     data_ref: String,
-    /// A folder the replicas share
-    #[arg(long, value_name = "FOLDER", group = "through")]
+    /// Through a folder the replicas share instead
+    #[arg(long, value_name = "FOLDER")]
     folder: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
 struct RevertArgs {
-    /// A clone of the git repository the tasks sync through
-    #[arg(long, value_name = "CLONE")]
-    git: PathBuf,
-    /// The remote of the clone, by name or URL
+    /// The repository's remote, by name or URL
     #[arg(long, default_value = "origin")]
     remote: String,
     /// The ref the tasks are kept in
@@ -191,34 +175,36 @@ struct RevertArgs {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let mut store = model::open(&cli.db)?;
+    let mut store = model::open(&cli.repo)?;
     let syncs_itself = matches!(cli.command, Command::Sync(_));
-    for line in run(&mut store, cli.command)? {
+    for line in run(&mut store, &cli.repo, cli.command)? {
         println!("{line}");
     }
-    if !syncs_itself && let Some(failure) = sync_if_due(&mut store, cli.sync_git, cli.sync_folder)?
+    if !syncs_itself
+        && let Some(failure) = sync_if_due(&mut store, &cli.repo, cli.sync, cli.sync_folder)?
     {
         eprintln!("{failure}");
     }
     Ok(())
 }
 
-/// With a remote configured, syncs when the store's schedule says one is due: a write pushed at once, else every
-/// minute, backing off while the remote fails. A line about the failure, when the last sync failed.
+/// With `--sync` or `--sync-folder`, syncs when the store's schedule says one is due: a write pushed at once, else
+/// every minute, backing off while the remote fails. A line about the failure, when the last sync failed.
 fn sync_if_due(
     store: &mut Store,
-    git: Option<PathBuf>,
+    repo: &Path,
+    git: bool,
     folder: Option<PathBuf>,
 ) -> anyhow::Result<Option<String>> {
     match (git, folder) {
-        (Some(clone), _) => store.sync_through(
-            GitTransport::new(clone, "origin", "refs/tasks/data")?.with_message("tasks: sync"),
+        (true, _) => store.sync_through(
+            GitTransport::new(repo, "origin", "refs/tasks/data")?.with_message("tasks: sync"),
             SyncPolicy::default(),
         )?,
-        (None, Some(folder)) => {
+        (false, Some(folder)) => {
             store.sync_through(FolderTransport::new(folder), SyncPolicy::default())?;
         }
-        (None, None) => return Ok(None),
+        (false, None) => return Ok(None),
     }
     let status = store.sync_if_due()?;
     Ok(status
@@ -238,8 +224,8 @@ fn now_millis() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// Runs a command; the lines it prints.
-fn run(store: &mut Store, command: Command) -> anyhow::Result<Vec<String>> {
+/// Runs a command on the store of the repository `repo`; the lines it prints.
+fn run(store: &mut Store, repo: &Path, command: Command) -> anyhow::Result<Vec<String>> {
     let names = project_names(&model::projects(store)?);
     let short = |id| model::short_id(id);
     Ok(match command {
@@ -309,9 +295,9 @@ fn run(store: &mut Store, command: Command) -> anyhow::Result<Vec<String>> {
             store.revert_item(id, to)?;
             vec![format!("{} is back as it was after {to}", short(id))]
         }
-        Command::Revert(args) => revert_lines(&revert(store, &args)?, &args.to),
+        Command::Revert(args) => revert_lines(&revert(store, repo, &args)?, &args.to),
         Command::Log => log_lines(store)?,
-        Command::Sync(args) => report_lines(&sync(store, args)?),
+        Command::Sync(args) => report_lines(&sync(store, repo, args)?),
     })
 }
 
@@ -393,8 +379,8 @@ fn before_last(store: &Store, id: ItemId) -> anyhow::Result<CommitId> {
     }
 }
 
-fn revert(store: &mut Store, args: &RevertArgs) -> anyhow::Result<RevertReport> {
-    let repository = GitRepository::new(&args.git, RefSource::Remote(args.remote.clone()));
+fn revert(store: &mut Store, repo: &Path, args: &RevertArgs) -> anyhow::Result<RevertReport> {
+    let repository = GitRepository::new(repo, RefSource::Remote(args.remote.clone()));
     let database = repository
         .databases()?
         .into_iter()
@@ -440,16 +426,13 @@ fn log_lines(store: &Store) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
-fn sync(store: &mut Store, args: SyncArgs) -> anyhow::Result<SyncReport> {
-    Ok(match (args.git, args.folder) {
-        (Some(clone), _) => {
-            let mut transport =
-                GitTransport::new(clone, args.remote, args.data_ref)?.with_message("tasks: sync");
-            store.sync(&mut transport)?
-        }
-        (None, Some(folder)) => store.sync(&mut FolderTransport::new(folder))?,
-        (None, None) => unreachable!("clap requires one of --git and --folder"),
-    })
+fn sync(store: &mut Store, repo: &Path, args: SyncArgs) -> anyhow::Result<SyncReport> {
+    if let Some(folder) = args.folder {
+        return Ok(store.sync(&mut FolderTransport::new(folder))?);
+    }
+    let mut transport =
+        GitTransport::new(repo, args.remote, args.data_ref)?.with_message("tasks: sync");
+    Ok(store.sync(&mut transport)?)
 }
 
 fn project_names(projects: &[Project]) -> BTreeMap<ItemId, String> {

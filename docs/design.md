@@ -809,8 +809,17 @@ the failure's time and the transport's message, without a kind.
 
 ### 4.1 Local
 
-Where a replica keeps its documents between commands. For a git repository, in the clone's common dir (shared by every
-worktree), under the application's folder (atm: `.git/atm/items.sqlite`).
+Where a replica keeps its documents between commands. **sidedb chooses the place, and what is there is its own**
+([ADR-002](adr/ADR-002-sidedb-keeps-the-store.md)): an application names a git repository and itself
+(`Store::open_in_repository(repo, "atm", schema)`), never a file.
+- **For a git repository,** in the clone's common dir (shared by every worktree), never in the working tree and never
+  committed: `.git/sidedb/<16 hex digits>/`, the digits a hash of the application's name. Nothing in the path names the
+  application or the format, so nothing invites a person or a tool to open it.
+- **Without git** (the folder transport, tests), `Store::open(folder, schema)` takes a folder, never a file: what
+  is in it is sidedb's own all the same.
+- **Inside,** today one SQLite file (option C below). Its name, its tables and the files beside it are no API: a
+  release may change them, migrating what an earlier one wrote (§4.3's rule, that data stays readable, holds). An
+  application reads and writes through `Store` only; a person, through the application or `sidedb export` (§4.4).
 
 | | A. One file per item | B. A file per item plus an update log | C. In the index's SQLite file (chosen) | D. No local copy: git's objects only |
 |---|---|---|---|---|
@@ -906,7 +915,7 @@ for debugging, and what an application's checks read against its schema.
 **As built (S11):**
 - `Store::export(out)` writes the JSON, item by item in creation order, deleted ones included. The format is in the
   crate's docs and is numbered (`sidedb_export: 1`).
-- `Store::open_read_only` opens a store's file without a schema, never rebuilds the index and changes nothing in it.
+- `Store::open_read_only` opens a store's folder without a schema, never rebuilds the index and changes nothing in it.
   Writes and syncs are refused with `Error::ReadOnly`.
 - `Store::history(id)` lists the item's commits from Loro's change metadata: peer, Lamport time, time, message,
   operation count, and whether the document was trimmed.
@@ -1151,7 +1160,11 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   merged, since merged into ours it would be a concurrent write ours could win, unseen (found in S2).
 - **One bad item doesn't stop a sync:** it's refused and reported, the others merge, and it isn't pushed over, since
   the transport's copy may hold changes this replica lacks.
-- **No item text in commit messages** or in the index's file names.
+- **No item text in commit messages** or in the index's file names; and no application name in the store's path,
+  which is a hash of it (§4.1).
+- **The store's folder** is in the clone's git folder, which only the clone's user writes: sidedb trusts it as it
+  trusts the clone itself. It is never committed or pushed, so nothing in it reaches another replica except through
+  a sync's checked documents.
 - **Its dependencies:** `loro` and `rusqlite` (bundled SQLite), through `cargo deny`.
 - **CI:** the ref triggers nothing.
 
@@ -1160,7 +1173,8 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
 - **Its own repository,** `solo-swe/sidedb`, Apache-2.0, on crates.io. Applications depend on it by version.
 - **No application in it:** kinds, rules and transports beyond git ref and folder are the application's. Its tests use
   their own kinds.
-- **Its API, in one breath:** `Store::open(path, schema)`, `get`, `put` (a change: fields, links, a message),
+- **Its API, in one breath:** `Store::open_in_repository(repo, name, schema)` (or `Store::open(folder, schema)`
+  without git; §4.1, ADR-002), `get`, `put` (a change: fields, links, a message),
   `query`, `links_of`, `search`, `history`, `sync(transport)`, `export`. Plus the `Transport` trait and the hooks.
   As built (S11), also `Store::open_read_only`, `derived`, `events`, `event_counts` and `trim`; and (SDB-21)
   `GitRepository` with `databases` and `export`, which read a git ref's database without a store (§4.4). And
@@ -1226,8 +1240,12 @@ flowchart LR
    long-polling call every application uses, short-lived or not, with no thread of its own. `Since::Now`, an opaque
    cursor, and the remote's commit reported beside it, never as it. Replaces "syncing is the application's to
    schedule" (§3.1).
+5. **sidedb keeps the store** (§4.1; Hakan, in CR-25 on 2026-12-16;
+   [ADR-002](adr/ADR-002-sidedb-keeps-the-store.md)): an application names a repository, never a file; the place is
+   a hash in the clone's git folder, and its contents are no API. Replaces "the application's folder" of §4.1
+   (`.git/atm/items.sqlite`) and `Store::open(path)` on a file.
 
-What sidedb's first ADR, in its own repository, records:
+What sidedb's first ADR ([ADR-001](adr/ADR-001-the-model-sync-and-storage.md)) records:
 - sidedb's model (§2) and its sync (§3), with Loro as the merge.
 - Concurrent writes found from Loro's history, and handed to the application's rules (§3.3).
 - No archive: history trimmed behind every replica's version instead (§4.2).

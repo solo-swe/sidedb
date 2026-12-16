@@ -74,9 +74,10 @@ pub fn schema_at(version: u32) -> Schema {
         .hook(Rules)
 }
 
-/// Opens (or creates) the task manager's database file.
-pub fn open(path: &Path) -> anyhow::Result<Store> {
-    Store::open(path, schema()).with_context(|| format!("opening {}", path.display()))
+/// Opens (or creates) the tasks of the git repository `repo` (any folder in it): sidedb keeps them for the repository.
+pub fn open(repo: &Path) -> anyhow::Result<Store> {
+    Store::open_in_repository(repo, "tasks", schema())
+        .with_context(|| format!("opening the tasks of {}", repo.display()))
 }
 
 /// The task manager's derived data: a task's open subtasks, and a `completed` event at the time it was done.

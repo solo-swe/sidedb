@@ -14,8 +14,8 @@ use crate::model;
 #[derive(Debug, Clone)]
 pub enum SyncTarget {
     Folder(PathBuf),
-    /// A clone: through its `origin`, at `refs/tasks/data`, as the CLI's `--sync-git` does
-    Git(PathBuf),
+    /// The repository's `origin`, at `refs/tasks/data`, as the CLI's `--sync` does
+    Git,
 }
 
 /// What the watch has seen, for the page.
@@ -83,19 +83,20 @@ impl WatchState {
     }
 }
 
-/// Watches the database on this thread until the store fails, syncing through `target` when it's given.
+/// Watches the tasks of the repository `repo` on this thread until the store fails, syncing through `target` when
+/// it's given.
 pub fn run(
-    db: &Path,
+    repo: &Path,
     target: Option<SyncTarget>,
     state: &Arc<Mutex<WatchState>>,
 ) -> anyhow::Result<()> {
-    let mut store = model::open(db)?;
+    let mut store = model::open(repo)?;
     match target {
         Some(SyncTarget::Folder(folder)) => {
             store.sync_through(FolderTransport::new(folder), SyncPolicy::default())?;
         }
-        Some(SyncTarget::Git(clone)) => store.sync_through(
-            GitTransport::new(&clone, "origin", "refs/tasks/data")?.with_message("tasks: sync"),
+        Some(SyncTarget::Git) => store.sync_through(
+            GitTransport::new(repo, "origin", "refs/tasks/data")?.with_message("tasks: sync"),
             SyncPolicy::default(),
         )?,
         None => {}

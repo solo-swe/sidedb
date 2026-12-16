@@ -335,7 +335,7 @@ fn rows(store: &Store, table: &str) -> i64 {
 #[test]
 fn a_store_reopens_with_its_items() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let id = {
         let mut store = Store::open(&path, schema()).unwrap();
         let id = task(&mut store, "T", "kept");
@@ -353,9 +353,9 @@ fn a_store_reopens_with_its_items() {
 #[test]
 fn a_store_of_a_later_format_is_refused() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     drop(Store::open(&path, schema()).unwrap());
-    Connection::open(&path)
+    Connection::open(database_in(&path))
         .unwrap()
         .pragma_update(None, "user_version", db::FORMAT + 1)
         .unwrap();
@@ -369,7 +369,7 @@ fn a_store_of_a_later_format_is_refused() {
 #[test]
 fn a_store_keeps_its_replica_across_opens_and_each_file_has_its_own() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let first = Store::open(&path, schema()).unwrap().replica();
     assert_eq!(Store::open(&path, schema()).unwrap().replica(), first);
     assert_ne!(memory(schema()).replica(), first);
@@ -394,12 +394,12 @@ fn a_store_of_an_earlier_format_is_migrated() {
     ];
     for (format, undo) in earlier {
         let dir = tempdir();
-        let path = dir.join("items.sqlite");
+        let path = dir.join("store");
         let id = {
             let mut store = Store::open(&path, schema()).unwrap();
             task(&mut store, "Sign-in page", "From an earlier format.")
         };
-        let conn = Connection::open(&path).unwrap();
+        let conn = Connection::open(database_in(&path)).unwrap();
         conn.execute_batch(&undo).unwrap();
         drop(conn);
         let store = Store::open(&path, schema()).unwrap();
@@ -410,7 +410,7 @@ fn a_store_of_an_earlier_format_is_migrated() {
         );
         let replica = store.replica();
         drop(store);
-        let conn = Connection::open(&path).unwrap();
+        let conn = Connection::open(database_in(&path)).unwrap();
         let found: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
@@ -435,14 +435,14 @@ fn a_store_of_an_earlier_format_is_migrated() {
 }
 
 fn set_loro_marker(path: &std::path::Path, version: &str) {
-    Connection::open(path)
+    Connection::open(database_in(path))
         .unwrap()
         .execute("UPDATE meta SET value = ?1 WHERE key = 'loro'", [version])
         .unwrap();
 }
 
 fn loro_marker(path: &std::path::Path) -> String {
-    Connection::open(path)
+    Connection::open(database_in(path))
         .unwrap()
         .query_row("SELECT value FROM meta WHERE key = 'loro'", [], |r| {
             r.get(0)
@@ -453,7 +453,7 @@ fn loro_marker(path: &std::path::Path) -> String {
 #[test]
 fn a_store_records_the_loro_that_writes_it() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     drop(Store::open(&path, schema()).unwrap());
     assert_eq!(loro_marker(&path), crate::encoding::LORO_VERSION);
     // An earlier Loro's store is this one's from now on
@@ -468,7 +468,7 @@ fn a_store_records_the_loro_that_writes_it() {
 #[test]
 fn a_store_a_later_loro_wrote_is_read_and_never_written() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let id = {
         let mut store = Store::open(&path, schema()).unwrap();
         task(&mut store, "Sign-in page", "Readable.")
@@ -494,11 +494,12 @@ fn a_store_a_later_loro_wrote_is_read_and_never_written() {
 }
 
 #[test]
-fn a_file_that_isnt_a_database_is_refused() {
+fn a_folder_that_holds_no_store_or_cant_be_made_is_refused() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
+    std::fs::create_dir_all(&path).unwrap();
     std::fs::write(
-        &path,
+        database_in(&path),
         b"not a database, just some bytes long enough to have a header",
     )
     .unwrap();
@@ -506,6 +507,27 @@ fn a_file_that_isnt_a_database_is_refused() {
         Store::open(&path, schema()),
         Err(Error::Sqlite(_))
     ));
+    // A folder below a file can't be made
+    let file = dir.join("a-file");
+    std::fs::write(&file, b"").unwrap();
+    let refused = Store::open(file.join("store"), schema());
+    assert!(matches!(refused, Err(Error::Io(_))), "{refused:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_store_is_kept_in_its_folder_and_found_there_again() {
+    let dir = tempdir();
+    let path = dir.join("deeper").join("store");
+    let id = {
+        let mut store = Store::open(&path, schema()).unwrap();
+        task(&mut store, "Kept", "In the folder.")
+    };
+    assert!(database_in(&path).is_file());
+    let store = Store::open(&path, schema()).unwrap();
+    assert_eq!(field(&store, id, "description"), text("In the folder."));
+    let read = Store::open_read_only(&path).unwrap();
+    assert_eq!(field(&read, id, "description"), text("In the folder."));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1040,12 +1062,12 @@ fn an_items_links_are_exported_in_order_separated_by_commas() {
 #[test]
 fn a_store_opened_read_only_reads_and_changes_nothing() {
     let dir = tempdir();
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     let id = {
         let mut store = Store::open(&path, schema()).unwrap();
         task(&mut store, "Sign-in page", "Readable.")
     };
-    let before = std::fs::read(&path).unwrap();
+    let before = std::fs::read(database_in(&path)).unwrap();
 
     let mut store = Store::open_read_only(&path).unwrap();
     assert_eq!(field(&store, id, "description"), text("Readable."));
@@ -1062,7 +1084,7 @@ fn a_store_opened_read_only_reads_and_changes_nothing() {
     assert!(matches!(store.sync(&mut folder), Err(Error::ReadOnly)));
     drop(store);
 
-    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(std::fs::read(database_in(&path)).unwrap(), before);
     assert!(!dir.join("shared").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1070,18 +1092,18 @@ fn a_store_opened_read_only_reads_and_changes_nothing() {
 #[test]
 fn a_read_only_open_refuses_what_it_cant_read_as_is() {
     let dir = tempdir();
-    // A file that isn't there isn't created
-    let missing = dir.join("missing.sqlite");
+    // A store that isn't there isn't created
+    let missing = dir.join("missing");
     assert!(matches!(
         Store::open_read_only(&missing),
         Err(Error::Sqlite(_))
     ));
     assert!(!missing.exists());
     // Another format than this sidedb's
-    let path = dir.join("items.sqlite");
+    let path = dir.join("store");
     drop(Store::open(&path, schema()).unwrap());
     let set_format = |format: i64| {
-        Connection::open(&path)
+        Connection::open(database_in(&path))
             .unwrap()
             .pragma_update(None, "user_version", format)
             .unwrap();
@@ -1097,8 +1119,13 @@ fn a_read_only_open_refuses_what_it_cant_read_as_is() {
         Err(Error::OlderStoreFormat { found, current }) if found == db::FORMAT - 1 && current == db::FORMAT
     ));
     // Not a database
-    let junk = dir.join("junk.sqlite");
-    std::fs::write(&junk, b"not a database at all, not even close to one").unwrap();
+    let junk = dir.join("junk");
+    std::fs::create_dir_all(&junk).unwrap();
+    std::fs::write(
+        database_in(&junk),
+        b"not a database at all, not even close to one",
+    )
+    .unwrap();
     assert!(matches!(
         Store::open_read_only(&junk),
         Err(Error::Sqlite(_))

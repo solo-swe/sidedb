@@ -16,7 +16,7 @@ pub enum Since {
     After(Cursor),
 }
 
-/// A place in a store file's change log: opaque, and good only in the file it came from. It reads and writes as text
+/// A place in a store's change log: opaque, and good only in the store it came from. It reads and writes as text
 /// (`Display`, `FromStr`), for a command that keeps it between runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Cursor {

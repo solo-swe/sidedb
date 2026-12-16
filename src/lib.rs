@@ -1,9 +1,13 @@
 //! sidedb: a local-first item store, synced with Loro CRDTs over git refs.
 //!
 //! Each item is a [Loro](https://loro.dev) document: an ID, a kind, fields and links, with its history, merged with any
-//! other replica's changes. A SQLite file holds the documents and an index of them, with full-text search. Replicas
-//! meet through a [`Transport`]: a git ref ([`GitTransport`]) or a shared folder ([`FolderTransport`]). The design is
-//! in the repository, <https://github.com/solo-swe/sidedb> (`docs/design.md`).
+//! other replica's changes, and indexed, with full-text search. Replicas meet through a [`Transport`]: a git ref
+//! ([`GitTransport`]) or a shared folder ([`FolderTransport`]). The design is in the repository,
+//! <https://github.com/solo-swe/sidedb> (`docs/design.md`).
+//!
+//! An application opens the store of a git repository by its own name, [`Store::open_in_repository`]; sidedb keeps it
+//! in the clone's git folder, out of the working tree. Where, and in what form, is sidedb's own and changes between
+//! releases: read the items through [`Store`], never its files.
 //!
 //! ```
 //! use sidedb::{Change, FieldType, KindSchema, Schema, Store, Value};
@@ -12,7 +16,7 @@
 //!     "task",
 //!     KindSchema::new().field("title", FieldType::Scalar).field("description", FieldType::Text),
 //! );
-//! let mut store = Store::in_memory(schema)?; // or Store::open(path, schema)
+//! let mut store = Store::in_memory(schema)?; // or Store::open_in_repository(".", "myapp", schema)
 //! let id = store.put(Change::create("task").set("title", "Sign-in page").set_text("description", "Signs people in."))?;
 //! let task = store.get(id)?.expect("just written");
 //! assert_eq!(task.field("description"), Some(&Value::Text("Signs people in.".into())));
@@ -59,7 +63,7 @@
 //!
 //! [`Store::changes`] says which items changed after a [`Cursor`] (or [`Since::Now`]), and syncs first when the
 //! store's [`SyncPolicy`] says one is due, through the transport [`Store::sync_through`] attached. Every write, merge,
-//! migration and resolve goes in a change log in the store file, so a store learns of another process's writes too.
+//! migration and resolve goes in a change log in the store, so a store learns of another process's writes too.
 //! A short command calls [`Store::sync_if_due`] before it exits: its own write is pushed at once.
 //!
 //! ```
@@ -76,13 +80,13 @@
 //! # Ok::<(), sidedb::Error>(())
 //! ```
 //!
-//! - The schedule is kept in the store file, so every process on it shares one: due every minute, 5 s after a write
+//! - The schedule is kept in the store, so every process on it shares one: due every minute, 5 s after a write
 //!   (at once for a zero timeout), backing off up to 15 minutes while the remote fails.
 //! - A failed sync doesn't fail the call: [`SyncStatus::last_failure`] says what the transport said.
-//! - A cursor from another file, or older than the log's last 10,000 rows, gives `complete: false`: read everything
+//! - A cursor from another store, or older than the log's last 10,000 rows, gives `complete: false`: read everything
 //!   again.
-//! - With a timeout above zero, `changes` waits: it returns as soon as something changed (another store's commit to
-//!   the file is seen within 100 ms), when syncing starts or stops failing, or at the timeout, syncing whenever one is
+//! - With a timeout above zero, `changes` waits: it returns as soon as something changed (another process's write
+//!   to the store is seen within 100 ms), when syncing starts or stops failing, or at the timeout, syncing whenever one is
 //!   due meanwhile. sidedb starts no threads: the caller's thread waits.
 //!
 //! [`Store::watch`] runs that loop for an application that stays open, on its own thread, handing a closure one
@@ -130,7 +134,7 @@
 //! Loro doesn't promise that one 1.x reads what a later 1.x wrote, so sidedb pins `loro` at an exact version.
 //!
 //! - Documents written by each pinned version are kept as test fixtures, and every later sidedb must read them.
-//! - The store file and the git ref record the Loro version that wrote them. A sidedb with an older Loro reads them,
+//! - The store and the git ref record the Loro version that wrote them. A sidedb with an older Loro reads them,
 //!   and refuses to write with [`Error::NewerLoro`] (or [`TransportError::NewerLoro`]) until it's upgraded.
 //! - Replicas syncing through a folder should run the same sidedb version: the folder records no version, and a
 //!   document an older Loro can't read is refused as corrupt.

@@ -136,7 +136,7 @@ fn main() -> anyhow::Result<()> {
             bail!("git init: {status}");
         }
     }
-    let mut store = Store::open(dir.join("store.sqlite"), schema(cli.schema_version))
+    let mut store = Store::open_in_repository(&clone, "replica", schema(cli.schema_version))
         .context("opening the store")?;
     match cli.command {
         Action::Create { status } => {

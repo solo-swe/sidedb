@@ -1,5 +1,5 @@
 //! The web task manager example (`examples/tasks_web`), end to end: its built server on a free port, called over
-//! HTTP, every endpoint and its refusals; and the CLI writing the same database while the server runs.
+//! HTTP, every endpoint and its refusals; and the CLI writing the same repository's tasks while the server runs.
 
 #[path = "common/example.rs"]
 mod common;
@@ -9,7 +9,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-use common::{example, scratch};
+use common::{example, repository, scratch};
 
 /// The server, stopped when dropped
 struct Server {
@@ -18,11 +18,11 @@ struct Server {
 }
 
 impl Server {
-    /// The server on `db`, syncing through `folder`
-    fn start(db: &Path, folder: &Path) -> Self {
+    /// The server on the tasks of `repo`, syncing through `folder`
+    fn start(repo: &Path, folder: &Path) -> Self {
         let mut child = Command::new(example("tasks_web"))
-            .arg("--db")
-            .arg(db)
+            .arg("-C")
+            .arg(repo)
             .args(["--port", "0"])
             .arg("--sync-folder")
             .arg(folder)
@@ -131,8 +131,8 @@ fn string_field(body: &str, key: &str) -> String {
 #[test]
 fn every_endpoint_answers_over_http_and_refuses_what_it_should() {
     let dir = scratch("example-tasks-web");
-    let db = dir.join("tasks.sqlite");
-    let server = Server::start(&db, &dir.join("shared"));
+    let repo = repository(&dir, "repo", None);
+    let server = Server::start(&repo, &dir.join("shared"));
 
     // The page, which may load nothing from elsewhere nor be framed
     let (head, page) = server.exchange("GET", "/", &[&server.host()], b"");
@@ -218,24 +218,24 @@ fn every_endpoint_answers_over_http_and_refuses_what_it_should() {
             .contains("Water the plants")
     );
 
-    // The CLI writes the same file while the server runs, and the server sees it
+    // The CLI writes the same tasks while the server runs, and the server sees it
     let cli = Command::new(example("tasks"))
-        .arg("--db")
-        .arg(&db)
+        .arg("-C")
+        .arg(&repo)
         .args(["add", "Added from the CLI"])
         .output()
         .unwrap();
     assert!(cli.status.success(), "{cli:?}");
     assert!(server.get("/api/tasks").1.contains("Added from the CLI"));
 
-    watches(&server, &db);
+    watches(&server, &repo);
     refuses(&server);
     drop(server);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// The watch on its own thread: it synced through the folder, and counts the changes it sees, the CLI's included
-fn watches(server: &Server, db: &Path) {
+fn watches(server: &Server, repo: &Path) {
     let synced = server.live_until(|body| body.contains("\"last_success\":1"));
     assert!(synced.contains("\"syncing\":true"), "{synced}");
     assert!(synced.contains("\"stopped\":null"), "{synced}");
@@ -246,8 +246,8 @@ fn watches(server: &Server, db: &Path) {
     };
     let seen = changes(&synced);
     let cli = Command::new(example("tasks"))
-        .arg("--db")
-        .arg(db)
+        .arg("-C")
+        .arg(repo)
         .args(["add", "Seen by the watch"])
         .output()
         .unwrap();
