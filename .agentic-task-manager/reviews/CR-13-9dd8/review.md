@@ -2,12 +2,12 @@
 id = "01a27dc9-78c8-70d1-b1ec-449f41d99dd8"
 number = 13
 title = "Schema versions: the version in each item, and refusing writes to newer items"
-status = "open"
+status = "approved"
 tasks = ["SDB-28"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T07:38:05Z
-updated = 2026-12-16T07:38:05Z
+updated = 2026-12-16T07:39:04Z
 +++
 
 ## What changed
