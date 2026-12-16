@@ -24,8 +24,15 @@ From the repository's root:
 examples/tasks/seed.sh                 # tasks.sqlite: 3 projects and 25 tasks, due dates relative to today
 ```
 
-`seed.sh other.sqlite` writes another file; it refuses to overwrite one. A short ID (a task ID's last 8 characters)
-differs in every database, so use the ones your own `list` prints.
+`seed.sh other.sqlite` writes another file; it refuses to overwrite one. To start again from a fresh database, stop
+the web app if it runs, and remove the file with the two SQLite keeps next to it while it's open (git ignores all
+three):
+
+```sh
+rm -f tasks.sqlite tasks.sqlite-wal tasks.sqlite-shm
+```
+
+A short ID (a task ID's last 8 characters) differs in every database, so use the ones your own `list` prints.
 
 ### The command line
 

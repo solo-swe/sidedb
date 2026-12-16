@@ -5,7 +5,8 @@ set -eu
 
 db=${1:-tasks.sqlite}
 if [ -e "$db" ]; then
-    echo "seed.sh: $db already exists; give another file, or remove it first" >&2
+    echo "seed.sh: $db already exists; give another file, or remove it first:" >&2
+    echo "  rm -f $db $db-wal $db-shm" >&2
     exit 1
 fi
 
