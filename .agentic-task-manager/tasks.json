@@ -697,7 +697,7 @@
       "description": "AGENTS.md's rule: any order of the same changes converges.\n\n## Change\n- `proptest` as a dev-dependency (approved by the user).\n- Generated changes over every field type (scalar, text, list, counter), links, delete and restore, applied on two or three replicas.\n- Properties:\n  - every replica ends with the same item, whatever order the documents are exchanged in;\n  - a sync applied twice changes nothing;\n  - the index agrees with the documents after every merge.\n\n## Done when\nThe properties pass with proptest's default case count, and the regression files it writes are committed when it finds one.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [],
       "files": [
         "Cargo.toml",
@@ -705,7 +705,7 @@
         "tests/"
       ],
       "created_at": "2026-12-16T00:30:43Z",
-      "updated_at": "2026-12-16T00:59:13Z",
+      "updated_at": "2026-12-16T01:04:08Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -722,7 +722,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "f419d33189915fd4d6c5573465d58fb394cb2215",
+      "code_reviews": [
+        {
+          "id": "01a27c60-cca7-7392-95da-715b10a16a66",
+          "ref": "CR-3"
+        }
+      ],
+      "review_requested_at": "2026-12-16T01:04:08Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-16T01:04:08Z",
+          "kind": "review",
+          "text": "CR-3: SDB-13: merge property tests with proptest",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     },
     {
       "id": "01a27c42-3574-7555-8048-91acc2c76c5d",

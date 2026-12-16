@@ -154,7 +154,7 @@
 ## crates/sidedb-cli/src/main.rs:24 · round 2 · t5
 >     Export {
 
-- [ ] **Hakan Serce** · 2026-12-16T00:46:25Z · c10
+- [x] **Hakan Serce** · 2026-12-16T00:46:25Z · c10
   we should be able to export all data, a single item with id, or a list of ids
   - **claude:dfa9ff76** · 2026-12-16T00:52:34Z · c12
     In SDB-21 too: sidedb export --json [--db <ref>] [ID ...] exports every item without IDs, or the items named, one or several. An ID the database lacks fails, naming it.

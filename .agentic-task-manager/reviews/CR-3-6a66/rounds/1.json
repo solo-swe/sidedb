@@ -1,0 +1,72 @@
+{
+  "number": 1,
+  "kind": {
+    "kind": "range",
+    "base": "b27c110f44eebacbb540aa15707a31d060e165e7",
+    "head": "f419d33189915fd4d6c5573465d58fb394cb2215"
+  },
+  "files": [
+    {
+      "path": "AGENTS.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "Cargo.lock",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "Cargo.toml",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "Makefile.toml",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "ci/windows/.gitignore",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "ci/windows/compose.yml",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "ci/windows/oem/check.ps1",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "ci/windows/oem/install.bat",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "ci/windows/oem/install.ps1",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "ci/windows/vm.sh",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/merge_props.rs",
+      "status": "added",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T01:04:08Z"
+}

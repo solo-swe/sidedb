@@ -1,0 +1,705 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 4b6af69..555c388 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -44,7 +44,15 @@ From the repository root:
+ - `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all`, `cargo deny check`
+ - `cargo make fuzz` fuzzes the import, 5 minutes a target (`FUZZ_SECONDS` sets it; by hand, never over 15 minutes);
+   it needs a nightly toolchain and cargo-fuzz. `cargo make deny-fuzz` checks the fuzz crate's dependencies
++- `cargo make proptest` runs the merge's property tests with 4,096 cases each (the unit suite runs 64, to stay within
++  its second; `PROPTEST_CASES` sets it). A regression file proptest writes, in `proptest-regressions/`, is committed
+ - `cargo publish --dry-run` before a release; publishing is the maintainer's to approve
++- `ci/windows/vm.sh up`, `wait`, `check`, `down`: `cargo make check` on Windows, in this project's own
++  [dockur/windows](https://github.com/dockur/windows) VM (Windows 11 LTSC). It needs KVM and access to Docker, and
++  about 40 GB of disk, kept in `~/.local/share/sidedb-windows`. The first `up` downloads and installs Windows and the
++  build tools, an hour or more (watch it at http://127.0.0.1:18006); later starts take a minute. The machine is
++  shared: the VM gets 4 CPUs, `up` refuses while another `sidedb-*` container runs, and `down` stops it when the
++  checks end
+ 
+ ## Testing conventions
+ - **Unit or integration.** A unit test tests its unit alone: what it integrates with (git, the clock, the file system
+diff --git a/Cargo.lock b/Cargo.lock
+index 05a0a98..2dd3c2b 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -175,6 +175,17 @@ version = "1.0.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+ 
++[[package]]
++name = "chacha20"
++version = "0.10.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
++dependencies = [
++ "cfg-if",
++ "cpufeatures",
++ "rand_core 0.10.1",
++]
++
+ [[package]]
+ name = "clap"
+ version = "4.6.10"
+@@ -230,6 +241,21 @@ version = "1.0.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
+ 
++[[package]]
++name = "core_detect"
++version = "1.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
++
++[[package]]
++name = "cpufeatures"
++version = "0.3.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
++dependencies = [
++ "libc",
++]
++
+ [[package]]
+ name = "critical-section"
+ version = "1.2.0"
+@@ -450,6 +476,7 @@ dependencies = [
+  "js-sys",
+  "libc",
+  "r-efi",
++ "rand_core 0.10.1",
+  "wasm-bindgen",
+ ]
+ 
+@@ -738,7 +765,7 @@ dependencies = [
+  "once_cell",
+  "parking_lot",
+  "postcard",
+- "rand",
++ "rand 0.8.8",
+  "rustc-hash",
+  "serde",
+  "serde_columnar",
+@@ -792,7 +819,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ab66fa924d1686474de690d7842dc27a19aed96fd35308d3d6d4355c27d3f4d3"
+ dependencies = [
+  "once_cell",
+- "rand",
++ "rand 0.8.8",
+  "serde",
+ ]
+ 
+@@ -988,6 +1015,22 @@ dependencies = [
+  "unicode-ident",
+ ]
+ 
++[[package]]
++name = "proptest"
++version = "1.12.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0"
++dependencies = [
++ "bitflags",
++ "chacha20",
++ "core_detect",
++ "num-traits",
++ "rand 0.10.5",
++ "rand_xorshift",
++ "regex-syntax",
++ "unarray",
++]
++
+ [[package]]
+ name = "quick_cache"
+ version = "0.6.24"
+@@ -1026,6 +1069,16 @@ dependencies = [
+  "rand_core 0.6.4",
+ ]
+ 
++[[package]]
++name = "rand"
++version = "0.10.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
++dependencies = [
++ "getrandom 0.4.4",
++ "rand_core 0.10.1",
++]
++
+ [[package]]
+ name = "rand_chacha"
+ version = "0.3.1"
+@@ -1051,6 +1104,21 @@ version = "0.9.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
+ 
++[[package]]
++name = "rand_core"
++version = "0.10.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
++
++[[package]]
++name = "rand_xorshift"
++version = "0.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
++dependencies = [
++ "rand_core 0.10.1",
++]
++
+ [[package]]
+ name = "rand_xoshiro"
+ version = "0.7.0"
+@@ -1245,6 +1313,7 @@ name = "sidedb"
+ version = "0.1.0"
+ dependencies = [
+  "loro",
++ "proptest",
+  "rusqlite",
+  "thiserror 2.0.21",
+  "uuid",
+@@ -1447,6 +1516,12 @@ dependencies = [
+  "tracing-log",
+ ]
+ 
++[[package]]
++name = "unarray"
++version = "0.1.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
++
+ [[package]]
+ name = "unicode-ident"
+ version = "1.0.27"
+diff --git a/Cargo.toml b/Cargo.toml
+index eb324ba..02b5190 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -40,8 +40,14 @@ thiserror = "2"
+ uuid = { version = "1", default-features = false, features = ["v7", "std"] }
+ 
+ # SQLite's C code optimized in debug builds too: tests and timing checks then measure what users get
+-[profile.dev.package.libsqlite3-sys]
++# Dependencies optimized in debug builds too: SQLite and Loro unoptimized make the unit tests ten times slower, and
++# sidedb's own code stays unoptimized, so it still debugs as usual
++[profile.dev.package."*"]
+ opt-level = 3
+ 
+ [lints]
+ workspace = true
++
++[dev-dependencies]
++# The merge's property tests (AGENTS.md); no forking or timeouts, so fewer crates
++proptest = { version = "1.12", default-features = false, features = ["std"] }
+diff --git a/Makefile.toml b/Makefile.toml
+index af28317..a0013d9 100644
+--- a/Makefile.toml
++++ b/Makefile.toml
+@@ -71,3 +71,9 @@ description = "Check the fuzz crate's dependencies (fuzz/deny.toml)"
+ install_crate = { crate_name = "cargo-deny", binary = "cargo-deny", test_arg = "--version" }
+ command = "cargo"
+ args = ["deny", "--manifest-path", "fuzz/Cargo.toml", "check"]
++
++[tasks.proptest]
++description = "The merge's property tests with 4,096 cases each, where the unit suite runs 64 (PROPTEST_CASES sets it)"
++env = { PROPTEST_CASES = { value = "4096", condition = { env_not_set = ["PROPTEST_CASES"] } } }
++command = "cargo"
++args = ["test", "--release", "--lib", "merge_props"]
+diff --git a/ci/windows/.gitignore b/ci/windows/.gitignore
+new file mode 100644
+index 0000000..23ea4d9
+--- /dev/null
++++ b/ci/windows/.gitignore
+@@ -0,0 +1,2 @@
++# The VM's SSH key, known hosts and the files vm.sh mounts
++.state/
+diff --git a/ci/windows/compose.yml b/ci/windows/compose.yml
+new file mode 100644
+index 0000000..6e09555
+--- /dev/null
++++ b/ci/windows/compose.yml
+@@ -0,0 +1,33 @@
++# sidedb's own Windows VM (dockur/windows), for running `cargo make check` on Windows before CI does.
++# Started and used through ci/windows/vm.sh, never alone: it creates the files this mounts.
++#
++# The machine is shared with other projects: the VM gets 4 CPUs at most, and vm.sh refuses to start it while
++# sidedb's macOS VM or compose tests run. Its ports listen on 127.0.0.1 only.
++name: sidedb-windows
++
++services:
++  windows:
++    image: dockurr/windows
++    container_name: sidedb-windows
++    environment:
++      VERSION: "11l" # Windows 11 LTSC: the smallest current download (4.7 GB), no Store apps
++      CPU_CORES: "4"
++      RAM_SIZE: "8G"
++      DISK_SIZE: "96G" # sparse: it takes on the host what Windows writes
++      USERNAME: "sidedb"
++      PASSWORD: "${SIDEDB_WINDOWS_PASSWORD:-sidedb}" # for RDP or the web viewer; vm.sh logs in with a key
++    devices:
++      - /dev/kvm
++      - /dev/net/tun
++    cap_add:
++      - NET_ADMIN
++    ports:
++      - "127.0.0.1:18006:8006" # the web viewer, to watch the install
++      - "127.0.0.1:13389:3389/tcp" # RDP
++      - "127.0.0.1:12222:22/tcp" # SSH, which install.ps1 sets up
++    volumes:
++      - "${SIDEDB_WINDOWS_STORAGE:?run through ci/windows/vm.sh}:/storage"
++      - "./.state/oem:/oem:ro" # install.bat runs at the end of the unattended install
++      - "../..:/shared:ro" # the repository, \\host.lan\Data in Windows; check.ps1 copies it before building
++    restart: "no"
++    stop_grace_period: 2m
+diff --git a/ci/windows/oem/check.ps1 b/ci/windows/oem/check.ps1
+new file mode 100644
+index 0000000..2386953
+--- /dev/null
++++ b/ci/windows/oem/check.ps1
+@@ -0,0 +1,29 @@
++# Runs in the VM over SSH (ci/windows/vm.sh check): copies the repository from the host's read-only share, then runs
++# `cargo make check` on the copy. Building on the share itself would be slow, and the build writes `target/`.
++
++$ErrorActionPreference = 'Stop'
++$ProgressPreference = 'SilentlyContinue'
++if (-not (Test-Path C:\OEM\installed)) { throw 'the install has not finished: see C:\OEM\install.log' }
++# A new SSH session reads the machine's variables as they were at sshd's start: read them again
++$env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
++$env:RUSTUP_HOME = 'C:\rust\rustup'
++$env:CARGO_HOME = 'C:\rust\cargo'
++
++$work = 'C:\work\sidedb'
++# /MIR keeps the copy equal to the share, leaving out what the host built and the VM's own files
++robocopy \\host.lan\Data $work /MIR /NFL /NDL /NJH /NP /R:2 /W:2 /XD target .git ci\windows\.state | Out-Null
++if ($LASTEXITCODE -ge 8) { throw "copying the repository failed: robocopy exited with $LASTEXITCODE" }
++Set-Location $work
++
++# The tools `cargo make check` runs, installed once and kept in C:\rust\cargo\bin
++foreach ($tool in @(@('cargo-make', 'cargo-make'), @('cargo-deny', 'cargo-deny'), @('ast-grep', 'ast-grep'))) {
++    if (-not (Get-Command $tool[1] -ErrorAction SilentlyContinue)) {
++        cargo install --locked $tool[0]
++        if ($LASTEXITCODE -ne 0) { throw "installing $($tool[0]) failed" }
++    }
++}
++git config --global user.name 'sidedb windows check'
++git config --global user.email 'windows@example.invalid'
++
++cargo make check
++exit $LASTEXITCODE
+diff --git a/ci/windows/oem/install.bat b/ci/windows/oem/install.bat
+new file mode 100644
+index 0000000..985d75e
+--- /dev/null
++++ b/ci/windows/oem/install.bat
+@@ -0,0 +1,3 @@
++@echo off
++rem Run by dockur/windows at the end of the unattended install: sets up SSH and the build tools.
++powershell -NoProfile -ExecutionPolicy Bypass -File C:\OEM\install.ps1
+diff --git a/ci/windows/oem/install.ps1 b/ci/windows/oem/install.ps1
+new file mode 100644
+index 0000000..168839f
+--- /dev/null
++++ b/ci/windows/oem/install.ps1
+@@ -0,0 +1,65 @@
++# Sets up the VM once, at the end of Windows' unattended install: an SSH server that takes the host's key, the MSVC
++# build tools (the bundled SQLite is C), Git, and Rust. Everything is installed machine-wide, so it works whichever
++# account this runs under. Its log is C:\OEM\install.log, readable over SSH or RDP.
++
++$ErrorActionPreference = 'Stop'
++$ProgressPreference = 'SilentlyContinue'
++Start-Transcript -Path C:\OEM\install.log -Append
++$downloads = 'C:\setup'
++New-Item -ItemType Directory -Force -Path $downloads | Out-Null
++
++function Download($url, $name) {
++    $path = Join-Path $downloads $name
++    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $path
++    $path
++}
++
++function LatestAsset($repository, $pattern) {
++    $release = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$repository/releases/latest"
++    ($release.assets | Where-Object { $_.name -match $pattern } | Select-Object -First 1).browser_download_url
++}
++
++# SSH: Windows' own OpenSSH server, or Microsoft's MSI when the capability can't be installed
++try {
++    Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 | Out-Null
++} catch {
++    $msi = Download (LatestAsset 'PowerShell/Win32-OpenSSH' 'Win64.*\.msi$') 'openssh.msi'
++    Start-Process msiexec.exe -Wait -ArgumentList "/i `"$msi`" /qn"
++}
++Set-Service -Name sshd -StartupType Automatic
++Start-Service sshd
++# The account is an administrator: OpenSSH reads its keys from this file, which only Administrators and SYSTEM may hold
++$keys = 'C:\ProgramData\ssh\administrators_authorized_keys'
++Copy-Item C:\OEM\authorized_keys $keys -Force
++icacls.exe $keys /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
++New-ItemProperty -Path HKLM:\SOFTWARE\OpenSSH -Name DefaultShell -Force `
++    -Value 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' | Out-Null
++if (-not (Get-NetFirewallRule -Name sshd -ErrorAction SilentlyContinue)) {
++    New-NetFirewallRule -Name sshd -DisplayName 'OpenSSH Server' -Protocol TCP -LocalPort 22 -Action Allow | Out-Null
++}
++
++# The MSVC build tools: the C compiler and linker the msvc toolchain needs
++$vs = Download 'https://aka.ms/vs/17/release/vs_buildtools.exe' 'vs_buildtools.exe'
++$p = Start-Process $vs -Wait -PassThru -ArgumentList @(
++    '--quiet', '--wait', '--norestart', '--nocache',
++    '--add', 'Microsoft.VisualStudio.Workload.VCTools', '--includeRecommended')
++# 3010: installed, a restart pending
++if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "the build tools' installer exited with $($p.ExitCode)" }
++
++# Git: the tests run it
++$git = Download (LatestAsset 'git-for-windows/git' '^Git-[0-9.]+-64-bit\.exe$') 'git.exe'
++Start-Process $git -Wait -ArgumentList '/VERYSILENT', '/NORESTART', '/NOCANCEL', '/SP-'
++
++# Rust, for every account
++[Environment]::SetEnvironmentVariable('RUSTUP_HOME', 'C:\rust\rustup', 'Machine')
++[Environment]::SetEnvironmentVariable('CARGO_HOME', 'C:\rust\cargo', 'Machine')
++$env:RUSTUP_HOME = 'C:\rust\rustup'
++$env:CARGO_HOME = 'C:\rust\cargo'
++$rustup = Download 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe' 'rustup-init.exe'
++& $rustup -y --no-modify-path --profile minimal --default-toolchain stable --component clippy,rustfmt
++if ($LASTEXITCODE -ne 0) { throw "rustup-init exited with $LASTEXITCODE" }
++$path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
++[Environment]::SetEnvironmentVariable('Path', "$path;C:\rust\cargo\bin", 'Machine')
++
++'done' | Set-Content C:\OEM\installed
++Stop-Transcript
+diff --git a/ci/windows/vm.sh b/ci/windows/vm.sh
+new file mode 100755
+index 0000000..9f2f3ad
+--- /dev/null
++++ b/ci/windows/vm.sh
+@@ -0,0 +1,66 @@
++#!/usr/bin/env bash
++# sidedb's Windows VM: `up` starts it (the first start downloads and installs Windows, then install.ps1 sets up the
++# tools: an hour or more), `wait` waits for that install, `check` runs `cargo make check` in it, `down` stops it and
++# keeps its disk, `ssh` opens a shell in it.
++#
++# The VM's disk is kept in $SIDEDB_WINDOWS_STORAGE (default ~/.local/share/sidedb-windows), outside the repository,
++# which the VM sees as a read-only share. Its SSH key and known hosts are in ci/windows/.state, never committed.
++set -euo pipefail
++
++here="$(cd "$(dirname "$0")" && pwd)"
++state="$here/.state"
++export SIDEDB_WINDOWS_STORAGE="${SIDEDB_WINDOWS_STORAGE:-${XDG_DATA_HOME:-$HOME/.local/share}/sidedb-windows}"
++
++compose() { docker compose -f "$here/compose.yml" "$@"; }
++
++vm() {
++    ssh -p 12222 -i "$state/id_ed25519" \
++        -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$state/known_hosts" \
++        -o ConnectTimeout=10 -o BatchMode=yes sidedb@127.0.0.1 "$@"
++}
++
++# sidedb's other VMs and test containers: the machine is shared, so only one of them runs at a time
++others() { docker ps --format '{{.Names}}' | grep -E '^sidedb-' | grep -vx 'sidedb-windows' || true; }
++
++case "${1:-}" in
++up)
++    busy="$(others)"
++    if [ -n "$busy" ]; then
++        echo "not starting: sidedb's $busy is running, and only one runs at a time" >&2
++        exit 1
++    fi
++    mkdir -p "$state/oem" "$SIDEDB_WINDOWS_STORAGE"
++    [ -f "$state/id_ed25519" ] || ssh-keygen -q -t ed25519 -N '' -C sidedb-windows -f "$state/id_ed25519"
++    cp "$here"/oem/* "$state/oem/"
++    cp "$state/id_ed25519.pub" "$state/oem/authorized_keys"
++    compose up -d
++    echo "started: watch the install at http://127.0.0.1:18006, then run: $0 wait"
++    ;;
++wait)
++    # The first install takes long: Windows, then the build tools. ${WAIT_MINUTES} caps the wait (default 180)
++    deadline=$(($(date +%s) + ${WAIT_MINUTES:-180} * 60))
++    until [ "$(vm 'Test-Path C:\OEM\installed' 2>/dev/null | tr -d '\r')" = "True" ]; do
++        if [ "$(date +%s)" -ge "$deadline" ]; then
++            echo "the install hasn't finished; see http://127.0.0.1:18006 or C:\\OEM\\install.log" >&2
++            exit 1
++        fi
++        sleep 30
++    done
++    echo "installed"
++    ;;
++check)
++    # The script is read from the share, so its latest version runs
++    vm 'powershell -NoProfile -ExecutionPolicy Bypass -File \\host.lan\Data\ci\windows\oem\check.ps1'
++    ;;
++ssh)
++    shift
++    vm "$@"
++    ;;
++down)
++    compose down
++    ;;
++*)
++    echo "usage: $0 up|wait|check|ssh|down" >&2
++    exit 2
++    ;;
++esac
+diff --git a/src/store.rs b/src/store.rs
+index 0a1dba9..2a1f606 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -4,6 +4,8 @@
+ mod db;
+ mod derive;
+ mod index;
++#[cfg(test)]
++mod merge_props;
+ mod sync;
+ 
+ use std::collections::{BTreeMap, BTreeSet};
+diff --git a/src/store/merge_props.rs b/src/store/merge_props.rs
+new file mode 100644
+index 0000000..bdf1bdd
+--- /dev/null
++++ b/src/store/merge_props.rs
+@@ -0,0 +1,245 @@
++//! The merge's properties (AGENTS.md): replicas that edited one item each in their own way, then exchanged their
++//! documents in any order, all end with the same item; merging a document again changes nothing; and each replica's
++//! index agrees with its documents after every merge. Changes are generated over every field type, links, delete and
++//! restore. In-memory stores, documents passed by hand: no transport.
++
++use proptest::prelude::*;
++
++use crate::{
++    Change, Direction, FieldType, Item, ItemId, KindSchema, LinkId, Query, Scalar, Schema, Store,
++    Value,
++};
++
++const STATUSES: [&str; 3] = ["todo", "doing", "done"];
++
++fn schema() -> Schema {
++    Schema::new().kind(
++        "task",
++        KindSchema::new()
++            .field("status", FieldType::Scalar)
++            .field("title", FieldType::Scalar)
++            .field("description", FieldType::Text)
++            .field("notes", FieldType::List)
++            .field("votes", FieldType::Counter)
++            .index("status")
++            .index("votes")
++            .search("description")
++            .link("depends_on", ["task"]),
++    )
++}
++
++/// One edit a replica makes. Text positions are fractions of the text's length then, so every edit applies.
++#[derive(Debug, Clone)]
++enum Edit {
++    Set(&'static str, usize),
++    Unset(&'static str),
++    InsertText {
++        at: f64,
++        text: String,
++    },
++    DeleteText {
++        at: f64,
++        len: usize,
++    },
++    Push(i64),
++    Increment(i8),
++    Link(usize),
++    /// Removes the replica's n-th link, as it sees them, when it has one
++    Unlink(usize),
++    Delete,
++    Restore,
++}
++
++fn edit() -> impl Strategy<Value = Edit> {
++    let field = prop_oneof![Just("status"), Just("title")];
++    prop_oneof![
++        (field.clone(), 0..STATUSES.len()).prop_map(|(f, v)| Edit::Set(f, v)),
++        field.prop_map(Edit::Unset),
++        (0.0..=1.0, "[a-z ]{1,4}").prop_map(|(at, text)| Edit::InsertText { at, text }),
++        (0.0..=1.0, 1..4_usize).prop_map(|(at, len)| Edit::DeleteText { at, len }),
++        (0..100_i64).prop_map(Edit::Push),
++        any::<i8>().prop_map(Edit::Increment),
++        (0..2_usize).prop_map(Edit::Link),
++        (0..3_usize).prop_map(Edit::Unlink),
++        Just(Edit::Delete),
++        Just(Edit::Restore),
++    ]
++}
++
++fn text_len(item: &Item) -> usize {
++    match item.field("description") {
++        Some(Value::Text(text)) => text.chars().count(),
++        _ => 0,
++    }
++}
++
++/// `at` of `len`, as a position from 0 to `len`; the cast is of a fraction of `len`, so within it
++#[allow(
++    clippy::cast_possible_truncation,
++    clippy::cast_sign_loss,
++    clippy::cast_precision_loss,
++    reason = "a fraction of a text's length, from 0 to the length"
++)]
++fn position(at: f64, len: usize) -> usize {
++    ((at * len as f64) as usize).min(len)
++}
++
++fn apply(store: &mut Store, id: ItemId, targets: &[ItemId], edit: &Edit) {
++    let item = store.get(id).unwrap().unwrap();
++    let change = Change::update(id);
++    let change = match edit {
++        Edit::Set(field, value) => change.set(*field, STATUSES[*value]),
++        Edit::Unset(field) => change.unset(*field),
++        Edit::InsertText { at, text } => {
++            change.insert_text("description", position(*at, text_len(&item)), text.clone())
++        }
++        Edit::DeleteText { at, len } => {
++            let total = text_len(&item);
++            let from = position(*at, total);
++            change.delete_text("description", from, (*len).min(total - from))
++        }
++        Edit::Push(n) => change.push("notes", *n),
++        Edit::Increment(by) => change.increment("votes", f64::from(*by)),
++        Edit::Link(target) => change.link("depends_on", targets[*target]),
++        Edit::Unlink(n) => {
++            let links: Vec<LinkId> = item.links().map(|(link, _)| link).collect();
++            match links.get(*n) {
++                Some(link) => change.unlink(*link),
++                None => return,
++            }
++        }
++        Edit::Delete => change.delete(),
++        Edit::Restore => change.restore(),
++    };
++    store.put(change).unwrap();
++}
++
++/// The index's answers for the item agree with its document: its status, its votes, its links and its tombstone.
++fn assert_index_agrees(store: &Store, id: ItemId, targets: &[ItemId]) {
++    let item = store.get(id).unwrap().unwrap();
++    let found = |query: Query| store.query(&query.with_deleted()).unwrap().contains(&id);
++    for status in STATUSES {
++        let holds = item.field("status") == Some(&Value::Scalar(Scalar::from(status)));
++        assert_eq!(
++            found(Query::kind("task").eq("status", status)),
++            holds,
++            "status {status}"
++        );
++    }
++    if let Some(Value::Counter(votes)) = item.field("votes") {
++        assert!(
++            found(Query::kind("task").eq("votes", *votes)),
++            "votes {votes}"
++        );
++    }
++    let listed = store.query(&Query::kind("task")).unwrap().contains(&id);
++    assert_eq!(listed, !item.is_deleted(), "the tombstone");
++    for target in targets {
++        let indexed = store
++            .links_of(*target, Some("depends_on"), Direction::Incoming)
++            .unwrap()
++            .len();
++        let held = item
++            .links()
++            .filter(|(_, link)| link.target == *target)
++            .count();
++        assert_eq!(indexed, held, "links to {target}");
++    }
++}
++
++/// Replicas that each merged the item's first document, so they share it before they edit
++fn replicas(count: usize) -> (Vec<Store>, ItemId) {
++    let mut first = Store::in_memory(schema()).unwrap();
++    let id = first
++        .put(
++            Change::create("task")
++                .set("status", "todo")
++                .set_text("description", "the page signs people in"),
++        )
++        .unwrap();
++    let snapshot = first.snapshot(id);
++    let mut stores = vec![first];
++    for _ in 1..count {
++        let mut store = Store::in_memory(schema()).unwrap();
++        store.merge(id, &snapshot).unwrap().unwrap();
++        stores.push(store);
++    }
++    (stores, id)
++}
++
++/// Edits for three replicas, and for each replica the order it merges the others' documents in
++fn case() -> impl Strategy<Value = (Vec<Vec<Edit>>, Vec<Vec<usize>>)> {
++    let edits = prop::collection::vec(prop::collection::vec(edit(), 0..8), 3);
++    let orders = prop::collection::vec(Just(vec![0, 1, 2]).prop_shuffle(), 3);
++    (edits, orders)
++}
++
++/// 64 cases in the unit suite, which stays within its second; `PROPTEST_CASES` asks for more
++/// (`cargo make proptest` runs 4,096).
++fn config() -> ProptestConfig {
++    let config = ProptestConfig::default();
++    if std::env::var_os("PROPTEST_CASES").is_some() {
++        config
++    } else {
++        ProptestConfig::with_cases(64)
++    }
++}
++
++proptest! {
++    #![proptest_config(config())]
++
++    #[test]
++    fn replicas_converge_whatever_order_they_merge_in((edits, orders) in case()) {
++        let targets = [ItemId::generate(), ItemId::generate()];
++        let (mut stores, id) = replicas(3);
++        for (store, edits) in stores.iter_mut().zip(&edits) {
++            for edit in edits {
++                apply(store, id, &targets, edit);
++            }
++            assert_index_agrees(store, id, &targets);
++        }
++        let documents: Vec<Vec<u8>> = stores.iter().map(|s| s.snapshot(id)).collect();
++        for (n, (store, order)) in stores.iter_mut().zip(&orders).enumerate() {
++            for &from in order.iter().filter(|&&from| from != n) {
++                store.merge(id, &documents[from]).unwrap().unwrap();
++                assert_index_agrees(store, id, &targets);
++            }
++        }
++        let first = stores[0].get(id).unwrap();
++        for store in &stores[1..] {
++            prop_assert_eq!(&store.get(id).unwrap(), &first);
++        }
++
++        // A document merged again changes nothing
++        let store = &mut stores[0];
++        for document in &documents {
++            store.merge(id, document).unwrap().unwrap();
++            prop_assert_eq!(&store.get(id).unwrap(), &first);
++            assert_index_agrees(store, id, &targets);
++        }
++    }
++
++    #[test]
++    fn merging_in_steps_ends_where_merging_at_once_does(edits in prop::collection::vec(prop::collection::vec(edit(), 0..8), 3)) {
++        // Replica 0 takes 1's document, then passes the result on to 2, which also has its own
++        let targets = [ItemId::generate(), ItemId::generate()];
++        let (mut stores, id) = replicas(3);
++        for (store, edits) in stores.iter_mut().zip(&edits) {
++            for edit in edits {
++                apply(store, id, &targets, edit);
++            }
++        }
++        let (one, two) = (stores[1].snapshot(id), stores[2].snapshot(id));
++        stores[0].merge(id, &one).unwrap().unwrap();
++        let relayed = stores[0].snapshot(id);
++        stores[2].merge(id, &relayed).unwrap().unwrap();
++        stores[1].merge(id, &relayed).unwrap().unwrap();
++        stores[0].merge(id, &two).unwrap().unwrap();
++        stores[1].merge(id, &two).unwrap().unwrap();
++        let first = stores[0].get(id).unwrap();
++        for store in &stores {
++            prop_assert_eq!(&store.get(id).unwrap(), &first);
++            assert_index_agrees(store, id, &targets);
++        }
++    }
++}
