@@ -5,7 +5,7 @@
     "description": "A local-first item store synced with Loro CRDTs over git refs",
     "key": "SDB",
     "format": 2,
-    "next_number": 32,
+    "next_number": 34,
     "id": "820732ab",
     "repository": "https://github.com/solo-swe/sidedb",
     "sprints": [
@@ -1312,14 +1312,16 @@
         "01a27d53-0daf-72e2-9752-3ddb8e294d3c",
         "01a27d53-0daf-72e2-9752-3ddc02a22add",
         "01a27d53-0daf-72e2-9752-3ddddacfb95c",
-        "01a27d53-0daf-72e2-9752-3dde46ec4445"
+        "01a27d53-0daf-72e2-9752-3dde46ec4445",
+        "01a27d80-978e-7390-96d2-7cca37c45131",
+        "01a27d80-978e-7390-96d2-7ccb8741ade6"
       ],
       "files": [
         "Cargo.toml",
         "crates/sidedb-cli/Cargo.toml"
       ],
       "created_at": "2026-12-16T00:32:17Z",
-      "updated_at": "2026-12-16T05:28:55Z",
+      "updated_at": "2026-12-16T06:18:34Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1897,6 +1899,86 @@
       "sprint": "0.1",
       "review": "async",
       "number": 31
+    },
+    {
+      "id": "01a27d80-978e-7390-96d2-7cca37c45131",
+      "name": "Going back in time: reading a database at a commit or a tag, and its log",
+      "type": "feature",
+      "priority": "P1",
+      "labels": [
+        "migrations"
+      ],
+      "description": "Implement the reading half of [§4.5](docs/design.md#45-going-back-in-time), asked for in CR-12 c9.\n\n## Change\n- `GitRepository::log(&db, limit) -> Vec<DataCommit>`: commit ID, time, author, message and the item IDs each commit changed, newest first, from one `git log … -z --raw --no-renames <commit> -- items`.\n- `GitRepository::database_at(&db, rev) -> GitDatabase`:\n  - `rev` is a commit ID or a tag name, resolved with `git rev-parse --verify --end-of-options <rev>^{commit}`;\n  - a tag is fetched by name on stdin from the remote source, or resolved in the clone offline, and checked with `git check-ref-format` as `refs/tags/<name>`;\n  - a commit ID must be in the database's history (`git merge-base --is-ancestor`);\n  - the tree must hold `store.json`.\n- `GitRepository::past_state(&db) -> PastState`: every item of the database at that point, each checked as a sync checks it (§5). SDB-33's `revert_to` consumes it.\n- The command (`crates/sidedb-cli`): `sidedb log [--db] [--limit N]` (default 100) and `sidedb export --at <commit or tag>`. Both write nothing.\n- Docs: §4.5 \"as built\", the CLI's README.\n\n## Tests\n- Unit tests with `ScriptedGit` for every case: the log (empty, one, many, the limit, a commit changing many items, a malformed line); `database_at` (a commit in the history, one outside it, a tag remote and offline, a tag without `store.json`, a malformed or option-like `rev`, an unknown one); `past_state` (a refused blob named).\n- CLI unit tests for the new arguments.\n- Integration on real git (`crates/sidedb-cli/tests/command.rs`): three syncs, then `log` and `export --at` the first commit and a tag.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27d53-0daf-72e2-9752-3dda39b48329"
+      ],
+      "files": [
+        "src/sync/git/repository.rs",
+        "src/sync/git/repository/tests.rs",
+        "src/sync/git/command_line.rs",
+        "crates/sidedb-cli/src/main.rs",
+        "crates/sidedb-cli/src/tests.rs",
+        "crates/sidedb-cli/tests/command.rs",
+        "crates/sidedb-cli/README.md",
+        "docs/design.md"
+      ],
+      "created_at": "2026-12-16T06:18:29Z",
+      "updated_at": "2026-12-16T06:18:29Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-16T06:18:29Z"
+        }
+      ],
+      "sprint": "0.1",
+      "review": "async",
+      "number": 32
+    },
+    {
+      "id": "01a27d80-978e-7390-96d2-7ccb8741ade6",
+      "name": "Going back in time: Store::revert_to, a forward change to a past state",
+      "type": "feature",
+      "priority": "P1",
+      "labels": [
+        "migrations"
+      ],
+      "description": "Implement the writing half of [§4.5](docs/design.md#45-going-back-in-time), asked for in CR-12 c9.\n\n## Change\n- `Store::revert_to(&PastState, ids: Option<&[ItemId]>) -> RevertReport`, one transaction, one commit per item changed (`revert to <commit>`), as §4.5 says for each part:\n  - scalars set or unset;\n  - text through `LoroText::update`;\n  - lists by a diff of values (an internal list delete op);\n  - counters by the difference;\n  - links removed or added back under their IDs;\n  - the tombstone, including tombstones for items created since;\n  - the migration's steps run from the past item's version;\n  - unknown fields kept;\n  - items above the floor left alone;\n  - items the store lacks imported as they were.\n- The derive hook on every item changed; the next sync pushes it.\n- The task manager example gets `tasks revert --git <clone> [--remote] [--ref] --to <commit or tag>`, printing the report.\n- Docs: §4.5 \"as built\", the README's line.\n\n## Tests\n- Unit tests for each value type and each case above: an item unchanged; one created since; a revert undone by another revert; a past item at a lower version migrated; an item newer than the floor; unknown fields kept; `ids` given.\n- Integration on real git: replica A reverts to a tag while replica B edits the same items; both sync and converge, B's edits merged as any concurrent edit; A's revert then undone.\n- Property test (beside the merge's): a revert to any past point, with concurrent edits, converges on every replica.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27d80-978e-7390-96d2-7cca37c45131",
+        "01a27d53-0daf-72e2-9752-3ddc02a22add"
+      ],
+      "files": [
+        "src/store.rs",
+        "src/store/revert.rs",
+        "src/change.rs",
+        "src/lib.rs",
+        "tests/",
+        "examples/tasks/main.rs",
+        "examples/tasks/model.rs",
+        "docs/design.md",
+        "README.md"
+      ],
+      "created_at": "2026-12-16T06:18:29Z",
+      "updated_at": "2026-12-16T06:18:29Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-16T06:18:29Z"
+        }
+      ],
+      "sprint": "0.1",
+      "review": "async",
+      "number": 33
     }
   ]
 }

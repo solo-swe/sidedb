@@ -13,7 +13,7 @@ then push, pull and merge through a git ref or a shared folder.
 An application that keeps its data next to a repository (tasks, reviews, notes) wants it to:
 - **travel with the repository** without being in its working tree, its branches, its pull requests or its CI;
 - **work offline,** on every machine, and merge when machines meet, with two people's concurrent edits both kept;
-- **keep every item's history,** by whom and when;
+- **keep every item's history,** by whom and when, and go back to any earlier state;
 - **stay fast as it grows,** without archiving finished items;
 - **survive the application changing:** the people sharing the data upgrade on their own schedules, so for days or
   weeks an old version and a new one edit the same items. Neither may erase what the other wrote, and the data has
@@ -36,6 +36,10 @@ An application that keeps its data next to a repository (tasks, reviews, notes) 
   application's own rules, after every change and merge.
 - **Sync goes through a transport:** a **git ref** outside `refs/heads/`, so a repository's data travels with it and
   no branch rule or CI run applies, or a folder, for tests and replicas sharing a disk.
+- **Every push is a commit holding the whole database,** so the ref's history is the database's: `sidedb log` lists
+  it, `sidedb export --at <commit or tag>` reads any point, and `Store::revert_to` sets the data back to one with a
+  forward change that syncs like any edit (moving the ref back wouldn't: every replica would merge its newer changes
+  over it).
 
 ## Use
 
@@ -110,7 +114,8 @@ What happens, machine by machine:
   from the task, the relation, the target and the version), so the merge holds one, and no conflict is reported.
 
 **Version 3, the contract step, weeks later,** once nobody runs version 1: `version(3)`, without `writable_from`,
-and a step that unsets `project`. From then on, a version 1 replica still reads every task but is refused
+and a step that unsets `project`. Tag the data ref first (`git tag tasks-before-v3 refs/tasks/data`): the tag is a
+backup you can read (`sidedb export --at tasks-before-v3`) and set the data back to (`Store::revert_to`). From then on, a version 1 replica still reads every task but is refused
 (`Error::NewerItem`) when it writes one, and says to upgrade, so it can't write a field whose meaning has gone.
 
 The rules a step keeps:
