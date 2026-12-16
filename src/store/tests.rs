@@ -378,10 +378,15 @@ fn a_store_keeps_its_replica_across_opens_and_each_file_has_its_own() {
 
 #[test]
 fn a_store_of_an_earlier_format_is_migrated() {
-    // What each format lacked: 1 had no meta table, 2 no remigrate table, 3 no change log or sync schedule
-    const CHANGES: &str =
-        "DROP TABLE change_conflicts; DROP TABLE change_log; DROP TABLE sync_state;";
+    // What each format lacked: 1 had no meta table, 2 no remigrate table, 3 no change log or sync schedule, 4 no
+    // set-aside documents
+    const CHANGES: &str = "DROP TABLE set_aside; DROP TABLE change_conflicts; DROP TABLE change_log; \
+                           DROP TABLE sync_state;";
     let earlier = [
+        (
+            4,
+            "DROP TABLE set_aside; PRAGMA user_version = 4;".to_owned(),
+        ),
         (
             1,
             format!("{CHANGES} DROP TABLE remigrate; DROP TABLE meta; PRAGMA user_version = 1;"),
@@ -419,7 +424,7 @@ fn a_store_of_an_earlier_format_is_migrated() {
             .query_row("SELECT count(*) FROM remigrate", [], |r| r.get(0))
             .unwrap();
         assert_eq!(marks, 0, "format {format}");
-        // The log starts empty, and the schedule with no sync yet
+        // A log made by the migration starts empty, one of format 4 keeps its write; no sync yet either way
         let (logged, attempt): (i64, Option<i64>) = conn
             .query_row(
                 "SELECT (SELECT count(*) FROM change_log), last_attempt FROM sync_state",
@@ -427,7 +432,8 @@ fn a_store_of_an_earlier_format_is_migrated() {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!((logged, attempt), (0, None), "format {format}");
+        let kept = i64::from(format == 4);
+        assert_eq!((logged, attempt), (kept, None), "format {format}");
         drop(conn);
         assert_eq!(Store::open(&path, schema()).unwrap().replica(), replica);
         std::fs::remove_dir_all(dir).unwrap();

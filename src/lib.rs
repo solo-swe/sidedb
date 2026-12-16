@@ -139,12 +139,21 @@
 //! - Replicas syncing through a folder should run the same sidedb version: the folder records no version, and a
 //!   document an older Loro can't read is refused as corrupt.
 //!
+//! # Deleting a database
+//!
+//! [`Store::delete_in_repository`] deletes a database by its name, and [`Store::restore_in_repository`] undoes its
+//! latest deletion; [`Store::databases_in_repository`] lists a clone's databases. They are changes like any other:
+//! the next sync carries them to every replica. A deletion sets the items aside, never removing them: a replica first
+//! adds what it hadn't pushed, and a restore brings everything back with every change made to it. The application
+//! sees each item deleted, then changed again, through [`Store::changes`]. Nothing in sidedb purges data: it stays in
+//! the replicas and in the git history sync shares.
+//!
 //! # Reading without Loro
 //!
 //! [`Store::export`] writes every item as JSON: its fields, links and a summary of its history. [`GitRepository`]
 //! writes the same from a git ref, without a store: [`GitRepository::databases`] finds the refs that hold a database
 //! (a `store.json` at their tree's root), and [`GitRepository::export`] reads one, checking each document as a sync
-//! does. It writes nothing. The `sidedb` command (the `sidedb-cli` crate) runs them in a clone: `sidedb listdbs`, and
+//! does. It writes nothing. The `sidedb` command (the `sidedb-cli` crate) runs them in a clone:
 //! `sidedb export --json [--db <ref>] [ID ...]`. The format:
 //!
 //! ```json
@@ -187,7 +196,7 @@ pub use history::{Commit, CommitId, History, MalformedCommitId};
 pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
 pub use query::{Direction, Edge, Query};
 pub use schema::{FieldType, Kind, KindSchema, Schema};
-pub use store::{Notice, RevertReport, Store, Update, Watch};
+pub use store::{DatabaseSummary, Notice, RevertReport, Store, Update, Watch};
 pub use sync::{
     ConcurrentWrite, DataCommit, FolderTransport, GitDatabase, GitRepository, GitTransport,
     PastState, RefSource, Refusal, RefusedItem, RemoteItem, ReplicaRecord, RevisionRefusal,

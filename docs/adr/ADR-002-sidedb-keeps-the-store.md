@@ -2,7 +2,8 @@
 
 - **Status:** accepted, 2026-12-16 (Hakan, in CR-25). Replaces [ADR-001](ADR-001-the-model-sync-and-storage.md)'s
   storage location: "under the application's folder (atm: `.git/atm/items.sqlite`)", and `Store::open(path)` on a
-  file
+  file. Its consequence "starting again is a new clone" is changed by
+  [ADR-003](ADR-003-deleting-and-restoring-a-database.md): `sidedb deletedb` starts again
 - **Design:** §4.1, §5, §6, §8 decision 5
 
 ## Context

@@ -89,6 +89,8 @@ impl Store {
         let failing = db::schedule(&self.conn)?.failures > 0;
         loop {
             if self.read_only.is_none() {
+                // A deletion or restore another process wrote (design §3.6), as any of its writes
+                self.reconcile(crate::changes::ChangeSource::Write)?;
                 migrate::migrate_all(&self.conn, &self.schema, self.committer())?;
                 self.sync_when_due(timeout.is_zero())?;
             }

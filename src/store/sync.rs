@@ -7,6 +7,7 @@ use loro::{
 };
 use rusqlite::{Transaction, TransactionBehavior};
 
+use super::deletion::{self, DeletionRecord};
 use super::{Committer, Store, db, derive, migrate, put_in_all};
 use crate::changes::ChangeSource;
 use crate::item::FIELDS;
@@ -109,7 +110,48 @@ impl Store {
         report.pulled.dedup();
         report.trimmed.sort();
         report.trimmed.dedup();
+        // The database's record is sidedb's own, never an item the application reads
+        for ids in [&mut report.pulled, &mut report.pushed, &mut report.deferred] {
+            ids.retain(|id| *id != ItemId::DATABASE);
+        }
         Ok(report)
+    }
+
+    /// Merges a pulled set-aside document, or the database's record, into its set-aside copy; after the record, applies
+    /// what it now says (design §3.6).
+    fn pull_set_aside(&mut self, id: ItemId, bytes: &[u8], report: &mut SyncReport) -> Result<()> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        match deletion::merge_set_aside(&tx, id, bytes)? {
+            Ok(()) => {
+                tx.commit()?;
+                report.pulled.push(id);
+            }
+            Err(reason) => report.refused.push(RefusedItem { item: id, reason }),
+        }
+        if id == ItemId::DATABASE {
+            self.reconcile(ChangeSource::Pull)?;
+        }
+        Ok(())
+    }
+
+    /// The application's answer to the concurrent writes, written as this store's own changes and pushed with them.
+    fn resolve(&mut self, writes: &[ConcurrentWrite]) -> Result<()> {
+        if let Some(hook) = self.schema.derive_hook()
+            && !writes.is_empty()
+        {
+            let resolutions = hook.resolve(writes);
+            if !resolutions.is_empty() {
+                let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+                put_in_all(
+                    &tx,
+                    &self.schema,
+                    (self.committer(), ChangeSource::Resolve),
+                    resolutions,
+                )?;
+                tx.commit()?;
+            }
+        }
+        Ok(())
     }
 
     /// One pull and push; with whether it merged every item the transport listed.
@@ -119,13 +161,16 @@ impl Store {
         limits: SyncLimits,
         forget_before: i64,
     ) -> Result<(SyncReport, bool)> {
+        // In line with the database's record first: a deletion or restore another process wrote (design §3.6)
+        self.reconcile(ChangeSource::Pull)?;
         let mut report = SyncReport::default();
         let remote: HashMap<ItemId, Version> = transport
             .list()?
             .into_iter()
             .map(|item| (item.id, item.version))
             .collect();
-        let local: HashMap<ItemId, VersionVector> = db::versions(&self.conn)?.into_iter().collect();
+        let local: HashMap<ItemId, VersionVector> =
+            db::synced_versions(&self.conn)?.into_iter().collect();
 
         let mut pull: Vec<_> = remote
             .iter()
@@ -136,7 +181,10 @@ impl Store {
             })
             .map(|(id, _)| *id)
             .collect();
+        // In ID order, which puts the database's record (the nil ID) first: what it says applies before any item it
+        // names is merged
         pull.sort();
+        let mut set_aside = DeletionRecord::read(&self.conn)?.set_aside();
         let mut fetched = 0_usize;
         for id in pull {
             let bytes = transport.fetch(id)?;
@@ -155,6 +203,13 @@ impl Store {
                 continue;
             }
             fetched += bytes.len();
+            if id == ItemId::DATABASE || set_aside.contains(&id) {
+                self.pull_set_aside(id, &bytes, &mut report)?;
+                if id == ItemId::DATABASE {
+                    set_aside = DeletionRecord::read(&self.conn)?.set_aside();
+                }
+                continue;
+            }
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
             match merge_document(&tx, &self.schema, id, &bytes, self.committer())? {
                 Ok(writes) => {
@@ -167,26 +222,10 @@ impl Store {
         }
 
         self.log_refusals(&report.refused)?;
-
-        // The application's answer to the concurrent writes, written as this store's own changes and pushed below
-        if let Some(hook) = self.schema.derive_hook()
-            && !report.concurrent_writes.is_empty()
-        {
-            let resolutions = hook.resolve(&report.concurrent_writes);
-            if !resolutions.is_empty() {
-                let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-                put_in_all(
-                    &tx,
-                    &self.schema,
-                    (self.committer(), ChangeSource::Resolve),
-                    resolutions,
-                )?;
-                tx.commit()?;
-            }
-        }
+        self.resolve(&report.concurrent_writes)?;
         let merged_all = report.refused.is_empty() && report.deferred.is_empty();
 
-        for (id, ours) in db::versions(&self.conn)? {
+        for (id, ours) in db::synced_versions(&self.conn)? {
             let theirs = remote.get(&id);
             let requested = self.trim_requests.contains(&id);
             match theirs {
@@ -195,11 +234,16 @@ impl Store {
                 Some(theirs) if !ours.includes_vv(&theirs.0) => continue,
                 _ => {}
             }
-            let Some(mut doc) = db::load(&self.conn, id)? else {
-                continue;
+            // A set-aside document is pushed whole, never trimmed: it's kept for a restore
+            let (mut doc, trimmable) = match db::load(&self.conn, id)? {
+                Some(doc) => (doc, true),
+                None => match db::load_set_aside(&self.conn, id)? {
+                    Some(doc) => (doc, false),
+                    None => continue,
+                },
             };
             let mut snapshot = doc.export(ExportMode::snapshot())?;
-            if requested || snapshot.len() > limits.history_bytes {
+            if trimmable && (requested || snapshot.len() > limits.history_bytes) {
                 if let Some(trimmed) = trimmed_document(transport, &doc, id, forget_before)? {
                     let tx =
                         Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;

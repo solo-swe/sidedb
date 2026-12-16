@@ -685,16 +685,19 @@ impl GitTransport {
 /// folder (shared by its worktrees), never committed and never in the working tree, under a hash of the name, so that
 /// nothing there names what it holds (design §4.1).
 fn store_folder(git: &dyn Git, name: &str) -> Result<PathBuf, TransportError> {
+    let hash = fnv1a(format!("sidedb store\0{name}").as_bytes());
+    Ok(stores_folder(git)?.join(format!("{hash:016x}")))
+}
+
+/// The folder of the clone's stores, each in a folder of its own.
+fn stores_folder(git: &dyn Git) -> Result<PathBuf, TransportError> {
     let git_dir = text(&checked(
         git,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         None,
         &[],
     )?);
-    let hash = fnv1a(format!("sidedb store\0{name}").as_bytes());
-    Ok(PathBuf::from(git_dir)
-        .join("sidedb")
-        .join(format!("{hash:016x}")))
+    Ok(PathBuf::from(git_dir).join("sidedb"))
 }
 
 /// Runs git; a failure is [`TransportError::Git`] with its stderr.

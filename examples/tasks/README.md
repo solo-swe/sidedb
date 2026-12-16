@@ -20,17 +20,43 @@ only names the repository.
 
 ## Try it
 
-From sidedb's root, in a repository of its own (any git repository will do):
+From sidedb's root, in sidedb's own clone (any git repository will do):
 
 ```sh
-git init ../try-tasks
-examples/tasks/seed.sh ../try-tasks      # 3 projects and 25 tasks, due dates relative to today
-t() { cargo run --quiet --example tasks -- -C ../try-tasks "$@"; }
+examples/tasks/seed.sh                   # 3 projects and 25 tasks, due dates relative to today
+t() { cargo run --quiet --example tasks -- "$@"; }
+sidedb() { cargo run --quiet -p sidedb-cli -- "$@"; }
 ```
 
-`seed.sh` refuses a repository that has tasks already. To start again, remove the repository and seed a new one: its
-tasks go with it. A short ID (a task ID's last 8 characters) differs in every repository, so use the ones your own
-`list` prints.
+Nothing reaches the clone's working tree, its commits or its remote: the tasks stay in this clone until you `sync`
+(skip `sync` here, or it pushes them to sidedb's `origin`; the two replicas below have a remote of their own). A short
+ID (a task ID's last 8 characters) differs in every repository, so use the ones your own `list` prints.
+
+To start again, delete the tasks and seed again; a deletion can be undone:
+
+```console
+$ sidedb listdbs
+tasks	28 items
+
+$ sidedb deletedb tasks
+deleted tasks: 28 items set aside; `sidedb restoredb tasks` brings them back
+
+$ t list --all
+no tasks
+
+$ sidedb listdbs --include-deleted
+tasks	deleted	28 items to restore
+
+$ sidedb restoredb tasks
+restored tasks: 28 items back
+```
+
+The 28 items are the 25 tasks and the 3 projects: to sidedb, both are items.
+
+A deleted database's items are set aside, never removed: they stay in its history and in what sync shares, so every
+replica gets the deletion at its next sync and nothing anyone wrote is lost. That also means `deletedb` doesn't purge:
+data that went into sidedb can't be erased with its commands, only by rewriting the git history of every replica and
+remote.
 
 ### The command line
 
@@ -92,7 +118,7 @@ a command is its own) and a counter. `log` lists the `completed` events the hook
 ### The web app
 
 ```sh
-cargo run --example tasks_web -- -C ../try-tasks    # --port changes the port
+cargo run --example tasks_web                       # --port changes the port, -C another repository
 ```
 
 Then open <http://127.0.0.1:8080> in a browser. It listens on `127.0.0.1` only.

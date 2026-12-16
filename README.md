@@ -68,8 +68,11 @@ application or `sidedb export`.
 The model, the merge, trimming and the encoding caveat are in the [crate's docs](https://docs.rs/sidedb).
 A whole application is in [`examples/tasks`](examples/tasks/README.md): a task manager as a CLI and as a web app on
 the same tasks, with demo tasks to try, and two clones syncing through git.
-The `sidedb` command (`cargo install sidedb-cli`) lists the databases among a clone's git refs (`sidedb listdbs`) and
-prints their items as JSON (`sidedb export --json`), writing nothing.
+The `sidedb` command (`cargo install sidedb-cli`) lists a clone's databases by name (`sidedb listdbs`), deletes and
+restores them (`sidedb deletedb tasks`, `sidedb restoredb tasks`: changes like any other, which sync carries
+everywhere; [ADR-003](docs/adr/ADR-003-deleting-and-restoring-a-database.md)), and prints the items a sync shared as
+JSON (`sidedb export --json`). A deletion sets items aside and never removes them, so it can be undone; nothing in
+sidedb purges data, which only rewriting the git history of every replica and remote could.
 
 ## Syncing, and knowing what changed
 

@@ -805,6 +805,54 @@ the failure's time and the transport's message, without a kind.
 - **Tests:** the fake clock runs actions scheduled at a time (another store's write, the stop flag) when a sleep passes
   it, so a test puts a write at 3.05 s into a wait and sees it at the 3.1 s look.
 
+### 3.6 Deleting and restoring a database
+
+([ADR-003](adr/ADR-003-deleting-and-restoring-a-database.md).) A person deletes a database, or restores it, as they
+write to it: in their clone, by its name (`sidedb deletedb tasks`, `sidedb restoredb tasks`), and sync shares it like
+any other change. Nothing is removed: a deletion sets the items aside, and a restore brings them back.
+
+**The record.** Every database may hold one document of its own, under the nil item ID, of kind `sidedb.database`: it
+syncs like an item, through any transport, and no application ever sees it (not in `get`, the index, the change log,
+an export or a sync report). Its fields:
+- `deletion:<D>`: a deletion `D` (a UUID v7), and when it was made;
+- `restore:<D>`: a restore of it, and when;
+- `deleted:<D>:<item>`: an item `D` set aside.
+
+A deletion is **in force** when it was made and not restored. The items set aside are those any deletion in force
+names. A field from a replica that doesn't read is left out.
+
+**Set aside, never removed.** A set-aside item's document moves from the items to a table of its own
+(`set_aside`, beside the record): out of the index, its rows and its derived data with it, logged as deleted. It still
+syncs: pulled into the set-aside copy and merged there, pushed when it has changes the remote lacks, never trimmed.
+
+**Applying a deletion.** A replica that finds a deletion in force it hasn't applied (it keeps the ones it has, in
+`meta`) adds every item it holds to it, in one commit to the record, then sets them all aside. It does so when it
+opens, at each pass of `changes`, and in a sync, where the record is pulled first (the nil ID sorts first) and applied
+before any item it names is merged. So:
+- **what a replica wrote and hadn't pushed** is set aside too, and pushed as set aside: deletion wins over concurrent
+  writes, and loses nothing;
+- **what a replica wrote after it applied the deletion** stays: a deleted database written to again holds the new
+  items, and is no longer listed as deleted.
+
+**Restoring.** A restore undoes the latest deletion in force (by its time, then its ID). Each replica brings back,
+into its items and its index, every set-aside item no deletion in force names any more: migrated if it's below its
+kind's version, derived again, and logged as changed. A deletion restored stays in the record.
+
+**Without the schema.** `sidedb` changes a store without its application's schema. A deletion takes the items out of
+the index itself, which needs no schema. A restore writes only the record: the application's store brings the items
+back when it next opens, syncs or passes in `changes`, whose wait wakes for the command's commit as for any other
+process's.
+
+**No purge.** Data written to a sidedb database stays in the replicas, in the remote and in the history of the ref
+sync shares. Erasing it means rewriting the git history of every replica and remote, which is beyond sidedb.
+
+**As built (CR-25):** the record and its rules in `store/deletion.rs`; the command's side, on a store's folder, in
+`store/databases.rs`; `Store::databases_in_repository`, `delete_in_repository` and `restore_in_repository` find the
+folder and call it. The store's file is format 5. Tests: the rules on stores in memory syncing through the memory
+transport (a replica with unpushed edits, one that never synced, one that writes after the deletion, a junk set-aside
+document); the command's side on real folders, with an application open on the store; and the command end to end on
+real git, two clones and a bare remote.
+
 ## 4. Storage and keeping it small
 
 ### 4.1 Local
@@ -835,7 +883,9 @@ Where a replica keeps its documents between commands. **sidedb chooses the place
 a write is one transaction that also updates the index, so the two can never disagree. Files per item (A, B) cost the
 most on Windows. D makes every command pay for git processes, and applications like atm run many short commands.
 
-- **The change log and the sync schedule** (§3.5) are tables in the same file, written in the same transactions.
+- **The change log and the sync schedule** (§3.5) are tables in the same file, written in the same transactions; so
+  are the set-aside documents of a deleted database (§3.6), and the name its application opens it by, which is how
+  `sidedb listdbs` finds it without a readable path.
 - **With the git transport, the ref is the shared record:** the SQLite file holds what the last sync merged plus the
   changes not yet pushed (S10 dropped the plan to commit each write to a local ref: two records to keep in step, for
   nothing a sync needs). It isn't in the working tree, and is never committed.
@@ -922,11 +972,15 @@ for debugging, and what an application's checks read against its schema.
   - A write records its time from 0.1, to the second. Documents written before that have none.
   - Loro may fold a peer's consecutive commits without a message into one.
 
-**The command, on git refs (SDB-21):** `sidedb`, in its own crate (`crates/sidedb-cli`, clap and anyhow), runs in a
-clone and finds its data through the refs, never a store file's path.
-- **A database** is a ref whose tree holds `store.json` at its root (§3.2). sidedb doesn't fix the ref's name: the
-  application picks it.
-- `sidedb listdbs` prints each database: its ref, its item count, its format and the Loro version that wrote it.
+**The command (SDB-21; CR-25):** `sidedb`, in its own crate (`crates/sidedb-cli`, clap and anyhow), runs in a clone
+and never takes a store's path.
+- **The clone's databases, by name** (§3.6): `sidedb listdbs [--include-deleted]` prints each name the clone's
+  applications opened a store by, with its item count; a deleted one, only with `--include-deleted`, with how many
+  items a restore brings back. `sidedb deletedb <name>` and `sidedb restoredb <name>` delete and restore one.
+- **What a sync shared, on git refs:** `export` and `log` read the refs, with `--remote` and `--offline`, which are
+  theirs alone. There, a database is a ref whose tree holds `store.json` at its root (§3.2); sidedb doesn't fix the
+  ref's name: the application picks it. The database's own record (§3.6, the nil ID) is never exported, counted or
+  logged as an item. Before CR-25, `listdbs` listed these refs, with their format and Loro version.
 - `sidedb export --json [--db <ref>] [ID ...]` prints a database's items, every one without IDs, in the format of
   `Store::export`. `--db` names the database; without it the only one is read, and none or several fail, saying so.
   An ID the database doesn't hold fails, naming it, before anything is printed.
@@ -1162,6 +1216,10 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   the transport's copy may hold changes this replica lacks.
 - **No item text in commit messages** or in the index's file names; and no application name in the store's path,
   which is a hash of it (§4.1).
+- **A database's record** (§3.6) comes from the remote like any item, with a sync's checks. Anyone who can push can
+  delete a database for every replica: its items are set aside, never removed, and anyone can restore them; what a
+  replica hadn't pushed is pushed set aside first. A field that doesn't read is left out, and the record's size is a
+  document's, capped. A set-aside document gets a sync's checks too, and one that fails is refused and reported.
 - **The store's folder** is in the clone's git folder, which only the clone's user writes: sidedb trusts it as it
   trusts the clone itself. It is never committed or pushed, so nothing in it reaches another replica except through
   a sync's checked documents.
@@ -1182,7 +1240,9 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   errors `NewerItem` and `MigrationWrite` (§2.6). And (SDB-32, SDB-33) `GitRepository::log`, `database_at` and
   `past_state`, `Store::revert_to` and `revert_item`, and `Commit::id` (§4.5). And (SDB-35, SDB-36)
   `Store::watch`, `watching`, `sync_if_due`, `Update` and `Notice`, over `Store::changes`, `sync_through`,
-  `SyncPolicy`, `Since`, `Cursor`, `Changes`, `ItemChange`, `ChangeSource` and `SyncStatus` (§3.5).
+  `SyncPolicy`, `Since`, `Cursor`, `Changes`, `ItemChange`, `ChangeSource` and `SyncStatus` (§3.5). And (CR-25)
+  `Store::databases_in_repository`, `delete_in_repository` and `restore_in_repository`, `DatabaseSummary`, and the
+  errors `DatabaseNotFound`, `DatabaseDeleted` and `DatabaseNotDeleted` (§3.6).
 - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
 
 ## 7. Implementation, in order
@@ -1244,6 +1304,11 @@ flowchart LR
    [ADR-002](adr/ADR-002-sidedb-keeps-the-store.md)): an application names a repository, never a file; the place is
    a hash in the clone's git folder, and its contents are no API. Replaces "the application's folder" of §4.1
    (`.git/atm/items.sqlite`) and `Store::open(path)` on a file.
+6. **Deleting and restoring a database are changes like any other** (§3.6; Hakan, in CR-25 on 2026-12-16;
+   [ADR-003](adr/ADR-003-deleting-and-restoring-a-database.md)): `sidedb deletedb` and `restoredb` by the database's
+   name, carried by sync; a deletion sets items aside and never removes them, so it can be undone, and nothing in
+   sidedb purges data. `sidedb listdbs` lists the clone's databases by name (`--include-deleted` the deleted ones);
+   `export` and `log` keep reading the shared refs.
 
 What sidedb's first ADR ([ADR-001](adr/ADR-001-the-model-sync-and-storage.md)) records:
 - sidedb's model (§2) and its sync (§3), with Loro as the merge.

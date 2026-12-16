@@ -2,7 +2,9 @@
 //! one SQLite transaction with the index ([`db`], [`index`]).
 
 mod changes;
+mod databases;
 mod db;
+mod deletion;
 mod derive;
 mod index;
 #[cfg(test)]
@@ -14,6 +16,8 @@ mod revert;
 mod sync;
 mod watch;
 
+pub use databases::DatabaseSummary;
+pub(crate) use databases::{delete_in, restore_in, summaries_in};
 pub use revert::RevertReport;
 pub use watch::{Notice, Update, Watch};
 
@@ -103,6 +107,37 @@ impl Store {
         Self::open_database(database_in(folder), schema)
     }
 
+    /// [`Store::open`], recording the name its application opens it by: how the `sidedb` command finds it (design
+    /// §3.6).
+    pub(crate) fn open_named(folder: &Path, name: &str, schema: Schema) -> Result<Self> {
+        let store = Self::open(folder, schema)?;
+        if store.read_only.is_none()
+            && db::meta(&store.conn, databases::NAME)?.as_deref() != Some(name)
+        {
+            db::set_meta(&store.conn, databases::NAME, name)?;
+        }
+        Ok(store)
+    }
+
+    /// Brings the store in line with its database's record (design §3.6): sets aside what a deletion in force names,
+    /// and brings back what a restore gave back, logged as `source`'s. Most calls find nothing to do, without the write
+    /// lock.
+    fn reconcile(&self, source: ChangeSource) -> Result<()> {
+        if self.read_only.is_some() || !deletion::due(&self.conn)? {
+            return Ok(());
+        }
+        let committer = self.committer();
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let back = deletion::apply(&tx, committer, source)?;
+        deletion::bring_back(&tx, &self.schema, &back, source, committer.millis)?;
+        tx.commit()?;
+        if !back.is_empty() {
+            // What came back may be below its kind's version
+            migrate::migrate_all(&self.conn, &self.schema, committer)?;
+        }
+        Ok(())
+    }
+
     /// [`Store::open`] of the database itself: a path, or one of SQLite's `file:` URIs.
     pub(crate) fn open_database(database: impl AsRef<Path>, schema: Schema) -> Result<Self> {
         Self::with_connection(Connection::open(database)?, schema)
@@ -141,6 +176,7 @@ impl Store {
         };
         // Items below their kind's version, migrated in batches (design §2.6); never in a store it may not write
         if store.read_only.is_none() {
+            store.reconcile(ChangeSource::Write)?;
             migrate::migrate_all(&store.conn, &store.schema, store.committer())?;
         }
         Ok(store)
@@ -171,11 +207,7 @@ impl Store {
     /// - [`Error::Sqlite`] when the folder holds no store, or it can't be opened;
     /// - [`Error::NewerStoreFormat`] or [`Error::OlderStoreFormat`] for a store in another format than this sidedb's.
     pub fn open_read_only(folder: impl AsRef<Path>) -> Result<Self> {
-        let conn = Connection::open_with_flags(
-            database_in(folder.as_ref()),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        db::check_read_only(&conn)?;
+        let conn = db::open_read_only(&database_in(folder.as_ref()))?;
         // A store opened read-only never syncs: an ID drawn here is only ever reported
         let replica = db::kept_replica(&conn)?.unwrap_or_else(crate::ReplicaId::generate);
         Ok(Self {

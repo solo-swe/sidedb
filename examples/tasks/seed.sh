@@ -1,7 +1,8 @@
 #!/bin/sh
 # Adds tasks to try the task manager with, to a git repository: examples/tasks/seed.sh [repository], the one it runs
-# in by default. Run it from sidedb's root. It refuses a repository that has tasks already. Due dates are relative to
-# the day it runs.
+# in by default (sidedb's own clone will do). Run it from sidedb's root. It refuses a repository that has tasks
+# already: `sidedb deletedb tasks` deletes them first, and `sidedb restoredb tasks` brings them back. Due dates are
+# relative to the day it runs.
 set -eu
 
 repo=${1:-.}
@@ -23,7 +24,8 @@ add() {
 }
 
 if [ "$(t list --all)" != "no tasks" ]; then
-    echo "seed.sh: $repo has tasks already; give another repository" >&2
+    echo "seed.sh: $repo has tasks already; to start again, delete them first:" >&2
+    echo "  cargo run --quiet -p sidedb-cli -- -C $repo deletedb tasks" >&2
     exit 1
 fi
 
@@ -74,3 +76,4 @@ echo "seed.sh: $repo has tasks to try. Try:"
 echo "  cargo run --example tasks -- -C $repo list"
 echo "  cargo run --example tasks -- -C $repo list --due today"
 echo "  cargo run --example tasks -- -C $repo show $garage"
+echo "To start again: cargo run --quiet -p sidedb-cli -- -C $repo deletedb tasks, then seed again"

@@ -4,14 +4,18 @@
 //! - `items`: an item's last folded snapshot, its kind and its current version vector;
 //! - `updates`: the updates written since that snapshot, in order: a write appends one instead of rewriting the
 //!   snapshot, and every `FOLD_AT` of them are folded into a new snapshot;
-//! - `meta`: what the store keeps about itself (its replica's ID, the Loro that last wrote it);
+//! - `meta`: what the store keeps about itself (its replica's ID, the Loro that last wrote it, the name its application
+//!   opens it by, the deletions it applied);
 //! - `remigrate`: items an older application wrote, for the newer one's steps to run on again (design §2.6);
 //! - `change_log`, `change_conflicts` and `sync_state`: what changed, by whom, and the sync schedule every process on
 //!   the file shares (design §3.5);
+//! - `set_aside`: the database's record, and the items a deletion in force set aside (design §3.6);
 //! - the index's tables ([`index`](super::index)), derived from the documents and rebuilt from them at will.
 
+use std::path::Path;
+
 use loro::{ExportMode, LoroDoc, VersionVector};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
 use super::index;
 use crate::changes::{ChangeSource, Schedule};
@@ -21,8 +25,9 @@ use crate::{
 };
 
 /// The file's format, in SQLite's `user_version`; a later sidedb that changes it migrates from every earlier one.
-/// 2 added `meta`, with the replica's ID; 3 added `remigrate`; 4 added the change log and the sync schedule.
-pub(crate) const FORMAT: i64 = 4;
+/// 2 added `meta`, with the replica's ID; 3 added `remigrate`; 4 added the change log and the sync schedule; 5 added
+/// `set_aside`, for deleting a database (design §3.6).
+pub(crate) const FORMAT: i64 = 5;
 
 /// The most rows the change log keeps: a write past it drops the oldest.
 pub(crate) const LOG_ROWS: i64 = 10_000;
@@ -97,6 +102,16 @@ const CHANGES: &str = "
     INSERT INTO sync_state (id) VALUES (1);
 ";
 
+/// Format 5's addition (design §3.6): documents that sync like items but that the application doesn't see: the
+/// database's own record, and the items a deletion in force set aside. Kept whole, never indexed.
+const SET_ASIDE: &str = "
+    CREATE TABLE set_aside (
+        id TEXT PRIMARY KEY,
+        version BLOB NOT NULL,
+        snapshot BLOB NOT NULL
+    ) STRICT;
+";
+
 /// Opens the connection's database, creating the tables in an empty one.
 pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -108,9 +123,9 @@ pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let found: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     match found {
-        0..=3 => {
+        0..=4 => {
             // Each format's additions, from the file's on
-            let additions = [SCHEMA, META, REMIGRATE, CHANGES];
+            let additions = [SCHEMA, META, REMIGRATE, CHANGES, SET_ASIDE];
             let from = usize::try_from(found).unwrap_or(0);
             for sql in &additions[from..] {
                 tx.execute_batch(sql)?;
@@ -146,52 +161,39 @@ pub(crate) fn check_read_only(conn: &Connection) -> Result<()> {
     }
 }
 
+/// Opens the store's file to read it, checking it's of this sidedb's format.
+pub(crate) fn open_read_only(database: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    check_read_only(&conn)?;
+    Ok(conn)
+}
+
 /// The store's replica ID as kept, without drawing one.
 pub(crate) fn kept_replica(conn: &Connection) -> Result<Option<ReplicaId>> {
-    let kept: Option<String> = conn
-        .query_row("SELECT value FROM meta WHERE key = 'replica'", [], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    Ok(kept.and_then(|kept| kept.parse().ok()))
+    Ok(meta(conn, "replica")?.and_then(|kept| kept.parse().ok()))
 }
 
 /// The store's replica ID, drawn the first time it's asked for and kept.
 pub(crate) fn replica(conn: &Connection) -> Result<ReplicaId> {
-    let kept: Option<String> = conn
-        .query_row("SELECT value FROM meta WHERE key = 'replica'", [], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    if let Some(id) = kept.and_then(|kept| kept.parse().ok()) {
+    if let Some(id) = kept_replica(conn)? {
         return Ok(id);
     }
     let id = ReplicaId::generate();
-    conn.execute(
-        "INSERT INTO meta (key, value) VALUES ('replica', ?1)
-         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        [id.to_string()],
-    )?;
+    set_meta(conn, "replica", &id.to_string())?;
     Ok(id)
 }
 
 /// The Loro version that last wrote the store (design §4.3): `None` when it's this sidedb's or earlier, now recorded
 /// as this one's; the later version when it's later, and the store is to be read and never written.
 pub(crate) fn newer_loro(conn: &Connection) -> Result<Option<String>> {
-    let recorded: Option<String> = conn
-        .query_row("SELECT value FROM meta WHERE key = 'loro'", [], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    match recorded {
+    match meta(conn, "loro")? {
         Some(found) if is_newer_loro(&found) => Ok(Some(found)),
         Some(found) if found == LORO_VERSION => Ok(None),
         _ => {
-            conn.execute(
-                "INSERT INTO meta (key, value) VALUES ('loro', ?1)
-                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                [LORO_VERSION],
-            )?;
+            set_meta(conn, "loro", LORO_VERSION)?;
             Ok(None)
         }
     }
@@ -288,7 +290,12 @@ pub(crate) fn load(conn: &Connection, id: ItemId) -> Result<Option<LoroDoc>> {
 
 /// Every item's version, as its last write recorded it.
 pub(crate) fn versions(conn: &Connection) -> Result<Vec<(ItemId, VersionVector)>> {
-    let mut stmt = conn.prepare_cached("SELECT id, version FROM items ORDER BY id")?;
+    versions_in(conn, "SELECT id, version FROM items ORDER BY id")
+}
+
+/// The versions a query lists, in its order.
+fn versions_in(conn: &Connection, query: &str) -> Result<Vec<(ItemId, VersionVector)>> {
+    let mut stmt = conn.prepare_cached(query)?;
     let rows = stmt.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
     })?;
@@ -300,6 +307,105 @@ pub(crate) fn versions(conn: &Connection) -> Result<Vec<(ItemId, VersionVector)>
         }
     }
     Ok(versions)
+}
+
+/// Every document a sync compares and pushes, with its version: the items, and what is set aside (design §3.6).
+pub(crate) fn synced_versions(conn: &Connection) -> Result<Vec<(ItemId, VersionVector)>> {
+    let mut versions = self::versions(conn)?;
+    versions.extend(set_aside_versions(conn)?);
+    versions.sort_by_key(|(id, _)| *id);
+    Ok(versions)
+}
+
+/// Every set-aside document's version, in ID order.
+pub(crate) fn set_aside_versions(conn: &Connection) -> Result<Vec<(ItemId, VersionVector)>> {
+    versions_in(conn, "SELECT id, version FROM set_aside ORDER BY id")
+}
+
+/// The set-aside document `id`, `None` when there's none.
+pub(crate) fn load_set_aside(conn: &Connection, id: ItemId) -> Result<Option<LoroDoc>> {
+    let Some(snapshot) = conn
+        .query_row(
+            "SELECT snapshot FROM set_aside WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let doc = LoroDoc::new();
+    doc.set_change_merge_interval(-1);
+    doc.import(&snapshot)?;
+    Ok(Some(doc))
+}
+
+/// Keeps `doc` set aside as `id`, replacing what was.
+pub(crate) fn write_set_aside(tx: &Transaction<'_>, id: ItemId, doc: &LoroDoc) -> Result<()> {
+    tx.execute(
+        "INSERT INTO set_aside (id, version, snapshot) VALUES (?1, ?2, ?3)
+         ON CONFLICT (id) DO UPDATE SET version = excluded.version, snapshot = excluded.snapshot",
+        params![
+            id.to_string(),
+            doc.oplog_vv().encode(),
+            doc.export(ExportMode::snapshot())?
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn remove_set_aside(tx: &Transaction<'_>, id: ItemId) -> Result<()> {
+    tx.execute("DELETE FROM set_aside WHERE id = ?1", [id.to_string()])?;
+    Ok(())
+}
+
+/// Takes the item out of the items, its index rows and its pending updates with it: what a deletion sets aside. Logs
+/// it as deleted, by `source`.
+pub(crate) fn remove_item(
+    tx: &Transaction<'_>,
+    item: &Item,
+    source: ChangeSource,
+    time: i64,
+) -> Result<()> {
+    let key = item.id().to_string();
+    index::remove(tx, item.id())?;
+    tx.execute("DELETE FROM remigrate WHERE item = ?1", [&key])?;
+    tx.execute("DELETE FROM updates WHERE item = ?1", [&key])?;
+    tx.execute("DELETE FROM items WHERE id = ?1", [&key])?;
+    let seq = tx
+        .prepare_cached(
+            "INSERT INTO change_log (item, kind, version, deleted, source, time) VALUES (?1, ?2, ?3, 1, ?4, ?5)",
+        )?
+        .insert(params![
+            key,
+            item.kind().as_str(),
+            item.schema_version(),
+            source.as_str(),
+            time
+        ])?;
+    trim_log(tx, seq)
+}
+
+/// A value the store keeps about itself in `meta`.
+pub(crate) fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+        .optional()?)
+}
+
+pub(crate) fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [key, value],
+    )?;
+    Ok(())
+}
+
+/// How many items the application sees.
+pub(crate) fn item_count(conn: &Connection) -> Result<usize> {
+    let count: i64 = one(conn, "SELECT count(*) FROM items", [], |r| r.get(0))?;
+    Ok(usize::try_from(count).unwrap_or(0))
 }
 
 /// The item's kind from the index, `None` when there's no such item.

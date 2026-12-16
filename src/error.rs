@@ -101,6 +101,15 @@ pub enum Error {
     /// A [`SyncPolicy`](crate::SyncPolicy) [`Store::sync_through`](crate::Store::sync_through) refused, and why.
     #[error("invalid sync policy: {0}")]
     InvalidPolicy(String),
+    /// No database of that name in the repository: no application opened one by it there.
+    #[error("no database {0} in this repository")]
+    DatabaseNotFound(String),
+    /// A deletion of a database that is deleted already (design §3.6).
+    #[error("database {0} is deleted already: restore it, or write to it")]
+    DatabaseDeleted(String),
+    /// A restore of a database no deletion is in force for.
+    #[error("database {0} isn't deleted: there is nothing to restore")]
+    DatabaseNotDeleted(String),
     /// Creating a store's folder, or writing the export, failed.
     #[error("{0}")]
     Io(#[from] std::io::Error),

@@ -643,6 +643,55 @@ fn a_log_lists_each_commit_newest_first_with_the_items_it_changed() {
 }
 
 #[test]
+fn the_databases_own_record_is_never_listed_counted_exported_or_logged() {
+    // The record (design §3.6) is a document under the nil ID, synced beside the items
+    let git = ScriptedGit::default();
+    let stored = items(2);
+    let mut with_record = stored.clone();
+    with_record.push((ItemId::DATABASE, b"the record".to_vec()));
+    let database = one_database(&git, &with_record);
+    assert_eq!(database.items(), 2);
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    let (result, json) = export(&git, &database, &[]);
+    assert_eq!(result.unwrap(), []);
+    let mut want: Vec<ItemId> = stored.iter().map(|(id, _)| *id).collect();
+    want.sort();
+    assert_eq!(exported(&json), want);
+    // Named, it is no item the database holds
+    let (result, json) = export(&git, &database, &[ItemId::DATABASE]);
+    assert!(result.is_err());
+    assert_eq!(json, "");
+
+    // At a past commit too
+    expect_commit_of(&git, C2, prints(&format!("{C2}\n")));
+    expect_is_ancestor(&git, C2, C1, prints(""));
+    expect_tree(&git, C2, &with_record[1..], STORE_JSON);
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    let then = remote(&git).database_at(&database, C2).unwrap();
+    assert_eq!(then.items(), 1);
+
+    // And a commit that changed only the record changed no item
+    let (a, _) = stored[0];
+    let mut out = logged(
+        C2,
+        1_800_000_001,
+        "deleted",
+        &[path(ItemId::DATABASE), path(a)],
+    );
+    out.extend(logged(
+        C1,
+        1_800_000_000,
+        "record only",
+        &[path(ItemId::DATABASE)],
+    ));
+    expect_log(&git, C1, 100, Answer::Prints(out));
+    let commits = remote(&git).log(&database, 100).unwrap();
+    let items: Vec<Vec<ItemId>> = commits.iter().map(|c| c.items.clone()).collect();
+    assert_eq!(items, [vec![a], vec![]]);
+    git.assert_done();
+}
+
+#[test]
 fn a_log_of_no_commits_is_empty_and_the_limit_goes_to_git() {
     for limit in [0, 1, 100] {
         let git = ScriptedGit::default();

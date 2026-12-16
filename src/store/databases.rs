@@ -1,0 +1,124 @@
+//! A clone's databases, by name (design §3.6): what the `sidedb` command lists, deletes and restores. These read and
+//! write a store without its application's schema, so they never touch its index beyond taking set-aside items out:
+//! the application's store does the rest when it next opens, syncs or looks for changes.
+
+use std::path::Path;
+
+use loro::LoroDoc;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
+
+use super::deletion::{self, DeletionRecord};
+use super::{Committer, database_in, db};
+use crate::clock::{Clock, SystemClock};
+use crate::{Error, ItemId, Result};
+
+/// The name an application opened its store with, in `meta`.
+pub(crate) const NAME: &str = "name";
+
+/// A database of a clone, as `sidedb listdbs` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DatabaseSummary {
+    /// The name its application opens it by ([`Store::open_in_repository`](crate::Store::open_in_repository)).
+    pub name: String,
+    /// How many items it holds; for a restored database, the items the application's store brings back when it next
+    /// opens.
+    pub items: usize,
+    /// Whether it is deleted: a deletion is in force, and it holds no items.
+    pub deleted: bool,
+    /// How many items a restore would bring back.
+    pub restorable: usize,
+}
+
+/// The databases in `folder`, the clone's folder of stores, by name: a store that records no name (opened with
+/// [`Store::open`](crate::Store::open)), or that isn't one this sidedb reads, isn't listed. A missing folder holds
+/// none.
+pub(crate) fn summaries_in(folder: &Path) -> Result<Vec<DatabaseSummary>> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let database = database_in(&entry?.path());
+        if !database.is_file() {
+            continue;
+        }
+        if let Ok(Some(summary)) = summary_of(&database) {
+            found.push(summary);
+        }
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(found)
+}
+
+fn summary_of(database: &Path) -> Result<Option<DatabaseSummary>> {
+    let conn = db::open_read_only(database)?;
+    let Some(name) = db::meta(&conn, NAME)? else {
+        return Ok(None);
+    };
+    let record = DeletionRecord::read(&conn)?;
+    let set_aside = record.set_aside();
+    let coming_back = db::set_aside_versions(&conn)?
+        .iter()
+        .filter(|(id, _)| *id != ItemId::DATABASE && !set_aside.contains(id))
+        .count();
+    let items = db::item_count(&conn)? + coming_back;
+    Ok(Some(DatabaseSummary {
+        name,
+        items,
+        deleted: record.deleted() && items == 0,
+        restorable: record.restorable(),
+    }))
+}
+
+/// The database `name` keeps in `folder`, opened to write, without its application's schema.
+fn open(folder: &Path, name: &str) -> Result<Connection> {
+    let database = database_in(folder);
+    if !database.is_file() {
+        return Err(Error::DatabaseNotFound(name.to_owned()));
+    }
+    let mut conn = Connection::open(database)?;
+    db::prepare(&mut conn)?;
+    Ok(conn)
+}
+
+/// A commit by a peer of its own, now.
+fn committer(clock: &dyn Clock) -> Committer {
+    let millis = clock.now_millis();
+    Committer {
+        peer: LoroDoc::new().peer_id(),
+        seconds: millis / 1000,
+        millis,
+    }
+}
+
+/// Deletes the database `name` keeps in `folder`; how many items it set aside.
+pub(crate) fn delete_in(folder: &Path, name: &str) -> Result<usize> {
+    delete_with(folder, name, &SystemClock)
+}
+
+pub(crate) fn delete_with(folder: &Path, name: &str, clock: &dyn Clock) -> Result<usize> {
+    let conn = open(folder, name)?;
+    let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+    let deleted = deletion::delete(&tx, committer(clock))?
+        .ok_or_else(|| Error::DatabaseDeleted(name.to_owned()))?;
+    tx.commit()?;
+    Ok(deleted)
+}
+
+/// Restores the database `name` keeps in `folder`; how many items come back.
+pub(crate) fn restore_in(folder: &Path, name: &str) -> Result<usize> {
+    restore_with(folder, name, &SystemClock)
+}
+
+pub(crate) fn restore_with(folder: &Path, name: &str, clock: &dyn Clock) -> Result<usize> {
+    let conn = open(folder, name)?;
+    let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+    let restored = deletion::restore(&tx, committer(clock))?
+        .ok_or_else(|| Error::DatabaseNotDeleted(name.to_owned()))?;
+    tx.commit()?;
+    Ok(restored)
+}
+
+#[cfg(test)]
+mod tests;

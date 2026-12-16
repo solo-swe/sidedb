@@ -101,7 +101,51 @@ impl crate::Store {
         schema: crate::Schema,
     ) -> crate::Result<Self> {
         let folder = super::store_folder(&GitCommandLine { repo: repo.into() }, name)?;
-        Self::open(folder, schema)
+        Self::open_named(&folder, name, schema)
+    }
+
+    /// The databases applications opened with [`Store::open_in_repository`] in the clone at `repo`, by name: deleted
+    /// ones only with `include_deleted` (design §3.6).
+    ///
+    /// [`Store::open_in_repository`]: crate::Store::open_in_repository
+    ///
+    /// # Errors
+    /// [`Error::Transport`](crate::Error::Transport) when `repo` isn't in a git clone or git can't run;
+    /// [`Error::Io`](crate::Error::Io) when the clone's stores can't be listed.
+    pub fn databases_in_repository(
+        repo: impl Into<PathBuf>,
+        include_deleted: bool,
+    ) -> crate::Result<Vec<crate::DatabaseSummary>> {
+        let folder = super::stores_folder(&GitCommandLine { repo: repo.into() })?;
+        let mut found = crate::store::summaries_in(&folder)?;
+        found.retain(|summary| include_deleted || !summary.deleted);
+        Ok(found)
+    }
+
+    /// Deletes the database `name` of the clone at `repo` (design §3.6): every item is set aside, kept in its history
+    /// and in what sync shares, and the database reads as empty. Its application's next sync carries the deletion to
+    /// every replica. Returns how many items it set aside.
+    ///
+    /// # Errors
+    /// [`Error::DatabaseNotFound`](crate::Error::DatabaseNotFound) for a name no application opened there;
+    /// [`Error::DatabaseDeleted`](crate::Error::DatabaseDeleted) for a database deleted already; otherwise as
+    /// [`Store::open_in_repository`](crate::Store::open_in_repository).
+    pub fn delete_in_repository(repo: impl Into<PathBuf>, name: &str) -> crate::Result<usize> {
+        let folder = super::store_folder(&GitCommandLine { repo: repo.into() }, name)?;
+        crate::store::delete_in(&folder, name)
+    }
+
+    /// Restores the database `name` of the clone at `repo`: its latest deletion is undone, and its items come back
+    /// when its application next opens it, syncs or looks for changes. Its next sync carries the restore to every
+    /// replica. Returns how many items come back.
+    ///
+    /// # Errors
+    /// [`Error::DatabaseNotFound`](crate::Error::DatabaseNotFound) for a name no application opened there;
+    /// [`Error::DatabaseNotDeleted`](crate::Error::DatabaseNotDeleted) for a database no deletion is in force for;
+    /// otherwise as [`Store::open_in_repository`](crate::Store::open_in_repository).
+    pub fn restore_in_repository(repo: impl Into<PathBuf>, name: &str) -> crate::Result<usize> {
+        let folder = super::store_folder(&GitCommandLine { repo: repo.into() }, name)?;
+        crate::store::restore_in(&folder, name)
     }
 }
 

@@ -113,14 +113,11 @@ fn a_clone_that_never_synced_lists_and_exports_the_remotes_database_and_writes_n
     let ids = scratch.database(DATA_REF, &["First", "Second"]);
     let clone = scratch.clone_dir("reader");
 
+    // No application opened a database in this clone: listdbs lists none, the shared refs aside
     let listed = sidedb(&clone, &["listdbs"]);
     assert!(listed.status.success(), "{}", stderr(&listed));
-    let line = stdout(&listed);
-    assert!(
-        line.starts_with("refs/app/data\t2 items\tformat 1\tLoro 1."),
-        "{line}"
-    );
-    assert_eq!(line.lines().count(), 1);
+    assert_eq!(stdout(&listed), "");
+    assert_eq!(stderr(&listed), "no database in this repository\n");
 
     // Every item, without --db: the only database
     let all = sidedb(&clone, &["export", "--json"]);
@@ -176,24 +173,22 @@ fn offline_the_clones_copy_from_its_last_sync_is_read() {
     scratch.database(DATA_REF, &["First"]);
     let clone = scratch.clone_dir("reader");
     // Never synced: no copy
-    let output = sidedb(&clone, &["--offline", "listdbs"]);
-    assert!(output.status.success());
+    let output = sidedb(&clone, &["export", "--json", "--offline"]);
+    assert_eq!(output.status.code(), Some(1));
     assert_eq!(stdout(&output), "");
     assert_eq!(
         stderr(&output),
-        "no database among the clone's copy of origin's refs, as its last sync left them (without --offline, the remote is read)\n"
+        "Error: no database among the clone's copy of origin's refs, as its last sync left them (without --offline, the remote is read)\n"
     );
     // The writer's clone synced: its copy is read, under the remote's name for the ref
     let writer = scratch.0.join("writer-refs-app-data");
-    let output = sidedb(&writer, &["--offline", "listdbs"]);
-    assert!(
-        stdout(&output).starts_with("refs/app/data\t1 item\t"),
-        "{}{}",
-        stdout(&output),
-        stderr(&output)
+    let output = sidedb(
+        &writer,
+        &["export", "--json", "--offline", "--db", DATA_REF],
     );
-    let output = sidedb(&writer, &["export", "--json", "--offline"]);
-    assert_eq!(exported(&stdout(&output)).len(), 1);
+    assert_eq!(exported(&stdout(&output)).len(), 1, "{}", stderr(&output));
+    let output = sidedb(&writer, &["log", "--offline"]);
+    assert_eq!(stdout(&output).lines().count(), 1, "{}", stderr(&output));
 }
 
 #[test]
@@ -229,13 +224,6 @@ fn several_databases_need_db_and_other_refs_are_no_databases() {
     );
     let clone = scratch.clone_dir("reader");
 
-    let listed = stdout(&sidedb(&clone, &["listdbs"]));
-    let refs: Vec<&str> = listed
-        .lines()
-        .map(|line| line.split('\t').next().unwrap())
-        .collect();
-    assert_eq!(refs, ["refs/app/data", "refs/other/data"], "{listed}");
-
     let output = sidedb(&clone, &["export", "--json"]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
@@ -262,10 +250,6 @@ fn several_databases_need_db_and_other_refs_are_no_databases() {
 fn a_remote_without_a_database_says_so() {
     let scratch = Scratch::new("none");
     let clone = scratch.clone_dir("reader");
-    let listed = sidedb(&clone, &["listdbs"]);
-    assert!(listed.status.success());
-    assert_eq!(stdout(&listed), "");
-    assert_eq!(stderr(&listed), "no database among the refs of origin\n");
     let output = sidedb(&clone, &["export", "--json"]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
@@ -286,24 +270,17 @@ fn another_folder_and_another_remote_are_named_by_argument() {
         &[
             "-C",
             clone.to_str().unwrap(),
+            "export",
+            "--json",
             "--remote",
             "upstream",
-            "listdbs",
         ],
     );
-    assert!(
-        stdout(&output).starts_with("refs/app/data\t1 item\t"),
-        "{}",
-        stderr(&output)
-    );
+    assert_eq!(exported(&stdout(&output)).len(), 1, "{}", stderr(&output));
     // A remote by URL works the same
     let url = scratch.remote();
-    let output = sidedb(&clone, &["--remote", url.to_str().unwrap(), "listdbs"]);
-    assert!(
-        stdout(&output).starts_with("refs/app/data\t1 item\t"),
-        "{}",
-        stderr(&output)
-    );
+    let output = sidedb(&clone, &["log", "--remote", url.to_str().unwrap()]);
+    assert_eq!(stdout(&output).lines().count(), 1, "{}", stderr(&output));
 }
 
 /// The title each exported item has, in the export's order.
@@ -446,7 +423,7 @@ fn export_at_reads_a_commit_or_a_tag_as_it_was() {
     git(&writer, &["tag", "local-v1", first]);
     let output = sidedb(
         &writer,
-        &["--offline", "export", "--json", "--at", "local-v1"],
+        &["export", "--json", "--at", "local-v1", "--offline"],
     );
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(titles(&stdout(&output)), ["A1"]);
@@ -533,20 +510,138 @@ fn a_folder_that_isnt_a_clone_or_a_remote_that_isnt_there_fails_with_gits_messag
             scratch.0.join("gone.git").to_str().unwrap(),
         ],
     );
-    let output = sidedb(&clone, &["listdbs"]);
+    let output = sidedb(&clone, &["export", "--json"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(
         stderr(&output).starts_with("Error: reading the refs of origin: git ls-remote: "),
         "{}",
         stderr(&output)
     );
-    let output = sidedb(&scratch.0, &["--offline", "listdbs"]);
+    let output = sidedb(&scratch.0, &["log", "--offline"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(
         stderr(&output).starts_with("Error: reading the clone's copy of origin's refs"),
         "{}",
         stderr(&output)
     );
+    // The database commands need a clone too, and say so with git's message
+    for args in [
+        &["listdbs"][..],
+        &["deletedb", "tasks"],
+        &["restoredb", "tasks"],
+    ] {
+        let output = sidedb(&scratch.0, args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr(&output).contains("not a git repository"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+fn task_schema() -> Schema {
+    Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar))
+}
+
+/// The application in a clone: its `tasks` database, synced through origin.
+fn app(clone: &Path) -> Store {
+    Store::open_in_repository(clone, "tasks", task_schema()).unwrap()
+}
+
+fn sync_app(clone: &Path) -> Store {
+    let mut store = app(clone);
+    let mut transport = GitTransport::new(clone, "origin", DATA_REF)
+        .unwrap()
+        .with_author("sidedb test", "test@example.invalid");
+    store.sync(&mut transport).unwrap();
+    store
+}
+
+fn titles_in(store: &Store) -> Vec<String> {
+    let mut titles: Vec<String> = store
+        .query(&sidedb::Query::kind("task"))
+        .unwrap()
+        .into_iter()
+        .filter_map(|id| match store.get(id).unwrap()?.field("title") {
+            Some(sidedb::Value::Scalar(sidedb::Scalar::String(title))) => Some(title.clone()),
+            _ => None,
+        })
+        .collect();
+    titles.sort();
+    titles
+}
+
+#[test]
+fn a_database_is_listed_deleted_and_restored_by_name_and_sync_carries_both() {
+    let scratch = Scratch::new("deletedb");
+    let (a, b) = (scratch.clone_dir("a"), scratch.clone_dir("b"));
+    let mut store = app(&a);
+    for title in ["one", "two"] {
+        store
+            .put(Change::create("task").set("title", title))
+            .unwrap();
+    }
+    drop(store);
+    sync_app(&a);
+    sync_app(&b);
+
+    let listed = sidedb(&a, &["listdbs"]);
+    assert_eq!(stdout(&listed), "tasks\t2 items\n", "{}", stderr(&listed));
+
+    let deleted = sidedb(&a, &["deletedb", "tasks"]);
+    assert!(deleted.status.success(), "{}", stderr(&deleted));
+    assert_eq!(
+        stdout(&deleted),
+        "deleted tasks: 2 items set aside; `sidedb restoredb tasks` brings them back\n"
+    );
+    // Deleted: listed only when asked for
+    let listed = sidedb(&a, &["listdbs"]);
+    assert_eq!(stdout(&listed), "");
+    assert_eq!(stderr(&listed), "no database in this repository\n");
+    let listed = sidedb(&a, &["listdbs", "--include-deleted"]);
+    assert_eq!(stdout(&listed), "tasks\tdeleted\t2 items to restore\n");
+    let again = sidedb(&a, &["deletedb", "tasks"]);
+    assert_eq!(again.status.code(), Some(1));
+    assert_eq!(
+        stderr(&again),
+        "Error: deleting tasks: database tasks is deleted already: restore it, or write to it\n"
+    );
+    assert_eq!(titles_in(&app(&a)), Vec::<String>::new());
+
+    // The application's next sync deletes it in the other clone too
+    sync_app(&a);
+    assert_eq!(titles_in(&sync_app(&b)), Vec::<String>::new());
+    assert_eq!(
+        stdout(&sidedb(&b, &["listdbs", "--include-deleted"])),
+        "tasks\tdeleted\t2 items to restore\n"
+    );
+
+    // Restored from the other clone, and back in both after their syncs
+    let restored = sidedb(&b, &["restoredb", "tasks"]);
+    assert_eq!(
+        stdout(&restored),
+        "restored tasks: 2 items back\n",
+        "{}",
+        stderr(&restored)
+    );
+    assert_eq!(stdout(&sidedb(&b, &["listdbs"])), "tasks\t2 items\n");
+    assert_eq!(titles_in(&sync_app(&b)), ["one", "two"]);
+    assert_eq!(titles_in(&sync_app(&a)), ["one", "two"]);
+
+    let again = sidedb(&b, &["restoredb", "tasks"]);
+    assert_eq!(
+        stderr(&again),
+        "Error: restoring tasks: database tasks isn't deleted: there is nothing to restore\n"
+    );
+    let unknown = sidedb(&b, &["deletedb", "ghost"]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert_eq!(
+        stderr(&unknown),
+        "Error: deleting ghost: no database ghost in this repository\n"
+    );
+    // The working tree never saw any of it
+    assert_eq!(git(&a, &["status", "--porcelain", "--ignored"]), "");
 }
 
 #[test]
@@ -564,7 +659,7 @@ fn wrong_arguments_print_the_usage() {
         // clap's error, then the usage or a pointer to --help
         let said = stderr(&output);
         assert!(
-            said.starts_with("error: ") || said.starts_with("Read the sidedb"),
+            said.starts_with("error: ") || said.starts_with("A git repository's"),
             "{args:?}: {said}"
         );
         assert!(
@@ -589,10 +684,11 @@ fn help_and_version_are_printed() {
         assert!(help.contains(flag), "{flag}: {help}");
     }
     let main_help = stdout(&sidedb(Path::new("."), &["--help"]));
-    assert!(
-        main_help.contains("listdbs") && main_help.contains("log"),
-        "{main_help}"
-    );
+    for command in ["listdbs", "deletedb", "restoredb", "export", "log"] {
+        assert!(main_help.contains(command), "{command}: {main_help}");
+    }
+    let listdbs_help = stdout(&sidedb(Path::new("."), &["listdbs", "--help"]));
+    assert!(listdbs_help.contains("--include-deleted"), "{listdbs_help}");
     let export_help = stdout(&sidedb(Path::new("."), &["export", "--help"]));
     assert!(
         export_help.contains("--at <COMMIT or TAG>"),

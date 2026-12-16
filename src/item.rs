@@ -32,6 +32,11 @@ pub(crate) const COUNTER_PREFIX: &str = "counter:";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ItemId(Uuid);
 
+impl ItemId {
+    /// The database's own record (design §3.6): the nil UUID, which no item has.
+    pub(crate) const DATABASE: Self = Self(Uuid::nil());
+}
+
 /// A link's own ID, a UUID v7, so links two replicas add concurrently never collide; a UUID v8 for a link a migration
 /// adds, the same on every replica (design §2.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

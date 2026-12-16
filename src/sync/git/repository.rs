@@ -174,8 +174,9 @@ impl GitRepository {
         let mut found = Vec::new();
         for (data_ref, commit) in refs {
             let tree = self.git(&["ls-tree", "-r", "-z", &commit, "--", "items", "store.json"])?;
-            let listing = TreeListing::parse(&tree.stdout);
+            let mut listing = TreeListing::parse(&tree.stdout);
             if let Some(store_json) = listing.store_json {
+                listing.items.retain(|(id, _)| *id != ItemId::DATABASE);
                 found.push((data_ref, commit, store_json, listing.items));
             }
         }
@@ -411,6 +412,8 @@ impl GitRepository {
         let tree = self.git(&["ls-tree", "-r", "-z", &commit, "--", "items", "store.json"])?;
         let mut listing = TreeListing::parse(&tree.stdout);
         let store_json = listing.store_json.ok_or(refuse(RevisionRefusal::NoStore))?;
+        // The database's own record is sidedb's, never an item (design §3.6)
+        listing.items.retain(|(id, _)| *id != ItemId::DATABASE);
         let bytes = cat_blobs(&*self.git, &[&store_json])?
             .pop()
             .map(|(_, bytes)| bytes)
@@ -538,7 +541,9 @@ fn parse_log(stdout: &[u8]) -> Result<Vec<DataCommit>, TransportError> {
         let mut items = BTreeSet::new();
         while rest.first() == Some(&b':') {
             log_field(&mut rest, "raw entry")?;
-            if let Some(item) = item_of_path(&log_field(&mut rest, "path")?) {
+            if let Some(item) = item_of_path(&log_field(&mut rest, "path")?)
+                && item != ItemId::DATABASE
+            {
                 items.insert(item);
             }
         }

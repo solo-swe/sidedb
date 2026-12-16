@@ -51,7 +51,15 @@ pub(super) fn targets<'a>(
     past: &'a PastState,
     ids: Option<&[ItemId]>,
 ) -> Result<Vec<Target<'a>>> {
-    let refused: BTreeSet<ItemId> = past.refused().iter().map(|r| r.item).collect();
+    // A set-aside document, the database's record among them, is left as it is: a deletion's, undone by a restore
+    // (design §3.6)
+    let refused: BTreeSet<ItemId> = past
+        .refused()
+        .iter()
+        .map(|r| r.item)
+        .chain([ItemId::DATABASE])
+        .chain(db::set_aside_versions(tx)?.into_iter().map(|(id, _)| id))
+        .collect();
     let find = |id: ItemId| {
         past.items
             .binary_search_by_key(&id, |(item, ..)| *item)

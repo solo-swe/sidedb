@@ -1,0 +1,129 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use super::{DatabaseSummary, delete_with, restore_with, summaries_in};
+use crate::changes::Since;
+use crate::clock::SystemClock;
+use crate::{Change, Error, FieldType, KindSchema, Schema, Store};
+
+fn schema() -> Schema {
+    Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar))
+}
+
+fn tempdir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "sidedb-databases-{}-{}",
+        std::process::id(),
+        crate::ItemId::generate()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A store named `name` in a folder of its own under `stores`, with `items` items.
+fn named(stores: &Path, folder: &str, name: &str, items: usize) -> (PathBuf, Store) {
+    let folder = stores.join(folder);
+    let mut store = Store::open_named(&folder, name, schema()).unwrap();
+    for n in 0..items {
+        store
+            .put(Change::create("task").set("title", format!("task {n}")))
+            .unwrap();
+    }
+    (folder, store)
+}
+
+fn summary(name: &str, items: usize, deleted: bool, restorable: usize) -> DatabaseSummary {
+    DatabaseSummary {
+        name: name.to_owned(),
+        items,
+        deleted,
+        restorable,
+    }
+}
+
+#[test]
+fn the_named_stores_are_listed_by_name_and_anything_else_is_left_out() {
+    let stores = tempdir();
+    assert_eq!(summaries_in(&stores.join("missing")).unwrap(), Vec::new());
+    named(&stores, "b", "notes", 0);
+    named(&stores, "a", "tasks", 2);
+    // A store without a name (Store::open), a folder without a store, one with junk, and a stray file
+    Store::open(stores.join("c"), schema()).unwrap();
+    std::fs::create_dir_all(stores.join("d")).unwrap();
+    std::fs::create_dir_all(stores.join("e")).unwrap();
+    std::fs::write(super::database_in(&stores.join("e")), b"not a database").unwrap();
+    std::fs::write(stores.join("versions-0123"), b"").unwrap();
+    assert_eq!(
+        summaries_in(&stores).unwrap(),
+        vec![summary("notes", 0, false, 0), summary("tasks", 2, false, 0)]
+    );
+    // A store keeps the name it was last opened by
+    named(&stores, "b", "renamed", 0);
+    assert_eq!(summaries_in(&stores).unwrap()[0].name, "renamed");
+}
+
+#[test]
+fn a_database_is_deleted_and_restored_by_name_and_its_application_sees_both() {
+    let stores = tempdir();
+    let (folder, mut app) = named(&stores, "a", "tasks", 3);
+    let since = app.changes(Since::Now, Duration::ZERO).unwrap().cursor;
+
+    assert_eq!(delete_with(&folder, "tasks", &SystemClock).unwrap(), 3);
+    assert_eq!(
+        summaries_in(&stores).unwrap(),
+        vec![summary("tasks", 0, true, 3)]
+    );
+    assert!(matches!(
+        delete_with(&folder, "tasks", &SystemClock),
+        Err(Error::DatabaseDeleted(name)) if name == "tasks"
+    ));
+    // The application open on it hears of it
+    let changes = app.changes(Since::After(since), Duration::ZERO).unwrap();
+    assert_eq!(changes.items.len(), 3);
+    assert!(changes.items.iter().all(|c| c.deleted));
+
+    assert_eq!(restore_with(&folder, "tasks", &SystemClock).unwrap(), 3);
+    // Listed with its items at once, though its application brings them back when it next looks
+    assert_eq!(
+        summaries_in(&stores).unwrap(),
+        vec![summary("tasks", 3, false, 0)]
+    );
+    let back = app
+        .changes(Since::After(changes.cursor), Duration::ZERO)
+        .unwrap();
+    assert_eq!(back.items.len(), 3);
+    assert!(back.items.iter().all(|c| !c.deleted));
+    assert!(matches!(
+        restore_with(&folder, "tasks", &SystemClock),
+        Err(Error::DatabaseNotDeleted(name)) if name == "tasks"
+    ));
+}
+
+#[test]
+fn a_database_no_application_opened_is_refused_by_name() {
+    let stores = tempdir();
+    let folder = stores.join("none");
+    assert!(matches!(
+        delete_with(&folder, "ghost", &SystemClock),
+        Err(Error::DatabaseNotFound(name)) if name == "ghost"
+    ));
+    assert!(matches!(
+        restore_with(&folder, "ghost", &SystemClock),
+        Err(Error::DatabaseNotFound(_))
+    ));
+    assert!(!folder.exists());
+}
+
+#[test]
+fn a_deleted_database_is_opened_empty_and_a_restore_comes_back_at_the_next_open() {
+    let stores = tempdir();
+    let (folder, app) = named(&stores, "a", "tasks", 2);
+    drop(app);
+    super::delete_in(&folder, "tasks").unwrap();
+    let app = Store::open_named(&folder, "tasks", schema()).unwrap();
+    assert_eq!(app.query(&crate::Query::kind("task")).unwrap().len(), 0);
+    drop(app);
+    super::restore_in(&folder, "tasks").unwrap();
+    let app = Store::open_named(&folder, "tasks", schema()).unwrap();
+    assert_eq!(app.query(&crate::Query::kind("task")).unwrap().len(), 2);
+}

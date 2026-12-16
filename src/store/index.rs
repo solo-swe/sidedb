@@ -192,6 +192,20 @@ pub(crate) fn write(
     Ok(former_targets)
 }
 
+/// Removes every row of the item, its derived fields and events included: for an item set aside (design §3.6).
+pub(crate) fn remove(tx: &Transaction<'_>, id: ItemId) -> Result<()> {
+    let key = id.to_string();
+    tx.execute(
+        "DELETE FROM search WHERE rowid IN (SELECT row FROM search_rows WHERE item = ?1)",
+        [&key],
+    )?;
+    for table in ["search_rows", "link_index", "field_index", "events"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE item = ?1"), [&key])?;
+    }
+    tx.execute("DELETE FROM item_index WHERE id = ?1", [&key])?;
+    Ok(())
+}
+
 /// Replaces the item's derived fields and events with `derived`'s: only the fields its kind declares.
 pub(crate) fn write_derived(
     tx: &Transaction<'_>,
