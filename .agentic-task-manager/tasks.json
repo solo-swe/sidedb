@@ -863,7 +863,7 @@
       "description": "AGENTS.md: a unit test tests its unit alone; what it integrates with is replaced by a fake behind a trait that names something real. The rules are SDB-20's (CR-1, c7).\n\n## Change\n- A clock trait (now: `now_millis` in sync, the folder lock's staleness), with the system clock in use and a mock in tests.\n- A git command runner trait behind `GitTransport`, so its logic (listing, fetching only when the ref moved, the commit and push, conflicts and retries, the replicas file, `store.json` checks, errors from git) is unit tested against a mocked git. Real git stays in `tests/`.\n- `mockall` (approved as a dev-dependency) for the mocks where a hand-written fake isn't simpler.\n- Unit tests for every case the sync and the transports have: each failure and refusal, empty, one and many items, at and past each limit, and where two meet.\n\n## Done when\nEvery unit's tests run without real git, the real clock or a process, each case listed above has a test, and all unit tests together still run in about 1 s.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "blocked",
       "dependencies": [
         "01a27c42-3574-7555-8048-91acc2c76c5d"
       ],
@@ -874,7 +874,7 @@
         "src/store/sync.rs"
       ],
       "created_at": "2026-12-16T00:30:43Z",
-      "updated_at": "2026-12-16T02:54:45Z",
+      "updated_at": "2026-12-16T03:28:39Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -886,7 +886,7 @@
       "sprint": "0.1",
       "review": "async",
       "number": 15,
-      "started_at": "2026-12-16T02:40:31Z",
+      "started_at": "2026-12-16T03:28:13Z",
       "started_by": "claude:dfa9ff76",
       "started_by_person": {
         "name": "Hakan Serce",
@@ -899,16 +899,32 @@
           "ref": "CR-7"
         }
       ],
-      "review_requested_at": "2026-12-16T02:54:45Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-16T02:54:45Z",
           "kind": "review",
           "text": "CR-7: SDB-15: a clock and a git runner behind traits, the sync unit tested against fakes",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-16T03:28:02Z",
+          "kind": "note",
+          "text": "Approved: in CR-7 (round 1)",
+          "by": "Hakan Serce"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-16T02:54:45Z",
+          "to": "2026-12-16T03:28:02Z",
+          "outcome": "approved"
+        }
+      ],
+      "waiting_on": "user",
+      "questions": [
+        "You approved CR-7, with no changes since. atm loop next handed SDB-15 back to in progress before it was marked done, and atm now refuses done without a new review. Mark it done yourself with atm task state SDB-15 done, or tell me to open a review of the same commit, 2cf7d7b."
+      ],
+      "blocked_at": "2026-12-16T03:28:39Z"
     },
     {
       "id": "01a27c42-3574-7555-8048-91ae500a8f0f",

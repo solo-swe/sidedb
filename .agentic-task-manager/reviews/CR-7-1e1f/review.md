@@ -2,12 +2,12 @@
 id = "01a27cc6-12bf-70e5-b902-cc4330551e1f"
 number = 7
 title = "SDB-15: a clock and a git runner behind traits, the sync unit tested against fakes"
-status = "open"
+status = "approved"
 tasks = ["SDB-15"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T02:54:45Z
-updated = 2026-12-16T02:54:45Z
+updated = 2026-12-16T03:28:02Z
 +++
 
 ## What changed
