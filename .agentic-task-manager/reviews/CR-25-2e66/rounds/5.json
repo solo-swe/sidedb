@@ -1,0 +1,31 @@
+{
+  "number": 5,
+  "kind": {
+    "kind": "commits",
+    "base": "6165e8e0744d8a49ddf08313fbe326e4e4618674",
+    "head": "c1b5a1da6f0f4c63470593433df2cb713f2268d0",
+    "commits": [
+      "af5a2ce9e4c120c5f82aaff777a97669a45d0a9d",
+      "c1b5a1da6f0f4c63470593433df2cb713f2268d0"
+    ]
+  },
+  "files": [
+    {
+      "path": "README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "docs/adr/ADR-004-the-schema-lives-in-the-database.md",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T21:04:00Z"
+}

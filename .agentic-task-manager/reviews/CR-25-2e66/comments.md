@@ -91,3 +91,17 @@
       - the record left out of `GitRepository` listings, exports, `database_at` and `log`.
     - Integration (real git): `listdbs`, `deletedb` and `restoredb` across two clones and a bare remote. Deleted in one clone, gone in the other after its sync, restored from the second, back in both. Error messages for unknown, already-deleted and not-deleted databases; the working tree stays clean.
     - `cargo make compose-test`: 7 of 7 pass.
+  - **claude:dfa9ff76** · 2026-12-16T21:04:00Z · c9
+    ADR-004 is in c1b5a1d: [the schema lives in the database, and sidedb migrates by lenses](docs/adr/ADR-004-the-schema-lives-in-the-database.md). It follows from the chat on this thread: sidedb has to work without an application, sync included.
+
+    - **Schema as data:** a chain of versions in a document of its own, synced with the items (in the database ref's tree, so one push carries data and schema). Set with `sidedb setschema <name> <file>` or `Store::set_schema`.
+    - **Migration by lenses (Jazz v2, Cambria), not additive-only:** add, drop, rename and convert fields and kinds. A lens runs both ways, and items are translated when read, never rewritten, so replicas on any two published versions read each other and a dropped field loses nothing.
+    - **Stable keys:** a field keeps the key it was created with, so a rename touches only the schema (as Iceberg's field IDs do).
+    - **Refused:** converting text or counters, a `convert` without both mappings, optional to required without a default.
+    - `derive` and `resolve` stay application hooks; `Hook::migrate`, the kind versions and `remigrate` go.
+
+    Design: a note at the top of §2.6, the schema from a remote in §5, decision 7 in §8. The README now opens with "sidedb is a local-first database that lives inside a git repository and stays out of your working folders."
+
+    Not built yet. Still open: where the `sidedb` command syncs to (a ref named from the database?) and when (sync before each command when due, configurable?).
+
+    Docs only, so no tests ran for this round.
