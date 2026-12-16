@@ -1317,7 +1317,8 @@
         "01a27d80-978e-7390-96d2-7ccb8741ade6",
         "01a27ddc-804f-755b-a4f4-fb8dd7c0c999",
         "01a27ddc-804f-755b-a4f4-fb8e8a3ca53d",
-        "01a27ddc-804f-755b-a4f4-fb8fd66d8548"
+        "01a27ddc-804f-755b-a4f4-fb8fd66d8548",
+        "01a28120-9ce3-7378-961b-19b6f69a4fb4"
       ],
       "files": [
         "Cargo.toml",
@@ -1326,7 +1327,7 @@
         "RELEASING.md"
       ],
       "created_at": "2026-12-16T00:32:17Z",
-      "updated_at": "2026-12-16T19:34:57Z",
+      "updated_at": "2026-12-16T23:23:21Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -2823,14 +2824,28 @@
       "description": "Today derived fields and events come from the application's `Hook::derive`, Rust code compiled into the application. sidedb can only derive in a process where that application runs: the `sidedb` command, or any other reader, can't compute them. Declare them in the schema instead, as [CEL](https://cel.dev) expressions kept in the database with its versions (ADR-004), so sidedb computes them wherever it opens the database.\n\n## Decide first\n- **The dependency:** propose a CEL implementation before adding it (AGENTS.md), with its license, its size and the alternatives: a Rust CEL crate (cel-rust), another embedded expression language, or a small language of sidedb's own.\n- **An ADR:** what replaces `Hook::derive`, and what stays code. `Hook::resolve` (concurrent writes) and any rule CEL can't say. Whether `Hook` stays alongside expressions for a release.\n\n## Scope\n- **In the schema:** a derived field is a name and an expression over the item and its neighbors one link away, as `Hook::derive` sees them. For example, `open_subtasks` counts incoming `subtask_of` links from items not done. An event is a condition plus its time and text expressions.\n- **Lens operations** to add, change and drop a derived field or an event. In JSON and in Rust, checked when the version is added. An expression that doesn't compile refuses the version.\n- **Evaluation is bounded:** a cost or step limit per expression. Expressions come from a remote and are untrusted (design §5): update §5.\n- **The index** derives with the expressions of the version it is built for. A store at another version derives with its own.\n- **The example** moves `open_subtasks` and the `completed` event from `Rules::derive` to the schema.\n- **The schema guide** (`docs/SideDBSchemaGuide.md`) gets a section on derived fields, with examples.\n\n## Tests\n- Unit: each expression form; refusals (doesn't compile, wrong type, over its cost); derivation after writes and merges; neighbors.\n- Fuzz: expressions in versions from a remote.\n- Integration: the `sidedb` command and an application derive the same values from one database.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [],
       "files": [],
       "created_at": "2026-12-16T23:12:07Z",
-      "updated_at": "2026-12-16T23:12:07Z",
+      "updated_at": "2026-12-16T23:23:19Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
-      "number": 38
+      "number": 38,
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-16T23:23:19Z"
+        }
+      ],
+      "sprint": "0.1",
+      "review": "async",
+      "started_at": "2026-12-16T23:23:19Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     }
   ]
 }
