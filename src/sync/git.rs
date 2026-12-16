@@ -144,6 +144,15 @@ impl GitTransport {
         Ok(transport)
     }
 
+    /// [`GitTransport::for_database`], running its commands through `git`.
+    pub(crate) fn for_database_with_git(
+        git: Box<dyn Git>,
+        name: &str,
+    ) -> Result<Self, TransportError> {
+        let remote = database_remote(&*git, name)?;
+        Self::with_git(git, remote, database_ref(name))
+    }
+
     /// The author and committer of its commits: the person the application runs for. Without it, git's own
     /// configuration decides.
     #[must_use]
@@ -687,6 +696,23 @@ impl GitTransport {
 fn store_folder(git: &dyn Git, name: &str) -> Result<PathBuf, TransportError> {
     let hash = fnv1a(format!("sidedb store\0{name}").as_bytes());
     Ok(stores_folder(git)?.join(format!("{hash:016x}")))
+}
+
+/// The ref the database `name` syncs through, on every remote: sidedb's to choose, never the application's.
+fn database_ref(name: &str) -> String {
+    format!("refs/sidedb/db/{name}")
+}
+
+/// The remote the database `name` syncs with: `sidedb.<name>.remote` in git's configuration, `origin` without one.
+fn database_remote(git: &dyn Git, name: &str) -> Result<String, TransportError> {
+    let key = format!("sidedb.{name}.remote");
+    let output = checked(
+        git,
+        &["config", "--get", "--default", "origin", &key],
+        None,
+        &[],
+    )?;
+    Ok(text(&output))
 }
 
 /// The folder of the clone's stores, each in a folder of its own.

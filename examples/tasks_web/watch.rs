@@ -14,7 +14,7 @@ use crate::model;
 #[derive(Debug, Clone)]
 pub enum SyncTarget {
     Folder(PathBuf),
-    /// The repository's `origin`, at `refs/tasks/data`, as the CLI's `--sync` does
+    /// The repository's remote, as the CLI's `--sync` does
     Git,
 }
 
@@ -96,7 +96,7 @@ pub fn run(
             store.sync_through(FolderTransport::new(folder), SyncPolicy::default())?;
         }
         Some(SyncTarget::Git) => store.sync_through(
-            GitTransport::new(repo, "origin", "refs/tasks/data")?.with_message("tasks: sync"),
+            GitTransport::for_database(repo, model::NAME)?.with_message("tasks: sync"),
             SyncPolicy::default(),
         )?,
         None => {}

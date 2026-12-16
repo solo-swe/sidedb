@@ -30,7 +30,7 @@ struct Cli {
     /// The port on 127.0.0.1; 0 picks a free one
     #[arg(long, default_value_t = 8080)]
     port: u16,
-    /// Sync through the repository's `origin` and `refs/tasks/data` whenever a sync is due
+    /// Sync through the repository's remote (`origin`) whenever a sync is due
     #[arg(long, conflicts_with = "sync_folder")]
     sync: bool,
     /// Sync through this shared folder whenever a sync is due

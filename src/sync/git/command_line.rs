@@ -82,6 +82,19 @@ impl GitTransport {
             data_ref.into(),
         )
     }
+
+    /// The database `name` of the clone at `repo` (as [`Store::open_in_repository`] names it), synced through a ref
+    /// sidedb names after it, `refs/sidedb/db/<name>`, on `origin`; `git config sidedb.<name>.remote <remote>` names
+    /// another remote.
+    ///
+    /// [`Store::open_in_repository`]: crate::Store::open_in_repository
+    ///
+    /// # Errors
+    /// [`TransportError::Git`] when `repo` isn't a git repository, git can't read its configuration, or `name` makes no
+    /// valid ref.
+    pub fn for_database(repo: impl Into<PathBuf>, name: &str) -> Result<Self, TransportError> {
+        Self::for_database_with_git(Box::new(GitCommandLine { repo: repo.into() }), name)
+    }
 }
 
 impl crate::Store {
@@ -153,5 +166,15 @@ impl GitRepository {
     /// The databases of the git repository at `repo` (a clone, or any folder in one), read from `source`.
     pub fn new(repo: impl Into<PathBuf>, source: RefSource) -> Self {
         Self::with_git(Box::new(GitCommandLine { repo: repo.into() }), source)
+    }
+
+    /// The history the database `name` of the clone at `repo` shares, as the clone's last sync with its remote (as
+    /// [`GitTransport::for_database`] picks it) left it: no network, and nothing written. Read it with
+    /// [`GitRepository::database`].
+    ///
+    /// # Errors
+    /// [`TransportError::Git`] when `repo` isn't a git repository or git can't read its configuration.
+    pub fn last_sync_of(repo: impl Into<PathBuf>, name: &str) -> Result<Self, TransportError> {
+        Self::last_sync_of_with_git(Box::new(GitCommandLine { repo: repo.into() }), name)
     }
 }

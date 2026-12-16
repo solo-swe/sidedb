@@ -151,6 +151,28 @@ impl GitRepository {
         Self { git, source }
     }
 
+    /// [`GitRepository::last_sync_of`], running its commands through `git`.
+    pub(crate) fn last_sync_of_with_git(
+        git: Box<dyn Git>,
+        name: &str,
+    ) -> Result<Self, TransportError> {
+        let remote = super::database_remote(&*git, name)?;
+        Ok(Self::with_git(git, RefSource::LastSync(remote)))
+    }
+
+    /// The database `name` (as [`Store::open_in_repository`](crate::Store::open_in_repository) names it) among the
+    /// source's refs, at the ref sidedb syncs it through; `None` when the source holds none.
+    ///
+    /// # Errors
+    /// As [`GitRepository::databases`].
+    pub fn database(&self, name: &str) -> Result<Option<GitDatabase>, TransportError> {
+        let wanted = super::database_ref(name);
+        Ok(self
+            .databases()?
+            .into_iter()
+            .find(|database| database.data_ref == wanted))
+    }
+
     /// Where it reads the refs.
     #[must_use]
     pub fn source(&self) -> &RefSource {

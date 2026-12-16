@@ -277,6 +277,61 @@ fn the_copies_read_are_where_a_transport_syncing_with_the_remote_keeps_them() {
 }
 
 #[test]
+fn a_database_is_found_by_name_in_the_last_sync_with_its_configured_remote() {
+    let git = ScriptedGit::default();
+    git.expect(
+        &[
+            "config",
+            "--get",
+            "--default",
+            "origin",
+            "sidedb.tasks.remote",
+        ],
+        prints("origin\n"),
+    );
+    let repo = GitRepository::last_sync_of_with_git(Box::new(git.clone()), "tasks").unwrap();
+    assert_eq!(repo.source(), &RefSource::LastSync("origin".into()));
+    let list = |git: &ScriptedGit| {
+        git.expect(
+            &[
+                "for-each-ref",
+                "--format=%(objectname) %(refname)",
+                "--",
+                SYNCED,
+            ],
+            prints(&format!(
+                "{C1} {SYNCED}/sidedb/db/notes\n{C2} {SYNCED}/sidedb/db/tasks\n"
+            )),
+        );
+        expect_tree(git, C1, &items(1), STORE_JSON);
+        expect_tree(git, C2, &items(2), STORE_JSON);
+        git.expect(&["cat-file", "--batch"], Answer::Objects);
+    };
+    list(&git);
+    let tasks = repo.database("tasks").unwrap().unwrap();
+    assert_eq!(
+        (tasks.data_ref(), tasks.commit(), tasks.items()),
+        ("refs/sidedb/db/tasks", C2, 2)
+    );
+    list(&git);
+    assert_eq!(repo.database("other").unwrap(), None);
+    git.assert_done();
+    // A configuration git can't read fails
+    let git = ScriptedGit::default();
+    git.expect(
+        &[
+            "config",
+            "--get",
+            "--default",
+            "origin",
+            "sidedb.tasks.remote",
+        ],
+        Answer::Fails("fatal: bad config"),
+    );
+    assert!(GitRepository::last_sync_of_with_git(Box::new(git), "tasks").is_err());
+}
+
+#[test]
 fn a_clone_that_never_synced_has_no_copies() {
     let git = ScriptedGit::default();
     git.expect(

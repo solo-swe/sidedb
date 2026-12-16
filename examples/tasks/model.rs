@@ -74,9 +74,12 @@ pub fn schema_at(version: u32) -> Schema {
         .hook(Rules)
 }
 
+/// The database's name: what sidedb keeps and syncs the tasks by, and what `sidedb listdbs` lists.
+pub const NAME: &str = "tasks";
+
 /// Opens (or creates) the tasks of the git repository `repo` (any folder in it): sidedb keeps them for the repository.
 pub fn open(repo: &Path) -> anyhow::Result<Store> {
-    Store::open_in_repository(repo, "tasks", schema())
+    Store::open_in_repository(repo, NAME, schema())
         .with_context(|| format!("opening the tasks of {}", repo.display()))
 }
 

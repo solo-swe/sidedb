@@ -141,8 +141,9 @@ Changes are kept here."). Changes another clone pushes appear once the watch pul
 
 ## Two replicas
 
-Two clones of a repository are two replicas. Each edits on its own, and `sync` merges them through a ref of their
-remote, away from its branches: `refs/tasks/data` in `origin` (`--remote` and `--ref` change them).
+Two clones of a repository are two replicas. Each edits on its own, and `sync` merges them through their remote,
+`origin`, away from its branches: sidedb keeps the tasks in a ref of its own there, named after the database.
+`git config sidedb.tasks.remote <remote>` syncs through another remote.
 
 With a bare repository and two clones of it, one per person:
 

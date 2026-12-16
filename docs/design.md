@@ -430,8 +430,10 @@ fails (offline, rejected) leaves the replica as it was, and the next one picks u
 
 ### 3.2 The git-ref transport
 
-- **The ref:** one ref outside `refs/heads/` (atm: `refs/atm/data`), so CI and branch rules don't apply; the
-  application names it, configurable for hosts that refuse custom refs.
+- **The ref:** one ref outside `refs/heads/`, so CI and branch rules don't apply. **sidedb names it after the
+  database,** `refs/sidedb/db/<name>`, on `origin`; `git config sidedb.<name>.remote <remote>` names another remote
+  (CR-25: `GitTransport::for_database(repo, name)`). An application names its database, never a ref, as it names
+  no file (ADR-002). `GitTransport::new(repo, remote, ref)` stays, for a ref chosen by hand.
 - **The ref's tree:** one blob per item, each a Loro snapshot of that item, in fan-out folders:
   `items/<the ID's last two hex digits>/<id>.loro`. There is also `store.json`, holding the store's format version,
   its fan-out, the encoding's Loro version and the replicas' last known versions (§4.2).
@@ -1254,7 +1256,8 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   `Store::watch`, `watching`, `sync_if_due`, `Update` and `Notice`, over `Store::changes`, `sync_through`,
   `SyncPolicy`, `Since`, `Cursor`, `Changes`, `ItemChange`, `ChangeSource` and `SyncStatus` (§3.5). And (CR-25)
   `Store::databases_in_repository`, `delete_in_repository` and `restore_in_repository`, `DatabaseSummary`, and the
-  errors `DatabaseNotFound`, `DatabaseDeleted` and `DatabaseNotDeleted` (§3.6).
+  errors `DatabaseNotFound`, `DatabaseDeleted` and `DatabaseNotDeleted` (§3.6); `GitTransport::for_database`,
+  `GitRepository::last_sync_of` and `GitRepository::database`, by the database's name (§3.2).
 - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
 
 ## 7. Implementation, in order

@@ -281,6 +281,71 @@ fn a_store_is_kept_in_the_git_folder_under_a_hash_of_its_name() {
 }
 
 #[test]
+fn a_database_syncs_through_a_ref_named_after_it_with_the_remote_git_config_names() {
+    let dir = GitDir::new();
+    // git prints the default, origin, when the configuration names none
+    for (configured, remote) in [("origin\n", "origin"), ("upstream\n", "upstream")] {
+        let git = ScriptedGit::default();
+        git.expect(
+            &[
+                "config",
+                "--get",
+                "--default",
+                "origin",
+                "sidedb.tasks.remote",
+            ],
+            prints(configured),
+        );
+        git.expect(&["check-ref-format", "refs/sidedb/db/tasks"], prints(""));
+        git.expect(
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            prints(&dir.0.display().to_string()),
+        );
+        let t = GitTransport::for_database_with_git(Box::new(git.clone()), "tasks").unwrap();
+        git.assert_done();
+        assert_eq!(
+            (t.remote.as_str(), t.data_ref.as_str()),
+            (remote, "refs/sidedb/db/tasks")
+        );
+    }
+    // A configuration git can't read, and a name that makes no ref, fail with git's message
+    let git = ScriptedGit::default();
+    git.expect(
+        &[
+            "config",
+            "--get",
+            "--default",
+            "origin",
+            "sidedb.tasks.remote",
+        ],
+        Answer::Fails("fatal: bad config line 1"),
+    );
+    assert!(matches!(
+        GitTransport::for_database_with_git(Box::new(git), "tasks"),
+        Err(TransportError::Git { command, stderr }) if command == "config" && stderr == "fatal: bad config line 1"
+    ));
+    let git = ScriptedGit::default();
+    git.expect(
+        &[
+            "config",
+            "--get",
+            "--default",
+            "origin",
+            "sidedb.a..b.remote",
+        ],
+        prints("origin\n"),
+    );
+    git.expect(
+        &["check-ref-format", "refs/sidedb/db/a..b"],
+        Answer::Fails("fatal: bad ref"),
+    );
+    assert!(matches!(
+        GitTransport::for_database_with_git(Box::new(git), "a..b"),
+        Err(TransportError::Git { command, .. }) if command == "check-ref-format"
+    ));
+}
+
+#[test]
 fn each_remote_has_its_own_tracking_ref_outside_the_data_ref() {
     let dir = GitDir::new();
     let origin = open(&ScriptedGit::default(), &dir);

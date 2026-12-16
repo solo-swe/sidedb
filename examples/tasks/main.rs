@@ -15,7 +15,7 @@ use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use model::{Date, Due, Edit, NewTask, Project, Task, TaskFilter, TaskUpdate};
 use sidedb::{
-    CommitId, FolderTransport, GitRepository, GitTransport, ItemId, RefSource, RevertReport, Store,
+    CommitId, FolderTransport, GitRepository, GitTransport, ItemId, RevertReport, Store,
     SyncPolicy, SyncReport,
 };
 
@@ -25,7 +25,7 @@ struct Cli {
     /// The git repository the tasks belong to (any folder in it)
     #[arg(short = 'C', value_name = "REPO", default_value = ".", global = true)]
     repo: PathBuf,
-    /// Sync through the repository's `origin` and `refs/tasks/data` whenever a sync is due, after each command
+    /// Sync through the repository's remote (`origin`) whenever a sync is due, after each command
     #[arg(long, global = true, conflicts_with = "sync_folder")]
     sync: bool,
     /// Sync through this shared folder whenever a sync is due, after each command
@@ -144,31 +144,14 @@ struct UpdateArgs {
 
 #[derive(Debug, Args)]
 struct SyncArgs {
-    /// The repository's remote to sync through, by name or URL
-    #[arg(long, default_value = "origin", conflicts_with = "folder")]
-    remote: String,
-    /// The ref the tasks are kept in
-    #[arg(
-        long = "ref",
-        value_name = "REF",
-        default_value = "refs/tasks/data",
-        conflicts_with = "folder"
-    )]
-    data_ref: String,
-    /// Through a folder the replicas share instead
+    /// Through a folder the replicas share, instead of the repository's remote
     #[arg(long, value_name = "FOLDER")]
     folder: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
 struct RevertArgs {
-    /// The repository's remote, by name or URL
-    #[arg(long, default_value = "origin")]
-    remote: String,
-    /// The ref the tasks are kept in
-    #[arg(long = "ref", value_name = "REF", default_value = "refs/tasks/data")]
-    data_ref: String,
-    /// A commit of the ref (`sidedb log` lists them) or a tag
+    /// A commit the tasks' sync shared (`sidedb log` lists them), or a tag
     #[arg(long, value_name = "COMMIT_OR_TAG")]
     to: String,
 }
@@ -198,7 +181,7 @@ fn sync_if_due(
 ) -> anyhow::Result<Option<String>> {
     match (git, folder) {
         (true, _) => store.sync_through(
-            GitTransport::new(repo, "origin", "refs/tasks/data")?.with_message("tasks: sync"),
+            GitTransport::for_database(repo, model::NAME)?.with_message("tasks: sync"),
             SyncPolicy::default(),
         )?,
         (false, Some(folder)) => {
@@ -380,12 +363,10 @@ fn before_last(store: &Store, id: ItemId) -> anyhow::Result<CommitId> {
 }
 
 fn revert(store: &mut Store, repo: &Path, args: &RevertArgs) -> anyhow::Result<RevertReport> {
-    let repository = GitRepository::new(repo, RefSource::Remote(args.remote.clone()));
+    let repository = GitRepository::last_sync_of(repo, model::NAME)?;
     let database = repository
-        .databases()?
-        .into_iter()
-        .find(|d| d.data_ref() == args.data_ref)
-        .with_context(|| format!("no tasks in {} on {}", args.data_ref, args.remote))?;
+        .database(model::NAME)?
+        .context("no tasks synced yet: sync first")?;
     let past = repository.past_state(&repository.database_at(&database, &args.to)?)?;
     Ok(store.revert_to(&past, None)?)
 }
@@ -430,8 +411,7 @@ fn sync(store: &mut Store, repo: &Path, args: SyncArgs) -> anyhow::Result<SyncRe
     if let Some(folder) = args.folder {
         return Ok(store.sync(&mut FolderTransport::new(folder))?);
     }
-    let mut transport =
-        GitTransport::new(repo, args.remote, args.data_ref)?.with_message("tasks: sync");
+    let mut transport = GitTransport::for_database(repo, model::NAME)?.with_message("tasks: sync");
     Ok(store.sync(&mut transport)?)
 }
 

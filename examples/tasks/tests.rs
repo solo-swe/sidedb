@@ -817,10 +817,7 @@ fn the_arguments_parse_and_wrong_ones_are_refused() {
     let Command::Sync(sync) = cli.command else {
         panic!()
     };
-    assert_eq!(
-        (sync.remote.as_str(), sync.data_ref.as_str(), sync.folder),
-        ("origin", "refs/tasks/data", None)
-    );
+    assert_eq!(sync.folder, None);
     let cli = Cli::try_parse_from(["tasks", "add", "x", "--sync"]).unwrap();
     assert!(cli.sync);
     // A due date before today starts with a hyphen, and is a value, not a flag
@@ -839,8 +836,9 @@ fn the_arguments_parse_and_wrong_ones_are_refused() {
         &["tasks"][..],
         &["tasks", "add"],
         &["tasks", "add", "x", "--due", "soon"],
-        &["tasks", "sync", "--folder", ".", "--remote", "x"],
-        &["tasks", "sync", "--folder", ".", "--ref", "refs/x"],
+        &["tasks", "sync", "--remote", "x"],
+        &["tasks", "sync", "--ref", "refs/x"],
+        &["tasks", "revert", "--to", "v1", "--remote", "x"],
         &["tasks", "list", "--sync", "--sync-folder", "."],
         &["tasks", "list", "--db", "x.sqlite"],
         &["tasks", "list", "--project", "a", "--inbox"],

@@ -131,6 +131,42 @@ fn a_store_opened_in_a_repository_is_kept_out_of_the_working_tree_one_per_name()
 }
 
 #[test]
+fn a_database_syncs_by_its_name_through_origin_or_the_remote_git_config_names() {
+    let scratch = Scratch::new("by-name");
+    let (origin, other) = (scratch.bare("origin.git"), scratch.bare("other.git"));
+    let (a, b) = (scratch.clone_dir("a"), scratch.clone_dir("b"));
+    git(&a, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&b, &["remote", "add", "elsewhere", other.to_str().unwrap()]);
+    git(&b, &["config", "sidedb.tasks.remote", "elsewhere"]);
+    let sync = |clone: &std::path::Path| {
+        let mut store =
+            sidedb::Store::open_in_repository(clone, "tasks", common::schema()).unwrap();
+        store
+            .put(Change::create("task").set("title", "by name"))
+            .unwrap();
+        let mut transport = GitTransport::for_database(clone, "tasks")
+            .unwrap()
+            .with_author("sidedb test", "test@example.invalid");
+        store.sync(&mut transport).unwrap();
+    };
+    sync(&a);
+    sync(&b);
+    // Each pushed to its own remote, at the ref named after the database
+    for remote in [&origin, &other] {
+        let refs = git(remote, &["for-each-ref", "--format=%(refname)"]);
+        assert_eq!(refs, "refs/sidedb/db/tasks");
+    }
+    // The clone's copy of what it synced is found by name, without the network
+    let synced = sidedb::GitRepository::last_sync_of(&b, "tasks").unwrap();
+    assert_eq!(
+        synced.source(),
+        &sidedb::RefSource::LastSync("elsewhere".into())
+    );
+    assert_eq!(synced.database("tasks").unwrap().unwrap().items(), 1);
+    assert_eq!(synced.database("notes").unwrap(), None);
+}
+
+#[test]
 fn a_remote_ref_deleted_is_pushed_back() {
     let scratch = Scratch::new("deleted");
     let bare = scratch.bare("remote.git");
