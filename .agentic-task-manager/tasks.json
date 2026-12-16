@@ -5,7 +5,7 @@
     "description": "A local-first item store synced with Loro CRDTs over git refs",
     "key": "SDB",
     "format": 2,
-    "next_number": 12,
+    "next_number": 19,
     "id": "820732ab",
     "repository": "https://github.com/solo-swe/sidedb",
     "sprints": [
@@ -580,14 +580,21 @@
         "01a27b0f-7c17-739b-9348-a5848241dff5",
         "01a27b0f-7c17-739b-9348-a585b8ee6d57",
         "01a27b0f-7c17-739b-9348-a58620eca16e",
-        "01a27b0f-7c17-739b-9348-a587a45ebbac"
+        "01a27b0f-7c17-739b-9348-a587a45ebbac",
+        "01a27c42-3574-7555-8048-91aa7bd909e6",
+        "01a27c42-3574-7555-8048-91ab754ce69d",
+        "01a27c42-3574-7555-8048-91acc2c76c5d",
+        "01a27c42-3574-7555-8048-91ad08165ea0",
+        "01a27c42-3574-7555-8048-91ae500a8f0f",
+        "01a27c42-3574-7555-8048-91af6d9cfccd",
+        "01a27c42-3574-7555-8048-91b0b13eadc1"
       ],
       "files": [
         "src/",
         "README.md"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-16T00:04:15Z",
+      "updated_at": "2026-12-16T00:30:52Z",
       "created_by": "claude:04883633",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -611,6 +618,234 @@
       ],
       "blocked_at": "2026-12-15T23:57:45Z",
       "review": "async"
+    },
+    {
+      "id": "01a27c42-3574-7555-8048-91aa7bd909e6",
+      "name": "Windows tests in our own dockur/windows container",
+      "type": "infra",
+      "priority": "P1",
+      "labels": [
+        "testing"
+      ],
+      "description": "Run `cargo make check` on Windows locally, before CI does.\n\n## Change\n- A compose file in `ci/windows/` for a [dockur/windows](https://github.com/dockur/windows) container of this project's own: its own container name, ports and storage folder, set up from scratch (not copied from another project), so it never collides with another instance.\n- A script that copies the repository into the VM (the shared folder dockur offers) and runs `cargo make check` there, with the toolchain and git installed unattended.\n- AGENTS.md says how to start it, run the checks and stop it.\n\n## Limits\nThe machine is shared with other projects. The VM gets at most 4 CPUs, and it never runs while the macOS VM (SDB-18) or the compose tests (SDB-17) do. Stop it when the checks end.\n\n## Notes\nNeeds KVM and about 30 to 40 GB of disk. The first start downloads Windows from Microsoft and installs it unattended.\n\n## Done when\n`cargo make check` passes in the VM, or what fails on Windows is fixed.\n",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "ci/windows/",
+        "AGENTS.md"
+      ],
+      "created_at": "2026-12-16T00:30:43Z",
+      "updated_at": "2026-12-16T00:31:17Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-16T00:30:43Z"
+        }
+      ],
+      "sprint": "0.1",
+      "review": "async",
+      "number": 12
+    },
+    {
+      "id": "01a27c42-3574-7555-8048-91ab754ce69d",
+      "name": "Merge property tests with proptest",
+      "type": "test",
+      "priority": "P1",
+      "labels": [
+        "testing"
+      ],
+      "description": "AGENTS.md's rule: any order of the same changes converges.\n\n## Change\n- `proptest` as a dev-dependency (approved by the user).\n- Generated changes over every field type (scalar, text, list, counter), links, delete and restore, applied on two or three replicas.\n- Properties:\n  - every replica ends with the same item, whatever order the documents are exchanged in;\n  - a sync applied twice changes nothing;\n  - the index agrees with the documents after every merge.\n\n## Done when\nThe properties pass with proptest's default case count, and the regression files it writes are committed when it finds one.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "Cargo.toml",
+        "src/store/",
+        "tests/"
+      ],
+      "created_at": "2026-12-16T00:30:43Z",
+      "updated_at": "2026-12-16T00:30:43Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-16T00:30:43Z"
+        }
+      ],
+      "sprint": "0.1",
+      "review": "async",
+      "number": 13
+    },
+    {
+      "id": "01a27c42-3574-7555-8048-91acc2c76c5d",
+      "name": "No timing assertions: deterministic checks instead",
+      "type": "test",
+      "priority": "P0",
+      "labels": [
+        "testing"
+      ],
+      "description": "No test may depend on how fast the machine is.\n\n## Change\n- `tests/index_speed.rs`: instead of a query under 1 ms, check with SQLite's `EXPLAIN QUERY PLAN` that each query shape uses an index and never scans every item.\n- `tests/git_costs.rs`: instead of a sync under 2 s, count what a sync does (git commands run, remote queries, objects written) and check it follows the change, not the store's size.\n- The timings move to a measurement run by hand, which prints and asserts nothing, so design §3.2 can still be refreshed.\n\n## Done when\nNo test asserts on elapsed time (also `tests/crash.rs` and the folder lock's staleness: checked against a clock it controls).",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "tests/index_speed.rs",
+        "tests/git_costs.rs",
+        "tests/crash.rs",
+        "src/sync/folder.rs"
+      ],
+      "created_at": "2026-12-16T00:30:43Z",
+      "updated_at": "2026-12-16T00:30:43Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-16T00:30:43Z"
+        }
+      ],
+      "sprint": "0.1",
+      "review": "async",
+      "number": 14
+    },
+    {
+      "id": "01a27c42-3574-7555-8048-91ad08165ea0",
+      "name": "Unit tests mock their dependencies, every case covered",
+      "type": "refactor",
+      "priority": "P1",
+      "labels": [
+        "testing"
+      ],
+      "description": "AGENTS.md: a unit test tests its unit alone; what it integrates with is replaced by a fake behind a trait that names something real.\n\n## Change\n- A clock trait (now: `now_millis` in sync, the folder lock's staleness), with the system clock in use and a fake in tests.\n- A git command runner trait behind `GitTransport`, so its logic (listing, fetching only when the ref moved, the commit and push, conflicts and retries, the replicas file, `store.json` checks, errors from git) is unit tested against a fake git. Real git stays in `tests/`.\n- Unit tests for every case the sync and the transports have: each failure and refusal, empty, one and many items, at and past each limit, and where two meet.\n\n## Done when\nEvery unit's tests run without real git, the real clock or a process, and each case listed above has a test.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27c42-3574-7555-8048-91acc2c76c5d"
+      ],
+      "files": [
+        "src/sync.rs",
+        "src/sync/git.rs",
+        "src/sync/folder.rs",
+        "src/store/sync.rs"
+      ],
+      "created_at": "2026-12-16T00:30:43Z",
+      "updated_at": "2026-12-16T00:30:43Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-16T00:30:43Z"
+        }
+      ],
+      "sprint": "0.1",
+      "review": "async",
+      "number": 15
+    },
+    {
+      "id": "01a27c42-3574-7555-8048-91ae500a8f0f",
+      "name": "Coverage measured, its gaps closed",
+      "type": "test",
+      "priority": "P1",
+      "labels": [
+        "testing"
+      ],
+      "description": "Coverage as an indicator of untested cases, not the goal.\n\n## Change\n- `cargo make coverage`, with cargo-llvm-cov (a tool, not a crate dependency), reporting lines and regions.\n- Each uncovered line is either tested (a case that was missed) or left with a reason (code that can't be reached, such as an error SQLite never returns there), written in the review.\n\n## Done when\nCoverage is close to 100% and every gap left has its reason.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27c42-3574-7555-8048-91acc2c76c5d",
+        "01a27c42-3574-7555-8048-91ad08165ea0"
+      ],
+      "files": [
+        "Makefile.toml",
+        "src/",
+        "tests/"
+      ],
+      "created_at": "2026-12-16T00:30:43Z",
+      "updated_at": "2026-12-16T00:30:43Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-16T00:30:43Z"
+        }
+      ],
+      "sprint": "0.1",
+      "review": "async",
+      "number": 16
+    },
+    {
+      "id": "01a27c42-3574-7555-8048-91af6d9cfccd",
+      "name": "Git sync tests over Docker Compose",
+      "type": "test",
+      "priority": "P1",
+      "labels": [
+        "testing"
+      ],
+      "description": "Push, pull and merge between replicas on separate machines, through a git server, as they will be used.\n\n## Change\nA compose setup in `tests/compose/`: a git server container (a bare repository served over the network) and three client containers, each a replica with its own clone and store, driven by a small test program.\n\n## Limits\nThe machine is shared with other projects. All the containers together get at most 4 CPUs (a `cpus` limit on each, adding up to 4 or less), and the setup never runs while a test VM (SDB-12, SDB-18) does. Everything is torn down after the run.\n\n## Cases\n- Simultaneous pushes from all three: conflicts, retries, and every replica converging.\n- Offline edits on one replica, merged when it comes back.\n- The remote data ref rewritten, or deleted.\n- Trimming with a replica that stays away, and its old edit refused as too far behind.\n- A push the server refuses.\n- The server going down in the middle of a sync, and the next sync recovering.\n\n## Done when\n`cargo make compose-test` runs every case and passes.\n",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "tests/compose/",
+        "Makefile.toml"
+      ],
+      "created_at": "2026-12-16T00:30:43Z",
+      "updated_at": "2026-12-16T00:31:17Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-16T00:30:43Z"
+        }
+      ],
+      "sprint": "0.1",
+      "review": "async",
+      "number": 17
+    },
+    {
+      "id": "01a27c42-3574-7555-8048-91b0b13eadc1",
+      "name": "macOS tests in our own dockur/macos container",
+      "type": "infra",
+      "priority": "P2",
+      "labels": [
+        "testing"
+      ],
+      "description": "Run `cargo make check` on macOS locally, as SDB-12 does for Windows.\n\n## Change\n- A compose file in `ci/macos/` for a [dockur/macos](https://github.com/dockur/macos) container of this project's own: its own name, ports and storage.\n- A script that copies the repository into the VM and runs `cargo make check` there.\n- AGENTS.md says how to use it.\n\n## Limits\nThe machine is shared with other projects. The VM gets at most 4 CPUs, and it never runs while the Windows VM (SDB-12) or the compose tests (SDB-17) do. Stop it when the checks end.\n\n## Notes\nApple's license allows macOS in a VM only on Apple hardware; this machine isn't one. The user decides whether to run it before the VM is first started. CI's macOS job stays the reference either way.\n\n## Done when\n`cargo make check` passes in the VM, or what fails on macOS is fixed.\n",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "ci/macos/",
+        "AGENTS.md"
+      ],
+      "created_at": "2026-12-16T00:30:43Z",
+      "updated_at": "2026-12-16T00:31:17Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-16T00:30:43Z"
+        }
+      ],
+      "sprint": "0.1",
+      "review": "async",
+      "number": 18
     }
   ]
 }
