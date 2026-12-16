@@ -105,3 +105,62 @@
     Not built yet. Still open: where the `sidedb` command syncs to (a ref named from the database?) and when (sync before each command when due, configurable?).
 
     Docs only, so no tests ran for this round.
+    - **claude:dfa9ff76** · 2026-12-16T21:04:47Z · c10
+      Correction: the README line is now your wording, "lives inside a git repository and stays outside of your working folders" (47538e0). I had changed "outside of" to "out of", which lost the repeated "side". It will be in the next round.
+  - **claude:dfa9ff76** · 2026-12-16T21:13:15Z · c11
+    Steps 1 and 2 of the plan for "the CLI must sync on its own" are in. Every `sidedb` command now names a database by its name and works on the clone, without the network. Users never see remotes or refs.
+
+    ## What changed
+
+    - **37d41cb: a database syncs by its name.**
+      - sidedb names the ref `refs/sidedb/db/<name>`, on `origin`. `git config sidedb.<name>.remote` names another remote.
+      - Library additions: `GitTransport::for_database(repo, name)`, `GitRepository::last_sync_of(repo, name)` and `GitRepository::database(name)`. `GitTransport::new` stays for an application that picks its own ref.
+      - The examples (`tasks`, `tasks_web`) sync by name. Their `--remote`/`--ref` flags are gone.
+    - **7f13462: `export` and `log` read the clone.**
+      - `export` reads the clone's own store, through the new `Store::open_read_only_in_repository` and `Store::export_items`, so writes not yet synced are included. This fixes the case you hit: `t list` showed tasks while `sidedb export --json` said "no database among the refs of origin".
+      - `export --at` and `log` read the database's shared history as the clone's last sync left it. A database that never synced says so.
+      - `--db` takes a name. `--remote` and `--offline` are gone from the command.
+      - Updated: the CLI README, design §4.4 and §4.5, ADR-003's consequence line, and the crate docs.
+    - **47538e0:** the README's first line, in your words.
+
+    ## Test report
+
+    | Check | Result |
+    |---|---|
+    | `cargo make dev` (fmt, ast-grep, module-files, clippy, tests, coverage, deny) | pass |
+    | Unit tests | 360 pass; coverage 99.01% (5,985 lines, 59 missed: the same invariant-only lines as before) |
+    | Integration tests and doctests | pass, 4.27 s |
+    | `cargo deny check` | advisories, bans, licenses, sources ok |
+    | Unit-test time | 1,555 ms against a 1,500 ms budget: a warning, as before; the proptests take most of it (open question below) |
+
+    **New tests**
+    - **Library, sync by name:**
+      - Unit test against a scripted git: the ref is named after the database, through origin or the remote set in `git config`.
+      - Real git, two bare remotes: `sidedb.tasks.remote=elsewhere` sends the sync to the second one.
+    - **Library, reading:**
+      - `export_items`: every item, or the chosen ones once each in creation order whatever order they're named in.
+      - An unknown ID fails before anything is written.
+      - A name no application opened is refused.
+    - **The binary on real git** (`tests/command.rs`, rewritten, 10 tests):
+      - `export` reads unsynced writes, writes no ref, pushes nothing and leaves the working tree clean.
+      - Several databases need `--db`; an unknown name is refused; an empty clone says so.
+      - `log` lists each sync newest first, from a clone that synced once.
+      - A database that never synced has no history yet, for `log` and `--at`.
+      - `--at` a commit (full and abbreviated) and tags (lightweight and annotated).
+      - `--at` refusals: unknown, outside the history, a tree with no store, malformed, and a name that looks like an option.
+      - A folder that isn't a clone gets git's message for every command.
+      - Delete and restore across two clones.
+      - The removed flags are refused; help and version.
+    - **By hand:** in a scratch clone seeded with `examples/tasks/seed.sh` and never synced:
+      - `listdbs` prints `tasks	28 items`.
+      - `export --json` prints all 28 items.
+      - `log` says `tasks hasn't synced yet: there is no shared history to read`.
+      - The working tree stays clean.
+
+    ## Next
+    - Step 3: build ADR-004 (the schema in the database, `setschema`).
+    - Step 4: the CLI's own `sidedb sync`, and sync-if-due before each command (`git config sidedb.<name>.sync manual` turns it off).
+
+    ## Open questions for you
+    1. **Defaults.** The defaults above (the ref on `origin`, the `git config` overrides, sync before each command when due) are mine. Say if you want any of them different.
+    2. **Unit-test time.** Should the proptests' unit cases go from 64 to 32 to get back under 1.5 s? `cargo make proptest` still runs 4,096 each.

@@ -1,0 +1,1999 @@
+diff --git a/README.md b/README.md
+index 161c0bf..f404d4b 100644
+--- a/README.md
++++ b/README.md
+@@ -1,6 +1,6 @@
+ # sidedb
+ 
+-**sidedb is a local-first database that lives inside a git repository and stays out of your working folders.**
++**sidedb is a local-first database that lives inside a git repository and stays outside of your working folders.**
+ Its items are [Loro](https://loro.dev) CRDTs, synced over git refs beside your branches, never in them.
+ 
+ > **0.1, the first release.** Until 1.0 a minor release may change the API; data written by any release stays
+diff --git a/crates/sidedb-cli/README.md b/crates/sidedb-cli/README.md
+index 85b1818..5745523 100644
+--- a/crates/sidedb-cli/README.md
++++ b/crates/sidedb-cli/README.md
+@@ -10,16 +10,19 @@ sidedb listdbs                                  # tasks	28 items
+ sidedb deletedb tasks                           # deleted tasks: 28 items set aside; …
+ sidedb listdbs --include-deleted                # tasks	deleted	28 items to restore
+ sidedb restoredb tasks                          # restored tasks: 28 items back
+-sidedb export --json > items.json               # every item a sync shared
++sidedb export --json > items.json               # every item
+ sidedb log                                      # each sync's commit: ID, time, author, items, message
+ sidedb export --json --at v1.2 > then.json      # every item as it was at a tag, or at a commit `log` lists
+ ```
+ 
+ It runs in a git clone, and never takes a file's path. `-C <folder>` runs it in another folder, as git's `-C` does.
++Every command works on the clone's own copy of its databases, without the network.
+ 
+ ## The clone's databases
+ 
+-A database is named by the name its application opens it with in the clone (`Store::open_in_repository`).
++A database is named by the name its application opens it with in the clone (`Store::open_in_repository`). A command
++that reads one takes `--db <name>`, needed only when the clone has several: without it, the only one is read, and none
++or several fail, saying so.
+ 
+ - `sidedb listdbs` prints each database's name and item count. Deleted ones are listed only with
+   `--include-deleted`, with how many items a restore brings back.
+@@ -31,25 +34,21 @@ A database is named by the name its application opens it with in the clone (`Sto
+ - **No purge:** data that went into sidedb can't be erased with sidedb's commands. It stays in the replicas, the remote
+   and the git history sync shares; erasing it means rewriting that history in every replica and remote.
+ 
+-## What a sync shared
+-
+-`export` and `log` read the git refs a sync shares, never a clone's own copy:
+-
+-- **A database** there is a ref whose tree holds sidedb's `store.json` at its root. The application names the ref.
+-- `sidedb export --json [--db <ref>] [ID ...]` prints the items as JSON: their fields, links and a summary of their
+-  history, deleted ones too, every item without IDs. The format is in [sidedb's docs](https://docs.rs/sidedb).
+-  - Without `--db`, the only database is read. If there are none or several, it fails and says so.
+-  - An ID the database doesn't hold fails, naming it, before anything is printed.
+-  - `--at <commit or tag>` prints the items as they were there. A commit ID (hex digits, abbreviated or not) must be
+-    in the database's history. A tag may name any commit whose tree holds a database: tag the ref before a risky
+-    change and it stays readable. A value starting with `-` is written `--at=<value>`.
+-- `sidedb log [--db <ref>] [--limit N]` lists the database's commits that changed items, newest first (100 by
+-  default): a line per sync's push, with its commit ID, its time in UTC, its author, how many items it changed and its
+-  message's first line. The remote wrote all of it, so control characters are printed escaped.
+-- **Where they read:** by default, the remote as it is now (`--remote <name or URL>`, `origin` by default): one
+-  `git ls-remote` and one `git fetch`, which adds objects to the clone and writes no ref (`--at` a tag fetches the tag
+-  the same way). `--offline` reads, without the network, the copies the clone's last sync left, and its own tags.
+-- **They write nothing:** no push, no ref, no file. Every document is checked as a sync checks it. One that fails is
+-  left out, named on stderr, and the command exits with 1.
++## Reading a database
++
++- `sidedb export --json [--db <name>] [ID ...]` prints the items as JSON: their fields, links and a summary of their
++  history, deleted ones too, every item without IDs. The format is in [sidedb's docs](https://docs.rs/sidedb). It
++  reads the clone's database as it is, writes not yet synced included. An ID the database doesn't hold fails, naming
++  it, before anything is printed.
++- `sidedb log [--db <name>] [--limit N]` lists the commits the database's syncs shared, newest first (100 by
++  default), as the clone's last sync left them: a line per push, with its commit ID, its time in UTC, its author, how
++  many items it changed and its message's first line. Other replicas wrote it, so control characters are printed
++  escaped.
++- `sidedb export --json --at <commit or tag>` prints the items as they were at one of those commits. A commit ID (hex
++  digits, abbreviated or not) must be in the database's shared history. A tag in the clone may name any commit whose
++  tree holds a database: tag it before a risky change and it stays readable. A value starting with `-` is written
++  `--at=<value>`. Every document is checked as a sync checks it; one that fails is left out, named on stderr, and the
++  command exits with 1.
++- **They write nothing:** no push, no ref, no file.
+ 
+ Apache-2.0.
+diff --git a/crates/sidedb-cli/src/main.rs b/crates/sidedb-cli/src/main.rs
+index b0b51dc..8b8f829 100644
+--- a/crates/sidedb-cli/src/main.rs
++++ b/crates/sidedb-cli/src/main.rs
+@@ -1,18 +1,19 @@
+-//! The `sidedb` command (design §4.4, §3.6): a git repository's sidedb databases.
++//! The `sidedb` command (design §4.4, §3.6): a git repository's sidedb databases, by name. Every command works on the
++//! clone's own copy, without the network.
+ //!
+-//! - `sidedb listdbs [--include-deleted]` lists the clone's databases by name;
++//! - `sidedb listdbs [--include-deleted]` lists the clone's databases;
+ //! - `sidedb deletedb <NAME>` deletes one, and `sidedb restoredb <NAME>` undoes its latest deletion: changes like any
+-//!   other, which its application's next sync carries to every replica;
+-//! - `sidedb export --json [--db <ref>] [--at <commit or tag>] [ID ...]` prints the items a sync shared, now or as they
+-//!   were (§4.5), and `sidedb log [--db <ref>] [--limit N]` lists their commits: these read the refs, and write nothing.
++//!   other, which its next sync carries to every replica;
++//! - `sidedb export --json [--db <NAME>] [ID ...]` prints its items; with `--at <commit or tag>`, as they were at a
++//!   commit its syncs shared (§4.5), which `sidedb log [--db <NAME>] [--limit N]` lists.
+ 
+ use std::io::Write;
+-use std::path::PathBuf;
++use std::path::{Path, PathBuf};
+ use std::process::ExitCode;
+ 
+ use anyhow::{Context, bail};
+-use clap::{Args, Parser, Subcommand};
+-use sidedb::{DatabaseSummary, GitDatabase, GitRepository, ItemId, RefSource, Store};
++use clap::{Parser, Subcommand};
++use sidedb::{DatabaseSummary, GitDatabase, GitRepository, ItemId, Store};
+ 
+ #[derive(Debug, Parser)]
+ #[command(
+@@ -28,27 +29,6 @@ struct Cli {
+     command: Command,
+ }
+ 
+-/// Where `export` and `log` read the shared refs.
+-#[derive(Debug, Args)]
+-struct RefArgs {
+-    /// The remote whose refs are read, by name or URL
+-    #[arg(long, value_name = "REMOTE", default_value = "origin")]
+-    remote: String,
+-    /// Read the clone's copy of the remote's refs as its last sync left them, without the network
+-    #[arg(long)]
+-    offline: bool,
+-}
+-
+-impl RefArgs {
+-    fn source(&self) -> RefSource {
+-        if self.offline {
+-            RefSource::LastSync(self.remote.clone())
+-        } else {
+-            RefSource::Remote(self.remote.clone())
+-        }
+-    }
+-}
+-
+ #[derive(Debug, Subcommand)]
+ enum Command {
+     /// List the clone's databases by name, each with its item count
+@@ -67,41 +47,36 @@ enum Command {
+         /// The database's name, as listdbs --include-deleted lists it
+         name: String,
+     },
+-    /// Print the items a database's sync shared as JSON, deleted ones too: their fields, links and a summary of their
+-    /// history
++    /// Print a database's items as JSON, deleted ones too: their fields, links and a summary of their history
+     Export {
+         /// Print JSON, the format the crate's docs describe (the only format for now)
+         #[arg(long, required = true)]
+         json: bool,
+-        /// The ref the database syncs through; needed only when there are several
+-        #[arg(long, value_name = "REF")]
++        /// The database, by name; needed only when the clone has several
++        #[arg(long, value_name = "NAME")]
+         db: Option<String>,
+-        /// Print the items as they were at this commit of the ref's history (`log` lists them), or at this tag
++        /// Print the items as they were at this commit its syncs shared (`log` lists them), or at this tag
+         #[arg(long, value_name = "COMMIT or TAG")]
+         at: Option<String>,
+         /// The items to print, by ID; every item without one
+         #[arg(value_name = "ID")]
+         ids: Vec<ItemId>,
+-        #[command(flatten)]
+-        refs: RefArgs,
+     },
+-    /// List the commits of a database's ref that changed items, newest first: each one a sync's push
++    /// List the commits a database's syncs shared, newest first, as the clone's last sync left them: each one a push
+     Log {
+-        /// The ref the database syncs through; needed only when there are several
+-        #[arg(long, value_name = "REF")]
++        /// The database, by name; needed only when the clone has several
++        #[arg(long, value_name = "NAME")]
+         db: Option<String>,
+         /// The most commits to list
+         #[arg(long, value_name = "N", default_value_t = 100)]
+         limit: usize,
+-        #[command(flatten)]
+-        refs: RefArgs,
+     },
+ }
+ 
+ fn main() -> ExitCode {
+     let cli = Cli::parse();
+     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+-    let result = run(cli.folder, cli.command, &mut out).and_then(|code| {
++    let result = run(&cli.folder, cli.command, &mut out).and_then(|code| {
+         out.flush().context("writing to stdout")?;
+         Ok(code)
+     });
+@@ -114,10 +89,10 @@ fn main() -> ExitCode {
+     }
+ }
+ 
+-fn run(folder: PathBuf, command: Command, out: &mut dyn Write) -> anyhow::Result<ExitCode> {
++fn run(folder: &Path, command: Command, out: &mut dyn Write) -> anyhow::Result<ExitCode> {
+     match command {
+         Command::Listdbs { include_deleted } => {
+-            let databases = Store::databases_in_repository(&folder, include_deleted)
++            let databases = Store::databases_in_repository(folder, include_deleted)
+                 .context("listing the databases")?;
+             if databases.is_empty() {
+                 eprintln!("no database in this repository");
+@@ -128,7 +103,7 @@ fn run(folder: PathBuf, command: Command, out: &mut dyn Write) -> anyhow::Result
+             Ok(ExitCode::SUCCESS)
+         }
+         Command::Deletedb { name } => {
+-            let deleted = Store::delete_in_repository(&folder, &name)
++            let deleted = Store::delete_in_repository(folder, &name)
+                 .with_context(|| format!("deleting {name}"))?;
+             writeln!(
+                 out,
+@@ -140,7 +115,7 @@ fn run(folder: PathBuf, command: Command, out: &mut dyn Write) -> anyhow::Result
+             Ok(ExitCode::SUCCESS)
+         }
+         Command::Restoredb { name } => {
+-            let restored = Store::restore_in_repository(&folder, &name)
++            let restored = Store::restore_in_repository(folder, &name)
+                 .with_context(|| format!("restoring {name}"))?;
+             writeln!(out, "restored {name}: {} back", items(restored))
+                 .context("writing to stdout")?;
+@@ -151,21 +126,23 @@ fn run(folder: PathBuf, command: Command, out: &mut dyn Write) -> anyhow::Result
+             db,
+             at,
+             ids,
+-            refs,
+         } => {
+-            let repository = GitRepository::new(folder, refs.source());
+-            let databases = shared(&repository)?;
+-            let names: Vec<&str> = databases.iter().map(GitDatabase::data_ref).collect();
+-            let mut database =
+-                databases[choose(&names, db.as_deref(), repository.source())?].clone();
+-            if let Some(rev) = at {
+-                database = repository
+-                    .database_at(&database, &rev)
+-                    .with_context(|| format!("reading {}", database.data_ref()))?;
+-            }
++            let name = database_name(folder, db)?;
++            let Some(rev) = at else {
++                let store = Store::open_read_only_in_repository(folder, &name)
++                    .with_context(|| format!("opening {name}"))?;
++                store
++                    .export_items(&ids, out)
++                    .with_context(|| format!("exporting {name}"))?;
++                return Ok(ExitCode::SUCCESS);
++            };
++            let (repository, database) = synced(folder, &name)?;
++            let then = repository
++                .database_at(&database, &rev)
++                .with_context(|| format!("reading {name} at {rev}"))?;
+             let refused = repository
+-                .export(&database, &ids, out)
+-                .with_context(|| format!("exporting {}", database.data_ref()))?;
++                .export(&then, &ids, out)
++                .with_context(|| format!("exporting {name} at {rev}"))?;
+             for item in &refused {
+                 eprintln!("left out {}: {:?}", item.item, item.reason);
+             }
+@@ -175,14 +152,12 @@ fn run(folder: PathBuf, command: Command, out: &mut dyn Write) -> anyhow::Result
+                 ExitCode::FAILURE
+             })
+         }
+-        Command::Log { db, limit, refs } => {
+-            let repository = GitRepository::new(folder, refs.source());
+-            let databases = shared(&repository)?;
+-            let names: Vec<&str> = databases.iter().map(GitDatabase::data_ref).collect();
+-            let database = &databases[choose(&names, db.as_deref(), repository.source())?];
++        Command::Log { db, limit } => {
++            let name = database_name(folder, db)?;
++            let (repository, database) = synced(folder, &name)?;
+             let commits = repository
+-                .log(database, limit)
+-                .with_context(|| format!("reading {}'s history", database.data_ref()))?;
++                .log(&database, limit)
++                .with_context(|| format!("reading {name}'s history"))?;
+             for commit in &commits {
+                 let line = log_line(
+                     &commit.id,
+@@ -199,11 +174,38 @@ fn run(folder: PathBuf, command: Command, out: &mut dyn Write) -> anyhow::Result
+     }
+ }
+ 
+-/// The databases among the refs a sync shares: what `export` and `log` read.
+-fn shared(repository: &GitRepository) -> anyhow::Result<Vec<GitDatabase>> {
+-    repository
+-        .databases()
+-        .with_context(|| format!("reading {}", describe(repository.source())))
++/// The database a command reads: the one `--db` names, else the clone's only one.
++fn database_name(folder: &Path, db: Option<String>) -> anyhow::Result<String> {
++    if let Some(name) = db {
++        return Ok(name);
++    }
++    let databases =
++        Store::databases_in_repository(folder, false).context("listing the databases")?;
++    let names: Vec<&str> = databases.iter().map(|d| d.name.as_str()).collect();
++    Ok(only(&names)?.to_owned())
++}
++
++/// The only one of the clone's databases, by their `names`.
++fn only<'a>(names: &[&'a str]) -> anyhow::Result<&'a str> {
++    match names {
++        [] => bail!("no database in this repository"),
++        [name] => Ok(name),
++        _ => bail!(
++            "this repository has several databases, {}: name one with --db",
++            names.join(", ")
++        ),
++    }
++}
++
++/// What the database `name` shared, as the clone's last sync left it: what `export --at` and `log` read.
++fn synced(folder: &Path, name: &str) -> anyhow::Result<(GitRepository, GitDatabase)> {
++    let repository = GitRepository::last_sync_of(folder, name)
++        .with_context(|| format!("reading {name}'s history"))?;
++    let database = repository
++        .database(name)
++        .with_context(|| format!("reading {name}'s history"))?
++        .with_context(|| format!("{name} hasn't synced yet: there is no shared history to read"))?;
++    Ok((repository, database))
+ }
+ 
+ /// A count of items, as a person reads it.
+@@ -265,46 +267,6 @@ fn utc(millis: i64) -> String {
+     )
+ }
+ 
+-/// Which of the databases, by their refs' `names`, a command reads: the one `--db` names, else the only one there is.
+-fn choose(names: &[&str], db: Option<&str>, source: &RefSource) -> anyhow::Result<usize> {
+-    match (db, names) {
+-        (Some(name), _) => match names.iter().position(|n| *n == name) {
+-            Some(at) => Ok(at),
+-            None if names.is_empty() => bail!("no database {name}: {}", none_found(source)),
+-            None => bail!(
+-                "no database {name} among {}: there are {}",
+-                describe(source),
+-                names.join(", ")
+-            ),
+-        },
+-        (None, []) => bail!("{}", none_found(source)),
+-        (None, [_]) => Ok(0),
+-        (None, _) => bail!(
+-            "{} hold several databases, {}: name one with --db",
+-            describe(source),
+-            names.join(", ")
+-        ),
+-    }
+-}
+-
+-/// Where the refs come from, for a message.
+-fn describe(source: &RefSource) -> String {
+-    match source {
+-        RefSource::LastSync(remote) => {
+-            format!("the clone's copy of {remote}'s refs, as its last sync left them")
+-        }
+-        RefSource::Remote(remote) => format!("the refs of {remote}"),
+-    }
+-}
+-
+-fn none_found(source: &RefSource) -> String {
+-    let hint = match source {
+-        RefSource::LastSync(_) => " (without --offline, the remote is read)",
+-        RefSource::Remote(_) => "",
+-    };
+-    format!("no database among {}{hint}", describe(source))
+-}
+-
+ /// One line of `listdbs`, separated by tabs: the name and its items; for a deleted database, that it is, and how many
+ /// items a restore brings back.
+ fn listing(database: &DatabaseSummary) -> String {
+diff --git a/crates/sidedb-cli/src/tests.rs b/crates/sidedb-cli/src/tests.rs
+index 25dfb11..b53b8d5 100644
+--- a/crates/sidedb-cli/src/tests.rs
++++ b/crates/sidedb-cli/src/tests.rs
+@@ -1,65 +1,16 @@
+-//! The command's own logic: its arguments, which database it reads, and what it says. Reading the refs is the
+-//! library's, unit-tested there against a scripted git; the binary on real git is in `tests/`.
++//! The command's own logic: its arguments, which database it reads, and what it says. Reading a database is the
++//! library's, unit-tested there; the binary on real git is in `tests/`.
+ 
+ use super::*;
+ 
+-fn remote() -> RefSource {
+-    RefSource::Remote("origin".into())
+-}
+-
+-fn offline() -> RefSource {
+-    RefSource::LastSync("origin".into())
+-}
+-
+-fn message(result: anyhow::Result<usize>) -> String {
+-    format!("{:#}", result.unwrap_err())
+-}
+-
+ #[test]
+-fn without_db_the_only_database_is_read() {
+-    assert_eq!(choose(&["refs/app/data"], None, &remote()).unwrap(), 0);
+-}
+-
+-#[test]
+-fn without_db_no_database_or_several_fail_saying_so() {
+-    assert_eq!(
+-        message(choose(&[], None, &remote())),
+-        "no database among the refs of origin"
+-    );
+-    assert_eq!(
+-        message(choose(&[], None, &offline())),
+-        "no database among the clone's copy of origin's refs, as its last sync left them (without --offline, the remote is read)"
+-    );
++fn without_db_the_only_database_is_read_and_none_or_several_fail_saying_so() {
++    assert_eq!(only(&["tasks"]).unwrap(), "tasks");
++    let message = |names: &[&str]| format!("{:#}", only(names).unwrap_err());
++    assert_eq!(message(&[]), "no database in this repository");
+     assert_eq!(
+-        message(choose(&["refs/a/data", "refs/b/data"], None, &remote())),
+-        "the refs of origin hold several databases, refs/a/data, refs/b/data: name one with --db"
+-    );
+-}
+-
+-#[test]
+-fn db_names_the_database_read() {
+-    let names = ["refs/a/data", "refs/b/data"];
+-    for (at, name) in names.iter().enumerate() {
+-        assert_eq!(choose(&names, Some(name), &remote()).unwrap(), at);
+-    }
+-}
+-
+-#[test]
+-fn db_naming_a_ref_that_holds_none_fails_listing_those_that_do() {
+-    assert_eq!(
+-        message(choose(
+-            &["refs/a/data", "refs/b/data"],
+-            Some("refs/c/data"),
+-            &remote()
+-        )),
+-        "no database refs/c/data among the refs of origin: there are refs/a/data, refs/b/data"
+-    );
+-    // The ref's name exactly: no prefix, no short form
+-    assert!(choose(&["refs/a/data"], Some("a/data"), &remote()).is_err());
+-    assert!(choose(&["refs/a/data"], Some("refs/a"), &remote()).is_err());
+-    assert_eq!(
+-        message(choose(&[], Some("refs/c/data"), &remote())),
+-        "no database refs/c/data: no database among the refs of origin"
++        message(&["notes", "tasks"]),
++        "this repository has several databases, notes, tasks: name one with --db"
+     );
+ }
+ 
+@@ -112,10 +63,10 @@ fn the_database_commands_take_a_name_and_listdbs_may_include_deleted_ones() {
+ #[test]
+ fn the_arguments_parse_with_their_defaults() {
+     let cli = Cli::try_parse_from(["sidedb", "export", "--json"]).unwrap();
+-    let Command::Export { refs, .. } = cli.command else {
++    let Command::Export { db, at, ids, .. } = cli.command else {
+         panic!("not an export");
+     };
+-    assert_eq!(refs.source(), RefSource::Remote("origin".into()));
++    assert_eq!((db, at, ids.len()), (None, None, 0));
+ 
+     let id: ItemId = "0190f0e0-1111-7000-8000-000000000001".parse().unwrap();
+     let other: ItemId = "0190f0e0-1111-7000-8000-000000000002".parse().unwrap();
+@@ -124,30 +75,22 @@ fn the_arguments_parse_with_their_defaults() {
+         "export",
+         "--json",
+         "--db",
+-        "refs/app/data",
++        "tasks",
+         &id.to_string(),
+         &other.to_string(),
+         "-C",
+         "clone",
+-        "--remote",
+-        "upstream",
+-        "--offline",
+     ])
+     .unwrap();
+     assert_eq!(cli.folder, PathBuf::from("clone"));
+     let Command::Export {
+-        json,
+-        db,
+-        at,
+-        ids,
+-        refs,
++        json, db, at, ids, ..
+     } = cli.command
+     else {
+         panic!("not an export");
+     };
+-    assert_eq!(refs.source(), RefSource::LastSync("upstream".into()));
+     assert!(json);
+-    assert_eq!(db.as_deref(), Some("refs/app/data"));
++    assert_eq!(db.as_deref(), Some("tasks"));
+     assert_eq!(at, None);
+     assert_eq!(ids, [id, other]);
+ }
+@@ -170,12 +113,11 @@ fn log_lists_a_hundred_commits_unless_told_otherwise() {
+         panic!("not a log");
+     };
+     assert_eq!((db, limit), (None, 100));
+-    let cli =
+-        Cli::try_parse_from(["sidedb", "log", "--db", "refs/a/data", "--limit", "3"]).unwrap();
++    let cli = Cli::try_parse_from(["sidedb", "log", "--db", "tasks", "--limit", "3"]).unwrap();
+     let Command::Log { db, limit, .. } = cli.command else {
+         panic!("not a log");
+     };
+-    assert_eq!((db.as_deref(), limit), (Some("refs/a/data"), 3));
++    assert_eq!((db.as_deref(), limit), (Some("tasks"), 3));
+ }
+ 
+ #[test]
+@@ -224,14 +166,17 @@ fn a_time_reads_as_its_utc_date_and_time() {
+ 
+ #[test]
+ fn wrong_arguments_are_refused() {
+-    let cases: [&[&str]; 17] = [
++    let cases: [&[&str]; 20] = [
+         &["sidedb"],
+         &["sidedb", "deletedb"],
+         &["sidedb", "restoredb"],
+         &["sidedb", "deletedb", "a", "b"],
+-        // The shared refs are export's and log's: the database commands name a database, not a remote
++        // Every command works on the clone, by a database's name: none takes a remote
+         &["sidedb", "listdbs", "--remote", "origin"],
+         &["sidedb", "deletedb", "tasks", "--offline"],
++        &["sidedb", "export", "--json", "--remote", "origin"],
++        &["sidedb", "export", "--json", "--offline"],
++        &["sidedb", "log", "--offline"],
+         &["sidedb", "listdbs", "--include-deleted", "yes"],
+         &["sidedb", "export"],
+         &["sidedb", "export", "--yaml"],
+diff --git a/crates/sidedb-cli/tests/command.rs b/crates/sidedb-cli/tests/command.rs
+index 3f74895..23435e6 100644
+--- a/crates/sidedb-cli/tests/command.rs
++++ b/crates/sidedb-cli/tests/command.rs
+@@ -1,12 +1,14 @@
+-//! The `sidedb` binary on real git, run as a user runs it (design §4.4): databases synced to a bare remote by
+-//! `GitTransport`, then listed and exported from clones, one of which never synced.
++//! The `sidedb` binary on real git, run as a user runs it (design §4.4): clones whose application opened a database by
++//! name and synced it through a bare remote, then listed, exported, logged, deleted and restored from the command.
++//! Every command reads the clone, never the network.
+ 
+ use std::path::{Path, PathBuf};
+ use std::process::{Command, Output};
+ 
+ use sidedb::{Change, FieldType, GitTransport, ItemId, KindSchema, Schema, Store};
+ 
+-const DATA_REF: &str = "refs/app/data";
++const NAME: &str = "tasks";
++const DATA_REF: &str = "refs/sidedb/db/tasks";
+ 
+ fn sidedb(dir: &Path, args: &[&str]) -> Output {
+     Command::new(env!("CARGO_BIN_EXE_sidedb"))
+@@ -70,28 +72,6 @@ impl Scratch {
+         );
+         path
+     }
+-
+-    /// Syncs items with these titles to `data_ref` through a clone of its own; their IDs.
+-    fn database(&self, data_ref: &str, titles: &[&str]) -> Vec<ItemId> {
+-        let name = data_ref.replace('/', "-");
+-        let clone = self.clone_dir(&format!("writer-{name}"));
+-        let schema =
+-            Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar));
+-        let mut store = Store::in_memory(schema).unwrap();
+-        let ids = titles
+-            .iter()
+-            .map(|title| {
+-                store
+-                    .put(Change::create("task").set("title", *title))
+-                    .unwrap()
+-            })
+-            .collect();
+-        let mut transport = GitTransport::new(&clone, "origin", data_ref)
+-            .unwrap()
+-            .with_author("sidedb test", "test@example.invalid");
+-        store.sync(&mut transport).unwrap();
+-        ids
+-    }
+ }
+ 
+ impl Drop for Scratch {
+@@ -100,6 +80,39 @@ impl Drop for Scratch {
+     }
+ }
+ 
++fn task_schema() -> Schema {
++    Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar))
++}
++
++/// The application in a clone: its database `name`.
++fn app(clone: &Path, name: &str) -> Store {
++    Store::open_in_repository(clone, name, task_schema()).unwrap()
++}
++
++/// Adds tasks with these titles to the database `name` of `clone`, unsynced; their IDs.
++fn add(clone: &Path, name: &str, titles: &[&str]) -> Vec<ItemId> {
++    let mut store = app(clone, name);
++    titles
++        .iter()
++        .map(|title| {
++            store
++                .put(Change::create("task").set("title", *title))
++                .unwrap()
++        })
++        .collect()
++}
++
++/// The application's sync of the database `name`, through the clone's `origin`, with `message`.
++fn sync(clone: &Path, name: &str, message: &str) -> Store {
++    let mut store = app(clone, name);
++    let mut transport = GitTransport::for_database(clone, name)
++        .unwrap()
++        .with_author("Ada", "ada@example.com")
++        .with_message(message);
++    store.sync(&mut transport).unwrap();
++    store
++}
++
+ /// The IDs in an export, in its order.
+ fn exported(json: &str) -> Vec<ItemId> {
+     json.lines()
+@@ -107,17 +120,22 @@ fn exported(json: &str) -> Vec<ItemId> {
+         .collect()
+ }
+ 
++/// The title each exported item has, in the export's order.
++fn titles(json: &str) -> Vec<String> {
++    json.lines()
++        .filter_map(|line| {
++            let rest = &line[line.find("\"title\":\"")? + 9..];
++            Some(rest[..rest.find('"')?].to_owned())
++        })
++        .collect()
++}
++
+ #[test]
+-fn a_clone_that_never_synced_lists_and_exports_the_remotes_database_and_writes_no_ref() {
+-    let scratch = Scratch::new("one");
+-    let ids = scratch.database(DATA_REF, &["First", "Second"]);
+-    let clone = scratch.clone_dir("reader");
+-
+-    // No application opened a database in this clone: listdbs lists none, the shared refs aside
+-    let listed = sidedb(&clone, &["listdbs"]);
+-    assert!(listed.status.success(), "{}", stderr(&listed));
+-    assert_eq!(stdout(&listed), "");
+-    assert_eq!(stderr(&listed), "no database in this repository\n");
++fn export_reads_the_clones_own_database_unsynced_writes_included_and_writes_nothing() {
++    let scratch = Scratch::new("export");
++    let clone = scratch.clone_dir("clone");
++    let ids = add(&clone, NAME, &["First", "Second"]);
++    let refs_before = git(&clone, &["for-each-ref"]);
+ 
+     // Every item, without --db: the only database
+     let all = sidedb(&clone, &["export", "--json"]);
+@@ -131,7 +149,7 @@ fn a_clone_that_never_synced_lists_and_exports_the_remotes_database_and_writes_n
+     assert!(json.contains("\"fields\":{\"title\":\"Second\"}"), "{json}");
+     assert!(json.ends_with("]}\n"), "{json}");
+ 
+-    // One item, then both named, with --db
++    // One item, then both named in another order, with --db: in creation order
+     let one = sidedb(&clone, &["export", "--json", &ids[1].to_string()]);
+     assert_eq!(exported(&stdout(&one)), [ids[1]]);
+     let both = sidedb(
+@@ -140,161 +158,77 @@ fn a_clone_that_never_synced_lists_and_exports_the_remotes_database_and_writes_n
+             "export",
+             "--json",
+             "--db",
+-            DATA_REF,
++            NAME,
+             &ids[1].to_string(),
+             &ids[0].to_string(),
+         ],
+     );
+     assert_eq!(exported(&stdout(&both)), ids);
+ 
+-    // Read and never written: no ref, no sidedb folder
+-    assert_eq!(git(&clone, &["for-each-ref"]), "");
+-    assert!(!clone.join(".git/sidedb").exists());
+-}
+-
+-#[test]
+-fn an_id_the_database_doesnt_hold_fails_naming_it_and_prints_nothing() {
+-    let scratch = Scratch::new("missing");
+-    let ids = scratch.database(DATA_REF, &["First"]);
+-    let clone = scratch.clone_dir("reader");
++    // An ID the database doesn't hold fails, naming it, and prints nothing
+     let missing = "0190f0e0-1111-7000-8000-000000000001";
+     let output = sidedb(&clone, &["export", "--json", &ids[0].to_string(), missing]);
+     assert_eq!(output.status.code(), Some(1));
+     assert_eq!(
+         stderr(&output),
+-        format!("Error: exporting refs/app/data: no item {missing}\n")
++        format!("Error: exporting tasks: no item {missing}\n")
+     );
+     assert_eq!(stdout(&output), "");
+-}
+ 
+-#[test]
+-fn offline_the_clones_copy_from_its_last_sync_is_read() {
+-    let scratch = Scratch::new("offline");
+-    scratch.database(DATA_REF, &["First"]);
+-    let clone = scratch.clone_dir("reader");
+-    // Never synced: no copy
+-    let output = sidedb(&clone, &["export", "--json", "--offline"]);
+-    assert_eq!(output.status.code(), Some(1));
+-    assert_eq!(stdout(&output), "");
+-    assert_eq!(
+-        stderr(&output),
+-        "Error: no database among the clone's copy of origin's refs, as its last sync left them (without --offline, the remote is read)\n"
+-    );
+-    // The writer's clone synced: its copy is read, under the remote's name for the ref
+-    let writer = scratch.0.join("writer-refs-app-data");
++    // Run from elsewhere, with -C
+     let output = sidedb(
+-        &writer,
+-        &["export", "--json", "--offline", "--db", DATA_REF],
++        &scratch.0,
++        &["-C", clone.to_str().unwrap(), "export", "--json"],
+     );
+-    assert_eq!(exported(&stdout(&output)).len(), 1, "{}", stderr(&output));
+-    let output = sidedb(&writer, &["log", "--offline"]);
+-    assert_eq!(stdout(&output).lines().count(), 1, "{}", stderr(&output));
++    assert_eq!(exported(&stdout(&output)), ids, "{}", stderr(&output));
++
++    // Read, never written: no ref, nothing pushed, the working tree clean
++    assert_eq!(git(&clone, &["for-each-ref"]), refs_before);
++    assert_eq!(git(&scratch.remote(), &["for-each-ref"]), "");
++    assert_eq!(git(&clone, &["status", "--porcelain", "--ignored"]), "");
+ }
+ 
+ #[test]
+-fn several_databases_need_db_and_other_refs_are_no_databases() {
++fn several_databases_need_db_and_a_clone_without_one_says_so() {
+     let scratch = Scratch::new("several");
+-    let first = scratch.database(DATA_REF, &["A"]);
+-    let second = scratch.database("refs/other/data", &["B", "C"]);
+-    // A branch, and a ref of another tree: no database
+-    let work = scratch.clone_dir("work");
+-    git(
+-        &work,
+-        &[
+-            "-c",
+-            "user.name=t",
+-            "-c",
+-            "user.email=t@example.invalid",
+-            "commit",
+-            "--allow-empty",
+-            "--quiet",
+-            "-m",
+-            "x",
+-        ],
+-    );
+-    git(
+-        &work,
+-        &[
+-            "push",
+-            "--quiet",
+-            "origin",
+-            "HEAD:refs/heads/main",
+-            "HEAD:refs/misc/notes",
+-        ],
+-    );
+-    let clone = scratch.clone_dir("reader");
++    let clone = scratch.clone_dir("clone");
++    let tasks = add(&clone, NAME, &["A"]);
++    let notes = add(&clone, "notes", &["B", "C"]);
+ 
+     let output = sidedb(&clone, &["export", "--json"]);
+     assert_eq!(output.status.code(), Some(1));
+     assert_eq!(
+         stderr(&output),
+-        "Error: the refs of origin hold several databases, refs/app/data, refs/other/data: name one with --db\n"
++        "Error: this repository has several databases, notes, tasks: name one with --db\n"
+     );
+     assert_eq!(stdout(&output), "");
+-
+-    for (data_ref, ids) in [(DATA_REF, &first), ("refs/other/data", &second)] {
+-        let output = sidedb(&clone, &["export", "--json", "--db", data_ref]);
++    for (name, ids) in [(NAME, &tasks), ("notes", &notes)] {
++        let output = sidedb(&clone, &["export", "--json", "--db", name]);
+         assert!(output.status.success(), "{}", stderr(&output));
+         assert_eq!(&exported(&stdout(&output)), ids);
+     }
+-
+-    let output = sidedb(&clone, &["export", "--json", "--db", "refs/misc/notes"]);
++    let output = sidedb(&clone, &["export", "--json", "--db", "ghost"]);
+     assert_eq!(output.status.code(), Some(1));
+     assert_eq!(
+         stderr(&output),
+-        "Error: no database refs/misc/notes among the refs of origin: there are refs/app/data, refs/other/data\n"
++        "Error: opening ghost: no database ghost in this repository\n"
+     );
+-}
+-
+-#[test]
+-fn a_remote_without_a_database_says_so() {
+-    let scratch = Scratch::new("none");
+-    let clone = scratch.clone_dir("reader");
+-    let output = sidedb(&clone, &["export", "--json"]);
+-    assert_eq!(output.status.code(), Some(1));
+-    assert_eq!(
+-        stderr(&output),
+-        "Error: no database among the refs of origin\n"
+-    );
+-}
+ 
+-#[test]
+-fn another_folder_and_another_remote_are_named_by_argument() {
+-    let scratch = Scratch::new("args");
+-    scratch.database(DATA_REF, &["First"]);
+-    let clone = scratch.clone_dir("reader");
+-    git(&clone, &["remote", "rename", "origin", "upstream"]);
+-    // Run from elsewhere, with -C; the remote named by --remote
+-    let output = sidedb(
+-        &scratch.0,
+-        &[
+-            "-C",
+-            clone.to_str().unwrap(),
+-            "export",
+-            "--json",
+-            "--remote",
+-            "upstream",
+-        ],
+-    );
+-    assert_eq!(exported(&stdout(&output)).len(), 1, "{}", stderr(&output));
+-    // A remote by URL works the same
+-    let url = scratch.remote();
+-    let output = sidedb(&clone, &["log", "--remote", url.to_str().unwrap()]);
+-    assert_eq!(stdout(&output).lines().count(), 1, "{}", stderr(&output));
+-}
+-
+-/// The title each exported item has, in the export's order.
+-fn titles(json: &str) -> Vec<String> {
+-    json.lines()
+-        .filter_map(|line| {
+-            let rest = &line[line.find("\"title\":\"")? + 9..];
+-            Some(rest[..rest.find('"')?].to_owned())
+-        })
+-        .collect()
++    let empty = scratch.clone_dir("empty");
++    for args in [&["export", "--json"][..], &["log"]] {
++        let output = sidedb(&empty, args);
++        assert_eq!(output.status.code(), Some(1), "{args:?}");
++        assert_eq!(
++            stderr(&output),
++            "Error: no database in this repository\n",
++            "{args:?}"
++        );
++    }
+ }
+ 
+-/// A database three syncs wrote, and a clone that never synced to read it from.
++/// A database three syncs of one clone wrote, and a second clone that synced it once at the end.
+ struct SyncedHistory {
++    /// Removes the folders when dropped: a test binds it, so they last until the test ends.
+     scratch: Scratch,
+     writer: PathBuf,
+     reader: PathBuf,
+@@ -310,26 +244,19 @@ const IDENTITY: [&str; 4] = ["-c", "user.name=Ada", "-c", "user.email=ada@exampl
+ fn synced_history(name: &str) -> SyncedHistory {
+     let scratch = Scratch::new(name);
+     let writer = scratch.clone_dir("writer");
+-    let schema = Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar));
+-    let mut store = Store::in_memory(schema).unwrap();
+-    let sync = |store: &mut Store, message: &str| {
+-        let mut transport = GitTransport::new(&writer, "origin", DATA_REF)
+-            .unwrap()
+-            .with_author("Ada", "ada@example.com")
+-            .with_message(message);
+-        store.sync(&mut transport).unwrap();
+-    };
+-    let a = store
+-        .put(Change::create("task").set("title", "A1"))
+-        .unwrap();
+-    sync(&mut store, "first sync");
++    let a = add(&writer, NAME, &["A1"])[0];
++    sync(&writer, NAME, "first sync");
++    let mut store = app(&writer, NAME);
+     let b = store
+         .put(Change::create("task").set("title", "B1"))
+         .unwrap();
+     store.put(Change::update(a).set("title", "A2")).unwrap();
+-    sync(&mut store, "second sync");
+-    store.put(Change::update(b).set("title", "B2")).unwrap();
+-    sync(&mut store, "third sync");
++    drop(store);
++    sync(&writer, NAME, "second sync");
++    app(&writer, NAME)
++        .put(Change::update(b).set("title", "B2"))
++        .unwrap();
++    sync(&writer, NAME, "third sync");
+     let commits: Vec<String> = git(&scratch.remote(), &["rev-list", DATA_REF])
+         .lines()
+         .map(str::to_owned)
+@@ -338,6 +265,7 @@ fn synced_history(name: &str) -> SyncedHistory {
+     let mut at_second = [(a, "A2"), (b, "B1")];
+     at_second.sort();
+     let reader = scratch.clone_dir("reader");
++    sync(&reader, NAME, "reader's sync");
+     SyncedHistory {
+         scratch,
+         writer,
+@@ -348,8 +276,7 @@ fn synced_history(name: &str) -> SyncedHistory {
+ }
+ 
+ #[test]
+-fn the_log_lists_each_sync_newest_first() {
+-    // `_scratch` keeps the folders until the test ends
++fn the_log_lists_each_sync_newest_first_from_the_clones_last_sync() {
+     let SyncedHistory {
+         scratch: _scratch,
+         reader,
+@@ -381,14 +308,30 @@ fn the_log_lists_each_sync_newest_first() {
+         ]
+     );
+     assert!(lines[0][1].ends_with(" UTC"), "{:?}", lines[0]);
+-    let limited = sidedb(&reader, &["log", "--db", DATA_REF, "--limit", "1"]);
++    let limited = sidedb(&reader, &["log", "--db", NAME, "--limit", "1"]);
+     assert_eq!(stdout(&limited).lines().count(), 1);
+ }
+ 
+ #[test]
+-fn export_at_reads_a_commit_or_a_tag_as_it_was() {
++fn a_database_that_never_synced_has_no_shared_history_yet() {
++    let scratch = Scratch::new("unsynced");
++    let clone = scratch.clone_dir("clone");
++    add(&clone, NAME, &["A"]);
++    for args in [&["log"][..], &["export", "--json", "--at", "v1"]] {
++        let output = sidedb(&clone, args);
++        assert_eq!(output.status.code(), Some(1), "{args:?}");
++        assert_eq!(
++            stderr(&output),
++            "Error: tasks hasn't synced yet: there is no shared history to read\n",
++            "{args:?}"
++        );
++    }
++}
++
++#[test]
++fn export_at_reads_a_commit_or_a_tag_of_the_clone_as_it_was() {
+     let SyncedHistory {
+-        scratch,
++        scratch: _scratch,
+         writer,
+         reader,
+         commits,
+@@ -401,32 +344,21 @@ fn export_at_reads_a_commit_or_a_tag_as_it_was() {
+         assert!(output.status.success(), "{rev}: {}", stderr(&output));
+         assert_eq!(titles(&stdout(&output)), want, "{rev}");
+     }
+-
+-    // At a tag on the remote, lightweight and annotated, fetched without writing a ref
+-    git(&scratch.remote(), &["tag", "v1", first]);
++    // At a tag in the clone, lightweight and annotated
++    git(&writer, &["tag", "v1", first]);
+     git(
+-        &scratch.remote(),
++        &writer,
+         &[
+             &IDENTITY[..],
+             &["tag", "-a", "-m", "before the rename", "v2", second],
+         ]
+         .concat(),
+     );
+-    for (tag, want) in [("v1", vec!["A1"]), ("v2", want_second.clone())] {
+-        let output = sidedb(&reader, &["export", "--json", "--at", tag]);
++    for (tag, want) in [("v1", vec!["A1"]), ("v2", want_second)] {
++        let output = sidedb(&writer, &["export", "--json", "--at", tag]);
+         assert!(output.status.success(), "{tag}: {}", stderr(&output));
+         assert_eq!(titles(&stdout(&output)), want, "{tag}");
+     }
+-    assert_eq!(git(&reader, &["for-each-ref"]), "", "no ref written");
+-
+-    // Offline, a tag in the clone
+-    git(&writer, &["tag", "local-v1", first]);
+-    let output = sidedb(
+-        &writer,
+-        &["export", "--json", "--at", "local-v1", "--offline"],
+-    );
+-    assert!(output.status.success(), "{}", stderr(&output));
+-    assert_eq!(titles(&stdout(&output)), ["A1"]);
+ }
+ 
+ #[test]
+@@ -434,7 +366,6 @@ fn export_at_refuses_what_isnt_the_databases_past() {
+     let SyncedHistory {
+         scratch: _scratch,
+         writer,
+-        reader,
+         ..
+     } = synced_history("export-at-refused");
+     // An unknown tag or commit, a commit outside the history, a tag on a tree that isn't a database, and a name git
+@@ -448,31 +379,17 @@ fn export_at_refuses_what_isnt_the_databases_past() {
+         ]
+         .concat(),
+     );
+-    git(
+-        &writer,
+-        &[
+-            "push",
+-            "--quiet",
+-            "origin",
+-            &format!("{not_a_database}:refs/tags/no-store"),
+-        ],
+-    );
++    git(&writer, &["tag", "no-store", &not_a_database]);
+     let cases = [
+         ("v9", "v9: no such commit or tag".to_owned()),
+         ("abcdef12", "abcdef12: no such commit or tag".to_owned()),
+-        // Not in the reader's clone yet: unknown
+-        (
+-            not_a_database.as_str(),
+-            format!("{not_a_database}: no such commit or tag"),
+-        ),
+         (
+             "no-store",
+             "no-store: its tree holds no sidedb store (store.json)".to_owned(),
+         ),
+-        // Fetched with the tag: known, and outside the database's history
+         (
+             not_a_database.as_str(),
+-            format!("{not_a_database}: the commit isn't in refs/app/data's history"),
++            format!("{not_a_database}: the commit isn't in {DATA_REF}'s history"),
+         ),
+         (
+             "v1^{tree}",
+@@ -486,11 +403,11 @@ fn export_at_refuses_what_isnt_the_databases_past() {
+     ];
+     for (rev, why) in cases {
+         // `--at=`, so a value that starts with `--` is the value
+-        let output = sidedb(&reader, &["export", "--json", &format!("--at={rev}")]);
++        let output = sidedb(&writer, &["export", "--json", &format!("--at={rev}")]);
+         assert_eq!(output.status.code(), Some(1), "{rev}");
+         assert_eq!(
+             stderr(&output),
+-            format!("Error: reading refs/app/data: {why}\n"),
++            format!("Error: reading tasks at {rev}: {why}\n"),
+             "{rev}"
+         );
+         assert_eq!(stdout(&output), "", "{rev}");
+@@ -498,37 +415,14 @@ fn export_at_refuses_what_isnt_the_databases_past() {
+ }
+ 
+ #[test]
+-fn a_folder_that_isnt_a_clone_or_a_remote_that_isnt_there_fails_with_gits_message() {
++fn a_folder_that_isnt_a_clone_fails_with_gits_message() {
+     let scratch = Scratch::new("fails");
+-    let clone = scratch.clone_dir("reader");
+-    git(
+-        &clone,
+-        &[
+-            "remote",
+-            "set-url",
+-            "origin",
+-            scratch.0.join("gone.git").to_str().unwrap(),
+-        ],
+-    );
+-    let output = sidedb(&clone, &["export", "--json"]);
+-    assert_eq!(output.status.code(), Some(1));
+-    assert!(
+-        stderr(&output).starts_with("Error: reading the refs of origin: git ls-remote: "),
+-        "{}",
+-        stderr(&output)
+-    );
+-    let output = sidedb(&scratch.0, &["log", "--offline"]);
+-    assert_eq!(output.status.code(), Some(1));
+-    assert!(
+-        stderr(&output).starts_with("Error: reading the clone's copy of origin's refs"),
+-        "{}",
+-        stderr(&output)
+-    );
+-    // The database commands need a clone too, and say so with git's message
+     for args in [
+         &["listdbs"][..],
+-        &["deletedb", "tasks"],
+-        &["restoredb", "tasks"],
++        &["deletedb", NAME],
++        &["restoredb", NAME],
++        &["export", "--json", "--db", NAME],
++        &["log", "--db", NAME],
+     ] {
+         let output = sidedb(&scratch.0, args);
+         assert_eq!(output.status.code(), Some(1), "{args:?}");
+@@ -540,24 +434,6 @@ fn a_folder_that_isnt_a_clone_or_a_remote_that_isnt_there_fails_with_gits_messag
+     }
+ }
+ 
+-fn task_schema() -> Schema {
+-    Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar))
+-}
+-
+-/// The application in a clone: its `tasks` database, synced through origin.
+-fn app(clone: &Path) -> Store {
+-    Store::open_in_repository(clone, "tasks", task_schema()).unwrap()
+-}
+-
+-fn sync_app(clone: &Path) -> Store {
+-    let mut store = app(clone);
+-    let mut transport = GitTransport::new(clone, "origin", DATA_REF)
+-        .unwrap()
+-        .with_author("sidedb test", "test@example.invalid");
+-    store.sync(&mut transport).unwrap();
+-    store
+-}
+-
+ fn titles_in(store: &Store) -> Vec<String> {
+     let mut titles: Vec<String> = store
+         .query(&sidedb::Query::kind("task"))
+@@ -576,20 +452,14 @@ fn titles_in(store: &Store) -> Vec<String> {
+ fn a_database_is_listed_deleted_and_restored_by_name_and_sync_carries_both() {
+     let scratch = Scratch::new("deletedb");
+     let (a, b) = (scratch.clone_dir("a"), scratch.clone_dir("b"));
+-    let mut store = app(&a);
+-    for title in ["one", "two"] {
+-        store
+-            .put(Change::create("task").set("title", title))
+-            .unwrap();
+-    }
+-    drop(store);
+-    sync_app(&a);
+-    sync_app(&b);
++    add(&a, NAME, &["one", "two"]);
++    sync(&a, NAME, "sync");
++    sync(&b, NAME, "sync");
+ 
+     let listed = sidedb(&a, &["listdbs"]);
+     assert_eq!(stdout(&listed), "tasks\t2 items\n", "{}", stderr(&listed));
+ 
+-    let deleted = sidedb(&a, &["deletedb", "tasks"]);
++    let deleted = sidedb(&a, &["deletedb", NAME]);
+     assert!(deleted.status.success(), "{}", stderr(&deleted));
+     assert_eq!(
+         stdout(&deleted),
+@@ -601,24 +471,24 @@ fn a_database_is_listed_deleted_and_restored_by_name_and_sync_carries_both() {
+     assert_eq!(stderr(&listed), "no database in this repository\n");
+     let listed = sidedb(&a, &["listdbs", "--include-deleted"]);
+     assert_eq!(stdout(&listed), "tasks\tdeleted\t2 items to restore\n");
+-    let again = sidedb(&a, &["deletedb", "tasks"]);
++    let again = sidedb(&a, &["deletedb", NAME]);
+     assert_eq!(again.status.code(), Some(1));
+     assert_eq!(
+         stderr(&again),
+         "Error: deleting tasks: database tasks is deleted already: restore it, or write to it\n"
+     );
+-    assert_eq!(titles_in(&app(&a)), Vec::<String>::new());
++    assert_eq!(titles_in(&app(&a, NAME)), Vec::<String>::new());
+ 
+     // The application's next sync deletes it in the other clone too
+-    sync_app(&a);
+-    assert_eq!(titles_in(&sync_app(&b)), Vec::<String>::new());
++    sync(&a, NAME, "sync");
++    assert_eq!(titles_in(&sync(&b, NAME, "sync")), Vec::<String>::new());
+     assert_eq!(
+         stdout(&sidedb(&b, &["listdbs", "--include-deleted"])),
+         "tasks\tdeleted\t2 items to restore\n"
+     );
+ 
+     // Restored from the other clone, and back in both after their syncs
+-    let restored = sidedb(&b, &["restoredb", "tasks"]);
++    let restored = sidedb(&b, &["restoredb", NAME]);
+     assert_eq!(
+         stdout(&restored),
+         "restored tasks: 2 items back\n",
+@@ -626,10 +496,10 @@ fn a_database_is_listed_deleted_and_restored_by_name_and_sync_carries_both() {
+         stderr(&restored)
+     );
+     assert_eq!(stdout(&sidedb(&b, &["listdbs"])), "tasks\t2 items\n");
+-    assert_eq!(titles_in(&sync_app(&b)), ["one", "two"]);
+-    assert_eq!(titles_in(&sync_app(&a)), ["one", "two"]);
++    assert_eq!(titles_in(&sync(&b, NAME, "sync")), ["one", "two"]);
++    assert_eq!(titles_in(&sync(&a, NAME, "sync")), ["one", "two"]);
+ 
+-    let again = sidedb(&b, &["restoredb", "tasks"]);
++    let again = sidedb(&b, &["restoredb", NAME]);
+     assert_eq!(
+         stderr(&again),
+         "Error: restoring tasks: database tasks isn't deleted: there is nothing to restore\n"
+@@ -646,11 +516,12 @@ fn a_database_is_listed_deleted_and_restored_by_name_and_sync_carries_both() {
+ 
+ #[test]
+ fn wrong_arguments_print_the_usage() {
+-    let cases: [&[&str]; 5] = [
++    let cases: [&[&str]; 6] = [
+         &[],
+         &["export"],
+         &["export", "--yaml"],
+         &["export", "--json", "not-an-id"],
++        &["export", "--json", "--remote", "origin"],
+         &["import", "--json"],
+     ];
+     for args in cases {
+@@ -673,16 +544,12 @@ fn wrong_arguments_print_the_usage() {
+ #[test]
+ fn help_and_version_are_printed() {
+     let help = stdout(&sidedb(Path::new("."), &["export", "--help"]));
+-    for flag in [
+-        "--json",
+-        "--db <REF>",
+-        "[ID]...",
+-        "--offline",
+-        "--remote <REMOTE>",
+-        "-C <FOLDER>",
+-    ] {
++    for flag in ["--json", "--db <NAME>", "[ID]...", "-C <FOLDER>"] {
+         assert!(help.contains(flag), "{flag}: {help}");
+     }
++    for gone in ["--offline", "--remote"] {
++        assert!(!help.contains(gone), "{gone}: {help}");
++    }
+     let main_help = stdout(&sidedb(Path::new("."), &["--help"]));
+     for command in ["listdbs", "deletedb", "restoredb", "export", "log"] {
+         assert!(main_help.contains(command), "{command}: {main_help}");
+diff --git a/docs/adr/ADR-003-deleting-and-restoring-a-database.md b/docs/adr/ADR-003-deleting-and-restoring-a-database.md
+index e5f2bbe..71adb1f 100644
+--- a/docs/adr/ADR-003-deleting-and-restoring-a-database.md
++++ b/docs/adr/ADR-003-deleting-and-restoring-a-database.md
+@@ -37,8 +37,8 @@ win would lose what others wrote and hadn't pushed yet.
+ - **No purge.** Data that went into a sidedb database can't be erased with sidedb's commands: it stays in the
+   replicas, in the remote, and in the git history of the ref sync shares. Erasing it means rewriting the git history
+   of every replica and remote, which is beyond sidedb.
+-- **`listdbs` now lists the clone's databases.** `export` and `log` still read the refs a sync shared, with
+-  `--remote` and `--offline`, which are theirs alone now.
++- **`listdbs` now lists the clone's databases.** `export` and `log` name a database the same way, by name, and read
++  the clone: `--remote` and `--offline` are gone from the command (design §4.4).
+ 
+ ## Consequences
+ 
+diff --git a/docs/design.md b/docs/design.md
+index ae6a3aa..36f5a7a 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -430,8 +430,10 @@ fails (offline, rejected) leaves the replica as it was, and the next one picks u
+ 
+ ### 3.2 The git-ref transport
+ 
+-- **The ref:** one ref outside `refs/heads/` (atm: `refs/atm/data`), so CI and branch rules don't apply; the
+-  application names it, configurable for hosts that refuse custom refs.
++- **The ref:** one ref outside `refs/heads/`, so CI and branch rules don't apply. **sidedb names it after the
++  database,** `refs/sidedb/db/<name>`, on `origin`; `git config sidedb.<name>.remote <remote>` names another remote
++  (CR-25: `GitTransport::for_database(repo, name)`). An application names its database, never a ref, as it names
++  no file (ADR-002). `GitTransport::new(repo, remote, ref)` stays, for a ref chosen by hand.
+ - **The ref's tree:** one blob per item, each a Loro snapshot of that item, in fan-out folders:
+   `items/<the ID's last two hex digits>/<id>.loro`. There is also `store.json`, holding the store's format version,
+   its fan-out, the encoding's Loro version and the replicas' last known versions (§4.2).
+@@ -981,30 +983,34 @@ for debugging, and what an application's checks read against its schema.
+   - Loro may fold a peer's consecutive commits without a message into one.
+ 
+ **The command (SDB-21; CR-25):** `sidedb`, in its own crate (`crates/sidedb-cli`, clap and anyhow), runs in a clone
+-and never takes a store's path.
+-- **The clone's databases, by name** (§3.6): `sidedb listdbs [--include-deleted]` prints each name the clone's
+-  applications opened a store by, with its item count; a deleted one, only with `--include-deleted`, with how many
+-  items a restore brings back. `sidedb deletedb <name>` and `sidedb restoredb <name>` delete and restore one.
+-- **What a sync shared, on git refs:** `export` and `log` read the refs, with `--remote` and `--offline`, which are
+-  theirs alone. There, a database is a ref whose tree holds `store.json` at its root (§3.2); sidedb doesn't fix the
+-  ref's name: the application picks it. The database's own record (§3.6, the nil ID) is never exported, counted or
+-  logged as an item. Before CR-25, `listdbs` listed these refs, with their format and Loro version.
+-- `sidedb export --json [--db <ref>] [ID ...]` prints a database's items, every one without IDs, in the format of
+-  `Store::export`. `--db` names the database; without it the only one is read, and none or several fail, saying so.
+-  An ID the database doesn't hold fails, naming it, before anything is printed.
+-- **Reading never writes:** no push, no replica record, no store file, no ref. Each document gets the checks a sync
+-  gives it (§5): one that fails is left out of the export and named on stderr, and the command exits with 1.
+-- In the library, `GitRepository::databases` and `GitRepository::export` do the reading, so an application can too.
+-- **Where the refs are read from,** and what each costs:
++and never takes a store's path. Every command names a database by the name its application opened it with, and works
++on the clone's own copy, without the network: a user works with a database and its sync, never with remotes or refs.
++A command that reads one takes `--db <name>`; without it the clone's only database is read, and none or several fail,
++saying so.
++- **The clone's databases** (§3.6): `sidedb listdbs [--include-deleted]` prints each name the clone's applications
++  opened a store by, with its item count; a deleted one, only with `--include-deleted`, with how many items a restore
++  brings back. `sidedb deletedb <name>` and `sidedb restoredb <name>` delete and restore one.
++- `sidedb export --json [--db <name>] [ID ...]` prints a database's items, every one without IDs, from the clone's
++  store (`Store::open_read_only_in_repository`, then `Store::export_items`), writes not yet synced included. An ID the
++  database doesn't hold fails, naming it, before anything is printed.
++- `export --at` and `log` read the database's shared history as the clone's last sync left it
++  (`GitRepository::last_sync_of(repo, name)`, then `database(name)`, §3.2's ref); a database that never synced has
++  none, and they say so. The database's own record (§3.6, the nil ID) is never exported, counted or logged as an item.
++- **Reading never writes:** no push, no replica record, no store file, no ref. Each document read from the shared
++  history gets the checks a sync gives it (§5): one that fails is left out of the export and named on stderr, and the
++  command exits with 1.
++- Until CR-25, `export` and `log` read the remote's refs (`--remote`, `--offline`), and `--db` named a ref. The
++  library keeps that reading for an application that wants it: `GitRepository::new` with a `RefSource`,
++  `databases`, `export`, and the table below.
++- **Where the library reads the refs from,** and what each costs:
+ 
+   | Source | How | Cost | Sees |
+   |---|---|---|---|
+   | The remote (the default; `--remote` names it, `origin` by default, or a URL) | `git ls-remote`, then one `git fetch` of the refs that may hold a database, with no destination ref | two round trips, and the objects the clone lacks; the fetch adds objects to the clone (pruned by git's gc while no ref holds them) and writes no ref, not even `FETCH_HEAD` | the remote as it is now, also from a clone that never synced |
+   | The last sync (`--offline`) | `git for-each-ref` on the refs a `GitTransport` fetched (`refs/sidedb/<the remote's hash>/<ref>`), named back as the remote names them | no network, nothing written | the remote as the clone's last sync left it; nothing in a clone that never synced |
+ 
+-  The remote is the default because the command is for looking at what the replicas share: a clone that hasn't
+-  synced, or synced long ago, would show a stale or empty answer without saying so. `--offline` is for no network, or
+-  to see what this clone last merged.
++  The command reads the last sync: what it shows is what the clone merged, and the sync (§4.1) is what brings it up to
++  date.
+ - A remote's refs that may hold a database are those under `refs/`, outside `refs/heads/`, `refs/tags/` and the refs
+   hosts keep for reviews and builds (GitHub's `refs/pull/`; GitLab's `refs/merge-requests/`, `refs/keep-around/`,
+   `refs/pipelines/`, `refs/environments/`; Gerrit's `refs/changes/`). Each is read with one `git ls-tree`.
+@@ -1035,8 +1041,8 @@ names a point and keeps it alive (a forced rewrite of the remote ref would other
+     ref's data by mistake. A tag may point anywhere, since naming one is choosing it, but its tree must hold
+     `store.json`, like any database.
+   - The `GitDatabase` it returns works with `export` as it is: an export at a point is `export(&database_at(…))`.
+-- The command: `sidedb log [--db <ref>] [--limit N]`, and `sidedb export --at <commit or tag>`. Both write nothing,
+-  like the rest of the command.
++- The command: `sidedb log [--db <name>] [--limit N]`, and `sidedb export --at <commit or tag>`, on the clone's last
++  sync (§4.4). Both write nothing, like the rest of the command.
+ 
+ *As built (SDB-32):*
+ - **`DataCommit`** has `id`, `time` (milliseconds, from the commit time), `author`, `email`, `message` and `items`.
+@@ -1254,7 +1260,8 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
+   `Store::watch`, `watching`, `sync_if_due`, `Update` and `Notice`, over `Store::changes`, `sync_through`,
+   `SyncPolicy`, `Since`, `Cursor`, `Changes`, `ItemChange`, `ChangeSource` and `SyncStatus` (§3.5). And (CR-25)
+   `Store::databases_in_repository`, `delete_in_repository` and `restore_in_repository`, `DatabaseSummary`, and the
+-  errors `DatabaseNotFound`, `DatabaseDeleted` and `DatabaseNotDeleted` (§3.6).
++  errors `DatabaseNotFound`, `DatabaseDeleted` and `DatabaseNotDeleted` (§3.6); `GitTransport::for_database`,
++  `GitRepository::last_sync_of` and `GitRepository::database`, by the database's name (§3.2).
+ - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
+ 
+ ## 7. Implementation, in order
+diff --git a/examples/tasks/README.md b/examples/tasks/README.md
+index 9ee5bd1..f78bdef 100644
+--- a/examples/tasks/README.md
++++ b/examples/tasks/README.md
+@@ -141,8 +141,9 @@ Changes are kept here."). Changes another clone pushes appear once the watch pul
+ 
+ ## Two replicas
+ 
+-Two clones of a repository are two replicas. Each edits on its own, and `sync` merges them through a ref of their
+-remote, away from its branches: `refs/tasks/data` in `origin` (`--remote` and `--ref` change them).
++Two clones of a repository are two replicas. Each edits on its own, and `sync` merges them through their remote,
++`origin`, away from its branches: sidedb keeps the tasks in a ref of its own there, named after the database.
++`git config sidedb.tasks.remote <remote>` syncs through another remote.
+ 
+ With a bare repository and two clones of it, one per person:
+ 
+diff --git a/examples/tasks/main.rs b/examples/tasks/main.rs
+index 52345dc..d682deb 100644
+--- a/examples/tasks/main.rs
++++ b/examples/tasks/main.rs
+@@ -15,7 +15,7 @@ use anyhow::Context;
+ use clap::{Args, Parser, Subcommand};
+ use model::{Date, Due, Edit, NewTask, Project, Task, TaskFilter, TaskUpdate};
+ use sidedb::{
+-    CommitId, FolderTransport, GitRepository, GitTransport, ItemId, RefSource, RevertReport, Store,
++    CommitId, FolderTransport, GitRepository, GitTransport, ItemId, RevertReport, Store,
+     SyncPolicy, SyncReport,
+ };
+ 
+@@ -25,7 +25,7 @@ struct Cli {
+     /// The git repository the tasks belong to (any folder in it)
+     #[arg(short = 'C', value_name = "REPO", default_value = ".", global = true)]
+     repo: PathBuf,
+-    /// Sync through the repository's `origin` and `refs/tasks/data` whenever a sync is due, after each command
++    /// Sync through the repository's remote (`origin`) whenever a sync is due, after each command
+     #[arg(long, global = true, conflicts_with = "sync_folder")]
+     sync: bool,
+     /// Sync through this shared folder whenever a sync is due, after each command
+@@ -144,31 +144,14 @@ struct UpdateArgs {
+ 
+ #[derive(Debug, Args)]
+ struct SyncArgs {
+-    /// The repository's remote to sync through, by name or URL
+-    #[arg(long, default_value = "origin", conflicts_with = "folder")]
+-    remote: String,
+-    /// The ref the tasks are kept in
+-    #[arg(
+-        long = "ref",
+-        value_name = "REF",
+-        default_value = "refs/tasks/data",
+-        conflicts_with = "folder"
+-    )]
+-    data_ref: String,
+-    /// Through a folder the replicas share instead
++    /// Through a folder the replicas share, instead of the repository's remote
+     #[arg(long, value_name = "FOLDER")]
+     folder: Option<PathBuf>,
+ }
+ 
+ #[derive(Debug, Args)]
+ struct RevertArgs {
+-    /// The repository's remote, by name or URL
+-    #[arg(long, default_value = "origin")]
+-    remote: String,
+-    /// The ref the tasks are kept in
+-    #[arg(long = "ref", value_name = "REF", default_value = "refs/tasks/data")]
+-    data_ref: String,
+-    /// A commit of the ref (`sidedb log` lists them) or a tag
++    /// A commit the tasks' sync shared (`sidedb log` lists them), or a tag
+     #[arg(long, value_name = "COMMIT_OR_TAG")]
+     to: String,
+ }
+@@ -198,7 +181,7 @@ fn sync_if_due(
+ ) -> anyhow::Result<Option<String>> {
+     match (git, folder) {
+         (true, _) => store.sync_through(
+-            GitTransport::new(repo, "origin", "refs/tasks/data")?.with_message("tasks: sync"),
++            GitTransport::for_database(repo, model::NAME)?.with_message("tasks: sync"),
+             SyncPolicy::default(),
+         )?,
+         (false, Some(folder)) => {
+@@ -380,12 +363,10 @@ fn before_last(store: &Store, id: ItemId) -> anyhow::Result<CommitId> {
+ }
+ 
+ fn revert(store: &mut Store, repo: &Path, args: &RevertArgs) -> anyhow::Result<RevertReport> {
+-    let repository = GitRepository::new(repo, RefSource::Remote(args.remote.clone()));
++    let repository = GitRepository::last_sync_of(repo, model::NAME)?;
+     let database = repository
+-        .databases()?
+-        .into_iter()
+-        .find(|d| d.data_ref() == args.data_ref)
+-        .with_context(|| format!("no tasks in {} on {}", args.data_ref, args.remote))?;
++        .database(model::NAME)?
++        .context("no tasks synced yet: sync first")?;
+     let past = repository.past_state(&repository.database_at(&database, &args.to)?)?;
+     Ok(store.revert_to(&past, None)?)
+ }
+@@ -430,8 +411,7 @@ fn sync(store: &mut Store, repo: &Path, args: SyncArgs) -> anyhow::Result<SyncRe
+     if let Some(folder) = args.folder {
+         return Ok(store.sync(&mut FolderTransport::new(folder))?);
+     }
+-    let mut transport =
+-        GitTransport::new(repo, args.remote, args.data_ref)?.with_message("tasks: sync");
++    let mut transport = GitTransport::for_database(repo, model::NAME)?.with_message("tasks: sync");
+     Ok(store.sync(&mut transport)?)
+ }
+ 
+diff --git a/examples/tasks/model.rs b/examples/tasks/model.rs
+index b77f7ca..18f731f 100644
+--- a/examples/tasks/model.rs
++++ b/examples/tasks/model.rs
+@@ -74,9 +74,12 @@ pub fn schema_at(version: u32) -> Schema {
+         .hook(Rules)
+ }
+ 
++/// The database's name: what sidedb keeps and syncs the tasks by, and what `sidedb listdbs` lists.
++pub const NAME: &str = "tasks";
++
+ /// Opens (or creates) the tasks of the git repository `repo` (any folder in it): sidedb keeps them for the repository.
+ pub fn open(repo: &Path) -> anyhow::Result<Store> {
+-    Store::open_in_repository(repo, "tasks", schema())
++    Store::open_in_repository(repo, NAME, schema())
+         .with_context(|| format!("opening the tasks of {}", repo.display()))
+ }
+ 
+diff --git a/examples/tasks/tests.rs b/examples/tasks/tests.rs
+index 25ef77f..1e2c00c 100644
+--- a/examples/tasks/tests.rs
++++ b/examples/tasks/tests.rs
+@@ -817,10 +817,7 @@ fn the_arguments_parse_and_wrong_ones_are_refused() {
+     let Command::Sync(sync) = cli.command else {
+         panic!()
+     };
+-    assert_eq!(
+-        (sync.remote.as_str(), sync.data_ref.as_str(), sync.folder),
+-        ("origin", "refs/tasks/data", None)
+-    );
++    assert_eq!(sync.folder, None);
+     let cli = Cli::try_parse_from(["tasks", "add", "x", "--sync"]).unwrap();
+     assert!(cli.sync);
+     // A due date before today starts with a hyphen, and is a value, not a flag
+@@ -839,8 +836,9 @@ fn the_arguments_parse_and_wrong_ones_are_refused() {
+         &["tasks"][..],
+         &["tasks", "add"],
+         &["tasks", "add", "x", "--due", "soon"],
+-        &["tasks", "sync", "--folder", ".", "--remote", "x"],
+-        &["tasks", "sync", "--folder", ".", "--ref", "refs/x"],
++        &["tasks", "sync", "--remote", "x"],
++        &["tasks", "sync", "--ref", "refs/x"],
++        &["tasks", "revert", "--to", "v1", "--remote", "x"],
+         &["tasks", "list", "--sync", "--sync-folder", "."],
+         &["tasks", "list", "--db", "x.sqlite"],
+         &["tasks", "list", "--project", "a", "--inbox"],
+diff --git a/examples/tasks_web/main.rs b/examples/tasks_web/main.rs
+index 217141b..e893e62 100644
+--- a/examples/tasks_web/main.rs
++++ b/examples/tasks_web/main.rs
+@@ -30,7 +30,7 @@ struct Cli {
+     /// The port on 127.0.0.1; 0 picks a free one
+     #[arg(long, default_value_t = 8080)]
+     port: u16,
+-    /// Sync through the repository's `origin` and `refs/tasks/data` whenever a sync is due
++    /// Sync through the repository's remote (`origin`) whenever a sync is due
+     #[arg(long, conflicts_with = "sync_folder")]
+     sync: bool,
+     /// Sync through this shared folder whenever a sync is due
+diff --git a/examples/tasks_web/watch.rs b/examples/tasks_web/watch.rs
+index ce48038..30990d1 100644
+--- a/examples/tasks_web/watch.rs
++++ b/examples/tasks_web/watch.rs
+@@ -14,7 +14,7 @@ use crate::model;
+ #[derive(Debug, Clone)]
+ pub enum SyncTarget {
+     Folder(PathBuf),
+-    /// The repository's `origin`, at `refs/tasks/data`, as the CLI's `--sync` does
++    /// The repository's remote, as the CLI's `--sync` does
+     Git,
+ }
+ 
+@@ -96,7 +96,7 @@ pub fn run(
+             store.sync_through(FolderTransport::new(folder), SyncPolicy::default())?;
+         }
+         Some(SyncTarget::Git) => store.sync_through(
+-            GitTransport::new(repo, "origin", "refs/tasks/data")?.with_message("tasks: sync"),
++            GitTransport::for_database(repo, model::NAME)?.with_message("tasks: sync"),
+             SyncPolicy::default(),
+         )?,
+         None => {}
+diff --git a/src/lib.rs b/src/lib.rs
+index dc3d601..9e9211e 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -150,11 +150,13 @@
+ //!
+ //! # Reading without Loro
+ //!
+-//! [`Store::export`] writes every item as JSON: its fields, links and a summary of its history. [`GitRepository`]
+-//! writes the same from a git ref, without a store: [`GitRepository::databases`] finds the refs that hold a database
+-//! (a `store.json` at their tree's root), and [`GitRepository::export`] reads one, checking each document as a sync
+-//! does. It writes nothing. The `sidedb` command (the `sidedb-cli` crate) runs them in a clone:
+-//! `sidedb export --json [--db <ref>] [ID ...]`. The format:
++//! [`Store::export`] writes every item as JSON: its fields, links and a summary of its history, and
++//! [`Store::export_items`] the items chosen by ID. [`Store::open_read_only_in_repository`] opens a clone's database by
++//! name to read it, without its application's schema. [`GitRepository`] writes the same from a git ref, without a
++//! store: [`GitRepository::last_sync_of`] and [`GitRepository::database`] find a database's shared history as the
++//! clone's last sync left it, and [`GitRepository::export`] reads it, checking each document as a sync does. It writes
++//! nothing. The `sidedb` command (the `sidedb-cli` crate) runs them in a clone:
++//! `sidedb export --json [--db <name>] [--at <commit or tag>] [ID ...]`. The format:
+ //!
+ //! ```json
+ //! {"sidedb_export":1,"items":[
+diff --git a/src/store.rs b/src/store.rs
+index 929ec22..c02ea06 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -17,7 +17,7 @@ mod sync;
+ mod watch;
+ 
+ pub use databases::DatabaseSummary;
+-pub(crate) use databases::{delete_in, restore_in, summaries_in};
++pub(crate) use databases::{delete_in, open_read_only_named, restore_in, summaries_in};
+ pub use revert::RevertReport;
+ pub use watch::{Notice, Update, Watch};
+ 
+@@ -242,15 +242,34 @@ impl Store {
+     /// [`Error::Io`] when `out` can't be written; [`Error::Sqlite`], [`Error::Loro`] or
+     /// [`Error::MalformedDocument`] when an item can't be read.
+     pub fn export(&self, out: &mut dyn std::io::Write) -> Result<()> {
++        self.export_items(&[], out)
++    }
++
++    /// Writes the items `ids` as JSON to `out`, as [`Store::export`] does, each once and in creation order; every item
++    /// when `ids` is empty.
++    ///
++    /// # Errors
++    /// [`Error::ItemNotFound`] for the first of `ids` the store doesn't hold, before anything is written; otherwise as
++    /// [`Store::export`].
++    pub fn export_items(&self, ids: &[ItemId], out: &mut dyn std::io::Write) -> Result<()> {
++        let mut chosen: Vec<ItemId> = db::versions(&self.conn)?
++            .into_iter()
++            .map(|(id, _)| id)
++            .collect();
++        if !ids.is_empty() {
++            if let Some(missing) = ids.iter().find(|id| chosen.binary_search(id).is_err()) {
++                return Err(Error::ItemNotFound(*missing));
++            }
++            chosen.retain(|id| ids.contains(id));
++        }
+         crate::export::write_header(out)?;
+         let mut first = true;
+-        for (id, _) in db::versions(&self.conn)? {
+-            let Some(doc) = db::load(&self.conn, id)? else {
+-                continue;
+-            };
+-            let item = Item::read(id, &doc)?;
+-            crate::export::write_item(out, &item, &crate::History::of(&doc), first)?;
+-            first = false;
++        for id in chosen {
++            if let Some(doc) = db::load(&self.conn, id)? {
++                let item = Item::read(id, &doc)?;
++                crate::export::write_item(out, &item, &crate::History::of(&doc), first)?;
++                first = false;
++            }
+         }
+         crate::export::write_footer(out)?;
+         Ok(())
+diff --git a/src/store/databases.rs b/src/store/databases.rs
+index f8e2146..b03e5a5 100644
+--- a/src/store/databases.rs
++++ b/src/store/databases.rs
+@@ -8,7 +8,7 @@ use loro::LoroDoc;
+ use rusqlite::{Connection, Transaction, TransactionBehavior};
+ 
+ use super::deletion::{self, DeletionRecord};
+-use super::{Committer, database_in, db};
++use super::{Committer, Store, database_in, db};
+ use crate::clock::{Clock, SystemClock};
+ use crate::{Error, ItemId, Result};
+ 
+@@ -82,6 +82,14 @@ fn open(folder: &Path, name: &str) -> Result<Connection> {
+     Ok(conn)
+ }
+ 
++/// The store the database `name` keeps in `folder`, opened to read, without its application's schema.
++pub(crate) fn open_read_only_named(folder: &Path, name: &str) -> Result<Store> {
++    if !database_in(folder).is_file() {
++        return Err(Error::DatabaseNotFound(name.to_owned()));
++    }
++    Store::open_read_only(folder)
++}
++
+ /// A commit by a peer of its own, now.
+ fn committer(clock: &dyn Clock) -> Committer {
+     let millis = clock.now_millis();
+diff --git a/src/store/databases/tests.rs b/src/store/databases/tests.rs
+index 7bd1a0a..a92a5c3 100644
+--- a/src/store/databases/tests.rs
++++ b/src/store/databases/tests.rs
+@@ -1,7 +1,7 @@
+ use std::path::{Path, PathBuf};
+ use std::time::Duration;
+ 
+-use super::{DatabaseSummary, delete_with, restore_with, summaries_in};
++use super::{DatabaseSummary, delete_with, open_read_only_named, restore_with, summaries_in};
+ use crate::changes::Since;
+ use crate::clock::SystemClock;
+ use crate::{Change, Error, FieldType, KindSchema, Schema, Store};
+@@ -111,9 +111,46 @@ fn a_database_no_application_opened_is_refused_by_name() {
+         restore_with(&folder, "ghost", &SystemClock),
+         Err(Error::DatabaseNotFound(_))
+     ));
++    assert!(matches!(
++        open_read_only_named(&folder, "ghost"),
++        Err(Error::DatabaseNotFound(_))
++    ));
+     assert!(!folder.exists());
+ }
+ 
++#[test]
++fn a_database_is_read_by_name_and_its_items_exported_by_id() {
++    let stores = tempdir();
++    let (folder, mut store) = named(&stores, "a", "tasks", 3);
++    let ids: Vec<_> = (0..2)
++        .map(|n| {
++            store
++                .put(Change::create("task").set("title", format!("chosen {n}").as_str()))
++                .unwrap()
++        })
++        .collect();
++    drop(store);
++    let reader = open_read_only_named(&folder, "tasks").unwrap();
++    let exported = |ids: &[crate::ItemId]| {
++        let mut out = Vec::new();
++        reader.export_items(ids, &mut out).unwrap();
++        String::from_utf8(out).unwrap()
++    };
++    // Every item, or the chosen ones once each, in creation order whatever order they're named in
++    assert_eq!(exported(&[]).matches("\"kind\":\"task\"").count(), 5);
++    let chosen = exported(&[ids[1], ids[0], ids[1]]);
++    assert_eq!(chosen.matches("\"kind\":\"task\"").count(), 2);
++    assert!(chosen.find("chosen 0").unwrap() < chosen.find("chosen 1").unwrap());
++    // An ID the database doesn't hold fails before anything is written
++    let missing = crate::ItemId::generate();
++    let mut out = Vec::new();
++    assert!(matches!(
++        reader.export_items(&[ids[0], missing], &mut out),
++        Err(Error::ItemNotFound(id)) if id == missing
++    ));
++    assert_eq!(out, Vec::<u8>::new());
++}
++
+ #[test]
+ fn a_deleted_database_is_opened_empty_and_a_restore_comes_back_at_the_next_open() {
+     let stores = tempdir();
+diff --git a/src/sync/git.rs b/src/sync/git.rs
+index 6092021..8cf1218 100644
+--- a/src/sync/git.rs
++++ b/src/sync/git.rs
+@@ -144,6 +144,15 @@ impl GitTransport {
+         Ok(transport)
+     }
+ 
++    /// [`GitTransport::for_database`], running its commands through `git`.
++    pub(crate) fn for_database_with_git(
++        git: Box<dyn Git>,
++        name: &str,
++    ) -> Result<Self, TransportError> {
++        let remote = database_remote(&*git, name)?;
++        Self::with_git(git, remote, database_ref(name))
++    }
++
+     /// The author and committer of its commits: the person the application runs for. Without it, git's own
+     /// configuration decides.
+     #[must_use]
+@@ -689,6 +698,23 @@ fn store_folder(git: &dyn Git, name: &str) -> Result<PathBuf, TransportError> {
+     Ok(stores_folder(git)?.join(format!("{hash:016x}")))
+ }
+ 
++/// The ref the database `name` syncs through, on every remote: sidedb's to choose, never the application's.
++fn database_ref(name: &str) -> String {
++    format!("refs/sidedb/db/{name}")
++}
++
++/// The remote the database `name` syncs with: `sidedb.<name>.remote` in git's configuration, `origin` without one.
++fn database_remote(git: &dyn Git, name: &str) -> Result<String, TransportError> {
++    let key = format!("sidedb.{name}.remote");
++    let output = checked(
++        git,
++        &["config", "--get", "--default", "origin", &key],
++        None,
++        &[],
++    )?;
++    Ok(text(&output))
++}
++
+ /// The folder of the clone's stores, each in a folder of its own.
+ fn stores_folder(git: &dyn Git) -> Result<PathBuf, TransportError> {
+     let git_dir = text(&checked(
+diff --git a/src/sync/git/command_line.rs b/src/sync/git/command_line.rs
+index c5da421..e45c7e3 100644
+--- a/src/sync/git/command_line.rs
++++ b/src/sync/git/command_line.rs
+@@ -82,6 +82,19 @@ impl GitTransport {
+             data_ref.into(),
+         )
+     }
++
++    /// The database `name` of the clone at `repo` (as [`Store::open_in_repository`] names it), synced through a ref
++    /// sidedb names after it, `refs/sidedb/db/<name>`, on `origin`; `git config sidedb.<name>.remote <remote>` names
++    /// another remote.
++    ///
++    /// [`Store::open_in_repository`]: crate::Store::open_in_repository
++    ///
++    /// # Errors
++    /// [`TransportError::Git`] when `repo` isn't a git repository, git can't read its configuration, or `name` makes no
++    /// valid ref.
++    pub fn for_database(repo: impl Into<PathBuf>, name: &str) -> Result<Self, TransportError> {
++        Self::for_database_with_git(Box::new(GitCommandLine { repo: repo.into() }), name)
++    }
+ }
+ 
+ impl crate::Store {
+@@ -104,6 +117,22 @@ impl crate::Store {
+         Self::open_named(&folder, name, schema)
+     }
+ 
++    /// Opens the database `name` of the clone at `repo` to read it, without its application's schema, as
++    /// [`Store::open_read_only`] does: what the `sidedb` command exports.
++    ///
++    /// [`Store::open_read_only`]: crate::Store::open_read_only
++    ///
++    /// # Errors
++    /// [`Error::DatabaseNotFound`](crate::Error::DatabaseNotFound) for a name no application opened there; otherwise
++    /// as [`Store::open_read_only`] and [`Store::open_in_repository`](crate::Store::open_in_repository).
++    pub fn open_read_only_in_repository(
++        repo: impl Into<PathBuf>,
++        name: &str,
++    ) -> crate::Result<Self> {
++        let folder = super::store_folder(&GitCommandLine { repo: repo.into() }, name)?;
++        crate::store::open_read_only_named(&folder, name)
++    }
++
+     /// The databases applications opened with [`Store::open_in_repository`] in the clone at `repo`, by name: deleted
+     /// ones only with `include_deleted` (design §3.6).
+     ///
+@@ -154,4 +183,14 @@ impl GitRepository {
+     pub fn new(repo: impl Into<PathBuf>, source: RefSource) -> Self {
+         Self::with_git(Box::new(GitCommandLine { repo: repo.into() }), source)
+     }
++
++    /// The history the database `name` of the clone at `repo` shares, as the clone's last sync with its remote (as
++    /// [`GitTransport::for_database`] picks it) left it: no network, and nothing written. Read it with
++    /// [`GitRepository::database`].
++    ///
++    /// # Errors
++    /// [`TransportError::Git`] when `repo` isn't a git repository or git can't read its configuration.
++    pub fn last_sync_of(repo: impl Into<PathBuf>, name: &str) -> Result<Self, TransportError> {
++        Self::last_sync_of_with_git(Box::new(GitCommandLine { repo: repo.into() }), name)
++    }
+ }
+diff --git a/src/sync/git/repository.rs b/src/sync/git/repository.rs
+index 2be118b..cca39da 100644
+--- a/src/sync/git/repository.rs
++++ b/src/sync/git/repository.rs
+@@ -151,6 +151,28 @@ impl GitRepository {
+         Self { git, source }
+     }
+ 
++    /// [`GitRepository::last_sync_of`], running its commands through `git`.
++    pub(crate) fn last_sync_of_with_git(
++        git: Box<dyn Git>,
++        name: &str,
++    ) -> Result<Self, TransportError> {
++        let remote = super::database_remote(&*git, name)?;
++        Ok(Self::with_git(git, RefSource::LastSync(remote)))
++    }
++
++    /// The database `name` (as [`Store::open_in_repository`](crate::Store::open_in_repository) names it) among the
++    /// source's refs, at the ref sidedb syncs it through; `None` when the source holds none.
++    ///
++    /// # Errors
++    /// As [`GitRepository::databases`].
++    pub fn database(&self, name: &str) -> Result<Option<GitDatabase>, TransportError> {
++        let wanted = super::database_ref(name);
++        Ok(self
++            .databases()?
++            .into_iter()
++            .find(|database| database.data_ref == wanted))
++    }
++
+     /// Where it reads the refs.
+     #[must_use]
+     pub fn source(&self) -> &RefSource {
+diff --git a/src/sync/git/repository/tests.rs b/src/sync/git/repository/tests.rs
+index 0b5df3d..44a4667 100644
+--- a/src/sync/git/repository/tests.rs
++++ b/src/sync/git/repository/tests.rs
+@@ -276,6 +276,61 @@ fn the_copies_read_are_where_a_transport_syncing_with_the_remote_keeps_them() {
+     assert_eq!(transport.tracking_ref, format!("{SYNCED}/app/data"));
+ }
+ 
++#[test]
++fn a_database_is_found_by_name_in_the_last_sync_with_its_configured_remote() {
++    let git = ScriptedGit::default();
++    git.expect(
++        &[
++            "config",
++            "--get",
++            "--default",
++            "origin",
++            "sidedb.tasks.remote",
++        ],
++        prints("origin\n"),
++    );
++    let repo = GitRepository::last_sync_of_with_git(Box::new(git.clone()), "tasks").unwrap();
++    assert_eq!(repo.source(), &RefSource::LastSync("origin".into()));
++    let list = |git: &ScriptedGit| {
++        git.expect(
++            &[
++                "for-each-ref",
++                "--format=%(objectname) %(refname)",
++                "--",
++                SYNCED,
++            ],
++            prints(&format!(
++                "{C1} {SYNCED}/sidedb/db/notes\n{C2} {SYNCED}/sidedb/db/tasks\n"
++            )),
++        );
++        expect_tree(git, C1, &items(1), STORE_JSON);
++        expect_tree(git, C2, &items(2), STORE_JSON);
++        git.expect(&["cat-file", "--batch"], Answer::Objects);
++    };
++    list(&git);
++    let tasks = repo.database("tasks").unwrap().unwrap();
++    assert_eq!(
++        (tasks.data_ref(), tasks.commit(), tasks.items()),
++        ("refs/sidedb/db/tasks", C2, 2)
++    );
++    list(&git);
++    assert_eq!(repo.database("other").unwrap(), None);
++    git.assert_done();
++    // A configuration git can't read fails
++    let git = ScriptedGit::default();
++    git.expect(
++        &[
++            "config",
++            "--get",
++            "--default",
++            "origin",
++            "sidedb.tasks.remote",
++        ],
++        Answer::Fails("fatal: bad config"),
++    );
++    assert!(GitRepository::last_sync_of_with_git(Box::new(git), "tasks").is_err());
++}
++
+ #[test]
+ fn a_clone_that_never_synced_has_no_copies() {
+     let git = ScriptedGit::default();
+diff --git a/src/sync/git/transport_tests.rs b/src/sync/git/transport_tests.rs
+index dbac049..11189b6 100644
+--- a/src/sync/git/transport_tests.rs
++++ b/src/sync/git/transport_tests.rs
+@@ -280,6 +280,71 @@ fn a_store_is_kept_in_the_git_folder_under_a_hash_of_its_name() {
+     ));
+ }
+ 
++#[test]
++fn a_database_syncs_through_a_ref_named_after_it_with_the_remote_git_config_names() {
++    let dir = GitDir::new();
++    // git prints the default, origin, when the configuration names none
++    for (configured, remote) in [("origin\n", "origin"), ("upstream\n", "upstream")] {
++        let git = ScriptedGit::default();
++        git.expect(
++            &[
++                "config",
++                "--get",
++                "--default",
++                "origin",
++                "sidedb.tasks.remote",
++            ],
++            prints(configured),
++        );
++        git.expect(&["check-ref-format", "refs/sidedb/db/tasks"], prints(""));
++        git.expect(
++            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
++            prints(&dir.0.display().to_string()),
++        );
++        let t = GitTransport::for_database_with_git(Box::new(git.clone()), "tasks").unwrap();
++        git.assert_done();
++        assert_eq!(
++            (t.remote.as_str(), t.data_ref.as_str()),
++            (remote, "refs/sidedb/db/tasks")
++        );
++    }
++    // A configuration git can't read, and a name that makes no ref, fail with git's message
++    let git = ScriptedGit::default();
++    git.expect(
++        &[
++            "config",
++            "--get",
++            "--default",
++            "origin",
++            "sidedb.tasks.remote",
++        ],
++        Answer::Fails("fatal: bad config line 1"),
++    );
++    assert!(matches!(
++        GitTransport::for_database_with_git(Box::new(git), "tasks"),
++        Err(TransportError::Git { command, stderr }) if command == "config" && stderr == "fatal: bad config line 1"
++    ));
++    let git = ScriptedGit::default();
++    git.expect(
++        &[
++            "config",
++            "--get",
++            "--default",
++            "origin",
++            "sidedb.a..b.remote",
++        ],
++        prints("origin\n"),
++    );
++    git.expect(
++        &["check-ref-format", "refs/sidedb/db/a..b"],
++        Answer::Fails("fatal: bad ref"),
++    );
++    assert!(matches!(
++        GitTransport::for_database_with_git(Box::new(git), "a..b"),
++        Err(TransportError::Git { command, .. }) if command == "check-ref-format"
++    ));
++}
++
+ #[test]
+ fn each_remote_has_its_own_tracking_ref_outside_the_data_ref() {
+     let dir = GitDir::new();
+diff --git a/tests/git_transport.rs b/tests/git_transport.rs
+index 76b9e30..6d96430 100644
+--- a/tests/git_transport.rs
++++ b/tests/git_transport.rs
+@@ -130,6 +130,42 @@ fn a_store_opened_in_a_repository_is_kept_out_of_the_working_tree_one_per_name()
+     ));
+ }
+ 
++#[test]
++fn a_database_syncs_by_its_name_through_origin_or_the_remote_git_config_names() {
++    let scratch = Scratch::new("by-name");
++    let (origin, other) = (scratch.bare("origin.git"), scratch.bare("other.git"));
++    let (a, b) = (scratch.clone_dir("a"), scratch.clone_dir("b"));
++    git(&a, &["remote", "add", "origin", origin.to_str().unwrap()]);
++    git(&b, &["remote", "add", "elsewhere", other.to_str().unwrap()]);
++    git(&b, &["config", "sidedb.tasks.remote", "elsewhere"]);
++    let sync = |clone: &std::path::Path| {
++        let mut store =
++            sidedb::Store::open_in_repository(clone, "tasks", common::schema()).unwrap();
++        store
++            .put(Change::create("task").set("title", "by name"))
++            .unwrap();
++        let mut transport = GitTransport::for_database(clone, "tasks")
++            .unwrap()
++            .with_author("sidedb test", "test@example.invalid");
++        store.sync(&mut transport).unwrap();
++    };
++    sync(&a);
++    sync(&b);
++    // Each pushed to its own remote, at the ref named after the database
++    for remote in [&origin, &other] {
++        let refs = git(remote, &["for-each-ref", "--format=%(refname)"]);
++        assert_eq!(refs, "refs/sidedb/db/tasks");
++    }
++    // The clone's copy of what it synced is found by name, without the network
++    let synced = sidedb::GitRepository::last_sync_of(&b, "tasks").unwrap();
++    assert_eq!(
++        synced.source(),
++        &sidedb::RefSource::LastSync("elsewhere".into())
++    );
++    assert_eq!(synced.database("tasks").unwrap().unwrap().items(), 1);
++    assert_eq!(synced.database("notes").unwrap(), None);
++}
++
+ #[test]
+ fn a_remote_ref_deleted_is_pushed_back() {
+     let scratch = Scratch::new("deleted");
