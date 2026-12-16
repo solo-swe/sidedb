@@ -64,7 +64,8 @@ From the repository root:
 - **Unit or integration.** A unit test tests its unit alone: what it integrates with (git, the clock, the file system
   beyond a folder of its own, a process, the network) is replaced by a fake behind a trait that names something real.
   A test through real git, a real SQLite file shared by processes, or timing is an integration test, in `tests/`.
-- **Coverage counts unit tests only:** a line only an integration test runs is uncovered. Unit coverage stays close
+- **Coverage counts unit tests only:** a line only an integration test, a doctest, a property test or the fuzzer runs
+  is uncovered. Unit coverage stays close
   to 100%: `cargo make coverage` (cargo-llvm-cov, and the toolchain's `llvm-tools`) lists the lines no unit test runs
   and fails below `COVERAGE_MIN_LINES` (99) percent; `check` runs it on Linux. Left out: the tests, and
   `src/sync/git/command_line.rs`, the one place the git transport starts a process. A line left uncovered is one no

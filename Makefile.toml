@@ -77,8 +77,9 @@ if greater_than ${took} ${INTEGRATION_BUDGET_MS}
 end
 '''
 
-# Unit-test coverage (AGENTS.md, Testing conventions): the unit tests only, so a line only an integration test runs is
-# uncovered. Left out: the tests themselves, and `sync/git/command_line.rs`, where the git transport starts git (no
+# Unit-test coverage (AGENTS.md, Testing conventions): the unit tests only, so a line only an integration test, a
+# doctest, a property test or the fuzzer runs is uncovered. `--lib` builds and runs the library's own test binary
+# alone: no `tests/`, no doctests (llvm-cov counts them only with `--doctests`), and `fuzz/` is another workspace. Left out: the tests themselves, and `sync/git/command_line.rs`, where the git transport starts git (no
 # unit test starts a process; the git integration tests run it). Fails below COVERAGE_MIN_LINES percent of lines.
 # Needs cargo-llvm-cov, a tool, not a crate dependency.
 [tasks.coverage]
@@ -95,6 +96,10 @@ args = [
     "--show-missing-lines",
     "--fail-under-lines",
     "${COVERAGE_MIN_LINES}",
+    "--",
+    # The property tests run in the unit suite, but don't count: a line only they reach is uncovered
+    "--skip",
+    "merge_props",
 ]
 
 # In `check`, on Linux only: the figure is the same on every platform, and the tool needs llvm-tools

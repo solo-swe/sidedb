@@ -245,19 +245,38 @@ fn a_same_value_write_on_both_sides_is_not_concurrent() {
 fn an_unset_against_a_write_is_concurrent() {
     let mut transport = MemoryTransport::default();
     let mut a = store();
-    let id = task(&mut a, "T");
+    // Written in opposite directions on two items: the same Lamport times, so the peers decide, and the unset wins
+    // on exactly one of them whichever peers the stores drew
+    let (we_unset, they_unset) = (task(&mut a, "T"), task(&mut a, "U"));
     a.sync(&mut transport).unwrap();
     let mut b = store();
     b.sync(&mut transport).unwrap();
-    a.put(Change::update(id).unset("status")).unwrap();
-    b.put(Change::update(id).set("status", "done")).unwrap();
+    a.put(Change::update(we_unset).unset("status")).unwrap();
+    a.put(Change::update(they_unset).set("status", "doing"))
+        .unwrap();
+    b.put(Change::update(we_unset).set("status", "done"))
+        .unwrap();
+    b.put(Change::update(they_unset).unset("status")).unwrap();
     b.sync(&mut transport).unwrap();
     let writes = a.sync(&mut transport).unwrap().concurrent_writes;
-    assert_eq!(writes.len(), 1);
-    assert_eq!(
-        (writes[0].ours.clone(), writes[0].theirs.clone()),
-        (None, Some("done".into()))
+    assert_eq!(writes.len(), 2, "{writes:?}");
+    let sides: Vec<_> = writes
+        .iter()
+        .map(|w| (w.item, w.ours.clone(), w.theirs.clone()))
+        .collect();
+    assert!(
+        sides.contains(&(we_unset, None, Some("done".into()))),
+        "{sides:?}"
     );
+    assert!(
+        sides.contains(&(they_unset, Some("doing".into()), None)),
+        "{sides:?}"
+    );
+    let kept_nothing = writes.iter().filter(|w| w.kept.is_none()).count();
+    assert_eq!(kept_nothing, 1, "{writes:?}");
+    for write in &writes {
+        assert_eq!(write.kept, scalar(&a, write.item, "status"));
+    }
 }
 
 #[test]
