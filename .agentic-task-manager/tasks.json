@@ -1142,7 +1142,7 @@
       "description": "From the review of the sprint (CR-1, c7).\n\n## The rules\n- **Unit tests** test one module alone, every dependency mocked as appropriate (`mockall` may be used: approved as a dev-dependency). They are the only tests coverage counts: a line covered only by an integration test is uncovered.\n- **Unit coverage** is close to 100% (slightly below at most, well above 99%), enforced by `cargo make check`.\n- **All unit tests together run in about 1 s or less.**\n- **Integration tests** (`tests/`) cover more, through real git, real files and processes, and run in CI. **All of them together take 10 s at most, 5 s as the aim.**\n\n## Change\n- AGENTS.md (Testing conventions) and `docs/guides/rust.md` (Tests) say the rules above.\n- `cargo make` runs unit and integration tests as separate tasks (`unit`, `integration`), each reporting its time; `check` runs both, and fails when either goes past its budget. Coverage is measured on `unit` only.\n- The integration tests are brought under 10 s: today they take about 37 s, mostly `tests/crash.rs` (25 to 30 s), `tests/index_speed.rs` (6 s) and `tests/git_costs.rs` (4 s). Smaller data where the case allows, fewer kill points in the crash test chosen to cover each step of a write, and what only measures speed moved out of the tests (SDB-14).\n- Tests that today live in `src/` but run real git, real processes or the real clock move to `tests/`, or have their dependency mocked.\n\n## Done when\n`cargo make check` passes with unit tests in about 1 s, unit coverage above 99%, integration tests under 10 s, and each rule written down.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [
         "01a27c42-3574-7555-8048-91acc2c76c5d"
       ],
@@ -1155,7 +1155,7 @@
         "src/"
       ],
       "created_at": "2026-12-16T00:43:33Z",
-      "updated_at": "2026-12-16T03:31:48Z",
+      "updated_at": "2026-12-16T04:05:08Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1181,15 +1181,39 @@
         }
       ],
       "review_requested_at": "2026-12-16T02:40:26Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-16T02:40:26Z",
           "kind": "review",
           "text": "CR-6: SDB-20: unit and integration suites, each timed against its budget",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-16T04:04:53Z",
+          "kind": "note",
+          "text": "Approved: in CR-6 (round 2)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-16T04:05:08Z",
+          "kind": "outcome",
+          "text": "Approved in CR-6. Unit and integration suites timed apart, a time past its budget warns and never fails a check, BUDGET_STRICT=1 by hand.",
+          "by": "claude:dfa9ff76"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-16T02:40:26Z",
+          "to": "2026-12-16T04:04:53Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-16T04:05:08Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27c56-17ee-77f0-b9c8-703ff61af029",

@@ -2,12 +2,12 @@
 id = "01a27cb8-f856-75ef-8654-b53fdea09044"
 number = 6
 title = "SDB-20: unit and integration suites, each timed against its budget"
-status = "open"
+status = "approved"
 tasks = ["SDB-20"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T02:40:26Z
-updated = 2026-12-16T03:31:53Z
+updated = 2026-12-16T04:04:53Z
 +++
 
 ## What changed

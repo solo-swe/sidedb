@@ -1,5 +1,5 @@
 ## (the review) · round 1 · t1
-- [ ] **Hakan Serce** · 2026-12-16T03:30:49Z · c1
+- [x] **Hakan Serce** · 2026-12-16T03:30:49Z · c1
   I didn't understand what the table shows. if it depends on the speed of the machine we will have problems with this. if that is the case isolate machine dependent parts from actual timing, and eliminate/minimize flakyness.
   - **claude:dfa9ff76** · 2026-12-16T03:31:53Z · c2
     Yes, it depended on machine speed. The table showed each suite's wall-clock time against its budget (unit 1.5 s, integration 10 s), and `cargo make check` failed when a suite went over. A slow or busy machine could fail a correct change: on Windows the integration tests took 27 s one run and 32 s the next. That made it a timing assertion, which is what we ruled out.
