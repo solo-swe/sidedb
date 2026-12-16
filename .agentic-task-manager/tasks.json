@@ -1769,7 +1769,7 @@
       "description": "The page the web example serves: one HTML file with its CSS and JavaScript, embedded with `include_str!`, no frontend build and nothing loaded from the network.\n\n## Layout\n```wireframe\n+------------------+---------------------------------------------+\n| [search]         | Today                                       |\n| Inbox        4   | [+ Add a task...........................]   |\n| Today        3   | ( ) Pay rent            p1  Today   #home   |\n| Upcoming         | ( ) Review PR           p2  Today   #work   |\n|                  |     2 of 3 subtasks open                    |\n| Projects         | ( ) Call the bank       p3  Tomorrow        |\n|  * Home          |                                             |\n|  * Work          |                                             |\n| Labels           |                                             |\n+------------------+---------------------------------------------+\n```\n- Sidebar: search, Inbox, Today (overdue included), Upcoming (grouped by day), projects with their colors and counts, labels.\n- Main pane: the view's title, a quick-add bar (title, then optional `p1`-`p4`, `#project`, `@label`, `today`/`tomorrow`/a date parsed from the text), tasks with a round checkbox colored by priority, due date, project and labels, subtasks indented.\n- Clicking a task opens an edit panel: title, description, project, priority, due, labels, subtasks; delete.\n- Completing a task strikes it out briefly, then removes it from the view, with an undo.\n\n## Look\nA calm, light theme with one accent color, rounded checkboxes and generous spacing, in the spirit of popular to-do apps, but an original design: its own name for the app, its own palette and icons (inline SVG drawn here), no other product's name, logo or assets. Keyboard: `q` focuses quick add, `/` search, `Esc` closes the panel. Works at phone width (the sidebar collapses).\n\n## Tests\nThe quick-add parser is unit-tested where it lives if it is in Rust, or in a small JS test run by the integration test through the API's behavior. The page is checked by hand by the user.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [
         "01a27d37-f8bb-7372-9247-b95c19dc4be9"
       ],
@@ -1778,7 +1778,7 @@
         "examples/tasks_web/main.rs"
       ],
       "created_at": "2026-12-16T04:59:09Z",
-      "updated_at": "2026-12-16T09:48:34Z",
+      "updated_at": "2026-12-16T09:58:11Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1795,7 +1795,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "c9308396ef97c184713acac76f75c7690697d092",
+      "code_reviews": [
+        {
+          "id": "01a27e49-be3c-75ed-b83b-857b6fd46417",
+          "ref": "CR-23"
+        }
+      ],
+      "review_requested_at": "2026-12-16T09:58:11Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-16T09:58:11Z",
+          "kind": "review",
+          "text": "CR-23: Sidelist: the web example page, quick add and its security headers",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     },
     {
       "id": "01a27d37-f8bb-7372-9247-b95e18221b8a",

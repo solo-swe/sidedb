@@ -1,0 +1,1393 @@
+diff --git a/examples/tasks/README.md b/examples/tasks/README.md
+index 88f6b40..40821bc 100644
+--- a/examples/tasks/README.md
++++ b/examples/tasks/README.md
+@@ -23,6 +23,20 @@ cargo run --example tasks -- log
+ `reopen`, `remove`, `restore`, `projects`, `project-add`, `labels`, `history`, `undo`, `revert`, `log` and `sync`.
+ A task is named by the short ID `list` prints (its ID's last 8 characters), more of its end, or its whole ID.
+ 
++## The web app
++
++`examples/tasks_web` serves the same database as a page, Sidelist, and a JSON API, on `127.0.0.1` only:
++
++```sh
++cargo run --example tasks_web -- --db tasks.sqlite      # then open the address it prints
++```
++
++The sidebar has Inbox, Today (overdue included), Upcoming by day, the projects and the labels. The bar at the top adds
++a task; anywhere in its text, `p1` to `p4` sets the priority, `#project` the project (`#side_project` for a name with
++a space), `@label` a label, and `today`, `tomorrow` or `2026-12-31` the due date. Clicking a task opens it to edit,
++with its subtasks. `q` focuses the bar, `/` the search, Esc closes the panel. The CLI may write the file while the
++server runs; the page shows it at its next load.
++
+ ## Two replicas
+ 
+ Two files are two replicas: each edits on its own, and `sync` merges them through a folder they share, or a git ref.
+diff --git a/examples/tasks/seed.sh b/examples/tasks/seed.sh
+index da4ca9a..3b2a502 100755
+--- a/examples/tasks/seed.sh
++++ b/examples/tasks/seed.sh
+@@ -25,9 +25,9 @@ add() {
+     t add "$@" | sed 's/^added //'
+ }
+ 
+-t project-add Home --color '#db4035' >/dev/null
+-t project-add Work --color '#4073ff' >/dev/null
+-t project-add 'Side project' --color '#7ecc49' >/dev/null
++t project-add Home --color '#c8553d' >/dev/null
++t project-add Work --color '#3d7ea6' >/dev/null
++t project-add 'Side project' --color '#5f8a3a' >/dev/null
+ 
+ # The inbox: no project
+ add 'Call the dentist' -P 2 -d today -l phone >/dev/null
+diff --git a/examples/tasks_web/api.rs b/examples/tasks_web/api.rs
+index 14a7c0d..f9e271e 100644
+--- a/examples/tasks_web/api.rs
++++ b/examples/tasks_web/api.rs
+@@ -10,9 +10,15 @@ use sidedb::{ItemId, Store};
+ 
+ use crate::json::Json;
+ use crate::model::{self, Date, Due, Edit, NewTask, Task, TaskFilter, TaskUpdate};
++use crate::quick;
+ 
+ /// The largest request body read; a longer one is refused with 413.
+ pub const MAX_BODY: usize = 64 * 1024;
++/// Every response's: the page's own inline script and styles, requests to this server only, no frames, no forms
++/// elsewhere. Task text reaches the page as JSON and is shown as text, never as HTML.
++pub const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'unsafe-inline'; \
++     style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; \
++     frame-ancestors 'none'";
+ /// A new project's color when the request gives none.
+ const DEFAULT_COLOR: &str = "#808080";
+ 
+@@ -115,6 +121,7 @@ pub fn handle(store: &mut Store, method: &str, url: &str, body: &[u8], now: i64)
+         ("GET", [""]) => Ok(page()),
+         ("GET", ["api", "tasks"]) => list(store, &query_pairs(query)),
+         ("POST", ["api", "tasks"]) => add(store, body),
++        ("POST", ["api", "quick-add"]) => quick_add(store, body),
+         ("GET", ["api", "tasks", id]) => task_id(store, id).and_then(|id| show(store, id)),
+         ("PATCH", ["api", "tasks", id]) => {
+             task_id(store, id).and_then(|id| update(store, id, body))
+@@ -136,7 +143,7 @@ pub fn handle(store: &mut Store, method: &str, url: &str, body: &[u8], now: i64)
+         (
+             _,
+             [""]
+-            | ["api", "tasks" | "projects" | "labels"]
++            | ["api", "tasks" | "projects" | "labels" | "quick-add"]
+             | ["api", "tasks", _]
+             | ["api", "tasks", _, "complete" | "reopen" | "restore"],
+         ) => Err(Refusal {
+@@ -148,14 +155,12 @@ pub fn handle(store: &mut Store, method: &str, url: &str, body: &[u8], now: i64)
+     answer.unwrap_or_else(|refusal| Response::error(refusal.status, &refusal.message))
+ }
+ 
+-/// The page; the web app's (SDB-25) replaces this one.
++/// The page: one file, its styles and script in it, loading nothing else.
+ fn page() -> Response {
+     Response {
+         status: 200,
+         content_type: "text/html; charset=utf-8",
+-        body: "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Tasks</title></head>\
+-               <body><p>The task manager's API is at <code>/api/tasks</code>.</p></body></html>"
+-            .to_owned(),
++        body: include_str!("page.html").to_owned(),
+     }
+ }
+ 
+@@ -414,6 +419,48 @@ fn add(store: &mut Store, body: &[u8]) -> Answer {
+     ))
+ }
+ 
++/// `POST /api/quick-add`: `text` as the quick-add bar reads it ([`quick::parse`]). `project`, `due` and `parent` are
++/// the view's defaults (the project shown, today in Today, the task being edited); what the text names wins.
++fn quick_add(store: &mut Store, body: &[u8]) -> Answer {
++    let body = object(body, &["text", "project", "due", "parent"])?;
++    let written = quick::parse(&string(&body, "text")?.unwrap_or_default())?;
++    let project = match &written.project {
++        Some(name) => Some(
++            model::projects(store)?
++                .into_iter()
++                .find(|p| quick::same_project(name, &p.name))
++                .map(|p| p.id)
++                .ok_or_else(|| bad(format!("no project named {name:?}")))?,
++        ),
++        None => string(&body, "project")?
++            .map(|p| project_id(store, &p))
++            .transpose()?,
++    };
++    let due = match written.due {
++        Some(due) => Some(due),
++        None => string(&body, "due")?.map(|d| date(&d)).transpose()?,
++    };
++    let parent = string(&body, "parent")?
++        .map(|p| task_id(store, &p).map_err(|r| bad(r.message)))
++        .transpose()?;
++    let id = model::add(
++        store,
++        NewTask {
++            title: written.title,
++            description: String::new(),
++            project,
++            priority: written.priority,
++            due,
++            labels: written.labels,
++            parent,
++        },
++    )?;
++    Ok(Response::json(
++        201,
++        &task_json(store, &model::get(store, id)?)?,
++    ))
++}
++
+ /// `PATCH /api/tasks/<id>`: `labels` is the whole new list.
+ fn update(store: &mut Store, id: ItemId, body: &[u8]) -> Answer {
+     let body = object(
+diff --git a/examples/tasks_web/main.rs b/examples/tasks_web/main.rs
+index dcc2366..ff355c2 100644
+--- a/examples/tasks_web/main.rs
++++ b/examples/tasks_web/main.rs
+@@ -7,6 +7,7 @@ mod api;
+ mod json;
+ #[path = "../tasks/model.rs"]
+ mod model;
++mod quick;
+ 
+ use std::io::Write;
+ use std::path::PathBuf;
+@@ -81,9 +82,14 @@ fn answer(store: &mut sidedb::Store, port: u16, mut request: Request) -> std::io
+         ("Content-Type", response.content_type),
+         ("X-Content-Type-Options", "nosniff"),
+         ("Cache-Control", "no-store"),
++        // The page loads nothing from elsewhere, talks only to this server, and isn't framed
++        ("Content-Security-Policy", api::CONTENT_SECURITY_POLICY),
++        ("Referrer-Policy", "no-referrer"),
+     ];
+-    let mut reply =
+-        tiny_http::Response::from_string(response.body).with_status_code(response.status);
++    // Every body whole, with its length: none is large enough to stream
++    let mut reply = tiny_http::Response::from_string(response.body)
++        .with_status_code(response.status)
++        .with_chunked_threshold(usize::MAX);
+     for (name, value) in headers {
+         if let Ok(header) = Header::from_bytes(name, value) {
+             reply = reply.with_header(header);
+diff --git a/examples/tasks_web/page.html b/examples/tasks_web/page.html
+new file mode 100644
+index 0000000..aa4f0a9
+--- /dev/null
++++ b/examples/tasks_web/page.html
+@@ -0,0 +1,782 @@
++<!DOCTYPE html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width, initial-scale=1">
++<title>Sidelist</title>
++<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='3' width='26' height='26' rx='8' fill='%232f6f62'/%3E%3Cpath d='M10 16.5l4 4 8-9' fill='none' stroke='white' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
++<style>
++  :root {
++    --bg: #fbfaf7;
++    --side: #f3f1ec;
++    --panel: #ffffff;
++    --ink: #22262b;
++    --muted: #6d7178;
++    --faint: #9a9ea5;
++    --line: #e7e3da;
++    --hover: #eeebe4;
++    --accent: #2f6f62;
++    --accent-ink: #ffffff;
++    --accent-soft: #e2eee9;
++    --late: #b4442e;
++    --p1: #c8553d;
++    --p2: #d39b22;
++    --p3: #3d7ea6;
++    --p4: #a6a6a6;
++    --radius: 10px;
++    --shadow: 0 10px 30px rgba(34, 38, 43, 0.14), 0 2px 6px rgba(34, 38, 43, 0.08);
++  }
++  * { box-sizing: border-box; }
++  html, body { margin: 0; height: 100%; }
++  body {
++    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, Cantarell, "Noto Sans", sans-serif;
++    color: var(--ink);
++    background: var(--bg);
++    -webkit-font-smoothing: antialiased;
++  }
++  button, input, select, textarea { font: inherit; color: inherit; }
++  button { cursor: pointer; }
++  svg { display: block; }
++  .app { display: grid; grid-template-columns: 272px 1fr; height: 100%; }
++
++  /* Sidebar */
++  .side {
++    background: var(--side);
++    border-right: 1px solid var(--line);
++    padding: 18px 14px 24px;
++    overflow-y: auto;
++  }
++  .brand { display: flex; align-items: center; gap: 10px; padding: 4px 8px 16px; font-weight: 650; font-size: 17px; letter-spacing: -0.01em; }
++  .search {
++    display: flex; align-items: center; gap: 8px;
++    background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
++    padding: 7px 10px; margin: 0 2px 14px; color: var(--muted);
++  }
++  .search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
++  .search input { border: 0; outline: 0; background: transparent; width: 100%; color: var(--ink); }
++  .search kbd { font: 12px ui-monospace, monospace; color: var(--faint); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; }
++  .nav { list-style: none; margin: 0; padding: 0; }
++  .nav button {
++    width: 100%; display: flex; align-items: center; gap: 10px;
++    border: 0; background: transparent; border-radius: 7px;
++    padding: 7px 10px; text-align: left;
++  }
++  .nav button:hover { background: var(--hover); }
++  .nav button[aria-current="page"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
++  .nav .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
++  .nav .count { color: var(--faint); font-size: 13px; font-variant-numeric: tabular-nums; }
++  .nav button[aria-current="page"] .count { color: var(--accent); }
++  .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; margin: 0 4px; }
++  .section {
++    display: flex; align-items: center; justify-content: space-between;
++    margin: 20px 10px 6px; color: var(--muted); font-size: 12.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase;
++  }
++  .icon-button {
++    border: 0; background: transparent; color: var(--muted); border-radius: 6px; padding: 4px;
++    display: inline-flex; align-items: center; justify-content: center;
++  }
++  .icon-button:hover { background: var(--hover); color: var(--ink); }
++  .new-project { margin: 4px 4px 8px; padding: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
++  .new-project input { width: 100%; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; outline-color: var(--accent); }
++  .swatches { display: flex; gap: 6px; margin: 8px 0; }
++  .swatches button { width: 20px; height: 20px; border-radius: 50%; border: 2px solid transparent; padding: 0; }
++  .swatches button[aria-pressed="true"] { border-color: var(--ink); }
++  .row-end { display: flex; justify-content: flex-end; gap: 6px; }
++
++  /* Main */
++  .main { overflow-y: auto; }
++  .page { max-width: 780px; margin: 0 auto; padding: 34px 32px 120px; }
++  .head { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; }
++  .head h1 { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; margin: 0; }
++  .head .sub { color: var(--muted); font-size: 14px; margin-top: 2px; }
++  .menu { display: none; }
++  .quick {
++    display: flex; align-items: center; gap: 10px;
++    border: 1px solid var(--line); background: var(--panel); border-radius: var(--radius);
++    padding: 10px 12px; color: var(--accent);
++  }
++  .quick:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
++  .quick input { flex: 1; border: 0; outline: 0; background: transparent; color: var(--ink); }
++  .quick input::placeholder { color: var(--faint); }
++  .hint { color: var(--faint); font-size: 12.5px; margin: 6px 4px 22px; }
++  .hint code { font: 12px ui-monospace, monospace; background: var(--hover); border-radius: 4px; padding: 0 4px; color: var(--muted); }
++  .group { margin: 22px 0 4px; display: flex; align-items: baseline; gap: 8px; font-weight: 650; font-size: 14px; border-bottom: 1px solid var(--line); padding-bottom: 6px; }
++  .group .when { color: var(--muted); font-weight: 400; }
++  .group.late { color: var(--late); }
++  .tasks { list-style: none; margin: 0; padding: 0; }
++  .tasks .tasks { margin-left: 34px; }
++  .task {
++    display: flex; gap: 12px; align-items: flex-start;
++    padding: 11px 6px; border-bottom: 1px solid var(--line);
++    border-radius: 6px; transition: opacity 0.35s ease, background 0.15s;
++  }
++  .task:hover { background: rgba(238, 235, 228, 0.55); }
++  .task .body { flex: 1; min-width: 0; cursor: pointer; }
++  .task .title { overflow-wrap: anywhere; }
++  .task .desc { color: var(--muted); font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
++  .meta { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 3px; font-size: 12.5px; color: var(--muted); }
++  .meta span { display: inline-flex; align-items: center; gap: 4px; }
++  .meta .late { color: var(--late); }
++  .meta .today { color: var(--accent); }
++  .meta .dot { width: 8px; height: 8px; margin: 0; }
++  .check {
++    flex: none; width: 20px; height: 20px; margin-top: 1px; padding: 0;
++    border-radius: 50%; border: 2px solid var(--p4); background: transparent; color: transparent;
++    display: inline-flex; align-items: center; justify-content: center; transition: background 0.15s, color 0.15s;
++  }
++  .check.p1 { border-color: var(--p1); background: color-mix(in srgb, var(--p1) 10%, transparent); }
++  .check.p2 { border-color: var(--p2); background: color-mix(in srgb, var(--p2) 10%, transparent); }
++  .check.p3 { border-color: var(--p3); background: color-mix(in srgb, var(--p3) 10%, transparent); }
++  .check:hover { color: var(--muted); }
++  .task.done .check { background: var(--p4); border-color: var(--p4); color: #fff; }
++  .task.done .check.p1 { background: var(--p1); }
++  .task.done .check.p2 { background: var(--p2); }
++  .task.done .check.p3 { background: var(--p3); }
++  .task.done .title { text-decoration: line-through; color: var(--faint); }
++  .task.leaving { opacity: 0; }
++  .empty { text-align: center; color: var(--muted); padding: 60px 20px; }
++  .empty svg { margin: 0 auto 12px; color: var(--accent); }
++
++  /* The edit panel */
++  .scrim { position: fixed; inset: 0; background: rgba(34, 38, 43, 0.18); opacity: 0; pointer-events: none; transition: opacity 0.2s; z-index: 20; }
++  .panel {
++    position: fixed; top: 0; right: 0; bottom: 0; width: min(420px, 100%);
++    background: var(--panel); box-shadow: var(--shadow); z-index: 21;
++    transform: translateX(105%); transition: transform 0.22s ease;
++    display: flex; flex-direction: column;
++  }
++  body.editing .panel { transform: none; }
++  body.editing .scrim { opacity: 1; pointer-events: auto; }
++  .panel header { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 13px; }
++  .panel .content { padding: 18px 20px; overflow-y: auto; flex: 1; }
++  .panel .title-input { width: 100%; font-size: 19px; font-weight: 650; border: 0; outline: 0; padding: 4px 0; }
++  .panel textarea { width: 100%; min-height: 84px; resize: vertical; border: 1px solid transparent; border-radius: 8px; padding: 6px 8px; margin: 0 -8px; color: var(--muted); outline: 0; }
++  .panel textarea:hover, .panel textarea:focus { border-color: var(--line); color: var(--ink); }
++  .field { display: grid; grid-template-columns: 96px 1fr; align-items: center; gap: 10px; margin: 14px 0; font-size: 14px; }
++  .field > label, .field > span { color: var(--muted); }
++  .field select, .field input[type="date"], .field input[type="text"] {
++    width: 100%; border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; background: var(--panel); outline-color: var(--accent);
++  }
++  .due-row { display: flex; gap: 6px; }
++  .priorities { display: flex; gap: 6px; }
++  .priorities button {
++    flex: 1; border: 1px solid var(--line); background: var(--panel); border-radius: 7px; padding: 5px 0;
++    display: inline-flex; align-items: center; justify-content: center; gap: 4px; font-size: 13px;
++  }
++  .priorities button[aria-pressed="true"] { border-color: currentColor; background: var(--hover); font-weight: 600; }
++  .priorities .p1 { color: var(--p1); } .priorities .p2 { color: var(--p2); } .priorities .p3 { color: var(--p3); } .priorities .p4 { color: var(--muted); }
++  .subtasks h2 { font-size: 13px; color: var(--muted); font-weight: 600; margin: 24px 0 6px; }
++  .subtasks .task { padding: 8px 2px; }
++  .subtasks input { width: 100%; border: 0; border-bottom: 1px dashed var(--line); padding: 8px 2px; outline: 0; }
++  .subtasks input:focus { border-bottom-color: var(--accent); }
++  .panel footer { padding: 12px 16px; border-top: 1px solid var(--line); display: flex; justify-content: space-between; align-items: center; }
++  .button { border: 1px solid var(--line); background: var(--panel); border-radius: 7px; padding: 6px 12px; }
++  .button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
++  .button.danger { color: var(--late); display: inline-flex; gap: 6px; align-items: center; }
++  .button.danger:hover { background: #fbeee9; border-color: #efc9bd; }
++  .stamp { color: var(--faint); font-size: 12px; }
++
++  /* Toasts */
++  .toasts { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); display: grid; gap: 8px; z-index: 30; }
++  .toast {
++    display: flex; align-items: center; gap: 14px; min-width: 260px; max-width: min(520px, 92vw);
++    background: #2a2f35; color: #f4f2ee; border-radius: 9px; padding: 10px 14px; box-shadow: var(--shadow); font-size: 14px;
++  }
++  .toast.error { background: #6e2a1d; }
++  .toast span { flex: 1; }
++  .toast button { border: 0; background: transparent; color: #9fd6c6; font-weight: 650; padding: 0; }
++
++  /* Phone width: the sidebar slides in */
++  @media (max-width: 760px) {
++    .app { grid-template-columns: 1fr; }
++    .side {
++      position: fixed; top: 0; bottom: 0; left: 0; width: min(300px, 86vw); z-index: 25;
++      transform: translateX(-105%); transition: transform 0.22s ease; box-shadow: var(--shadow);
++    }
++    body.nav-open .side { transform: none; }
++    body.nav-open .scrim { opacity: 1; pointer-events: auto; }
++    .menu { display: inline-flex; }
++    .page { padding: 18px 16px 120px; }
++    .hint { display: none; }
++    .quick { margin-bottom: 16px; }
++  }
++  @media (prefers-reduced-motion: reduce) {
++    * { transition: none !important; }
++  }
++</style>
++</head>
++<body>
++<div class="app">
++  <aside class="side" id="side" aria-label="Views">
++    <div class="brand"><span data-icon="logo"></span>Sidelist</div>
++    <label class="search">
++      <span data-icon="search"></span>
++      <input id="search" type="search" placeholder="Search" autocomplete="off" aria-label="Search tasks">
++      <kbd>/</kbd>
++    </label>
++    <ul class="nav" id="views"></ul>
++    <div class="section">Projects <button class="icon-button" id="add-project" aria-label="Add a project" title="Add a project"><span data-icon="plus"></span></button></div>
++    <div id="project-form" hidden></div>
++    <ul class="nav" id="projects"></ul>
++    <div class="section" id="labels-head">Labels</div>
++    <ul class="nav" id="labels"></ul>
++  </aside>
++  <main class="main">
++    <div class="page">
++      <div class="head">
++        <button class="icon-button menu" id="menu" aria-label="Show the views"><span data-icon="menu"></span></button>
++        <div>
++          <h1 id="title">Today</h1>
++          <div class="sub" id="subtitle"></div>
++        </div>
++      </div>
++      <label class="quick">
++        <span data-icon="plus"></span>
++        <input id="quick" placeholder="Add a task" autocomplete="off" aria-label="Add a task">
++      </label>
++      <div class="hint">Press Enter to add. Write <code>p1</code>–<code>p4</code>, <code>#project</code>, <code>@label</code>, <code>today</code>, <code>tomorrow</code> or <code>2026-12-31</code> anywhere in it. <code>q</code> adds, <code>/</code> searches.</div>
++      <div id="list"></div>
++    </div>
++  </main>
++</div>
++<div class="scrim" id="scrim"></div>
++<section class="panel" id="panel" role="dialog" aria-modal="true" aria-label="Edit the task" hidden></section>
++<div class="toasts" id="toasts" aria-live="polite"></div>
++
++<script>
++"use strict";
++
++// Icons, drawn for this page: constant markup, never data
++const ICONS = {
++  logo: '<svg width="26" height="26" viewBox="0 0 32 32"><rect x="3" y="3" width="26" height="26" rx="8" fill="#2f6f62"/><path d="M10 16.5l4 4 8-9" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
++  search: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>',
++  plus: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
++  menu: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>',
++  close: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
++  inbox: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M4 13l2.5-7.5h11L20 13v5.5H4z"/><path d="M4 13h4.5l1 2h5l1-2H20"/></svg>',
++  today: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="5" width="16" height="15" rx="3"/><path d="M4 10h16M9 3v4M15 3v4" stroke-linecap="round"/><circle cx="12" cy="15" r="2" fill="currentColor" stroke="none"/></svg>',
++  upcoming: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="4" y="5" width="16" height="15" rx="3"/><path d="M4 10h16M9 3v4M15 3v4M8 14h2M14 14h2M8 17h2"/></svg>',
++  label: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M4 4h7.5L20 12.5 12.5 20 4 11.5z"/><circle cx="8.5" cy="8.5" r="1.4" fill="currentColor" stroke="none"/></svg>',
++  check: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
++  flag: '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M5 3h2v18H5zM8 4h10l-2.5 4L18 12H8z"/></svg>',
++  trash: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 7h14M10 7V4.5h4V7M7 7l1 13h8l1-13"/></svg>',
++  calm: '<svg width="56" height="56" viewBox="0 0 56 56" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="28" cy="28" r="20" opacity=".25"/><path d="M19 29l6 6 12-14"/></svg>',
++};
++
++function icon(name) {
++  const t = document.createElement("template");
++  t.innerHTML = ICONS[name];
++  return t.content.firstChild;
++}
++
++// Builds an element; text goes in as text, so nothing from a task is ever read as HTML
++function el(tag, props = {}, children = []) {
++  const node = document.createElement(tag);
++  for (const [key, value] of Object.entries(props)) {
++    if (value === undefined || value === null || value === false) continue;
++    if (key === "text") node.textContent = value;
++    else if (key === "class") node.className = value;
++    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
++    else node.setAttribute(key, value === true ? "" : value);
++  }
++  for (const child of [].concat(children)) {
++    if (child === null || child === undefined || child === false) continue;
++    node.append(typeof child === "string" ? document.createTextNode(child) : child);
++  }
++  return node;
++}
++
++const $ = (id) => document.getElementById(id);
++for (const slot of document.querySelectorAll("[data-icon]")) slot.replaceWith(icon(slot.dataset.icon));
++
++// A project's color goes into a style: only #rrggbb, whatever a replica synced
++const color = (c) => (/^#[0-9a-fA-F]{6}$/.test(c || "") ? c : "#a6a6a6");
++
++const state = {
++  view: { kind: "today" },
++  before: null, // the view a search replaced
++  projects: [],
++  inbox: 0,
++  today: 0,
++  labels: [],
++  tasks: [],
++  editing: null,
++  newColor: "#2f6f62",
++};
++
++async function api(method, path, body) {
++  // The server takes a change only as JSON (its check against other sites), a body or not
++  const options = { method, headers: {} };
++  if (method !== "GET") options.headers["Content-Type"] = "application/json";
++  if (body !== undefined) options.body = JSON.stringify(body);
++  const response = await fetch(path, options);
++  const json = await response.json().catch(() => ({}));
++  if (!response.ok) throw new Error(json.error || `${method} ${path}: ${response.status}`);
++  return json;
++}
++
++// Dates: the browser's own day, as the server's on the same machine
++function day(offset = 0) {
++  const d = new Date();
++  d.setDate(d.getDate() + offset);
++  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
++}
++function parseDay(text) {
++  const [y, m, d] = text.split("-").map(Number);
++  return new Date(y, m - 1, d);
++}
++function daysFromToday(text) {
++  return Math.round((parseDay(text) - parseDay(day())) / 86400000);
++}
++function dueText(text) {
++  const n = daysFromToday(text);
++  if (n === 0) return "Today";
++  if (n === 1) return "Tomorrow";
++  if (n === -1) return "Yesterday";
++  const date = parseDay(text);
++  if (n > 1 && n < 7) return date.toLocaleDateString(undefined, { weekday: "long" });
++  const sameYear = date.getFullYear() === new Date().getFullYear();
++  return date.toLocaleDateString(undefined, { day: "numeric", month: "short", year: sameYear ? undefined : "numeric" });
++}
++function longDay(text) {
++  return parseDay(text).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
++}
++
++function toast(message, { undo, error } = {}) {
++  const item = el("div", { class: error ? "toast error" : "toast", role: error ? "alert" : "status" }, [el("span", { text: message })]);
++  let timer;
++  const close = () => { clearTimeout(timer); item.remove(); };
++  if (undo) item.append(el("button", { text: "Undo", onclick: async () => { close(); await run(undo); } }));
++  item.append(el("button", { "aria-label": "Dismiss", onclick: close }, [icon("close")]));
++  $("toasts").append(item);
++  timer = setTimeout(close, error ? 8000 : 5000);
++}
++
++// Runs an action; a refusal is shown, never thrown at the page
++async function run(action) {
++  try {
++    return await action();
++  } catch (e) {
++    toast(e.message, { error: true });
++    return undefined;
++  }
++}
++
++/* The sidebar */
++
++async function loadSidebar() {
++  const [projects, labels, today] = await Promise.all([
++    api("GET", "/api/projects"),
++    api("GET", "/api/labels"),
++    api("GET", "/api/tasks?view=today"),
++  ]);
++  state.projects = projects.projects;
++  state.inbox = projects.inbox;
++  state.labels = labels.labels;
++  state.today = today.tasks.length;
++  renderSidebar();
++}
++
++function same(a, b) {
++  return a.kind === b.kind && a.id === b.id && a.name === b.name;
++}
++
++function navItem(view, iconNode, name, count) {
++  return el("li", {}, [
++    el("button", {
++      "aria-current": same(view, state.view) ? "page" : null,
++      onclick: () => show(view),
++    }, [iconNode, el("span", { class: "name", text: name }), count ? el("span", { class: "count", text: String(count) }) : null]),
++  ]);
++}
++
++function renderSidebar() {
++  $("views").replaceChildren(
++    navItem({ kind: "inbox" }, icon("inbox"), "Inbox", state.inbox),
++    navItem({ kind: "today" }, icon("today"), "Today", state.today),
++    navItem({ kind: "upcoming" }, icon("upcoming"), "Upcoming", 0),
++  );
++  $("projects").replaceChildren(...state.projects.map((p) =>
++    navItem({ kind: "project", id: p.id }, el("span", { class: "dot", style: `background:${color(p.color)}` }), p.name, p.open)));
++  $("labels").replaceChildren(...state.labels.map((l) =>
++    navItem({ kind: "label", name: l.name }, icon("label"), l.name, l.open)));
++  $("labels-head").hidden = state.labels.length === 0;
++}
++
++const SWATCHES = ["#2f6f62", "#c8553d", "#d39b22", "#3d7ea6", "#7a5ba6", "#5f8a3a", "#8a8f96"];
++
++function projectForm() {
++  const form = $("project-form");
++  if (!form.hidden) { form.hidden = true; return; }
++  const name = el("input", { placeholder: "Project name", "aria-label": "Project name", maxlength: "80" });
++  const swatches = el("div", { class: "swatches", role: "group", "aria-label": "Color" });
++  const paint = () => {
++    for (const b of swatches.children) b.setAttribute("aria-pressed", String(b.dataset.color === state.newColor));
++  };
++  for (const c of SWATCHES) {
++    swatches.append(el("button", { type: "button", style: `background:${c}`, "data-color": c, "aria-label": c, onclick: () => { state.newColor = c; paint(); } }));
++  }
++  paint();
++  const add = () => run(async () => {
++    const project = await api("POST", "/api/projects", { name: name.value, color: state.newColor });
++    form.hidden = true;
++    await loadSidebar();
++    show({ kind: "project", id: project.id });
++  });
++  name.addEventListener("keydown", (e) => {
++    if (e.key === "Enter") add();
++    if (e.key === "Escape") { form.hidden = true; e.stopPropagation(); }
++  });
++  form.replaceChildren(el("div", { class: "new-project" }, [
++    name, swatches,
++    el("div", { class: "row-end" }, [
++      el("button", { class: "button", type: "button", text: "Cancel", onclick: () => { form.hidden = true; } }),
++      el("button", { class: "button primary", type: "button", text: "Add", onclick: add }),
++    ]),
++  ]));
++  form.hidden = false;
++  name.focus();
++}
++
++/* The list */
++
++function query(view) {
++  switch (view.kind) {
++    case "inbox": return "?view=inbox";
++    case "today": return "?view=today";
++    case "upcoming": return "?view=upcoming";
++    case "project": return `?project=${encodeURIComponent(view.id)}`;
++    case "label": return `?label=${encodeURIComponent(view.name)}`;
++    case "search": return `?q=${encodeURIComponent(view.q)}`;
++    default: return "";
++  }
++}
++
++function heading(view) {
++  switch (view.kind) {
++    case "inbox": return ["Inbox", "Tasks in no project"];
++    case "today": return ["Today", new Date().toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" })];
++    case "upcoming": return ["Upcoming", "From today on, by day"];
++    case "project": {
++      const p = state.projects.find((p) => p.id === view.id);
++      return [p ? p.name : "Project", "Project"];
++    }
++    case "label": return [`@${view.name}`, "Label"];
++    case "search": return ["Search", `Matching “${view.q}”`];
++    default: return ["Tasks", ""];
++  }
++}
++
++// The view in the address, so a reload keeps it and Back goes to the last one: #inbox, #project/<id>, #label/<name>
++function hashOf(view) {
++  switch (view.kind) {
++    case "project": return `#project/${view.id}`;
++    case "label": return `#label/${encodeURIComponent(view.name)}`;
++    default: return `#${view.kind}`;
++  }
++}
++
++function viewOfHash() {
++  const [kind, rest] = location.hash.slice(1).split("/");
++  if (kind === "project" && rest) return { kind, id: rest };
++  if (kind === "label" && rest) return { kind, name: decodeURIComponent(rest) };
++  if (kind === "inbox" || kind === "upcoming") return { kind };
++  return { kind: "today" };
++}
++
++async function show(view) {
++  if (view.kind !== "search") {
++    state.before = null;
++    $("search").value = "";
++    if (location.hash !== hashOf(view)) history.pushState(null, "", hashOf(view));
++  }
++  state.view = view;
++  document.body.classList.remove("nav-open");
++  renderSidebar();
++  await run(loadTasks);
++}
++
++async function loadTasks() {
++  const [title, sub] = heading(state.view);
++  $("title").textContent = title;
++  $("subtitle").textContent = sub;
++  document.title = `${title} · Sidelist`;
++  const json = await api("GET", `/api/tasks${query(state.view)}`);
++  state.tasks = json.tasks;
++  renderList();
++}
++
++async function refresh() {
++  await run(async () => { await Promise.all([loadSidebar(), loadTasks()]); });
++}
++
++function projectOf(id) {
++  return state.projects.find((p) => p.id === id);
++}
++
++// A task's list item: its row, and its subtasks' list under it
++function taskRow(task, children = [], { inPanel = false } = {}) {
++  const meta = [];
++  if (task.due) {
++    const n = daysFromToday(task.due);
++    meta.push(el("span", { class: n < 0 ? "late" : n === 0 ? "today" : null }, [icon("today"), dueText(task.due)]));
++  }
++  if (task.open_subtasks) {
++    meta.push(el("span", { text: `${task.open_subtasks} subtask${task.open_subtasks === 1 ? "" : "s"} open` }));
++  }
++  const project = projectOf(task.project);
++  if (project && !(state.view.kind === "project" && state.view.id === project.id) && !inPanel) {
++    meta.push(el("span", {}, [el("span", { class: "dot", style: `background:${color(project.color)}` }), project.name]));
++  }
++  for (const label of task.labels) meta.push(el("span", { text: `@${label}` }));
++  const firstLine = (task.description || "").split("\n")[0];
++  const row = el("div", { class: task.done ? "task done" : "task", "data-id": task.id }, [
++    el("button", {
++      class: `check p${task.priority}`,
++      "aria-label": `${task.done ? "Reopen" : "Complete"} ${task.title}`,
++      title: task.done ? "Reopen" : "Complete",
++      onclick: (e) => { e.stopPropagation(); complete(task, row); },
++    }, [icon("check")]),
++    el("div", { class: "body", onclick: () => openPanel(task.id) }, [
++      el("div", { class: "title", text: task.title }),
++      firstLine && !inPanel ? el("div", { class: "desc", text: firstLine }) : null,
++      meta.length ? el("div", { class: "meta" }, meta) : null,
++    ]),
++  ]);
++  const item = el("li", {}, [row]);
++  if (children.length) item.append(el("ul", { class: "tasks" }, children));
++  return item;
++}
++
++// Subtasks under their parent when the parent is in the list
++function tree(tasks) {
++  const ids = new Set(tasks.map((t) => t.id));
++  const kids = new Map();
++  for (const t of tasks) {
++    if (t.parent && ids.has(t.parent)) {
++      if (!kids.has(t.parent)) kids.set(t.parent, []);
++      kids.get(t.parent).push(t);
++    }
++  }
++  const build = (t) => taskRow(t, (kids.get(t.id) || []).map(build));
++  return tasks.filter((t) => !(t.parent && ids.has(t.parent))).map(build);
++}
++
++function groups(tasks) {
++  if (state.view.kind === "today") {
++    const late = tasks.filter((t) => t.due && daysFromToday(t.due) < 0);
++    const now = tasks.filter((t) => !late.includes(t));
++    return [
++      late.length ? { name: "Overdue", late: true, tasks: late } : null,
++      { name: "Today", when: longDay(day()), tasks: now },
++    ].filter((g) => g && g.tasks.length);
++  }
++  if (state.view.kind === "upcoming") {
++    const byDay = new Map();
++    for (const t of tasks) {
++      if (!byDay.has(t.due)) byDay.set(t.due, []);
++      byDay.get(t.due).push(t);
++    }
++    return [...byDay.entries()].map(([due, list]) => ({ name: dueText(due), when: longDay(due), tasks: list }));
++  }
++  return [{ tasks }];
++}
++
++function renderList() {
++  const list = $("list");
++  const found = groups(state.tasks);
++  if (!state.tasks.length) {
++    const quiet = {
++      today: "Nothing due today. Enjoy the calm.",
++      inbox: "Your inbox is empty.",
++      upcoming: "Nothing scheduled ahead.",
++      search: "No task matches.",
++    }[state.view.kind] || "No open tasks here.";
++    list.replaceChildren(el("div", { class: "empty" }, [icon("calm"), el("div", { text: quiet })]));
++    return;
++  }
++  list.replaceChildren(...found.flatMap((g) => [
++    g.name ? el("div", { class: g.late ? "group late" : "group" }, [g.name, g.when ? el("span", { class: "when", text: g.when }) : null]) : null,
++    el("ul", { class: "tasks" }, tree(g.tasks)),
++  ].filter(Boolean)));
++}
++
++/* Actions */
++
++async function complete(task, row) {
++  if (task.done) {
++    await run(async () => { await api("POST", `/api/tasks/${task.id}/reopen`); });
++    await afterChange();
++    return;
++  }
++  row.classList.add("done");
++  const done = await run(() => api("POST", `/api/tasks/${task.id}/complete`));
++  if (!done) { row.classList.remove("done"); return; }
++  // Struck out a moment, then gone, with an undo
++  setTimeout(() => row.classList.add("leaving"), 450);
++  setTimeout(() => afterChange(), 800);
++  toast(`Completed “${task.title}”`, {
++    undo: async () => { await api("POST", `/api/tasks/${task.id}/reopen`); await afterChange(); },
++  });
++}
++
++async function afterChange() {
++  await refresh();
++  if (state.editing) await run(() => loadPanel(state.editing));
++}
++
++async function quickAdd(input, defaults = {}) {
++  const text = input.value.trim();
++  if (!text) return;
++  const body = { text, ...defaults };
++  if (!body.parent) {
++    if (state.view.kind === "project") body.project = state.view.id;
++    if (state.view.kind === "today") body.due = "today";
++  }
++  const task = await run(() => api("POST", "/api/quick-add", body));
++  if (!task) return;
++  input.value = "";
++  await afterChange();
++  const shown = state.tasks.some((t) => t.id === task.id);
++  if (!shown && !body.parent) toast(`Added “${task.title}”, which this view doesn't show`);
++}
++
++/* The edit panel */
++
++async function openPanel(id) {
++  state.editing = id;
++  $("panel").hidden = false;
++  document.body.classList.add("editing");
++  await run(() => loadPanel(id));
++}
++
++function closePanel() {
++  state.editing = null;
++  document.body.classList.remove("editing");
++  setTimeout(() => { if (!state.editing) $("panel").hidden = true; }, 250);
++}
++
++async function patch(id, body) {
++  const updated = await run(() => api("PATCH", `/api/tasks/${id}`, body));
++  if (updated) await afterChange();
++}
++
++async function loadPanel(id) {
++  const task = await api("GET", `/api/tasks/${id}`);
++  if (state.editing !== id) return;
++  const panel = $("panel");
++
++  const title = el("input", { class: "title-input", value: task.title, "aria-label": "Title" });
++  title.addEventListener("change", () => patch(id, { title: title.value }));
++  title.addEventListener("keydown", (e) => { if (e.key === "Enter") title.blur(); });
++  const description = el("textarea", { placeholder: "Description", "aria-label": "Description" });
++  description.value = task.description;
++  description.addEventListener("change", () => patch(id, { description: description.value }));
++
++  const project = el("select", { id: "f-project" }, [
++    el("option", { value: "", text: "Inbox" }),
++    ...state.projects.map((p) => el("option", { value: p.id, text: p.name, selected: p.id === task.project })),
++  ]);
++  project.addEventListener("change", () => patch(id, { project: project.value || null }));
++
++  const priorities = el("div", { class: "priorities", role: "group", "aria-label": "Priority" },
++    [1, 2, 3, 4].map((p) => el("button", {
++      type: "button", class: `p${p}`, "aria-pressed": String(task.priority === p),
++      onclick: () => patch(id, { priority: p }),
++    }, [icon("flag"), `P${p}`])));
++
++  const due = el("input", { id: "f-due", type: "date", value: task.due || "" });
++  due.addEventListener("change", () => patch(id, { due: due.value || null }));
++  const clearDue = el("button", { class: "button", type: "button", text: "None", onclick: () => patch(id, { due: null }) });
++
++  const labels = el("input", { id: "f-labels", type: "text", value: task.labels.join(", "), placeholder: "home, errands" });
++  labels.addEventListener("change", () => patch(id, {
++    labels: [...new Set(labels.value.split(",").map((l) => l.trim().replace(/^@/, "")).filter(Boolean))],
++  }));
++
++  const addSub = el("input", { placeholder: "Add a subtask", "aria-label": "Add a subtask" });
++  addSub.addEventListener("keydown", (e) => {
++    if (e.key === "Enter") quickAdd(addSub, { parent: id, project: task.project || undefined });
++  });
++
++  const parent = task.parent ? el("button", { class: "button", type: "button", text: "Open its parent task", onclick: () => openPanel(task.parent) }) : null;
++
++  panel.replaceChildren(
++    el("header", {}, [
++      el("span", { text: task.done ? "Completed task" : task.removed ? "Removed task" : `Task ${task.short}` }),
++      el("button", { class: "icon-button", "aria-label": "Close", onclick: closePanel }, [icon("close")]),
++    ]),
++    el("div", { class: "content" }, [
++      title,
++      description,
++      el("div", { class: "field" }, [el("label", { for: "f-project", text: "Project" }), project]),
++      el("div", { class: "field" }, [el("span", { text: "Priority" }), priorities]),
++      el("div", { class: "field" }, [el("label", { for: "f-due", text: "Due" }), el("div", { class: "due-row" }, [due, clearDue])]),
++      el("div", { class: "field" }, [el("label", { for: "f-labels", text: "Labels" }), labels]),
++      parent,
++      el("div", { class: "subtasks" }, [
++        el("h2", { text: `Subtasks${task.subtasks.length ? ` · ${task.open_subtasks} of ${task.subtasks.length} open` : ""}` }),
++        el("ul", { class: "tasks" }, task.subtasks.map((s) => taskRow(s, [], { inPanel: true }))),
++        addSub,
++      ]),
++    ]),
++    el("footer", {}, [
++      el("button", { class: "button danger", type: "button", onclick: () => remove(task) }, [icon("trash"), "Delete"]),
++      el("span", { class: "stamp", text: task.completed_at ? `Completed ${new Date(task.completed_at).toLocaleString()}` : "" }),
++    ]),
++  );
++}
++
++async function remove(task) {
++  const removed = await run(() => api("DELETE", `/api/tasks/${task.id}`));
++  if (!removed) return;
++  closePanel();
++  await refresh();
++  toast(`Deleted “${task.title}”`, {
++    undo: async () => { await api("POST", `/api/tasks/${task.id}/restore`); await refresh(); },
++  });
++}
++
++/* Wiring */
++
++$("quick").addEventListener("keydown", (e) => { if (e.key === "Enter") quickAdd($("quick")); });
++$("add-project").addEventListener("click", projectForm);
++$("menu").addEventListener("click", () => document.body.classList.toggle("nav-open"));
++$("scrim").addEventListener("click", () => { closePanel(); document.body.classList.remove("nav-open"); });
++
++let searching;
++$("search").addEventListener("input", () => {
++  clearTimeout(searching);
++  searching = setTimeout(() => {
++    const q = $("search").value.trim();
++    if (q) {
++      if (!state.before) state.before = state.view;
++      state.view = { kind: "search", q };
++      renderSidebar();
++      run(loadTasks);
++    } else if (state.before) {
++      show(state.before);
++    }
++  }, 180);
++});
++
++document.addEventListener("keydown", (e) => {
++  if (e.key === "Escape") {
++    if (document.body.classList.contains("editing")) closePanel();
++    else if (document.body.classList.contains("nav-open")) document.body.classList.remove("nav-open");
++    else if (document.activeElement) document.activeElement.blur();
++    return;
++  }
++  const typing = e.target instanceof Element && e.target.closest("input, textarea, select, [contenteditable]");
++  if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
++  if (e.key === "q") { e.preventDefault(); closePanel(); $("quick").focus(); }
++  if (e.key === "/") { e.preventDefault(); document.body.classList.add("nav-open"); $("search").focus(); }
++});
++
++window.addEventListener("popstate", () => show(viewOfHash()));
++
++state.view = viewOfHash();
++refresh();
++</script>
++</body>
++</html>
+diff --git a/examples/tasks_web/quick.rs b/examples/tasks_web/quick.rs
+new file mode 100644
+index 0000000..f3727a9
+--- /dev/null
++++ b/examples/tasks_web/quick.rs
+@@ -0,0 +1,168 @@
++//! The quick-add bar's text: a title, with any of `p1` to `p4`, `#project`, `@label` and a due date among its words.
++
++use crate::model::Date;
++
++/// A task as the quick-add bar wrote it. The project is its name as written; the API finds it.
++#[derive(Debug, PartialEq, Eq)]
++pub struct QuickTask {
++    pub title: String,
++    pub priority: Option<i64>,
++    pub project: Option<String>,
++    pub labels: Vec<String>,
++    pub due: Option<Date>,
++}
++
++/// Reads the bar's text. Its words are, in any order:
++/// - `p1` to `p4`: the priority;
++/// - `#name`: the project, `_` or `-` standing for a space in its name (`#side_project`);
++/// - `@name`: a label, as many as given;
++/// - `today`, `tomorrow` or `YYYY-MM-DD`: the due date;
++/// - anything else: the title, its words joined by one space.
++///
++/// When one is given twice, the last counts. A `#` or `@` alone is a word of the title.
++///
++/// # Errors
++/// A `YYYY-MM-DD` that is no day of the calendar. An empty title is the model's to refuse.
++pub fn parse(text: &str) -> anyhow::Result<QuickTask> {
++    let mut task = QuickTask {
++        title: String::new(),
++        priority: None,
++        project: None,
++        labels: Vec::new(),
++        due: None,
++    };
++    let mut title: Vec<&str> = Vec::new();
++    for word in text.split_whitespace() {
++        let lower = word.to_ascii_lowercase();
++        if let Some(priority) = priority(&lower) {
++            task.priority = Some(priority);
++        } else if let Some(name) = word.strip_prefix('#').filter(|n| !n.is_empty()) {
++            task.project = Some(name.to_owned());
++        } else if let Some(name) = word.strip_prefix('@').filter(|n| !n.is_empty()) {
++            if !task.labels.iter().any(|l| l == name) {
++                task.labels.push(name.to_owned());
++            }
++        } else if lower == "today" || lower == "tomorrow" || looks_like_a_date(word) {
++            task.due = Some(lower.parse()?);
++        } else {
++            title.push(word);
++        }
++    }
++    task.title = title.join(" ");
++    Ok(task)
++}
++
++fn priority(word: &str) -> Option<i64> {
++    match word {
++        "p1" => Some(1),
++        "p2" => Some(2),
++        "p3" => Some(3),
++        "p4" => Some(4),
++        _ => None,
++    }
++}
++
++/// `NNNN-NN-NN`: meant as a date, so one that isn't a day is refused rather than kept in the title.
++fn looks_like_a_date(word: &str) -> bool {
++    word.len() == 10
++        && word.bytes().enumerate().all(|(at, b)| match at {
++            4 | 7 => b == b'-',
++            _ => b.is_ascii_digit(),
++        })
++}
++
++/// A project's name as `#name` may write it: case, `_` and `-` aside.
++pub fn same_project(written: &str, name: &str) -> bool {
++    let fold = |text: &str| -> String {
++        text.chars()
++            .map(|c| if c == '_' || c == '-' { ' ' } else { c })
++            .collect::<String>()
++            .to_lowercase()
++    };
++    fold(written) == fold(name)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn task(title: &str) -> QuickTask {
++        QuickTask {
++            title: title.to_owned(),
++            priority: None,
++            project: None,
++            labels: Vec::new(),
++            due: None,
++        }
++    }
++
++    #[test]
++    fn each_word_is_read_in_any_order_and_the_rest_is_the_title() {
++        let today = Date::today();
++        let cases = [
++            ("Pay rent", task("Pay rent")),
++            ("", task("")),
++            ("   Pay    rent  ", task("Pay rent")),
++            (
++                "Pay rent p1 #Home @bills tomorrow",
++                QuickTask {
++                    priority: Some(1),
++                    project: Some("Home".to_owned()),
++                    labels: vec!["bills".to_owned()],
++                    due: Some(today.plus_days(1)),
++                    ..task("Pay rent")
++                },
++            ),
++            (
++                "TODAY P4 call @a the @b bank @a",
++                QuickTask {
++                    priority: Some(4),
++                    labels: vec!["a".to_owned(), "b".to_owned()],
++                    due: Some(today),
++                    ..task("call the bank")
++                },
++            ),
++            (
++                "Plan 2030-01-31 p2 p3 #side_project #Work",
++                QuickTask {
++                    priority: Some(3),
++                    project: Some("Work".to_owned()),
++                    due: Some("2030-01-31".parse().unwrap()),
++                    ..task("Plan")
++                },
++            ),
++            // What only looks like one of them stays in the title
++            (
++                "p5 p0 # @ todays 2030-1-31 +3 C#",
++                task("p5 p0 # @ todays 2030-1-31 +3 C#"),
++            ),
++        ];
++        for (text, expected) in cases {
++            assert_eq!(parse(text).unwrap(), expected, "{text:?}");
++        }
++    }
++
++    #[test]
++    fn a_date_that_is_no_day_is_refused() {
++        for text in ["Pay 2026-02-30", "Pay 2026-13-01", "Pay 0000-00-00"] {
++            let error = parse(text).unwrap_err().to_string();
++            assert!(
++                error.contains("is no day of the calendar"),
++                "{text}: {error}"
++            );
++        }
++    }
++
++    #[test]
++    fn a_project_is_named_case_spaces_underscores_and_hyphens_aside() {
++        for (written, name, same) in [
++            ("home", "Home", true),
++            ("side_project", "Side project", true),
++            ("Side-Project", "side project", true),
++            ("side", "Side project", false),
++            ("work", "Home", false),
++        ] {
++            assert_eq!(same_project(written, name), same, "{written} {name}");
++        }
++    }
++}
+diff --git a/examples/tasks_web/tests.rs b/examples/tasks_web/tests.rs
+index 174c3ce..c494a2b 100644
+--- a/examples/tasks_web/tests.rs
++++ b/examples/tasks_web/tests.rs
+@@ -213,7 +213,7 @@ fn tasks_are_added_listed_by_view_and_found() {
+         &mut store,
+         "POST",
+         "/api/projects",
+-        r##"{"name": "Home", "color": "#db4035"}"##,
++        r##"{"name": "Home", "color": "#c8553d"}"##,
+     );
+     let home_id = field(&home, "id").to_owned();
+     let today = Date::today();
+@@ -298,7 +298,7 @@ fn tasks_are_added_listed_by_view_and_found() {
+         panic!()
+     };
+     assert_eq!(field(&projects[0], "name"), "Home");
+-    assert_eq!(field(&projects[0], "color"), "#db4035");
++    assert_eq!(field(&projects[0], "color"), "#c8553d");
+     assert_eq!(projects[0].get("open"), Some(&Json::Number(1.0)));
+     assert_eq!(
+         ok(&mut store, "GET", "/api/labels", "").to_string(),
+@@ -581,6 +581,132 @@ fn what_isnt_allowed_is_refused_with_its_status_and_why() {
+     assert_eq!(titles(&ok(&mut store, "GET", "/api/tasks", "")), ["One"]);
+ }
+ 
++#[test]
++fn the_quick_add_bar_writes_a_task_with_the_views_defaults_and_its_own_words_win() {
++    let mut store = store();
++    let side = ok(
++        &mut store,
++        "POST",
++        "/api/projects",
++        r#"{"name": "Side project"}"#,
++    );
++    let work = ok(&mut store, "POST", "/api/projects", r#"{"name": "Work"}"#);
++    let (side_id, work_id) = (field(&side, "id"), field(&work, "id"));
++    let today = Date::today();
++
++    let rent = ok(
++        &mut store,
++        "POST",
++        "/api/quick-add",
++        r#"{"text": "Pay rent p1 #side_project @bills tomorrow"}"#,
++    );
++    assert_eq!(field(&rent, "title"), "Pay rent");
++    assert_eq!(rent.get("priority"), Some(&Json::Number(1.0)));
++    assert_eq!(field(&rent, "project"), side_id);
++    assert_eq!(rent.get("labels"), Some(&Json::from(vec!["bills"])));
++    assert_eq!(field(&rent, "due"), today.plus_days(1).to_string());
++
++    // The view's defaults: the project shown, today in Today
++    let call = ok(
++        &mut store,
++        "POST",
++        "/api/quick-add",
++        &format!(r#"{{"text": "Call the bank", "project": "{work_id}", "due": "today"}}"#),
++    );
++    assert_eq!(field(&call, "project"), work_id);
++    assert_eq!(field(&call, "due"), today.to_string());
++    assert_eq!(call.get("priority"), Some(&Json::Number(4.0)));
++    // What the text names wins over them
++    let named = ok(
++        &mut store,
++        "POST",
++        "/api/quick-add",
++        &format!(
++            r#"{{"text": "Plan #Side-Project 2030-01-31", "project": "{work_id}", "due": "today"}}"#
++        ),
++    );
++    assert_eq!(field(&named, "project"), side_id);
++    assert_eq!(field(&named, "due"), "2030-01-31");
++    // A subtask, from the edit panel
++    let sub = ok(
++        &mut store,
++        "POST",
++        "/api/quick-add",
++        &format!(
++            r#"{{"text": "Find the lease", "parent": "{}"}}"#,
++            field(&rent, "id")
++        ),
++    );
++    assert_eq!(field(&sub, "parent"), field(&rent, "id"));
++    assert_eq!(sub.get("project"), Some(&Json::Null));
++
++    let unknown = "01a27d37-f8bb-7372-9247-b95c19dc4be9";
++    for (body, says) in [
++        (
++            r#"{"text": "x #nowhere"}"#.to_owned(),
++            "no project named \"nowhere\"",
++        ),
++        (r#"{"text": "p1 #work @a"}"#.to_owned(), "needs a title"),
++        (r#"{}"#.to_owned(), "needs a title"),
++        (
++            r#"{"text": "x 2026-02-30"}"#.to_owned(),
++            "no day of the calendar",
++        ),
++        (r#"{"text": 1}"#.to_owned(), "text must be a string"),
++        (
++            r#"{"text": "x", "title": "y"}"#.to_owned(),
++            "unknown field \"title\"",
++        ),
++        (r#"{"text": "x", "due": "soon"}"#.to_owned(), "is no date"),
++        (
++            format!(r#"{{"text": "x", "project": "{unknown}"}}"#),
++            "no project",
++        ),
++        (
++            format!(r#"{{"text": "x", "parent": "{unknown}"}}"#),
++            "no task",
++        ),
++    ] {
++        let (status, message) = refused(&mut store, "POST", "/api/quick-add", &body);
++        assert_eq!(status, 400, "{body}: {message}");
++        assert!(message.contains(says), "{body}: {message:?} lacks {says:?}");
++    }
++    let (status, _) = refused(&mut store, "GET", "/api/quick-add", "");
++    assert_eq!(status, 405);
++    assert_eq!(
++        titles(&ok(&mut store, "GET", "/api/tasks", "")).len(),
++        4,
++        "nothing refused was written"
++    );
++}
++
++#[test]
++fn the_page_loads_nothing_from_elsewhere_and_shows_task_text_as_text() {
++    let mut store = store();
++    let page = api::handle(&mut store, "GET", "/", b"", NOW).body;
++    assert!(page.contains("<title>Sidelist</title>"));
++    // No address of another site: scripts, styles, fonts and images are all in the page
++    for elsewhere in [
++        "src=\"http",
++        "href=\"http",
++        "url(http",
++        "@import",
++        "fetch(\"http",
++    ] {
++        assert!(!page.contains(elsewhere), "{elsewhere}");
++    }
++    // Task text goes in with textContent; innerHTML takes only the page's own icons
++    assert_eq!(page.matches("innerHTML").count(), 1);
++    assert!(page.contains("t.innerHTML = ICONS[name];"));
++    for policy in [
++        "default-src 'none'",
++        "connect-src 'self'",
++        "frame-ancestors 'none'",
++    ] {
++        assert!(api::CONTENT_SECURITY_POLICY.contains(policy), "{policy}");
++    }
++}
++
+ #[test]
+ fn the_page_is_html_and_errors_are_json() {
+     let mut store = store();
+diff --git a/tests/example_tasks.rs b/tests/example_tasks.rs
+index 23bd699..47313c5 100644
+--- a/tests/example_tasks.rs
++++ b/tests/example_tasks.rs
+@@ -100,7 +100,7 @@ struct Tasks {
+ /// Projects and tasks
+ fn adds(a: &Session) -> Tasks {
+     assert_eq!(
+-        a.run(&["project-add", "Home", "--color", "#db4035"]),
++        a.run(&["project-add", "Home", "--color", "#c8553d"]),
+         "added the project Home\n"
+     );
+     a.run(&["project-add", "Work"]);
+@@ -240,7 +240,7 @@ fn changes(
+     // Projects, labels, history
+     assert_eq!(
+         a.run(&["projects"]),
+-        "Inbox  1\nHome  3  #db4035\nWork  1  #808080\n"
++        "Inbox  1\nHome  3  #c8553d\nWork  1  #808080\n"
+     );
+     assert_eq!(a.run(&["labels"]), "@bills  2\n@phone  1\n@writing  1\n");
+     let history = a.run(&["history", dentist]);
+diff --git a/tests/example_tasks_web.rs b/tests/example_tasks_web.rs
+index e42e14a..f6d9475 100644
+--- a/tests/example_tasks_web.rs
++++ b/tests/example_tasks_web.rs
+@@ -42,6 +42,19 @@ impl Server {
+ 
+     /// Sends a request; its status and body. `headers` come after `Host`, which names the server.
+     fn send(&self, method: &str, path: &str, headers: &[&str], body: &[u8]) -> (u16, String) {
++        let (head, body) = self.exchange(method, path, headers, body);
++        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
++        (status, body)
++    }
++
++    /// Sends a request; the response's head (status line and headers) and body.
++    fn exchange(
++        &self,
++        method: &str,
++        path: &str,
++        headers: &[&str],
++        body: &[u8],
++    ) -> (String, String) {
+         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+         let mut request = format!(
+             "{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n",
+@@ -59,8 +72,7 @@ impl Server {
+         stream.read_to_end(&mut response).unwrap();
+         let response = String::from_utf8(response).unwrap();
+         let (head, body) = response.split_once("\r\n\r\n").unwrap();
+-        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+-        (status, body.to_owned())
++        (head.to_owned(), body.to_owned())
+     }
+ 
+     fn host(&self) -> String {
+@@ -105,9 +117,19 @@ fn every_endpoint_answers_over_http_and_refuses_what_it_should() {
+     let db = dir.join("tasks.sqlite");
+     let server = Server::start(&db);
+ 
+-    let (status, page) = server.get("/");
+-    assert_eq!(status, 200);
++    // The page, which may load nothing from elsewhere nor be framed
++    let (head, page) = server.exchange("GET", "/", &[&server.host()], b"");
++    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+     assert!(page.starts_with("<!DOCTYPE html>"), "{page}");
++    let head = head.to_ascii_lowercase();
++    for header in [
++        "content-security-policy: default-src 'none';",
++        "frame-ancestors 'none'",
++        "x-content-type-options: nosniff",
++        "referrer-policy: no-referrer",
++    ] {
++        assert!(head.contains(header), "{header} not in {head}");
++    }
+ 
+     let (status, project) = server.json("POST", "/api/projects", r#"{"name": "Home"}"#);
+     assert_eq!(status, 201, "{project}");
+@@ -162,6 +184,23 @@ fn every_endpoint_answers_over_http_and_refuses_what_it_should() {
+     );
+     assert!(server.get("/api/projects").1.contains("\"open\":1"));
+ 
++    // The quick-add bar's text, read by the server
++    let (status, quick) = server.json(
++        "POST",
++        "/api/quick-add",
++        r#"{"text": "Water the plants p2 #home @garden today"}"#,
++    );
++    assert_eq!(status, 201, "{quick}");
++    assert_eq!(string_field(&quick, "title"), "Water the plants");
++    assert_eq!(string_field(&quick, "project"), home);
++    assert!(quick.contains("\"priority\":2,"), "{quick}");
++    assert!(
++        server
++            .get("/api/tasks?view=today")
++            .1
++            .contains("Water the plants")
++    );
++
+     // The CLI writes the same file while the server runs, and the server sees it
+     let cli = Command::new(example("tasks"))
+         .arg("--db")

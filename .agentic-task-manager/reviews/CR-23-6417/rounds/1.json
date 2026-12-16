@@ -1,0 +1,57 @@
+{
+  "number": 1,
+  "kind": {
+    "kind": "range",
+    "base": "3e47b12d3a23a7ceba82c2017bbb041783efa5ca",
+    "head": "c9308396ef97c184713acac76f75c7690697d092"
+  },
+  "files": [
+    {
+      "path": "examples/tasks/README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/seed.sh",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks_web/api.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks_web/main.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks_web/page.html",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks_web/quick.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks_web/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/example_tasks.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/example_tasks_web.rs",
+      "status": "modified",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T09:58:11Z"
+}
