@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 38c2bef43369f07d8f4df44290e62f6a80b4b69f57d8c7306fce9f8880667e1b # shrinks to (actions, writable) = ([Edit(0, Owner(2)), Edit(0, Priority(0)), Merge { into: 0, from: 0 }, Merge { into: 0, from: 1 }], false)

@@ -304,3 +304,98 @@ fn the_server_going_down_during_a_push_is_recovered_by_the_next_sync() {
     assert_converged(case);
     assert_eq!(ok("b", case, &["get", &id, "status"]), "String(\"doing\")");
 }
+
+/// Runs the replica program at an application version (the migration case's schemas)
+fn at(replica: &str, case: &str, version: u32, args: &[&str]) -> Result<String, String> {
+    let version = version.to_string();
+    let mut all = vec!["--schema-version", &version];
+    all.extend_from_slice(args);
+    run(replica, case, &all)
+}
+
+fn ok_at(replica: &str, case: &str, version: u32, args: &[&str]) -> String {
+    at(replica, case, version, args)
+        .unwrap_or_else(|e| panic!("{replica} at {version} {args:?}: {e}"))
+}
+
+/// `settle`, each replica at its version
+fn settle_at(case: &str, versions: [(&str, u32); 3], rounds: usize) {
+    for _ in 0..rounds {
+        let mut quiet = true;
+        for (replica, version) in versions {
+            quiet &= SyncLines::parse(&ok_at(replica, case, version, &["sync"])).quiet();
+        }
+        if quiet {
+            return;
+        }
+    }
+    panic!("{case}: still syncing after {rounds} rounds");
+}
+
+#[test]
+#[ignore = "run by cargo make compose-test"]
+fn replicas_at_three_versions_converge_and_the_old_ones_edits_survive() {
+    let case = "migration";
+    // All three at version 1, sharing a task owned by ada
+    let id = ok_at("a", case, 1, &["create", "todo"]);
+    ok_at("a", case, 1, &["set", &id, "owner", "ada"]);
+    for replica in ["a", "b", "c"] {
+        ok_at(replica, case, 1, &["sync"]);
+    }
+
+    // b and c upgrade to version 2 (expand, writable from 1): opening migrates; meanwhile a, still at 1 and not
+    // synced, reassigns the task, and b edits it too
+    ok_at("b", case, 2, &["sync"]);
+    ok_at("c", case, 2, &["sync"]);
+    ok_at("a", case, 1, &["set", &id, "owner", "bob"]);
+    ok_at("b", case, 2, &["set", &id, "title", "from b"]);
+    let expand = [("a", 1), ("b", 2), ("c", 2)];
+    settle_at(case, expand, 4);
+    let dump = assert_converged(case);
+    assert!(dump.contains("\"schema_version\":2"), "{dump}");
+    for replica in ["a", "b", "c"] {
+        assert_eq!(
+            ok_at(replica, case, 2, &["get", &id, "assignee"]),
+            "String(\"bob\")",
+            "{replica}"
+        );
+    }
+    assert_eq!(
+        ok_at("c", case, 2, &["get", &id, "title"]),
+        "String(\"from b\")"
+    );
+
+    // a writes the migrated task, as version 2 allows: its edit, in the old shape, reaches the new one
+    ok_at("a", case, 1, &["set", &id, "owner", "cy"]);
+    settle_at(case, expand, 4);
+    assert_converged(case);
+    assert_eq!(
+        ok_at("c", case, 2, &["get", &id, "assignee"]),
+        "String(\"cy\")"
+    );
+
+    // b and c contract to version 3, without `writable_from`: owner is dropped, and a is refused from then on
+    ok_at("b", case, 3, &["sync"]);
+    ok_at("c", case, 3, &["sync"]);
+    let contract = [("a", 1), ("b", 3), ("c", 3)];
+    settle_at(case, contract, 4);
+    let refused = at("a", case, 1, &["set", &id, "owner", "dee"]).unwrap_err();
+    assert!(
+        refused.contains("upgrade it to change the item"),
+        "{refused}"
+    );
+    let dump = assert_converged(case);
+    assert!(dump.contains("\"schema_version\":3"), "{dump}");
+    for replica in ["a", "b", "c"] {
+        assert_eq!(
+            ok_at(replica, case, 1, &["get", &id, "owner"]),
+            "none",
+            "{replica}"
+        );
+        assert_eq!(
+            ok_at(replica, case, 3, &["get", &id, "assignee"]),
+            "String(\"cy\")",
+            "{replica}"
+        );
+    }
+}

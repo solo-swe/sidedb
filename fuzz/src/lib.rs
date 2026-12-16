@@ -8,8 +8,8 @@ use std::collections::HashMap;
 
 use loro::{LoroDoc, LoroValue};
 use sidedb::{
-    FieldType, ItemId, KindSchema, Query, RemoteItem, Schema, Store, SyncLimits, Transport,
-    TransportError, Version,
+    Change, DerivedData, FieldType, Hook, Item, ItemId, KindSchema, Neighbor, Query, RemoteItem,
+    Scalar, Schema, Store, SyncLimits, Transport, TransportError, Value, Version,
 };
 
 /// The fixtures written by the pinned Loro (S8): real documents a store already holds before the fuzzed ones arrive,
@@ -40,8 +40,35 @@ pub fn schema() -> Schema {
             .index("status")
             .index("estimate")
             .search("description")
-            .version(1),
+            .version(2)
+            .writable_from(1),
     )
+    .hook(Steps)
+}
+
+/// Version 2's step (design §2.6), run on every fuzzed item below it and on every one bringing commits stamped below
+/// it: whatever a document holds, it reads it as data and writes only what the schema takes, so a step never fails
+/// the sync. `status` follows a string `title`.
+#[derive(Debug)]
+pub struct Steps;
+
+impl Hook for Steps {
+    fn version(&self) -> &'static str {
+        "1"
+    }
+
+    fn derive(&self, _: &Item, _: &[Neighbor]) -> DerivedData {
+        DerivedData::new()
+    }
+
+    fn migrate(&self, item: &Item, to: u32) -> Option<Change> {
+        let title = item.field("title")?;
+        let Value::Scalar(scalar @ Scalar::String(_)) = title else {
+            return None;
+        };
+        (to == 2 && item.field("status") != Some(title))
+            .then(|| Change::update(item.id()).set("status", scalar.clone()))
+    }
 }
 
 /// One document a transport lists: under an ID and a version it chose, neither of which need be true.

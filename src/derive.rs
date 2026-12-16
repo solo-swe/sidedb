@@ -38,6 +38,11 @@ pub trait Hook: fmt::Debug + Send + Sync {
     /// what is still in the old shape and returns `None` once nothing is. Like [`Hook::derive`], a function of the item
     /// alone.
     ///
+    /// While any replica may still run the older version, a step copies the old field into the new one and leaves the
+    /// old field set: an older replica's edit to it, made before that replica saw the migration, is concurrent with an
+    /// unset, and when the unset wins the merge, the edit is gone before a step can move it. Unset old fields in a
+    /// later version, once nobody runs the older one.
+    ///
     /// A step writes only its item (`Change::update(item.id())`): scalar fields, links and the tombstone. Two replicas
     /// may migrate the same item before they sync, and those writes merge into one, where text, list entries and counter
     /// changes would be written twice. Anything else fails the open or the sync with

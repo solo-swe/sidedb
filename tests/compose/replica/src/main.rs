@@ -9,7 +9,8 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use sidedb::{
-    Change, FieldType, GitTransport, ItemId, KindSchema, Schema, Store, SyncLimits, Value,
+    Change, DerivedData, FieldType, GitTransport, Hook, Item, ItemId, KindSchema, Neighbor, Schema,
+    Store, SyncLimits, Value,
 };
 
 #[derive(Parser)]
@@ -21,6 +22,10 @@ struct Cli {
     /// The git server's address
     #[arg(long, default_value = "git://git/data.git")]
     remote: String,
+    /// The application's version, for the migration case: 0, the other cases' schema; 1 to 3, a task with an owner,
+    /// then an assignee copied from it (2, writable from 1), then the owner dropped (3)
+    #[arg(long, default_value_t = 0)]
+    schema_version: u32,
     #[command(subcommand)]
     command: Action,
 }
@@ -53,14 +58,67 @@ enum Action {
     Dump,
 }
 
-fn schema() -> Schema {
-    Schema::new().kind(
-        "task",
-        KindSchema::new()
-            .field("title", FieldType::Scalar)
-            .field("status", FieldType::Scalar)
-            .index("status"),
-    )
+fn schema(version: u32) -> Schema {
+    let task = KindSchema::new()
+        .field("title", FieldType::Scalar)
+        .field("status", FieldType::Scalar)
+        .index("status");
+    match version {
+        0 => Schema::new().kind("task", task),
+        1 => Schema::new().kind("task", task.field("owner", FieldType::Scalar).version(1)),
+        2 => Schema::new()
+            .kind(
+                "task",
+                task.field("owner", FieldType::Scalar)
+                    .field("assignee", FieldType::Scalar)
+                    .version(2)
+                    .writable_from(1),
+            )
+            .hook(Steps),
+        _ => Schema::new()
+            .kind(
+                "task",
+                task.field("owner", FieldType::Scalar)
+                    .field("assignee", FieldType::Scalar)
+                    .version(3),
+            )
+            .hook(Steps),
+    }
+}
+
+/// The migration case's steps. 2, expand: `assignee` follows `owner`, which stays (version 1 may still write it).
+/// 3, contract: `owner` is moved into `assignee` a last time and unset.
+#[derive(Debug)]
+struct Steps;
+
+impl Hook for Steps {
+    fn version(&self) -> &'static str {
+        "1"
+    }
+
+    fn derive(&self, _: &Item, _: &[Neighbor]) -> DerivedData {
+        DerivedData::new()
+    }
+
+    fn migrate(&self, item: &Item, to: u32) -> Option<Change> {
+        let owner = item.field("owner")?;
+        let Value::Scalar(scalar) = owner else {
+            return None;
+        };
+        let change = Change::update(item.id());
+        let change = if item.field("assignee") == Some(owner) {
+            change
+        } else {
+            change.set("assignee", scalar.clone())
+        };
+        match to {
+            2 if item.field("assignee") != Some(owner) => {
+                Some(change.message("assignee follows owner"))
+            }
+            3 => Some(change.unset("owner").message("owner dropped")),
+            _ => None,
+        }
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -78,7 +136,8 @@ fn main() -> anyhow::Result<()> {
             bail!("git init: {status}");
         }
     }
-    let mut store = Store::open(dir.join("store.sqlite"), schema()).context("opening the store")?;
+    let mut store = Store::open(dir.join("store.sqlite"), schema(cli.schema_version))
+        .context("opening the store")?;
     match cli.command {
         Action::Create { status } => {
             let id = store.put(Change::create("task").set("status", status))?;

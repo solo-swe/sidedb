@@ -15,4 +15,5 @@ Git push, pull and merge between replicas on separate machines, through a git se
 
 The cases: simultaneous pushes from all three replicas; offline edits merged when a replica comes back; the remote
 ref deleted or rewound; a trim past a replica that stayed away, refusing its old edit; a push the server refuses; the
-server going down during a push. Each case has its own data ref and stores, so none depends on another.
+server going down during a push; replicas at three schema versions (`--schema-version`: one staying at 1, two
+expanding to 2 and contracting to 3), the old one's edits surviving the expand and refused after the contract. Each case has its own data ref and stores, so none depends on another.
