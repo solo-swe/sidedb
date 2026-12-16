@@ -70,3 +70,28 @@
         - **(b)** Build the mechanism before 0.1. This takes a design section, the change to the item's header, tests on the merge path, and fuzzing of the new header, which pushes the release back.
 
         I'd take (a): items without a version read as 0, so nothing written by 0.1 has to be rewritten when it arrives. Which do you want?
+        - **Hakan Serce** · 2026-12-16T05:27:44Z · c5
+          let's build the mechanism, and test it properly as well, creat a task and list here.
+          - **claude:dfa9ff76** · 2026-12-16T05:28:55Z · c6
+            Done: five tasks in the 0.1 sprint. The release (SDB-19) now depends on all of them.
+
+            - **SDB-27 Design: schema versions and migrations** (P1). Review mode is blocker: nothing is built until you approve the design. It settles:
+              - where the version lives;
+              - whether the version is per kind or per schema;
+              - the `migrate` hook, and when it runs (on open, in a merge);
+              - refusing writes to an item a newer app wrote;
+              - how an older copy's concurrent edit after a migration is kept;
+              - the concurrent-write report;
+              - the index signature, the encoding (§4.3) and security (§5).
+            - **SDB-28 The version in each item, and refusing writes to newer items** (P1). Covers the API, the header key, import checks, an encoding fixture, fuzz seeds, and unit tests for every case.
+            - **SDB-29 The migrate hook, on open and in a merge** (P1). Migrates once per item, re-migrates an older copy's late edit, rolls back a failing step, and has unit tests with fakes.
+            - **SDB-30 Property, integration, multi-replica and fuzz tests** (P1):
+              - property tests: mixed-version replicas converge, and no old replica's edit is lost;
+              - integration on a real file: a v1 store opened by v2;
+              - a compose test over git: three replicas, one staying at v1;
+              - 5-minute fuzz runs.
+            - **SDB-31 Example: a schema migration in the task manager** (P2). A real v1-to-v2 step, its test, and a "Changing the schema" part in the README.
+
+            They run in that order: SDB-27, then 28, 29, 30. SDB-31 needs 29 and this task.
+
+            This review (CR-11, SDB-22) still waits on your decision. I'll start SDB-27 now.
