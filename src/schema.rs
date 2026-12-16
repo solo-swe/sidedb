@@ -189,7 +189,8 @@ impl Schema {
         self.kinds.get(kind)
     }
 
-    /// The application's [`Hook`]: what it derives from its items, and what it writes about concurrent writes.
+    /// The application's [`Hook`]: what it derives from its items, how it migrates them, and what it writes about
+    /// concurrent writes.
     #[must_use]
     pub fn hook(mut self, hook: impl Hook + 'static) -> Self {
         self.hook = Some(Arc::new(hook));
@@ -198,6 +199,11 @@ impl Schema {
 
     pub(crate) fn derive_hook(&self) -> Option<&dyn Hook> {
         self.hook.as_deref()
+    }
+
+    /// Every kind, in name order.
+    pub(crate) fn kinds(&self) -> impl Iterator<Item = (&Kind, &KindSchema)> {
+        self.kinds.iter()
     }
 
     /// What the index's contents depend on: the indexed, searched and derived fields of every kind, and the hook's

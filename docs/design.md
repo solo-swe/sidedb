@@ -326,6 +326,20 @@ as a field; version 2 adds a link `in_project`, keeps the field in step, and is 
   `sidedb:v0` included. A malformed `schema` map makes the document's item unreadable, so a sync refuses it as
   `Refusal::WrongItem`. The fixture `versioned.loro` holds an item at version 2, writable from 1, and seeds the fuzz
   targets, whose schema is at version 1.
+- **SDB-29,** the migration: `Hook::migrate(&self, item, to) -> Option<Change>`, `None` by default (the versions are
+  still recorded); `Error::MigrationWrite` and `Error::MigrationStep` (the schema's refusal as its `cause`). In
+  `store/migrate.rs`:
+  - `migrate` runs the steps on the item's document, checks each step's change as a `put` would, records the version
+    keys (each floor the kind's floor or the key, whichever is lower) and commits once, stamped with the kind's version.
+  - A step's link gets `LinkId::of_migration(item, rel, target, step)`: two FNV-1a hashes making a UUID v8.
+  - On open, `migrate_all` pages through `item_index` by kind, version and ID (the index `item_index_version`), 256
+    items a transaction; an indexed item without its document is `ItemNotFound`. A store a later Loro wrote isn't
+    migrated: it's never written.
+  - In a merge, `lowest_stamp` reads the imported commits' versions (those beyond what this replica had, and beyond a
+    trimmed document's start). A replica taking an item for the first time reads every commit, so steps an item already
+    went through are called again and return `None`, writing nothing: steps must be idempotent anyway.
+  - `concurrent_writes` leaves out fields both sides set to the same value. An older writer's concurrent edit to a field
+    the step retires is still reported (the migration unset it, the edit set it), with the value the step left, `None`.
 
 #### Tests (SDB-28 to SDB-30)
 

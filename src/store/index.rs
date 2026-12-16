@@ -17,7 +17,7 @@ use rusqlite::{Connection, Transaction, params, params_from_iter};
 
 use crate::query::{Condition, Direction, Edge, Query};
 use crate::{
-    DerivedData, Event, EventQuery, Item, ItemId, KindSchema, Result, Scalar, Schema, Value,
+    DerivedData, Event, EventQuery, Item, ItemId, Kind, KindSchema, Result, Scalar, Schema, Value,
 };
 
 /// The index's own format: a change to its tables or to what it stores bumps it, and every index is rebuilt.
@@ -511,6 +511,39 @@ fn search_statement(fts: &str, limit: u32) -> (String, Vec<SqlValue>) {
          LIMIT {limit}"
     );
     (sql, vec![SqlValue::Text(fts.to_owned())])
+}
+
+/// Up to `limit` items of `kind` below `version`, after `after` in ID order: those a migration is due for (design §2.6).
+/// Paged by ID, so a pass visits each item once, whatever its migration does to its row.
+pub(crate) fn below_version(
+    conn: &Connection,
+    kind: &Kind,
+    version: u32,
+    after: Option<ItemId>,
+    limit: usize,
+) -> Result<Vec<ItemId>> {
+    let (sql, args) = below_version_statement(kind, version, after, limit);
+    ids(conn, &sql, args)
+}
+
+fn below_version_statement(
+    kind: &Kind,
+    version: u32,
+    after: Option<ItemId>,
+    limit: usize,
+) -> (String, Vec<SqlValue>) {
+    let sql = format!(
+        "SELECT id FROM item_index WHERE kind = ?1 AND version < ?2 AND id > ?3 ORDER BY id LIMIT {limit}"
+    );
+    let after = after.map(|id| id.to_string()).unwrap_or_default();
+    (
+        sql,
+        vec![
+            SqlValue::Text(kind.as_str().to_owned()),
+            SqlValue::Integer(i64::from(version)),
+            SqlValue::Text(after),
+        ],
+    )
 }
 
 #[cfg(test)]

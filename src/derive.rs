@@ -28,6 +28,25 @@ pub trait Hook: fmt::Debug + Send + Sync {
         let _ = writes;
         Vec::new()
     }
+
+    /// Brings `item` from version `to - 1` of its kind to version `to` (design §2.6): the change that does it, or
+    /// `None` when the item already has that shape. None by default: an item only gets its version recorded.
+    ///
+    /// sidedb calls it a step at a time, when a store opens and when a merge brings an item, for every item below its
+    /// kind's [`version`](crate::KindSchema::version), deleted ones too. It calls it again on an item an older
+    /// application edited after the migration, so a step reads the item as it is, which may mix both shapes: it moves
+    /// what is still in the old shape and returns `None` once nothing is. Like [`Hook::derive`], a function of the item
+    /// alone.
+    ///
+    /// A step writes only its item (`Change::update(item.id())`): scalar fields, links and the tombstone. Two replicas
+    /// may migrate the same item before they sync, and those writes merge into one, where text, list entries and counter
+    /// changes would be written twice. Anything else fails the open or the sync with
+    /// [`Error::MigrationWrite`](crate::Error::MigrationWrite); a change the schema refuses, with
+    /// [`Error::MigrationStep`](crate::Error::MigrationStep).
+    fn migrate(&self, item: &Item, to: u32) -> Option<Change> {
+        let _ = (item, to);
+        None
+    }
 }
 
 /// An item one link away from the one being derived, and the link between them: its `from` is the item being derived

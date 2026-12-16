@@ -32,9 +32,30 @@ pub(crate) const COUNTER_PREFIX: &str = "counter:";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ItemId(Uuid);
 
-/// A link's own ID, a UUID v7, so links two replicas add concurrently never collide.
+/// A link's own ID, a UUID v7, so links two replicas add concurrently never collide; a UUID v8 for a link a migration
+/// adds, the same on every replica (design §2.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LinkId(Uuid);
+
+impl LinkId {
+    /// The ID of the link a migration step to version `step` adds from `item` to `target`: derived from those, so two
+    /// replicas migrating the same item add one link. Two FNV-1a hashes of them make its 128 bits; no secret is at
+    /// stake, only that different links get different IDs.
+    pub(crate) fn of_migration(item: ItemId, rel: &str, target: ItemId, step: u32) -> Self {
+        let named = format!("{item}\0{rel}\0{target}\0{step}");
+        let hash = |seed: &[u8]| {
+            seed.iter()
+                .chain(named.as_bytes())
+                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                    (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+                })
+        };
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&hash(b"").to_be_bytes());
+        bytes[8..].copy_from_slice(&hash(b"sidedb link\0").to_be_bytes());
+        Self(uuid::Builder::from_custom_bytes(bytes).into_uuid())
+    }
+}
 
 macro_rules! uuid_id {
     ($name:ident) => {
@@ -282,6 +303,24 @@ mod tests {
         assert_eq!(id.to_string().parse::<ItemId>().unwrap(), id);
         let link = LinkId::generate();
         assert_eq!(link.to_string().parse::<LinkId>().unwrap(), link);
+    }
+
+    #[test]
+    fn a_migrations_link_id_is_the_same_for_the_same_link_and_differs_otherwise() {
+        let (item, target, other) = (ItemId::generate(), ItemId::generate(), ItemId::generate());
+        let id = LinkId::of_migration(item, "owner", target, 2);
+        assert_eq!(LinkId::of_migration(item, "owner", target, 2), id);
+        let others = [
+            LinkId::of_migration(target, "owner", item, 2),
+            LinkId::of_migration(item, "owners", target, 2),
+            LinkId::of_migration(item, "owner", other, 2),
+            LinkId::of_migration(item, "owner", target, 3),
+        ];
+        let mut all: std::collections::BTreeSet<LinkId> = others.into_iter().collect();
+        all.insert(id);
+        assert_eq!(all.len(), 5);
+        // Its text parses back, as any link's ID does
+        assert_eq!(id.to_string().parse::<LinkId>().unwrap(), id);
     }
 
     #[test]

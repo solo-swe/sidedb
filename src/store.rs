@@ -6,6 +6,7 @@ mod derive;
 mod index;
 #[cfg(test)]
 mod merge_props;
+mod migrate;
 mod sync;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,11 +63,15 @@ enum ReadOnlyCause {
 
 impl Store {
     /// Opens the store at `path`, creating the file when there is none. The index is rebuilt from the documents when
-    /// it's missing, or was built for a schema with other indexed or searched fields.
+    /// it's missing, or was built for a schema with other indexed or searched fields. Items below their kind's
+    /// [`version`](KindSchema::version) are migrated through the hook's [`migrate`](crate::Hook::migrate) (design
+    /// §2.6), 256 a transaction; a store already migrated does no work.
     ///
     /// # Errors
     /// - [`Error::Sqlite`] when the file can't be opened or isn't a SQLite database;
-    /// - [`Error::NewerStoreFormat`] when a later sidedb wrote it in a format this one doesn't know.
+    /// - [`Error::NewerStoreFormat`] when a later sidedb wrote it in a format this one doesn't know;
+    /// - [`Error::MigrationWrite`] or [`Error::MigrationStep`] for a migration step's change: its batch isn't written,
+    ///   the batches before it are.
     pub fn open(path: impl AsRef<Path>, schema: Schema) -> Result<Self> {
         Self::with_connection(Connection::open(path)?, schema)
     }
@@ -91,7 +96,7 @@ impl Store {
         let replica = db::replica(&tx)?;
         let newer_loro = db::newer_loro(&tx)?;
         tx.commit()?;
-        Ok(Self {
+        let store = Self {
             schema,
             // Loro draws a new document's peer at random: the store takes that one
             peer: LoroDoc::new().peer_id(),
@@ -100,7 +105,12 @@ impl Store {
             trim_requests: BTreeSet::new(),
             read_only: newer_loro.map(ReadOnlyCause::NewerLoro),
             clock: Arc::new(SystemClock),
-        })
+        };
+        // Items below their kind's version, migrated in batches (design §2.6); never in a store it may not write
+        if store.read_only.is_none() {
+            migrate::migrate_all(&store.conn, &store.schema, store.committer())?;
+        }
+        Ok(store)
     }
 
     /// The store, reading the time from `clock` instead of the system's.
@@ -330,7 +340,7 @@ impl Store {
         bytes: &[u8],
     ) -> Result<std::result::Result<Vec<crate::ConcurrentWrite>, crate::Refusal>> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let merged = sync::merge_document(&tx, &self.schema, id, bytes)?;
+        let merged = sync::merge_document(&tx, &self.schema, id, bytes, self.committer())?;
         if merged.is_ok() {
             tx.commit()?;
         }

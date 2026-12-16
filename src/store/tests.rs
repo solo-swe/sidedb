@@ -1123,14 +1123,15 @@ fn every_commit_records_the_writers_version() {
 
 #[test]
 fn an_update_leaves_the_items_version_as_it_was() {
-    // An item at version 1, updated by an application at version 3: it keeps its version until a migration moves it
-    let mut old = memory(task_schema_at(1, None));
-    let id = old.put(Change::create("task").set("title", "T")).unwrap();
-    let mut new = replica_of(&old, id, task_schema_at(3, None));
-    new.put(Change::update(id).set("status", "done")).unwrap();
-    assert_eq!(versions(&new, id), (1, 1));
-    let last = new.history(id).unwrap().unwrap().commits.pop().unwrap();
-    assert_eq!(last.schema_version, 3);
+    // An item at version 3 writable from 1, updated by an application at version 2: only a migration moves an item's
+    // version (an item below the writer's version is migrated when it arrives, `migrate`'s tests)
+    let mut new = memory(task_schema_at(3, Some(1)));
+    let id = new.put(Change::create("task").set("title", "T")).unwrap();
+    let mut old = replica_of(&new, id, task_schema_at(2, None));
+    old.put(Change::update(id).set("status", "done")).unwrap();
+    assert_eq!(versions(&old, id), (3, 1));
+    let last = old.history(id).unwrap().unwrap().commits.pop().unwrap();
+    assert_eq!(last.schema_version, 2);
 }
 
 #[test]

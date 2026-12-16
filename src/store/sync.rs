@@ -7,7 +7,7 @@ use loro::{
 };
 use rusqlite::{Transaction, TransactionBehavior};
 
-use super::{Store, db, derive, put_in_all};
+use super::{Committer, Store, db, derive, migrate, put_in_all};
 use crate::item::FIELDS;
 use crate::sync::{
     ConcurrentWrite, Refusal, RefusedItem, ReplicaRecord, SyncLimits, SyncReport, Transport,
@@ -129,7 +129,7 @@ impl Store {
             }
             fetched += bytes.len();
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-            match merge_document(&tx, &self.schema, id, &bytes)? {
+            match merge_document(&tx, &self.schema, id, &bytes, self.committer())? {
                 Ok(writes) => {
                     tx.commit()?;
                     report.pulled.push(id);
@@ -228,13 +228,19 @@ fn trimmed_document(
 #[cfg(test)]
 mod tests;
 
-/// Merges another replica's document of item `id` into the store: checked first, then imported, written with its
-/// index rows, and its concurrent writes found. `Ok(Err(_))` when it's refused, with nothing written.
+/// Merges another replica's document of item `id` into the store: checked first, then imported, migrated (design
+/// §2.6), written with its index rows, and its concurrent writes found. `Ok(Err(_))` when it's refused, with nothing
+/// written.
+///
+/// The migration runs from the item's version when it's below its kind's, and from the lowest version among the
+/// commits this import brought when that is lower: an older writer's edit made after the migration, which the steps
+/// move into the new shape. The migration's commit is `committer`'s, so the sync pushes it.
 pub(crate) fn merge_document(
     tx: &Transaction<'_>,
     schema: &Schema,
     id: ItemId,
     bytes: &[u8],
+    committer: Committer,
 ) -> Result<Result<Vec<ConcurrentWrite>, Refusal>> {
     let incoming = match crate::sync::checked_document(id, bytes) {
         Ok((incoming, _)) => incoming,
@@ -263,6 +269,15 @@ pub(crate) fn merge_document(
         doc = incoming;
         loaded = None;
     }
+    let pulled = Item::read(id, &doc)?;
+    let version = pulled.schema_version();
+    if let Some(kind_schema) = schema.get(pulled.kind())
+        && version <= kind_schema.schema_version()
+    {
+        let from = migrate::lowest_stamp(&doc, before.as_ref())
+            .map_or(version, |lowest| lowest.min(version));
+        migrate::migrate(tx, &doc, id, (schema, kind_schema), from, committer)?;
+    }
     let item = Item::read(id, &doc)?;
     let writes = match &before {
         Some(before) if !before.includes_vv(&theirs) && !theirs.includes_vv(before) => {
@@ -285,8 +300,9 @@ pub(crate) fn merge_document(
     Ok(Ok(writes))
 }
 
-/// The scalar fields both sides wrote since they last agreed (design §3.3): one side's changes are those in its
-/// version but not in the other's, read from the merged document's history.
+/// The scalar fields both sides wrote since they last agreed (design §3.3), to different values: one side's changes are
+/// those in its version but not in the other's, read from the merged document's history. Both sides writing the same
+/// value, as two replicas migrating one item do (§2.6), is agreement, not a conflict.
 fn concurrent_writes(
     doc: &LoroDoc,
     item: &Item,
@@ -299,6 +315,9 @@ fn concurrent_writes(
         .into_iter()
         .filter_map(|(field, our_value)| {
             let their_value = their_writes.get(&field)?.clone();
+            if their_value == our_value {
+                return None;
+            }
             let kept = match item.field(&field) {
                 Some(Value::Scalar(scalar)) => Some(scalar.clone()),
                 _ => None,

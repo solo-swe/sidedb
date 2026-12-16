@@ -39,6 +39,25 @@ pub enum Error {
         writable_from: u32,
         schema_version: u32,
     },
+    /// A migration step (design §2.6) wrote what a step may not: text, a list entry or a counter change, which two
+    /// replicas migrating the same item would each write, or another item than its own. The open or the sync failed,
+    /// and nothing of it was written.
+    #[error("migrating item {item}, a {kind}, to version {step}: a step may not write {write}")]
+    MigrationWrite {
+        item: ItemId,
+        kind: Kind,
+        step: u32,
+        write: String,
+    },
+    /// A migration step's change the schema refuses, as `cause` says: a field the kind lacks, a mismatched type, a link
+    /// the kind doesn't allow. The open or the sync failed, and nothing of it was written.
+    #[error("migrating item {item}, a {kind}, to version {step}: {cause}")]
+    MigrationStep {
+        item: ItemId,
+        kind: Kind,
+        step: u32,
+        cause: Box<Error>,
+    },
     #[error("text field {field} is {len} characters long: {position} is past its end")]
     TextOutOfRange {
         field: String,
