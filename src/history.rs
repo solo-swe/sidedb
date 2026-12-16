@@ -24,8 +24,10 @@ pub struct Commit {
     /// When it was written, in milliseconds since the Unix epoch, to the second; `None` when the writer didn't record
     /// it (sidedb records it from 0.1).
     pub time: Option<i64>,
-    /// The [`Change::message`](crate::Change::message) it was written with.
+    /// The [`Change::message`](crate::Change::message) it was written with, without sidedb's own first line.
     pub message: Option<String>,
+    /// The version of its item's kind the writer's schema had (design §2.6): 0 for a commit that records none.
+    pub schema_version: u32,
     /// How many operations it holds.
     pub operations: u32,
 }
@@ -41,11 +43,13 @@ impl History {
                 let Some(change) = doc.get_change(ID::new(*peer, counter)) else {
                     break;
                 };
+                let (schema_version, message) = unstamped(change.message.as_deref());
                 commits.push(Commit {
                     peer: *peer,
                     lamport: change.lamport,
                     time: (change.timestamp != 0).then(|| change.timestamp.saturating_mul(1000)),
-                    message: change.message.as_deref().map(str::to_owned),
+                    message: message.map(str::to_owned),
+                    schema_version,
                     operations: u32::try_from(change.len).unwrap_or(u32::MAX),
                 });
                 let next = change
@@ -60,6 +64,38 @@ impl History {
         }
         commits.sort_by_key(|commit| (commit.lamport, commit.peer));
         Self { commits, trimmed }
+    }
+}
+
+/// The start of sidedb's line in a commit's message (design §2.6), followed by the version.
+const STAMP: &str = "sidedb:v";
+
+/// A commit's message as sidedb writes it: its line with the writer's version, then the application's message.
+pub(crate) fn stamped(version: u32, message: Option<&str>) -> String {
+    match message {
+        Some(message) => format!("{STAMP}{version}\n{message}"),
+        None => format!("{STAMP}{version}"),
+    }
+}
+
+/// The writer's version and the application's message from a commit's message. A message without sidedb's line, or
+/// with one sidedb didn't write (a version that isn't decimal, signed or with a leading zero, or past `u32`), is all the
+/// application's, at version 0: a message is data from a remote (design §5), and the most a forged one does is
+/// misstate its own commit's version.
+pub(crate) fn unstamped(message: Option<&str>) -> (u32, Option<&str>) {
+    let Some(message) = message else {
+        return (0, None);
+    };
+    let Some(rest) = message.strip_prefix(STAMP) else {
+        return (0, Some(message));
+    };
+    let (number, own) = match rest.split_once('\n') {
+        Some((number, own)) => (number, Some(own)),
+        None => (rest, None),
+    };
+    match number.parse::<u32>() {
+        Ok(version) if version.to_string() == number => (version, own),
+        _ => (0, Some(message)),
     }
 }
 
@@ -112,6 +148,51 @@ mod tests {
             history.commits.last().unwrap().message.as_deref(),
             Some("kept apart")
         );
+    }
+
+    #[test]
+    fn a_stamped_message_splits_into_the_version_and_the_applications_message() {
+        type VersionAndMessage<'a> = (u32, Option<&'a str>);
+        let cases: [(Option<&str>, VersionAndMessage); 12] = [
+            (None, (0, None)),
+            (Some("plain"), (0, Some("plain"))),
+            (Some(""), (0, Some(""))),
+            (Some("sidedb:v0"), (0, None)),
+            (Some("sidedb:v3"), (3, None)),
+            (Some("sidedb:v3\nadd the task"), (3, Some("add the task"))),
+            (Some("sidedb:v3\n"), (3, Some(""))),
+            (Some("sidedb:v3\ntwo\nlines"), (3, Some("two\nlines"))),
+            (Some("sidedb:v4294967295\nx"), (u32::MAX, Some("x"))),
+            // Not sidedb's line: the whole message is the application's
+            (Some("sidedb:v03\nx"), (0, Some("sidedb:v03\nx"))),
+            (Some("sidedb:v-1"), (0, Some("sidedb:v-1"))),
+            (Some("sidedb:v4294967296"), (0, Some("sidedb:v4294967296"))),
+        ];
+        for (message, want) in cases {
+            assert_eq!(unstamped(message), want, "{message:?}");
+        }
+        for (version, message) in [(0, None), (7, None), (7, Some("m")), (2, Some("a\nb"))] {
+            assert_eq!(
+                unstamped(Some(&stamped(version, message))),
+                (version, message)
+            );
+        }
+        assert_eq!(unstamped(Some("sidedb:vx")), (0, Some("sidedb:vx")));
+        assert_eq!(unstamped(Some("sidedb:v+1")), (0, Some("sidedb:v+1")));
+    }
+
+    #[test]
+    fn a_commits_version_and_message_are_read_from_its_stamp() {
+        let doc = LoroDoc::new();
+        commit(&doc, "a", Some(&stamped(2, Some("by sidedb"))));
+        commit(&doc, "b", Some("by hand"));
+        let history = History::of(&doc);
+        let read: Vec<(u32, Option<&str>)> = history
+            .commits
+            .iter()
+            .map(|c| (c.schema_version, c.message.as_deref()))
+            .collect();
+        assert_eq!(read, [(2, Some("by sidedb")), (0, Some("by hand"))]);
     }
 
     #[test]

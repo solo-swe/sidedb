@@ -17,7 +17,9 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::change::{ChangeTarget, FieldOp};
 use crate::clock::{Clock, SystemClock};
-use crate::item::{self, COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, Link, TEXT_PREFIX};
+use crate::item::{
+    self, COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, Link, SCHEMA, TEXT_PREFIX,
+};
 use crate::query::{Direction, Edge, Query};
 use crate::{Change, Error, Item, ItemId, Kind, KindSchema, Result, Schema};
 
@@ -220,6 +222,8 @@ impl Store {
     /// - [`Error::UnknownRelation`] or [`Error::LinkTargetKind`] for a link the kind doesn't allow; a target this
     ///   replica doesn't have yet is allowed, since a sync may bring it;
     /// - [`Error::UnknownLink`] for removing a link the item doesn't have;
+    /// - [`Error::NewerItem`] for an item a newer application wrote, which this one's version of its kind may not
+    ///   write (design §2.6);
     /// - [`Error::NewerLoro`] for a store a later Loro wrote: it's read, never written.
     pub fn put(&mut self, change: Change) -> Result<ItemId> {
         let mut ids = self.put_all([change])?;
@@ -358,17 +362,28 @@ fn put_in(
     change: Change,
     changed: &mut BTreeSet<ItemId>,
 ) -> Result<ItemId> {
-    let (id, doc, kind) = match &change.target {
-        ChangeTarget::Create(kind) => (ItemId::generate(), LoroDoc::new(), kind.clone()),
+    let (id, doc, kind, current) = match &change.target {
+        ChangeTarget::Create(kind) => (ItemId::generate(), LoroDoc::new(), kind.clone(), None),
         ChangeTarget::Update(id) => {
             let doc = db::load(tx, *id)?.ok_or(Error::ItemNotFound(*id))?;
-            let kind = Item::read(*id, &doc)?.kind().clone();
-            (*id, doc, kind)
+            let item = Item::read(*id, &doc)?;
+            (*id, doc, item.kind().clone(), Some(item))
         }
     };
     let kind_schema = schema
         .get(&kind)
         .ok_or_else(|| Error::UnknownKind(kind.clone()))?;
+    if let Some(item) = &current
+        && item.writable_from() > kind_schema.schema_version()
+    {
+        return Err(Error::NewerItem {
+            item: id,
+            kind,
+            item_version: item.schema_version(),
+            writable_from: item.writable_from(),
+            schema_version: kind_schema.schema_version(),
+        });
+    }
     check(tx, id, &kind, kind_schema, &doc, &change.ops)?;
     let loaded = matches!(change.target, ChangeTarget::Update(_)).then(|| doc.oplog_vv());
 
@@ -377,13 +392,20 @@ fn put_in(
         let meta = doc.get_map(ITEM);
         meta.insert("id", id.to_string())?;
         meta.insert("kind", kind.as_str())?;
+        if kind_schema.schema_version() > 0 {
+            let (key, floor) =
+                item::version_entry(kind_schema.schema_version(), kind_schema.floor());
+            doc.get_map(SCHEMA).insert(&key, floor)?;
+        }
     }
     for op in change.ops {
         apply(&doc, op)?;
     }
-    if let Some(message) = &change.message {
-        doc.set_next_commit_message(message);
-    }
+    // Every commit says which version of the kind wrote it, so a merge can tell an older writer's (design §2.6)
+    doc.set_next_commit_message(&crate::history::stamped(
+        kind_schema.schema_version(),
+        change.message.as_deref(),
+    ));
     // Its time, for the history (to the second, as Loro keeps it), from the store's clock
     doc.set_record_timestamp(true);
     doc.set_next_commit_timestamp(committer.seconds);

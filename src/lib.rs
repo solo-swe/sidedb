@@ -32,6 +32,9 @@
 //! - **A link** is a typed edge to another item, with its own [`LinkId`], so links two replicas add are both kept.
 //! - **A schema** ([`Schema`]) says which kinds exist and which fields and links each has, and which are indexed and
 //!   searched. A write it doesn't allow is refused. Fields a newer schema wrote are carried through untouched.
+//! - **A kind's version** ([`KindSchema::version`]) is recorded in every item and every commit sidedb writes. An item
+//!   a newer application wrote is read, and written only by an application at its floor or later
+//!   ([`KindSchema::writable_from`]); otherwise [`Error::NewerItem`].
 //! - **A [`Change`]** is one commit: its fields, links and an optional message, kept in the item's [`History`].
 //! - **Derived data**: a [`Hook`] the application sets on the schema computes fields and [`Event`]s from an item and
 //!   its linked neighbors, after every write and merge. They're stored in the index, never in the document, so every
@@ -85,15 +88,17 @@
 //!
 //! ```json
 //! {"sidedb_export":1,"items":[
-//! {"id":"…","kind":"task","deleted":false,"fields":{"title":"…","votes":2.0},"links":[{"id":"…","rel":"depends_on","target":"…","attrs":{}}],"history":{"commits":3,"peers":2,"first":1765843200000,"last":1765843260000,"trimmed":false}}
+//! {"id":"…","kind":"task","deleted":false,"schema_version":2,"fields":{"title":"…","votes":2.0},"links":[{"id":"…","rel":"depends_on","target":"…","attrs":{}}],"history":{"commits":3,"peers":2,"first":1765843200000,"last":1765843260000,"trimmed":false}}
 //! ]}
 //! ```
 //!
 //! - Items come in creation order, deleted ones included.
 //! - A field's value is its JSON: a scalar as itself, text as a string, a list as an array, a counter as a number.
 //!   The schema says which. A float that isn't finite is `null`.
+//! - `schema_version` is the version of its kind the item was last written or migrated at, 0 when it records none.
 //! - `first` and `last` are the history's first and last commit times in milliseconds since the Unix epoch, or `null`
-//!   when none was recorded. A change in a field's meaning would be a new `sidedb_export` number.
+//!   when none was recorded. A change in a field's meaning would be a new `sidedb_export` number; a field added, as
+//!   `schema_version` was in 0.1, isn't.
 
 mod change;
 mod clock;

@@ -55,12 +55,45 @@ pub struct KindSchema {
     indexed: BTreeSet<String>,
     searched: BTreeSet<String>,
     derived: BTreeSet<String>,
+    version: u32,
+    writable_from: Option<u32>,
 }
 
 impl KindSchema {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The kind's version (design §2.6), 0 when not set: written into every item of the kind sidedb creates or
+    /// migrates, and into every commit's message. Raise it when the kind's shape changes, with a
+    /// [`Hook::migrate`](crate::Hook) step to bring each item there.
+    #[must_use]
+    pub fn version(mut self, version: u32) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// The oldest version of the kind that may still write an item at this version: the application's promise that
+    /// its migration steps absorb what that version writes (design §2.6). The version itself when not set, so an older
+    /// application writes no item a newer one wrote; a value above the version counts as the version.
+    #[must_use]
+    pub fn writable_from(mut self, version: u32) -> Self {
+        self.writable_from = Some(version);
+        self
+    }
+
+    /// The version set with [`KindSchema::version`].
+    #[must_use]
+    pub fn schema_version(&self) -> u32 {
+        self.version
+    }
+
+    /// The oldest version that may write an item at this version: [`KindSchema::writable_from`], at most the version.
+    #[must_use]
+    pub fn floor(&self) -> u32 {
+        self.writable_from
+            .map_or(self.version, |m| m.min(self.version))
     }
 
     #[must_use]
@@ -219,6 +252,17 @@ mod tests {
         );
         assert_eq!(task.link_targets("mentions"), Some(&BTreeSet::new()));
         assert_eq!(task.link_targets("blocks"), None);
+    }
+
+    #[test]
+    fn a_kinds_floor_is_its_writable_from_at_most_its_version() {
+        let floor = |schema: KindSchema| (schema.schema_version(), schema.floor());
+        assert_eq!(floor(KindSchema::new()), (0, 0));
+        assert_eq!(floor(KindSchema::new().version(3)), (3, 3));
+        assert_eq!(floor(KindSchema::new().version(3).writable_from(1)), (3, 1));
+        assert_eq!(floor(KindSchema::new().version(3).writable_from(3)), (3, 3));
+        assert_eq!(floor(KindSchema::new().version(3).writable_from(9)), (3, 3));
+        assert_eq!(floor(KindSchema::new().writable_from(0)), (0, 0));
     }
 
     #[test]

@@ -27,13 +27,25 @@ pub enum Error {
     UnknownLink { item: ItemId, link: LinkId },
     #[error("no item {0}")]
     ItemNotFound(ItemId),
+    /// A change to an item a newer application wrote, whose version only an application at `writable_from` or later
+    /// may write (design §2.6): it's read, and synced, never written by this one.
+    #[error(
+        "item {item} is a {kind} at version {item_version}, writable from version {writable_from}: this application's {kind} is version {schema_version}; upgrade it to change the item"
+    )]
+    NewerItem {
+        item: ItemId,
+        kind: Kind,
+        item_version: u32,
+        writable_from: u32,
+        schema_version: u32,
+    },
     #[error("text field {field} is {len} characters long: {position} is past its end")]
     TextOutOfRange {
         field: String,
         position: usize,
         len: usize,
     },
-    #[error("item {0}'s document has no valid ID or kind")]
+    #[error("item {0}'s document has no valid ID, kind or schema versions")]
     MalformedDocument(ItemId),
     #[error("Loro refused the change: {0}")]
     Loro(#[from] loro::LoroError),

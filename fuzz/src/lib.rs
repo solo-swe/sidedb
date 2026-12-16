@@ -14,11 +14,13 @@ use sidedb::{
 
 /// The fixtures written by the pinned Loro (S8): real documents a store already holds before the fuzzed ones arrive,
 /// so an import merges into history and not only into an empty store.
-pub const FIXTURES: [&[u8]; 4] = [
+pub const FIXTURES: [&[u8]; 5] = [
     include_bytes!("../../tests/fixtures/loro-1.21.1/every-field.loro"),
     include_bytes!("../../tests/fixtures/loro-1.21.1/concurrent.loro"),
     include_bytes!("../../tests/fixtures/loro-1.21.1/deleted.loro"),
     include_bytes!("../../tests/fixtures/loro-1.21.1/shallow.loro"),
+    // An item at version 2 (design §2.6): its `schema` map and stamped commits, newer than the schema below
+    include_bytes!("../../tests/fixtures/loro-1.21.1/versioned.loro"),
 ];
 
 pub fn schema() -> Schema {
@@ -37,7 +39,8 @@ pub fn schema() -> Schema {
             .link("depends_on", ["task"])
             .index("status")
             .index("estimate")
-            .search("description"),
+            .search("description")
+            .version(1),
     )
 }
 

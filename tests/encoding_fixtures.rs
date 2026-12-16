@@ -44,6 +44,15 @@ fn dump(item: &Item) -> String {
     let _ = writeln!(out, "id {}", item.id());
     let _ = writeln!(out, "kind {}", item.kind());
     let _ = writeln!(out, "deleted {}", item.is_deleted());
+    // Only for an item that records a version (design §2.6), so the fixtures written before versions read as they were
+    if item.schema_version() > 0 {
+        let _ = writeln!(
+            out,
+            "schema {} writable from {}",
+            item.schema_version(),
+            item.writable_from()
+        );
+    }
     let fields: BTreeMap<&str, String> = item
         .fields()
         .map(|(name, value)| (name, format!("{value:?}")))
@@ -268,6 +277,38 @@ fn write_fixtures_for_the_pinned_loro() {
     let all = dump_store(&a);
     drop(a);
     std::fs::write(dir.join("store.txt"), all).unwrap();
+    std::fs::remove_dir_all(work).unwrap();
+}
+
+#[test]
+#[ignore = "writes the versioned item's fixture once: run by hand when it's missing"]
+fn write_the_versioned_fixture_for_the_pinned_loro() {
+    let dir = fixtures().join(format!("loro-{}", loro::LORO_VERSION));
+    assert!(
+        !dir.join("versioned.loro").exists(),
+        "the versioned fixture exists: fixtures are never rewritten"
+    );
+    let versioned = Schema::new().kind(
+        "task",
+        KindSchema::new()
+            .field("title", FieldType::Scalar)
+            .field("status", FieldType::Scalar)
+            .version(2)
+            .writable_from(1),
+    );
+    let mut store = Store::in_memory(versioned).unwrap();
+    let id = store
+        .put(
+            Change::create("task")
+                .set("title", "Versioned")
+                .message("created at version 2"),
+        )
+        .unwrap();
+    store.put(Change::update(id).set("status", "todo")).unwrap();
+    let work = temp("versioned");
+    let mut folder = FolderTransport::new(&work);
+    store.sync(&mut folder).unwrap();
+    write_case(&dir, "versioned", &document_in(&work, id), &store, id);
     std::fs::remove_dir_all(work).unwrap();
 }
 

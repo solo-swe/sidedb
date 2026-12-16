@@ -317,6 +317,16 @@ as a field; version 2 adds a link `in_project`, keeps the field in step, and is 
   key, is a malformed item: refused on import like any other. A forged commit message can claim any version; the most it does
   is skip the migration of the forger's own edits, and anyone who can push can do worse to the ref.
 
+#### As built
+
+- **SDB-28,** the version: `KindSchema::version` and `writable_from` (a floor above the version counts as the
+  version); `Item::schema_version` and `writable_from`; `Commit::schema_version`, with `Commit::message` the
+  application's alone; `Error::NewerItem`; the index's `item_index.version` column (index format 3); `schema_version`
+  in the export. A kind at version 0 writes no `schema` map, so its documents are as before; every commit is stamped,
+  `sidedb:v0` included. A malformed `schema` map makes the document's item unreadable, so a sync refuses it as
+  `Refusal::WrongItem`. The fixture `versioned.loro` holds an item at version 2, writable from 1, and seeds the fuzz
+  targets, whose schema is at version 1.
+
 #### Tests (SDB-28 to SDB-30)
 
 - **Unit,** with fakes: every case of reading the version and the message (none, each value, malformed); create and

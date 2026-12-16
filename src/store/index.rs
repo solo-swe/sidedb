@@ -1,7 +1,8 @@
 //! The index (design §2.4): derived from the documents, never synced, and rebuilt from them whenever it's missing or
 //! was built for another schema's indexed and searched fields.
 //!
-//! - `item_index`: each item's kind and tombstone;
+//! - `item_index`: each item's kind, tombstone and schema version (design §2.6), so the items a migration is due
+//!   for are one lookup;
 //! - `field_index`: one row per indexed field with a value;
 //! - `link_index`: each link, looked up from either end;
 //! - `search`: FTS5, contentless: it keeps the words' index but not the text, which the documents hold. Measured on
@@ -20,16 +21,18 @@ use crate::{
 };
 
 /// The index's own format: a change to its tables or to what it stores bumps it, and every index is rebuilt.
-const INDEX_FORMAT: u32 = 2;
+const INDEX_FORMAT: u32 = 3;
 
 const TABLES: &str = "
     CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
     CREATE TABLE item_index (
         id TEXT PRIMARY KEY REFERENCES items (id),
         kind TEXT NOT NULL,
-        deleted INTEGER NOT NULL
+        deleted INTEGER NOT NULL,
+        version INTEGER NOT NULL
     ) STRICT;
     CREATE INDEX item_index_kind ON item_index (kind, deleted, id);
+    CREATE INDEX item_index_version ON item_index (kind, version);
     CREATE TABLE field_index (
         item TEXT NOT NULL REFERENCES items (id),
         field TEXT NOT NULL,
@@ -144,9 +147,15 @@ pub(crate) fn write(
         tx.execute(&format!("DELETE FROM {table} WHERE item = ?1"), [&key])?;
     }
     tx.execute(
-        "INSERT INTO item_index (id, kind, deleted) VALUES (?1, ?2, ?3)
-         ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, deleted = excluded.deleted",
-        params![key, item.kind().as_str(), item.is_deleted()],
+        "INSERT INTO item_index (id, kind, deleted, version) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (id) DO UPDATE
+         SET kind = excluded.kind, deleted = excluded.deleted, version = excluded.version",
+        params![
+            key,
+            item.kind().as_str(),
+            item.is_deleted(),
+            item.schema_version()
+        ],
     )?;
     for (link, edge) in item.links() {
         tx.execute(
