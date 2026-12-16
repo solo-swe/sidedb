@@ -5,7 +5,7 @@
     "description": "A local-first item store synced with Loro CRDTs over git refs",
     "key": "SDB",
     "format": 2,
-    "next_number": 20,
+    "next_number": 21,
     "id": "820732ab",
     "repository": "https://github.com/solo-swe/sidedb",
     "sprints": [
@@ -747,7 +747,7 @@
       "labels": [
         "testing"
       ],
-      "description": "AGENTS.md: a unit test tests its unit alone; what it integrates with is replaced by a fake behind a trait that names something real.\n\n## Change\n- A clock trait (now: `now_millis` in sync, the folder lock's staleness), with the system clock in use and a fake in tests.\n- A git command runner trait behind `GitTransport`, so its logic (listing, fetching only when the ref moved, the commit and push, conflicts and retries, the replicas file, `store.json` checks, errors from git) is unit tested against a fake git. Real git stays in `tests/`.\n- Unit tests for every case the sync and the transports have: each failure and refusal, empty, one and many items, at and past each limit, and where two meet.\n\n## Done when\nEvery unit's tests run without real git, the real clock or a process, and each case listed above has a test.",
+      "description": "AGENTS.md: a unit test tests its unit alone; what it integrates with is replaced by a fake behind a trait that names something real. The rules are SDB-20's (CR-1, c7).\n\n## Change\n- A clock trait (now: `now_millis` in sync, the folder lock's staleness), with the system clock in use and a mock in tests.\n- A git command runner trait behind `GitTransport`, so its logic (listing, fetching only when the ref moved, the commit and push, conflicts and retries, the replicas file, `store.json` checks, errors from git) is unit tested against a mocked git. Real git stays in `tests/`.\n- `mockall` (approved as a dev-dependency) for the mocks where a hand-written fake isn't simpler.\n- Unit tests for every case the sync and the transports have: each failure and refusal, empty, one and many items, at and past each limit, and where two meet.\n\n## Done when\nEvery unit's tests run without real git, the real clock or a process, each case listed above has a test, and all unit tests together still run in about 1 s.\n",
       "requirements": [],
       "use_cases": [],
       "status": "todo",
@@ -761,7 +761,7 @@
         "src/store/sync.rs"
       ],
       "created_at": "2026-12-16T00:30:43Z",
-      "updated_at": "2026-12-16T00:30:43Z",
+      "updated_at": "2026-12-16T00:43:45Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -782,13 +782,14 @@
       "labels": [
         "testing"
       ],
-      "description": "Coverage as an indicator of untested cases, not the goal.\n\n## Change\n- `cargo make coverage`, with cargo-llvm-cov (a tool, not a crate dependency), reporting lines and regions.\n- Each uncovered line is either tested (a case that was missed) or left with a reason (code that can't be reached, such as an error SQLite never returns there), written in the review.\n\n## Done when\nCoverage is close to 100% and every gap left has its reason.",
+      "description": "Coverage as an indicator of untested cases, not the goal. The rules are SDB-20's (CR-1, c7).\n\n## Change\n- `cargo make coverage`, with cargo-llvm-cov (a tool, not a crate dependency), on the **unit tests only**: a line covered only by an integration test counts as uncovered.\n- `cargo make check` fails when unit coverage falls below its threshold: close to 100%, well above 99%.\n- Each uncovered line is either tested (a case that was missed) or left with a reason (code that can't be reached, such as an error SQLite never returns there), written in the review.\n\n## Done when\nUnit coverage is above 99%, enforced, and every gap left has its reason.\n",
       "requirements": [],
       "use_cases": [],
       "status": "todo",
       "dependencies": [
         "01a27c42-3574-7555-8048-91acc2c76c5d",
-        "01a27c42-3574-7555-8048-91ad08165ea0"
+        "01a27c42-3574-7555-8048-91ad08165ea0",
+        "01a27c4d-f487-7709-8915-c60b3e5eb84b"
       ],
       "files": [
         "Makefile.toml",
@@ -796,7 +797,7 @@
         "tests/"
       ],
       "created_at": "2026-12-16T00:30:43Z",
-      "updated_at": "2026-12-16T00:30:43Z",
+      "updated_at": "2026-12-16T00:43:45Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -891,14 +892,15 @@
         "01a27c42-3574-7555-8048-91ad08165ea0",
         "01a27c42-3574-7555-8048-91ae500a8f0f",
         "01a27c42-3574-7555-8048-91af6d9cfccd",
-        "01a27c42-3574-7555-8048-91b0b13eadc1"
+        "01a27c42-3574-7555-8048-91b0b13eadc1",
+        "01a27c4d-f487-7709-8915-c60b3e5eb84b"
       ],
       "files": [
         "Cargo.toml",
         "crates/sidedb-cli/Cargo.toml"
       ],
       "created_at": "2026-12-16T00:32:17Z",
-      "updated_at": "2026-12-16T00:37:58Z",
+      "updated_at": "2026-12-16T00:43:45Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -910,6 +912,43 @@
       "sprint": "0.1",
       "review": "async",
       "number": 19
+    },
+    {
+      "id": "01a27c4d-f487-7709-8915-c60b3e5eb84b",
+      "name": "Unit and integration tests separated, each within its time budget",
+      "type": "test",
+      "priority": "P0",
+      "labels": [
+        "testing"
+      ],
+      "description": "From the review of the sprint (CR-1, c7).\n\n## The rules\n- **Unit tests** test one module alone, every dependency mocked as appropriate (`mockall` may be used: approved as a dev-dependency). They are the only tests coverage counts: a line covered only by an integration test is uncovered.\n- **Unit coverage** is close to 100% (slightly below at most, well above 99%), enforced by `cargo make check`.\n- **All unit tests together run in about 1 s or less.**\n- **Integration tests** (`tests/`) cover more, through real git, real files and processes, and run in CI. **All of them together take 10 s at most, 5 s as the aim.**\n\n## Change\n- AGENTS.md (Testing conventions) and `docs/guides/rust.md` (Tests) say the rules above.\n- `cargo make` runs unit and integration tests as separate tasks (`unit`, `integration`), each reporting its time; `check` runs both, and fails when either goes past its budget. Coverage is measured on `unit` only.\n- The integration tests are brought under 10 s: today they take about 37 s, mostly `tests/crash.rs` (25 to 30 s), `tests/index_speed.rs` (6 s) and `tests/git_costs.rs` (4 s). Smaller data where the case allows, fewer kill points in the crash test chosen to cover each step of a write, and what only measures speed moved out of the tests (SDB-14).\n- Tests that today live in `src/` but run real git, real processes or the real clock move to `tests/`, or have their dependency mocked.\n\n## Done when\n`cargo make check` passes with unit tests in about 1 s, unit coverage above 99%, integration tests under 10 s, and each rule written down.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27c42-3574-7555-8048-91acc2c76c5d"
+      ],
+      "files": [
+        "AGENTS.md",
+        "docs/guides/rust.md",
+        "Makefile.toml",
+        "Cargo.toml",
+        "tests/",
+        "src/"
+      ],
+      "created_at": "2026-12-16T00:43:33Z",
+      "updated_at": "2026-12-16T00:43:33Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-16T00:43:33Z"
+        }
+      ],
+      "sprint": "0.1",
+      "review": "async",
+      "number": 20
     }
   ]
 }

@@ -113,6 +113,16 @@
   5. **The fixtures cover one Loro version (1.21.1).** The upgrade check only bites when loro is next upgraded.
   6. **Real remotes aren't tested.** The git tests use local bare repositories: no network, no credentials, no hosting service rejecting a push.
   7. **Concurrency between processes** is tested only by the crash test. Two processes writing one store file at once isn't.
+  - **Hakan Serce** · 2026-12-16T00:43:06Z · c7
+    Separate unit and integ tests. Unit tests only test a module mocking (can use mockall) all dependencies as appropriate. Unit tests are the only tests used for coverage tracking. So, covering a piece of code with integ test doesn't count against the coverage metric and threshold.
+
+    Also, the whole unit test with 100% (maybe slightly below, but much higher than 99%) should take about 1s or less.
+
+    integ tests cover more and they are run during CI: these shouldn't take more than 5-10 seconds.
+
+    Work on this and create a task to fix.
+    - **claude:dfa9ff76** · 2026-12-16T00:43:52Z · c8
+      Created SDB-20 (P0): unit and integration tests separated, unit tests mocking every dependency (mockall approved), coverage counted on unit tests only and enforced well above 99%, unit tests in about 1 s, integration tests at most 10 s (5 s the aim), each rule written into AGENTS.md and the Rust guide, cargo make running and timing them separately. Today: unit 0.3 s, integration about 37 s (crash 25 to 30 s, index_speed 6 s, git_costs 4 s), so the integration suite is the work. SDB-15 (mocks) and SDB-16 (unit-only coverage, enforced) are updated to match, and the release (SDB-19) waits on SDB-20.
 
 ## src/main.rs:9 · round 1 · t2
 > fn main() -> ExitCode {
@@ -127,7 +137,7 @@
 ## src/main.rs:9 · round 1 · t3
 > fn main() -> ExitCode {
 
-- [ ] **Hakan Serce** · 2026-12-16T00:37:16Z · c4
+- [x] **Hakan Serce** · 2026-12-16T00:37:16Z · c4
   also for libs use thiserror and for apps use anyhow for exceptions, do not use raw exceptions. Update the guide as such if not already there.
   - **claude:dfa9ff76** · 2026-12-16T00:39:04Z · c6
     Done in c5f8acf. The guide (Errors) said thiserror for the library and no anyhow in it, but nothing for applications. It now says applications use anyhow, with .context() naming what was being done, main returning anyhow::Result, never errors printed by hand. The CLI does so (Error: opening <file>, exit 1), and the library keeps its thiserror enums.
