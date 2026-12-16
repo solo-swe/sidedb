@@ -1,6 +1,6 @@
 # sidedb
 
-**sidedb is a local-first database that lives inside a git repository and stays out of your working folders.**
+**sidedb is a local-first database that lives inside a git repository and stays outside of your working folders.**
 Its items are [Loro](https://loro.dev) CRDTs, synced over git refs beside your branches, never in them.
 
 > **0.1, the first release.** Until 1.0 a minor release may change the API; data written by any release stays
