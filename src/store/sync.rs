@@ -47,7 +47,7 @@ impl Store {
         // A merge writes to the store as much as a put does
         self.writable()?;
         let mut report = SyncReport::default();
-        let now = now_millis();
+        let now = self.clock.now_millis();
         let ttl = i64::try_from(limits.replica_ttl.as_millis()).unwrap_or(i64::MAX);
         let forget_before = now.saturating_sub(ttl);
         for attempt in 1..=PUSH_ATTEMPTS {
@@ -146,7 +146,7 @@ impl Store {
             let resolutions = hook.resolve(&report.concurrent_writes);
             if !resolutions.is_empty() {
                 let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-                put_in_all(&tx, &self.schema, self.peer, resolutions)?;
+                put_in_all(&tx, &self.schema, self.committer(), resolutions)?;
                 tx.commit()?;
             }
         }
@@ -187,14 +187,6 @@ impl Store {
     }
 }
 
-fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
-        })
-}
-
 /// The document trimmed (design §4.2) as far as every replica the transport recorded holds: a shallow snapshot at the
 /// version they all have, which keeps the state and every change after it. `None` when the transport can't tell how
 /// far, or the document is trimmed that far already.
@@ -216,14 +208,16 @@ fn trimmed_document(
             at.insert(*peer, held);
         }
     }
-    if doc.is_shallow() {
-        let root = doc.shallow_since_vv().to_vv();
-        if at == root || !at.includes_vv(&root) {
-            return Ok(None);
-        }
+    // A trimmed document starts at its root: the floor must hold it, and a floor at it trims nothing more. Compared by
+    // frontiers: `shallow_since_vv` leaves the root's own changes out
+    let root = doc.is_shallow().then(|| doc.shallow_since_frontiers());
+    if let Some(root) = &root
+        && !root.iter().all(|id| at.includes_id(id))
+    {
+        return Ok(None);
     }
     let frontiers = doc.vv_to_frontiers(&at);
-    if frontiers.is_empty() {
+    if frontiers.is_empty() || root.as_ref() == Some(&frontiers) {
         return Ok(None);
     }
     let trimmed = LoroDoc::new();

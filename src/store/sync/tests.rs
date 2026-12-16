@@ -1,11 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
 
 use loro::LoroDoc;
 
+use super::PUSH_ATTEMPTS;
+use crate::clock::FakeClock;
 use crate::sync::RemoteItem;
 use crate::{
-    Change, Error, FieldType, ItemId, KindSchema, Refusal, RefusedItem, Scalar, Schema, Store,
-    SyncLimits, Transport, TransportError, Value, Version,
+    Change, Error, FieldType, ItemId, KindSchema, Refusal, RefusedItem, ReplicaId, ReplicaRecord,
+    Scalar, Schema, Store, SyncLimits, Transport, TransportError, Value, Version,
 };
 
 /// A transport in memory, counting what it's asked for
@@ -17,6 +21,15 @@ struct MemoryTransport {
     /// Items another replica "stores" between this one's list and store
     conflict_on: Option<ItemId>,
     failing: bool,
+    staged: Vec<(ItemId, Vec<u8>, Version)>,
+    /// Every record a sync finished with
+    records: Vec<ReplicaRecord>,
+    /// What `finish` answers, in turn; then that it dropped no replica
+    finishes: VecDeque<Result<Vec<ReplicaId>, TransportError>>,
+    /// The version every recorded replica holds, by item: how far an item may be trimmed
+    floors: BTreeMap<ItemId, Version>,
+    /// A store fails as a disk or a network can
+    store_fails: bool,
 }
 
 impl Transport for MemoryTransport {
@@ -46,12 +59,36 @@ impl Transport for MemoryTransport {
         version: &Version,
         expected: Option<&Version>,
     ) -> Result<(), TransportError> {
+        if self.store_fails {
+            return Err(std::io::Error::other("disk full").into());
+        }
         if self.conflict_on == Some(id) || self.items.get(&id).map(|(_, v)| v) != expected {
             return Err(TransportError::Conflict);
         }
         self.stores += 1;
-        self.items.insert(id, (document.to_vec(), version.clone()));
+        self.staged.push((id, document.to_vec(), version.clone()));
         Ok(())
+    }
+
+    /// The stores since the list land only when the finish does, as a git push's
+    fn finish(&mut self, record: &ReplicaRecord) -> Result<Vec<ReplicaId>, TransportError> {
+        self.records.push(record.clone());
+        let staged = std::mem::take(&mut self.staged);
+        let answer = self.finishes.pop_front().unwrap_or(Ok(Vec::new()));
+        if answer.is_ok() {
+            for (id, document, version) in staged {
+                self.items.insert(id, (document, version));
+            }
+        }
+        answer
+    }
+
+    fn trim_floor(
+        &mut self,
+        id: ItemId,
+        _forget_before: i64,
+    ) -> Result<Option<Version>, TransportError> {
+        Ok(self.floors.get(&id).cloned())
     }
 }
 
@@ -410,6 +447,130 @@ fn a_store_another_replica_beat_waits_for_the_next_sync() {
     assert_eq!(a.sync(&mut transport).unwrap().pushed, [id]);
 }
 
+const NOW: u64 = 1_700_000_000_000;
+
+fn store_at_now() -> Store {
+    store().with_clock(Arc::new(FakeClock::at_millis(NOW)))
+}
+
+#[test]
+fn a_sync_records_the_replica_at_its_clocks_time() {
+    let mut transport = MemoryTransport::default();
+    let mut a = store_at_now();
+    task(&mut a, "T");
+    let day = Duration::from_hours(24);
+    let limits = SyncLimits {
+        replica_ttl: day,
+        ..SyncLimits::default()
+    };
+    a.sync_with(&mut transport, limits).unwrap();
+    let [record] = transport.records.as_slice() else {
+        panic!("{:?}", transport.records);
+    };
+    assert_eq!(record.replica, a.replica);
+    assert_eq!(record.time, 1_700_000_000_000);
+    assert_eq!(record.forget_before, 1_700_000_000_000 - 86_400_000);
+    assert!(record.merged_all);
+}
+
+#[test]
+fn a_replica_ttl_past_the_clocks_range_forgets_no_replica() {
+    let mut transport = MemoryTransport::default();
+    let limits = SyncLimits {
+        replica_ttl: Duration::MAX,
+        ..SyncLimits::default()
+    };
+    store_at_now().sync_with(&mut transport, limits).unwrap();
+    assert_eq!(
+        transport.records[0].forget_before,
+        1_700_000_000_000 - i64::MAX
+    );
+}
+
+#[test]
+fn a_sync_that_refused_or_deferred_an_item_records_it_merged_only_part() {
+    let mut transport = MemoryTransport::default();
+    transport.plant(ItemId::generate(), b"not a document".to_vec());
+    store_at_now().sync(&mut transport).unwrap();
+    assert!(!transport.records[0].merged_all);
+
+    let mut transport = MemoryTransport::default();
+    let mut a = store();
+    task(&mut a, "one");
+    task(&mut a, "two");
+    a.sync(&mut transport).unwrap();
+    let limits = SyncLimits {
+        pull_bytes: 1,
+        ..SyncLimits::default()
+    };
+    store_at_now().sync_with(&mut transport, limits).unwrap();
+    assert!(!transport.records.last().unwrap().merged_all);
+}
+
+#[test]
+fn a_push_another_replica_beat_is_pulled_and_pushed_again() {
+    let mut transport = MemoryTransport {
+        finishes: VecDeque::from([Err(TransportError::Conflict)]),
+        ..MemoryTransport::default()
+    };
+    let mut a = store_at_now();
+    let id = task(&mut a, "T");
+    let report = a.sync(&mut transport).unwrap();
+    assert_eq!(report.pushed, [id]);
+    assert_eq!(report.deferred.len(), 0);
+    assert_eq!(transport.records.len(), 2);
+    // Both attempts are one sync, recorded at its one time
+    assert_eq!(transport.records[0].time, transport.records[1].time);
+    assert!(transport.items.contains_key(&id));
+}
+
+#[test]
+fn a_push_beaten_at_every_attempt_waits_for_the_next_sync() {
+    let mut transport = MemoryTransport {
+        finishes: (0..PUSH_ATTEMPTS)
+            .map(|_| Err(TransportError::Conflict))
+            .collect(),
+        ..MemoryTransport::default()
+    };
+    let mut a = store_at_now();
+    let id = task(&mut a, "T");
+    let report = a.sync(&mut transport).unwrap();
+    assert_eq!(report.pushed.len(), 0);
+    assert_eq!(report.deferred, [id]);
+    assert_eq!(transport.records.len(), 3);
+    assert!(transport.items.is_empty());
+    assert_eq!(a.sync(&mut transport).unwrap().pushed, [id]);
+}
+
+#[test]
+fn a_finish_that_fails_otherwise_fails_the_sync() {
+    let mut transport = MemoryTransport {
+        finishes: VecDeque::from([Err(TransportError::Git {
+            command: "push".into(),
+            stderr: "refused".into(),
+        })]),
+        ..MemoryTransport::default()
+    };
+    let mut a = store_at_now();
+    task(&mut a, "T");
+    assert!(matches!(
+        a.sync(&mut transport),
+        Err(Error::Transport(TransportError::Git { .. }))
+    ));
+    assert_eq!(transport.records.len(), 1);
+}
+
+#[test]
+fn the_replicas_a_finish_dropped_are_reported() {
+    let gone = ReplicaId::generate();
+    let mut transport = MemoryTransport {
+        finishes: VecDeque::from([Ok(vec![gone])]),
+        ..MemoryTransport::default()
+    };
+    let report = store_at_now().sync(&mut transport).unwrap();
+    assert_eq!(report.dropped_replicas, [gone]);
+}
+
 #[test]
 fn a_transport_that_fails_fails_the_sync() {
     let mut transport = MemoryTransport {
@@ -515,6 +676,135 @@ fn a_replica_behind_a_trim_refuses_the_trimmed_document_and_keeps_its_own() {
         Err(Refusal::TooFarBehind)
     );
     assert_eq!(behind.get(id).unwrap(), before);
+}
+
+/// The version of the item as `store` holds it now.
+fn version_in(store: &Store, id: ItemId) -> Version {
+    let doc = LoroDoc::new();
+    doc.import(&store.snapshot(id)).unwrap();
+    Version(doc.oplog_vv())
+}
+
+/// A store whose item has a long history, pushed, then edited again: the transport holds the pushed version.
+fn pushed_then_edited() -> (Store, MemoryTransport, ItemId, Version) {
+    let (mut a, _, id) = item_with_history(20);
+    let mut transport = MemoryTransport::default();
+    a.sync(&mut transport).unwrap();
+    let pushed = version_in(&a, id);
+    a.put(Change::update(id).set("status", "done")).unwrap();
+    (a, transport, id, pushed)
+}
+
+/// Limits under which every document is past the history limit.
+fn trim_everything() -> SyncLimits {
+    SyncLimits {
+        history_bytes: 0,
+        ..SyncLimits::default()
+    }
+}
+
+#[test]
+fn a_document_past_the_history_limit_is_trimmed_to_what_every_replica_holds() {
+    let (mut a, mut transport, id, pushed) = pushed_then_edited();
+    transport.floors.insert(id, pushed);
+    let before = a.get(id).unwrap();
+    let report = a.sync_with(&mut transport, trim_everything()).unwrap();
+    assert_eq!(report.trimmed, [id]);
+    assert_eq!(report.pushed, [id]);
+    // Its state is kept, and what was pushed is the trimmed document
+    assert_eq!(a.get(id).unwrap(), before);
+    assert!(is_shallow(&a.snapshot(id)));
+    assert!(is_shallow(&transport.items[&id].0));
+    // Trimmed as far as it was, it isn't trimmed again
+    a.put(Change::update(id).set("priority", "P3")).unwrap();
+    let report = a.sync_with(&mut transport, trim_everything()).unwrap();
+    assert_eq!(report.trimmed.len(), 0);
+    assert_eq!(report.pushed, [id]);
+}
+
+#[test]
+fn a_document_isnt_trimmed_where_the_transport_cant_tell_how_far() {
+    let (mut a, mut transport, id, _) = pushed_then_edited();
+    let report = a.sync_with(&mut transport, trim_everything()).unwrap();
+    assert_eq!(report.trimmed.len(), 0);
+    assert_eq!(report.pushed, [id]);
+    assert!(!is_shallow(&a.snapshot(id)));
+}
+
+#[test]
+fn a_floor_holding_none_of_this_replicas_changes_trims_nothing() {
+    let (mut a, mut transport, id, _) = pushed_then_edited();
+    let mut other = loro::VersionVector::new();
+    other.insert(0xdead, 7);
+    transport.floors.insert(id, Version(other));
+    let report = a.sync_with(&mut transport, trim_everything()).unwrap();
+    assert_eq!(report.trimmed.len(), 0);
+    assert!(!is_shallow(&a.snapshot(id)));
+}
+
+#[test]
+fn a_floor_past_this_replicas_version_trims_no_further_than_it() {
+    let (mut a, mut transport, id, _) = pushed_then_edited();
+    let ours = version_in(&a, id);
+    let mut beyond = ours.0.clone();
+    for counter in beyond.values_mut() {
+        *counter += 100;
+    }
+    beyond.insert(0xbeef, 3);
+    transport.floors.insert(id, Version(beyond));
+    let report = a.sync_with(&mut transport, trim_everything()).unwrap();
+    assert_eq!(report.trimmed, [id]);
+    let doc = LoroDoc::new();
+    doc.import(&a.snapshot(id)).unwrap();
+    assert_eq!(doc.shallow_since_frontiers(), doc.vv_to_frontiers(&ours.0));
+}
+
+#[test]
+fn a_floor_before_an_earlier_trim_trims_nothing_more() {
+    let (mut a, mut transport, id, pushed) = pushed_then_edited();
+    transport.floors.insert(id, version_in(&a, id));
+    a.sync_with(&mut transport, trim_everything()).unwrap();
+    // A replica recorded since holds less than the trim kept: the trim stays where it is
+    transport.floors.insert(id, pushed);
+    a.put(Change::update(id).set("priority", "P3")).unwrap();
+    let report = a.sync_with(&mut transport, trim_everything()).unwrap();
+    assert_eq!(report.trimmed.len(), 0);
+    assert_eq!(report.pushed, [id]);
+}
+
+#[test]
+fn a_trim_asked_for_is_done_at_the_next_sync_whatever_the_size_and_then_forgotten() {
+    let (mut a, _, id) = item_with_history(20);
+    let mut transport = MemoryTransport::default();
+    a.sync(&mut transport).unwrap();
+    // Nothing new to push: only the request makes the sync look at it
+    transport.floors.insert(id, version_in(&a, id));
+    a.trim(id);
+    let report = a.sync(&mut transport).unwrap();
+    assert_eq!(report.trimmed, [id]);
+    assert_eq!(report.pushed, [id]);
+    assert!(a.trim_requests.is_empty());
+    // Asked for where the transport can't tell, it's forgotten too
+    let (mut b, _, other) = item_with_history(1);
+    let mut transport = MemoryTransport::default();
+    b.trim(other);
+    let report = b.sync(&mut transport).unwrap();
+    assert_eq!(report.trimmed.len(), 0);
+    assert!(b.trim_requests.is_empty());
+}
+
+#[test]
+fn a_store_the_transport_fails_fails_the_sync() {
+    let mut transport = MemoryTransport {
+        store_fails: true,
+        ..MemoryTransport::default()
+    };
+    let mut a = store();
+    task(&mut a, "T");
+    assert!(matches!(
+        a.sync(&mut transport),
+        Err(Error::Transport(TransportError::Io(_)))
+    ));
 }
 
 #[test]

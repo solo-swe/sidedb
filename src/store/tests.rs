@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use super::*;
+use crate::clock::FakeClock;
 use crate::{FieldType, LinkId, Scalar, Value};
 
 fn schema() -> Schema {
@@ -774,26 +776,18 @@ fn links_added_on_both_sides_are_both_kept() {
     assert_eq!(a.get(id).unwrap(), b.get(id).unwrap());
 }
 
-fn now_millis() -> i64 {
-    i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
-    )
-    .unwrap()
-}
-
 #[test]
 fn the_history_holds_each_write_with_its_message_and_time() {
-    let mut store = memory(schema());
-    let before = now_millis() - 2000;
+    let clock = Arc::new(FakeClock::at_millis(1_700_000_000_250));
+    let mut store = memory(schema()).with_clock(clock.clone());
     let id = store
         .put(Change::create("task").set("title", "T").message("create"))
         .unwrap();
+    clock.advance(Duration::from_secs(60));
     store
         .put(Change::update(id).set("status", "doing").message("start"))
         .unwrap();
+    clock.advance(Duration::from_millis(1_500));
     store
         .put(
             Change::update(id)
@@ -815,10 +809,17 @@ fn the_history_holds_each_write_with_its_message_and_time() {
     assert_eq!(operations, [3, 1, 2]);
     for commit in &history.commits {
         assert_eq!(commit.peer, store.peer);
-        // Kept to the second
-        let time = commit.time.unwrap();
-        assert!(time >= before && time <= now_millis() + 2000, "{time}");
     }
+    // The store's clock, kept to the second
+    let times: Vec<_> = history.commits.iter().map(|c| c.time).collect();
+    assert_eq!(
+        times,
+        [
+            Some(1_700_000_000_000),
+            Some(1_700_000_060_000),
+            Some(1_700_000_061_000)
+        ]
+    );
     assert!(
         history
             .commits

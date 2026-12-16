@@ -94,6 +94,7 @@
 //!   when none was recorded. A change in a field's meaning would be a new `sidedb_export` number.
 
 mod change;
+mod clock;
 mod derive;
 mod encoding;
 mod error;

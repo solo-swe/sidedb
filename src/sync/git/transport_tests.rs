@@ -1,0 +1,1102 @@
+//! [`GitTransport`] against a scripted git: each test lists the commands it expects, in order, with git's answers.
+//! Object reads and writes are answered from a store of objects in memory. Real git is in `tests/git_*.rs`.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use super::*;
+
+const REMOTE: &str = "origin";
+const DATA_REF: &str = "refs/sidedb-test/data";
+const C1: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+const C2: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
+const TREE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+/// A finish that dropped no replica from the record.
+const NO_REPLICA: [ReplicaId; 0] = [];
+
+/// What git answers one command.
+enum Answer {
+    /// Succeeds, printing this.
+    Prints(Vec<u8>),
+    /// Fails, printing this on stderr.
+    Fails(&'static str),
+    /// Doesn't start.
+    Unstartable,
+    /// Answered from the objects: `hash-object` writes them, `cat-file` reads them.
+    Objects,
+}
+
+fn prints(text: &str) -> Answer {
+    Answer::Prints(text.as_bytes().to_vec())
+}
+
+/// A command as the transport ran it.
+#[derive(Debug, Clone)]
+struct Call {
+    args: Vec<String>,
+    input: Option<Vec<u8>>,
+    env: Vec<(String, std::ffi::OsString)>,
+}
+
+#[derive(Default)]
+struct Script {
+    expected: VecDeque<(Vec<String>, Answer)>,
+    calls: Vec<Call>,
+    objects: HashMap<String, Vec<u8>>,
+}
+
+#[derive(Clone, Default)]
+struct ScriptedGit(Arc<Mutex<Script>>);
+
+impl std::fmt::Debug for ScriptedGit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScriptedGit")
+    }
+}
+
+/// A made-up object ID for `bytes`: 40 hex digits, the same for the same bytes.
+fn oid(bytes: &[u8]) -> String {
+    format!("{:016x}{:024x}", fnv1a(bytes), bytes.len())
+}
+
+impl ScriptedGit {
+    fn expect(&self, args: &[&str], answer: Answer) {
+        let args = args.iter().map(|a| (*a).to_owned()).collect();
+        self.0.lock().unwrap().expected.push_back((args, answer));
+    }
+
+    /// Adds an object git has; its ID.
+    fn object(&self, bytes: &[u8]) -> String {
+        let id = oid(bytes);
+        self.0
+            .lock()
+            .unwrap()
+            .objects
+            .insert(id.clone(), bytes.to_vec());
+        id
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        self.0.lock().unwrap().calls.clone()
+    }
+
+    /// The last call that ran `git <first>`.
+    fn last(&self, first: &str) -> Call {
+        self.calls()
+            .into_iter()
+            .rev()
+            .find(|call| call.args[0] == first)
+            .unwrap_or_else(|| panic!("no git {first}"))
+    }
+
+    fn assert_done(&self) {
+        let script = self.0.lock().unwrap();
+        let left: Vec<_> = script.expected.iter().map(|(args, _)| args).collect();
+        assert!(left.is_empty(), "never ran: {left:?}");
+    }
+
+    fn answer_from_objects(script: &mut Script, args: &[String], input: Option<&[u8]>) -> Vec<u8> {
+        let input = input.unwrap_or_default();
+        let mut out = Vec::new();
+        match args
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            ["hash-object", "-w", "--stdin-paths"] => {
+                for path in String::from_utf8_lossy(input).lines() {
+                    let bytes = std::fs::read(path).unwrap();
+                    let id = oid(&bytes);
+                    script.objects.insert(id.clone(), bytes);
+                    out.extend(format!("{id}\n").bytes());
+                }
+            }
+            ["hash-object", "-w", "--stdin"] => {
+                let id = oid(input);
+                script.objects.insert(id.clone(), input.to_vec());
+                out.extend(format!("{id}\n").bytes());
+            }
+            ["cat-file", "--batch"] => {
+                for id in String::from_utf8_lossy(input).lines() {
+                    match script.objects.get(id) {
+                        Some(bytes) => {
+                            out.extend(format!("{id} blob {}\n", bytes.len()).bytes());
+                            out.extend(bytes);
+                            out.push(b'\n');
+                        }
+                        None => out.extend(format!("{id} missing\n").bytes()),
+                    }
+                }
+            }
+            ["cat-file", "blob", id] => out.clone_from(&script.objects[*id]),
+            other => panic!("no objects answer git {other:?}"),
+        }
+        out
+    }
+}
+
+impl Git for ScriptedGit {
+    fn run(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> std::io::Result<GitOutput> {
+        let mut script = self.0.lock().unwrap();
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        script.calls.push(Call {
+            args: args.clone(),
+            input: input.map(<[u8]>::to_vec),
+            env: env
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        });
+        let (expected, answer) = script
+            .expected
+            .pop_front()
+            .unwrap_or_else(|| panic!("unexpected git {args:?}"));
+        assert_eq!(args, expected, "git's arguments");
+        let succeeds = |stdout| GitOutput {
+            success: true,
+            stdout,
+            stderr: Vec::new(),
+        };
+        match answer {
+            Answer::Prints(stdout) => Ok(succeeds(stdout)),
+            Answer::Fails(stderr) => Ok(GitOutput {
+                success: false,
+                stdout: Vec::new(),
+                stderr: stderr.as_bytes().to_vec(),
+            }),
+            Answer::Unstartable => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "git: not found",
+            )),
+            Answer::Objects => Ok(succeeds(Self::answer_from_objects(
+                &mut script,
+                &args,
+                input,
+            ))),
+        }
+    }
+}
+
+/// A folder of the test's own, standing in for the clone's git folder; removed when dropped.
+struct GitDir(PathBuf);
+
+impl GitDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("sidedb-git-unit-{}", ItemId::generate()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for GitDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open(git: &ScriptedGit, dir: &GitDir) -> GitTransport {
+    git.expect(&["check-ref-format", DATA_REF], prints(""));
+    git.expect(
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        prints(&format!("{}\n", dir.0.display())),
+    );
+    GitTransport::with_git(Box::new(git.clone()), REMOTE.into(), DATA_REF.into()).unwrap()
+}
+
+/// A Loro document of `edits` commits by `peer`, as sidedb stores it.
+fn document(peer: u64, edits: u32) -> Vec<u8> {
+    let doc = LoroDoc::new();
+    doc.set_peer_id(peer).unwrap();
+    for n in 0..edits {
+        doc.get_map("m").insert("k", n).unwrap();
+        doc.commit();
+    }
+    doc.export(loro::ExportMode::snapshot()).unwrap()
+}
+
+fn store_json(loro: &str) -> Vec<u8> {
+    format!("{{\"format\":{STORE_FORMAT},\"fan_out\":2,\"loro\":\"{loro}\"}}\n").into_bytes()
+}
+
+/// `git ls-tree -r -z`'s listing of these paths and objects.
+fn tree(entries: &[(&str, &str)]) -> Answer {
+    let mut out = Vec::new();
+    for (path, id) in entries {
+        out.extend(format!("100644 blob {id}\t{path}\0").bytes());
+    }
+    Answer::Prints(out)
+}
+
+/// The start of a list: the remote query, the tracking ref, and what follows from them up to the tree.
+fn expect_list(git: &ScriptedGit, t: &GitTransport, remote: Option<&str>, tracking: Option<&str>) {
+    // Another ref of the remote, with our ref's name as a prefix, is no answer
+    let decoy = format!("{C2}\t{DATA_REF}-old\n");
+    git.expect(
+        &["ls-remote", "--", REMOTE, DATA_REF],
+        prints(&match remote {
+            Some(commit) => format!("{decoy}{commit}\t{DATA_REF}\n"),
+            None => decoy,
+        }),
+    );
+    let tracking_rev = format!("{}^{{commit}}", t.tracking_ref);
+    git.expect(
+        &["rev-parse", "--verify", "--quiet", &tracking_rev],
+        tracking.map_or(Answer::Fails(""), |commit| prints(&format!("{commit}\n"))),
+    );
+    match (remote, tracking) {
+        (None, Some(_)) => git.expect(&["update-ref", "-d", &t.tracking_ref], prints("")),
+        (Some(remote), tracking) if tracking != Some(remote) => git.expect(
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--",
+                REMOTE,
+                &format!("+{DATA_REF}:{}", t.tracking_ref),
+            ],
+            prints(""),
+        ),
+        _ => {}
+    }
+}
+
+fn ls_tree_args(commit: &str) -> [&str; 8] {
+    [
+        "ls-tree",
+        "-r",
+        "-z",
+        commit,
+        "--",
+        "items",
+        "store.json",
+        "replicas",
+    ]
+}
+
+/// A transport that listed `C1`, holding `items`, this sidedb's `store.json` and, when given, a `replicas` file.
+fn listed(
+    dir: &GitDir,
+    items: &[(ItemId, Vec<u8>)],
+    replicas: Option<&str>,
+) -> (GitTransport, ScriptedGit) {
+    let git = ScriptedGit::default();
+    let mut t = open(&git, dir);
+    expect_list(&git, &t, Some(C1), None);
+    let json = git.object(&store_json(LORO_VERSION));
+    let mut entries: Vec<(String, String)> = vec![("store.json".into(), json)];
+    if let Some(replicas) = replicas {
+        entries.push(("replicas".into(), git.object(replicas.as_bytes())));
+    }
+    for (id, bytes) in items {
+        entries.push((path_of_item(*id), git.object(bytes)));
+    }
+    let entries: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|(p, o)| (p.as_str(), o.as_str()))
+        .collect();
+    git.expect(&ls_tree_args(C1), tree(&entries));
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    if replicas.is_some() {
+        git.expect(&["cat-file", "--batch"], Answer::Objects);
+    }
+    if !items.is_empty() {
+        git.expect(&["cat-file", "--batch"], Answer::Objects);
+    }
+    t.list().unwrap();
+    git.assert_done();
+    (t, git)
+}
+
+fn record(replica: ReplicaId, merged_all: bool) -> ReplicaRecord {
+    ReplicaRecord {
+        replica,
+        time: 1_000,
+        merged_all,
+        forget_before: 0,
+    }
+}
+
+/// The commands that build and push a commit on `parent`, ending at `commit`.
+fn expect_commit(
+    git: &ScriptedGit,
+    t: &GitTransport,
+    stores: bool,
+    parent: Option<&str>,
+    commit: &str,
+) {
+    if stores {
+        git.expect(&["hash-object", "-w", "--stdin-paths"], Answer::Objects);
+    }
+    git.expect(&["hash-object", "-w", "--stdin"], Answer::Objects);
+    match parent {
+        Some(parent) => git.expect(&["read-tree", parent], prints("")),
+        None => git.expect(&["read-tree", "--empty"], prints("")),
+    }
+    git.expect(&["hash-object", "-w", "--stdin"], Answer::Objects);
+    git.expect(&["update-index", "--index-info"], prints(""));
+    git.expect(&["write-tree"], prints(&format!("{TREE}\n")));
+    let mut args = vec!["commit-tree", TREE, "-m", t.message.as_str()];
+    if let Some(parent) = parent {
+        args.extend(["-p", parent]);
+    }
+    git.expect(&args, prints(&format!("{commit}\n")));
+}
+
+fn push_args(commit: &str) -> Vec<String> {
+    [
+        "push",
+        "--porcelain",
+        "--",
+        REMOTE,
+        &format!("{commit}:{DATA_REF}"),
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+fn expect_push(git: &ScriptedGit, commit: &str, answer: Answer) {
+    let args = push_args(commit);
+    git.expect(&args.iter().map(String::as_str).collect::<Vec<_>>(), answer);
+}
+
+fn input_text(call: &Call) -> String {
+    String::from_utf8_lossy(call.input.as_deref().unwrap_or_default()).into_owned()
+}
+
+#[test]
+fn a_data_ref_outside_refs_or_among_branches_or_tags_is_refused_without_running_git() {
+    for data_ref in ["data", "heads/data", "refs/heads/data", "refs/tags/v1"] {
+        let git = ScriptedGit::default();
+        let refused = GitTransport::with_git(Box::new(git.clone()), REMOTE.into(), data_ref.into());
+        let Err(TransportError::Git { command, stderr }) = refused else {
+            panic!("{data_ref}: {refused:?}");
+        };
+        assert_eq!(command, "check-ref-format");
+        assert!(stderr.starts_with(data_ref), "{stderr}");
+        assert!(git.calls().is_empty(), "{data_ref}");
+    }
+}
+
+#[test]
+fn a_ref_git_refuses_a_folder_that_isnt_a_clone_and_a_missing_git_fail_the_open() {
+    let open_with = |answers: Vec<Answer>| {
+        let git = ScriptedGit::default();
+        let mut answers = answers.into_iter();
+        git.expect(&["check-ref-format", DATA_REF], answers.next().unwrap());
+        if let Some(answer) = answers.next() {
+            git.expect(
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                answer,
+            );
+        }
+        let opened = GitTransport::with_git(Box::new(git.clone()), REMOTE.into(), DATA_REF.into());
+        git.assert_done();
+        opened
+    };
+    assert!(matches!(
+        open_with(vec![Answer::Fails("fatal: bad ref\n")]),
+        Err(TransportError::Git { command, stderr }) if command == "check-ref-format" && stderr == "fatal: bad ref"
+    ));
+    assert!(matches!(
+        open_with(vec![prints(""), Answer::Fails("fatal: not a git repository")]),
+        Err(TransportError::Git { command, .. }) if command == "rev-parse"
+    ));
+    assert!(matches!(
+        open_with(vec![Answer::Unstartable]),
+        Err(TransportError::Io(_))
+    ));
+}
+
+#[test]
+fn each_remote_has_its_own_tracking_ref_outside_the_data_ref() {
+    let dir = GitDir::new();
+    let origin = open(&ScriptedGit::default(), &dir);
+    let git = ScriptedGit::default();
+    git.expect(&["check-ref-format", DATA_REF], prints(""));
+    git.expect(
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        prints(&dir.0.display().to_string()),
+    );
+    let backup = GitTransport::with_git(Box::new(git), "backup".into(), DATA_REF.into()).unwrap();
+    for t in [&origin, &backup] {
+        assert!(
+            t.tracking_ref.starts_with("refs/sidedb/"),
+            "{}",
+            t.tracking_ref
+        );
+        assert!(
+            t.tracking_ref.ends_with("/sidedb-test/data"),
+            "{}",
+            t.tracking_ref
+        );
+    }
+    assert_ne!(origin.tracking_ref, backup.tracking_ref);
+    assert_ne!(origin.cache_path(), backup.cache_path());
+}
+
+#[test]
+fn an_empty_remote_lists_nothing_with_one_query_and_no_fetch() {
+    let dir = GitDir::new();
+    let git = ScriptedGit::default();
+    let mut t = open(&git, &dir);
+    expect_list(&git, &t, None, None);
+    assert!(t.list().unwrap().is_empty());
+    git.assert_done();
+    assert!(matches!(
+        t.fetch(ItemId::generate()),
+        Err(TransportError::Git { command, .. }) if command == "fetch"
+    ));
+}
+
+#[test]
+fn a_remote_ref_deleted_since_drops_the_tracking_ref_and_lists_nothing() {
+    let dir = GitDir::new();
+    let git = ScriptedGit::default();
+    let mut t = open(&git, &dir);
+    expect_list(&git, &t, None, Some(C1));
+    assert!(t.list().unwrap().is_empty());
+    git.assert_done();
+}
+
+#[test]
+fn a_moved_ref_is_fetched_and_its_items_listed_with_the_versions_their_headers_name() {
+    let dir = GitDir::new();
+    let (a, b) = (ItemId::generate(), ItemId::generate());
+    let (doc_a, doc_b) = (document(1, 2), document(2, 3));
+    let (mut t, git) = listed(&dir, &[(a, doc_a.clone()), (b, doc_b.clone())], None);
+    assert_eq!(git.last("fetch").args.len(), 6);
+    let listed: Vec<_> = t
+        .listed
+        .iter()
+        .map(|(id, (_, v))| (*id, v.clone()))
+        .collect();
+    let mut expected = vec![(a, version_of_blob(&doc_a)), (b, version_of_blob(&doc_b))];
+    expected.sort_by_key(|(id, _)| *id);
+    assert_eq!(listed, expected);
+    // Blobs read while listing are fetched without git, once
+    assert_eq!(t.fetch(a).unwrap(), doc_a);
+    assert_eq!(t.fetch(b).unwrap(), doc_b);
+    let oid_a = oid(&doc_a);
+    git.expect(&["cat-file", "blob", &oid_a], Answer::Objects);
+    assert_eq!(t.fetch(a).unwrap(), doc_a);
+    git.assert_done();
+}
+
+#[test]
+fn a_ref_where_it_was_is_listed_again_without_a_fetch_or_reading_a_known_blob() {
+    let dir = GitDir::new();
+    let a = ItemId::generate();
+    let doc = document(1, 1);
+    let (mut t, git) = listed(&dir, &[(a, doc.clone())], None);
+    expect_list(&git, &t, Some(C1), Some(C1));
+    let json = oid(&store_json(LORO_VERSION));
+    let path = path_of_item(a);
+    git.expect(
+        &ls_tree_args(C1),
+        tree(&[("store.json", &json), (&path, &oid(&doc))]),
+    );
+    assert_eq!(t.list().unwrap().len(), 1);
+    git.assert_done();
+}
+
+#[test]
+fn the_blob_versions_are_kept_for_the_next_transport_on_the_clone() {
+    let dir = GitDir::new();
+    let a = ItemId::generate();
+    let doc = document(1, 4);
+    drop(listed(&dir, &[(a, doc.clone())], None));
+    // A new transport, as in the application's next run: the item's blob isn't read again
+    let git = ScriptedGit::default();
+    git.object(&doc);
+    let mut t = open(&git, &dir);
+    expect_list(&git, &t, Some(C1), Some(C1));
+    let json = git.object(&store_json(LORO_VERSION));
+    let path = path_of_item(a);
+    git.expect(
+        &ls_tree_args(C1),
+        tree(&[("store.json", &json), (&path, &oid(&doc))]),
+    );
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    let items = t.list().unwrap();
+    git.assert_done();
+    assert_eq!(items[0].version, version_of_blob(&doc));
+    assert_eq!(input_text(&git.last("cat-file")), format!("{json}\n"));
+}
+
+#[test]
+fn a_damaged_version_cache_is_read_past_and_its_blobs_read_again() {
+    let dir = GitDir::new();
+    let a = ItemId::generate();
+    let doc = document(1, 1);
+    let (t, _) = listed(&dir, &[(a, doc.clone())], None);
+    let cache = t.cache_path();
+    drop(t);
+    std::fs::write(&cache, format!("{} zz\nno-space\n", oid(&doc))).unwrap();
+    let git = ScriptedGit::default();
+    let mut t = open(&git, &dir);
+    assert!(t.versions.is_empty());
+    expect_list(&git, &t, Some(C1), Some(C1));
+    let json = git.object(&store_json(LORO_VERSION));
+    let path = path_of_item(a);
+    let blob = git.object(&doc);
+    git.expect(
+        &ls_tree_args(C1),
+        tree(&[("store.json", &json), (&path, &blob)]),
+    );
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    t.list().unwrap();
+    git.assert_done();
+}
+
+#[test]
+fn a_remote_store_of_a_later_format_fails_the_list() {
+    let dir = GitDir::new();
+    let git = ScriptedGit::default();
+    let mut t = open(&git, &dir);
+    expect_list(&git, &t, Some(C1), None);
+    let json = git.object(br#"{"format":2,"fan_out":2}"#);
+    git.expect(&ls_tree_args(C1), tree(&[("store.json", &json)]));
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    assert!(matches!(
+        t.list(),
+        Err(TransportError::UnsupportedStore { found: 2, .. })
+    ));
+}
+
+#[test]
+fn a_remote_a_later_loro_wrote_is_listed_and_never_written() {
+    let dir = GitDir::new();
+    let git = ScriptedGit::default();
+    let mut t = open(&git, &dir);
+    expect_list(&git, &t, Some(C1), None);
+    let json = git.object(&store_json("99.0.0"));
+    git.expect(&ls_tree_args(C1), tree(&[("store.json", &json)]));
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    t.list().unwrap();
+    git.assert_done();
+    let replica = ReplicaId::generate();
+    // Not even the replica's own record is written
+    assert_eq!(t.finish(&record(replica, true)).unwrap(), NO_REPLICA);
+    t.store(
+        ItemId::generate(),
+        &document(1, 1),
+        &Version(loro::VersionVector::new()),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        t.finish(&record(replica, true)),
+        Err(TransportError::NewerLoro { found, .. }) if found == "99.0.0"
+    ));
+    assert_eq!(t.pending.len(), 0);
+    git.assert_done();
+}
+
+#[test]
+fn a_store_json_that_went_away_is_forgotten() {
+    let dir = GitDir::new();
+    let git = ScriptedGit::default();
+    let mut t = open(&git, &dir);
+    expect_list(&git, &t, Some(C1), None);
+    let json = git.object(&store_json("99.0.0"));
+    git.expect(&ls_tree_args(C1), tree(&[("store.json", &json)]));
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    t.list().unwrap();
+    expect_list(&git, &t, Some(C2), Some(C1));
+    git.expect(&ls_tree_args(C2), tree(&[]));
+    t.list().unwrap();
+    git.assert_done();
+    assert_eq!(t.newer_loro, None);
+    assert_eq!(t.checked_store_json, None);
+}
+
+#[test]
+fn a_replicas_file_is_read_once_per_change_and_forgotten_when_it_goes() {
+    let dir = GitDir::new();
+    let replica = ReplicaId::generate();
+    let line = format!("{replica} {C1} 500\n");
+    let (mut t, git) = listed(&dir, &[], Some(&line));
+    assert_eq!(t.replicas[&replica].time, 500);
+    // The same file again: not read
+    let json = oid(&store_json(LORO_VERSION));
+    let replicas = oid(line.as_bytes());
+    expect_list(&git, &t, Some(C1), Some(C1));
+    git.expect(
+        &ls_tree_args(C1),
+        tree(&[("store.json", &json), ("replicas", &replicas)]),
+    );
+    t.list().unwrap();
+    // Gone from the tree: no replica is recorded any more
+    expect_list(&git, &t, Some(C2), Some(C1));
+    git.expect(&ls_tree_args(C2), tree(&[("store.json", &json)]));
+    t.list().unwrap();
+    git.assert_done();
+    assert!(t.replicas.is_empty());
+    assert_eq!(t.replicas_blob, None);
+}
+
+#[test]
+fn a_failing_remote_query_fails_the_list_with_what_git_said() {
+    let dir = GitDir::new();
+    let git = ScriptedGit::default();
+    let mut t = open(&git, &dir);
+    git.expect(
+        &["ls-remote", "--", REMOTE, DATA_REF],
+        Answer::Fails("fatal: could not read from remote repository\n"),
+    );
+    let Err(TransportError::Git { command, stderr }) = t.list() else {
+        panic!("the list succeeded");
+    };
+    assert_eq!(command, "ls-remote");
+    assert_eq!(stderr, "fatal: could not read from remote repository");
+}
+
+#[test]
+fn a_store_is_taken_only_against_the_version_listed() {
+    let dir = GitDir::new();
+    let a = ItemId::generate();
+    let doc = document(1, 1);
+    let (mut t, _) = listed(&dir, &[(a, doc.clone())], None);
+    let listed = version_of_blob(&doc);
+    let other = version_of_blob(&document(2, 1));
+    let cases = [
+        (a, None, false),
+        (a, Some(&other), false),
+        (a, Some(&listed), true),
+        (ItemId::generate(), Some(&listed), false),
+        (ItemId::generate(), None, true),
+    ];
+    for (id, expected, taken) in cases {
+        let stored = t.store(id, b"doc", &listed, expected);
+        assert_eq!(stored.is_ok(), taken, "{expected:?}");
+        if !taken {
+            assert!(matches!(stored, Err(TransportError::Conflict)));
+        }
+    }
+    assert_eq!(t.pending.len(), 2);
+}
+
+#[test]
+fn a_finish_with_nothing_stored_by_a_recorded_replica_runs_no_git() {
+    let dir = GitDir::new();
+    let replica = ReplicaId::generate();
+    let line = format!("{replica} {C1} 500\n");
+    let (mut t, git) = listed(&dir, &[], Some(&line));
+    assert_eq!(t.finish(&record(replica, true)).unwrap(), NO_REPLICA);
+    git.assert_done();
+}
+
+#[test]
+fn a_finish_commits_the_stores_on_the_listed_commit_and_pushes_without_force() {
+    let dir = GitDir::new();
+    let replica = ReplicaId::generate();
+    let line = format!("{replica} {C1} 500\n");
+    let (t, git) = listed(&dir, &[], Some(&line));
+    let mut t = t
+        .with_author("Ada", "ada@example.com")
+        .with_message("atm sync");
+    let id = ItemId::generate();
+    let doc = document(1, 2);
+    t.store(id, &doc, &version_of_blob(&doc), None).unwrap();
+    expect_commit(&git, &t, true, Some(C1), C2);
+    expect_push(&git, C2, prints(""));
+    git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+    assert_eq!(t.finish(&record(replica, true)).unwrap(), NO_REPLICA);
+    git.assert_done();
+
+    // The tree: this sidedb's store.json, the record of replicas with this sync, and the item
+    let entries = input_text(&git.last("update-index"));
+    let json = oid(&store_json(LORO_VERSION));
+    let replicas = oid(format!("{replica} {C1} 1000\n").as_bytes());
+    let item = format!("100644 {}\t{}", oid(&doc), path_of_item(id));
+    assert_eq!(
+        entries,
+        format!("100644 {json}\tstore.json\n100644 {replicas}\treplicas\n{item}\n")
+    );
+    // Built in an index of its own, in a work folder that's gone after
+    let index = git.last("update-index").env;
+    assert_eq!(index[0].0, "GIT_INDEX_FILE");
+    assert!(!Path::new(&index[0].1).exists());
+    // Written by the application's person
+    let author: Vec<_> = git
+        .last("commit-tree")
+        .env
+        .into_iter()
+        .map(|(k, v)| (k, v.into_string().unwrap()))
+        .collect();
+    assert_eq!(
+        author,
+        [
+            ("GIT_AUTHOR_NAME".to_owned(), "Ada".to_owned()),
+            ("GIT_AUTHOR_EMAIL".to_owned(), "ada@example.com".to_owned()),
+            ("GIT_COMMITTER_NAME".to_owned(), "Ada".to_owned()),
+            (
+                "GIT_COMMITTER_EMAIL".to_owned(),
+                "ada@example.com".to_owned()
+            ),
+        ]
+    );
+    // Its own blob's version is known without reading it back
+    assert_eq!(t.versions[&oid(&doc)], version_of_blob(&doc));
+    assert_eq!(t.pending.len(), 0);
+}
+
+#[test]
+fn a_first_push_to_an_empty_remote_starts_from_an_empty_tree() {
+    let dir = GitDir::new();
+    let git = ScriptedGit::default();
+    let mut t = open(&git, &dir);
+    expect_list(&git, &t, None, None);
+    t.list().unwrap();
+    let doc = document(1, 1);
+    t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
+        .unwrap();
+    expect_commit(&git, &t, true, None, C1);
+    expect_push(&git, C1, prints(""));
+    git.expect(
+        &["update-ref", &t.tracking_ref.clone(), C1, ZERO_OID],
+        prints(""),
+    );
+    let replica = ReplicaId::generate();
+    t.finish(&record(replica, true)).unwrap();
+    git.assert_done();
+    // On an empty remote the replica holds no commit yet
+    let replicas = git
+        .calls()
+        .into_iter()
+        .filter(|call| call.args[0] == "hash-object" && call.args[2] == "--stdin")
+        .nth(1)
+        .unwrap();
+    assert_eq!(
+        input_text(&replicas),
+        format!("{replica} {ZERO_OID} 1000\n")
+    );
+    assert_eq!(git.last("commit-tree").env.len(), 0);
+}
+
+#[test]
+fn a_replicas_first_sync_records_it_with_a_commit_of_its_own_and_lets_a_failed_one_go() {
+    for (push, recorded) in [
+        (prints(""), true),
+        (Answer::Fails("[remote rejected] (hook declined)"), false),
+    ] {
+        let dir = GitDir::new();
+        let (mut t, git) = listed(&dir, &[], None);
+        expect_commit(&git, &t, false, Some(C1), C2);
+        expect_push(&git, C2, push);
+        if recorded {
+            git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+        }
+        let finished = t.finish(&record(ReplicaId::generate(), true));
+        assert_eq!(finished.unwrap(), NO_REPLICA);
+        git.assert_done();
+    }
+}
+
+#[test]
+fn a_replica_that_merged_only_part_isnt_recorded_for_the_first_time() {
+    let dir = GitDir::new();
+    let (mut t, git) = listed(&dir, &[], None);
+    let finished = t.finish(&record(ReplicaId::generate(), false));
+    assert_eq!(finished.unwrap(), NO_REPLICA);
+    git.assert_done();
+}
+
+#[test]
+fn a_push_that_lost_a_race_is_a_conflict_and_any_other_refusal_an_error() {
+    let cases = [
+        (Answer::Fails("! C2:refs/x [rejected] (fetch first)"), true),
+        (
+            Answer::Fails("remote: error: cannot lock ref 'refs/x'"),
+            true,
+        ),
+        (
+            Answer::Fails("[remote rejected] (pre-receive hook declined)"),
+            false,
+        ),
+        (Answer::Unstartable, false),
+    ];
+    for (answer, conflict) in cases {
+        let dir = GitDir::new();
+        let (mut t, git) = listed(&dir, &[], None);
+        let doc = document(1, 1);
+        t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
+            .unwrap();
+        expect_commit(&git, &t, true, Some(C1), C2);
+        expect_push(&git, C2, answer);
+        let finished = t.finish(&record(ReplicaId::generate(), true));
+        git.assert_done();
+        match finished {
+            Err(TransportError::Conflict) => assert!(conflict),
+            Err(TransportError::Git { command, stderr }) => {
+                assert!(!conflict);
+                assert_eq!(command, "push");
+                assert!(stderr.contains("hook declined"), "{stderr}");
+            }
+            Err(TransportError::Io(_)) => assert!(!conflict),
+            other => panic!("{other:?}"),
+        }
+        // What it staged is let go: the sync pulls again and stores anew
+        assert_eq!(t.pending.len(), 0);
+    }
+}
+
+#[test]
+fn each_git_command_failing_while_committing_fails_the_finish_and_pushes_nothing() {
+    let message = "sidedb sync";
+    let steps: [(&[&str], Answer); 7] = [
+        (&["hash-object", "-w", "--stdin-paths"], Answer::Objects),
+        (&["hash-object", "-w", "--stdin"], Answer::Objects),
+        (&["read-tree", C1], prints("")),
+        (&["hash-object", "-w", "--stdin"], Answer::Objects),
+        (&["update-index", "--index-info"], prints("")),
+        (&["write-tree"], prints(&format!("{TREE}\n"))),
+        (&["commit-tree", TREE, "-m", message, "-p", C1], prints(C2)),
+    ];
+    for failing in 0..steps.len() {
+        let dir = GitDir::new();
+        let (mut t, git) = listed(&dir, &[], None);
+        let doc = document(1, 1);
+        t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
+            .unwrap();
+        for (args, answer) in &steps[..failing] {
+            let answer = match answer {
+                Answer::Objects => Answer::Objects,
+                Answer::Prints(out) => Answer::Prints(out.clone()),
+                _ => unreachable!(),
+            };
+            git.expect(args, answer);
+        }
+        let (args, _) = &steps[failing];
+        git.expect(args, Answer::Fails("fatal: disk full"));
+        let finished = t.finish(&record(ReplicaId::generate(), true));
+        let Err(TransportError::Git { command, stderr }) = finished else {
+            panic!("{args:?}: {finished:?}");
+        };
+        assert_eq!(command, args[0]);
+        assert_eq!(stderr, "fatal: disk full");
+        git.assert_done();
+        // The work folder is cleaned up all the same
+        let work = std::fs::read_dir(dir.0.join("sidedb"))
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("work")
+            })
+            .count();
+        assert_eq!(work, 0, "{args:?}");
+    }
+}
+
+#[test]
+fn an_unreadable_replicas_file_or_blob_fails_the_list() {
+    for replicas_read_fails in [true, false] {
+        let dir = GitDir::new();
+        let git = ScriptedGit::default();
+        let mut t = open(&git, &dir);
+        expect_list(&git, &t, Some(C1), None);
+        let replicas = git.object(b"");
+        let blob = git.object(&document(1, 1));
+        let path = path_of_item(ItemId::generate());
+        git.expect(
+            &ls_tree_args(C1),
+            tree(&[("replicas", &replicas), (&path, &blob)]),
+        );
+        if !replicas_read_fails {
+            git.expect(&["cat-file", "--batch"], Answer::Objects);
+        }
+        git.expect(&["cat-file", "--batch"], Answer::Fails("fatal: bad object"));
+        assert!(matches!(
+            t.list(),
+            Err(TransportError::Git { command, .. }) if command == "cat-file"
+        ));
+        git.assert_done();
+    }
+}
+
+#[test]
+fn a_blob_that_isnt_a_document_lists_with_an_empty_version() {
+    let dir = GitDir::new();
+    let id = ItemId::generate();
+    let (t, _) = listed(&dir, &[(id, b"not a loro document".to_vec())], None);
+    assert_eq!(t.listed[&id].1, Version(loro::VersionVector::new()));
+}
+
+#[test]
+fn a_version_cache_that_cant_be_written_fails_the_list() {
+    let dir = GitDir::new();
+    // Where its folder goes, a file
+    std::fs::write(dir.0.join("sidedb"), b"").unwrap();
+    let git = ScriptedGit::default();
+    let mut t = open(&git, &dir);
+    expect_list(&git, &t, Some(C1), None);
+    let blob = git.object(&document(1, 1));
+    let path = path_of_item(ItemId::generate());
+    git.expect(&ls_tree_args(C1), tree(&[(&path, &blob)]));
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    assert!(matches!(t.list(), Err(TransportError::Io(_))));
+    git.assert_done();
+}
+
+#[test]
+fn replicas_unseen_since_forget_before_are_dropped_except_this_one() {
+    let dir = GitDir::new();
+    let (ours, old, recent) = (
+        ReplicaId::generate(),
+        ReplicaId::generate(),
+        ReplicaId::generate(),
+    );
+    let lines = format!("{ours} {C1} 10\n{old} {C1} 49\n{recent} {C1} 50\n");
+    let (mut t, git) = listed(&dir, &[], Some(&lines));
+    let doc = document(1, 1);
+    t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
+        .unwrap();
+    expect_commit(&git, &t, true, Some(C1), C2);
+    expect_push(&git, C2, prints(""));
+    git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+    let finished = t.finish(&ReplicaRecord {
+        replica: ours,
+        time: 1_000,
+        merged_all: false,
+        forget_before: 50,
+    });
+    git.assert_done();
+    assert_eq!(finished.unwrap(), [old]);
+    // A replica that merged only part keeps its last record
+    let written = git
+        .calls()
+        .into_iter()
+        .filter(|call| call.args[0] == "hash-object" && call.args[2] == "--stdin")
+        .nth(1)
+        .unwrap();
+    let kept = parse_replicas(input_text(&written).as_bytes());
+    assert_eq!(
+        kept.keys().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([ours, recent])
+    );
+    assert_eq!(kept[&ours].time, 10);
+}
+
+#[test]
+fn the_trim_floor_is_what_every_recent_replica_holds_of_the_item() {
+    let dir = GitDir::new();
+    let id = ItemId::generate();
+    let doc = document(1, 5);
+    // The record is read in replica order: r1's commit is looked at first
+    let (a, b) = (ReplicaId::generate(), ReplicaId::generate());
+    let (r1, r2) = (a.min(b), a.max(b));
+    let stale = ReplicaId::generate();
+    let lines = format!("{r1} {C1} 100\n{r2} {C2} 100\n{stale} {TREE} 1\n");
+    let (mut t, git) = listed(&dir, &[(id, doc.clone())], Some(&lines));
+    let path = path_of_item(id);
+    // r2's commit holds an earlier copy, not yet read
+    let older = document(1, 2);
+    let older_oid = git.object(&older);
+    git.expect(
+        &["rev-parse", "--verify", "--quiet", &format!("{C1}:{path}")],
+        prints(&oid(&doc)),
+    );
+    git.expect(
+        &["rev-parse", "--verify", "--quiet", &format!("{C2}:{path}")],
+        prints(&older_oid),
+    );
+    git.expect(&["cat-file", "blob", &older_oid], Answer::Objects);
+    let floor = t.trim_floor(id, 50).unwrap();
+    git.assert_done();
+    assert_eq!(floor, Some(version_of_blob(&older)));
+}
+
+#[test]
+fn the_trim_floor_is_unknown_for_an_item_not_listed_or_a_replica_whose_copy_cant_be_told() {
+    let dir = GitDir::new();
+    let id = ItemId::generate();
+    let doc = document(1, 3);
+    let replica = ReplicaId::generate();
+    let line = format!("{replica} {C2} 100\n");
+    let (mut t, git) = listed(&dir, &[(id, doc.clone())], Some(&line));
+    assert_eq!(t.trim_floor(ItemId::generate(), 0).unwrap(), None);
+    let path = path_of_item(id);
+    git.expect(
+        &["rev-parse", "--verify", "--quiet", &format!("{C2}:{path}")],
+        Answer::Fails(""),
+    );
+    assert_eq!(t.trim_floor(id, 0).unwrap(), None);
+    git.assert_done();
+    // With no replica recorded since, the listed copy is the floor
+    assert_eq!(
+        t.trim_floor(id, 1_000).unwrap(),
+        Some(version_of_blob(&doc))
+    );
+}
+
+#[test]
+fn a_batch_answer_is_read_blob_by_blob_and_what_isnt_a_blob_left_out() {
+    let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+    let answer = format!("{a} blob 3\nabc\n{b} missing\n{c} tree 2\nxy\n");
+    assert_eq!(
+        parse_batch(&[&a, &b, &c], answer.as_bytes()).unwrap(),
+        [(a.clone(), b"abc".to_vec())]
+    );
+    // A blob holding newlines, and an empty one
+    let answer = format!("{a} blob 3\n\n\n\n\n{b} blob 0\n\n");
+    assert_eq!(
+        parse_batch(&[&a, &b], answer.as_bytes()).unwrap(),
+        [(a.clone(), b"\n\n\n".to_vec()), (b.clone(), Vec::new())]
+    );
+    let broken = [
+        String::new(),
+        format!("{a} blob x\nabc\n"),
+        format!("{a} blob 9\nabc\n"),
+    ];
+    for answer in broken {
+        assert!(
+            matches!(
+                parse_batch(&[&a], answer.as_bytes()),
+                Err(TransportError::Git { .. })
+            ),
+            "{answer:?}"
+        );
+    }
+    // The last blob may come without its newline
+    assert_eq!(
+        parse_batch(&[&a], format!("{a} blob 1\nz").as_bytes())
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn a_tree_listing_keeps_items_store_json_and_replicas_and_skips_the_rest() {
+    let id = ItemId::generate();
+    let path = path_of_item(id);
+    let mut out = Vec::new();
+    for entry in [
+        format!("100644 blob {C1}\t{path}"),
+        format!("100644 blob {C2}\tstore.json"),
+        format!("100644 blob {TREE}\treplicas"),
+        format!("040000 tree {C1}\titems/zz"),
+        format!("100644 blob {C1}\titems/zz/not-an-item.loro"),
+        "no tab here".to_owned(),
+        "100644 blob\tmissing-oid".to_owned(),
+    ] {
+        out.extend(entry.bytes());
+        out.push(0);
+    }
+    out.extend(b"\xff\xfe\t\xff");
+    let listing = TreeListing::parse(&out);
+    assert_eq!(listing.items, [(id, C1.to_owned())]);
+    assert_eq!(listing.store_json.as_deref(), Some(C2));
+    assert_eq!(listing.replicas.as_deref(), Some(TREE));
+}

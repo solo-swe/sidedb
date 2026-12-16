@@ -10,11 +10,13 @@ mod sync;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use loro::{LoroDoc, LoroValue, UpdateOptions};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::change::{ChangeTarget, FieldOp};
+use crate::clock::{Clock, SystemClock};
 use crate::item::{self, COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, Link, TEXT_PREFIX};
 use crate::query::{Direction, Edge, Query};
 use crate::{Change, Error, Item, ItemId, Kind, KindSchema, Result, Schema};
@@ -37,6 +39,15 @@ pub struct Store {
     trim_requests: BTreeSet<ItemId>,
     /// Why the store is read and never written, when it is.
     read_only: Option<ReadOnlyCause>,
+    /// The time of its commits, and of its syncs' records.
+    clock: Arc<dyn Clock>,
+}
+
+/// Who writes a commit, and when: the store's peer, and the time in seconds Loro keeps.
+#[derive(Debug, Clone, Copy)]
+struct Committer {
+    peer: u64,
+    seconds: i64,
 }
 
 #[derive(Debug)]
@@ -86,7 +97,22 @@ impl Store {
             conn,
             trim_requests: BTreeSet::new(),
             read_only: newer_loro.map(ReadOnlyCause::NewerLoro),
+            clock: Arc::new(SystemClock),
         })
+    }
+
+    /// The store, reading the time from `clock` instead of the system's.
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn committer(&self) -> Committer {
+        Committer {
+            peer: self.peer,
+            seconds: self.clock.now_millis() / 1000,
+        }
     }
 
     /// Opens the store at `path` to read it, without its application's schema: [`Store::get`], [`Store::history`],
@@ -111,6 +137,7 @@ impl Store {
             conn,
             trim_requests: BTreeSet::new(),
             read_only: Some(ReadOnlyCause::Opened),
+            clock: Arc::new(SystemClock),
         })
     }
 
@@ -208,7 +235,7 @@ impl Store {
         // Immediate: the items are read and written under the write lock, so another process's write to one can't
         // land in between and be folded away
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let ids = put_in_all(&tx, &self.schema, self.peer, changes)?;
+        let ids = put_in_all(&tx, &self.schema, self.committer(), changes)?;
         tx.commit()?;
         Ok(ids)
     }
@@ -311,13 +338,13 @@ impl Store {
 fn put_in_all(
     tx: &Transaction<'_>,
     schema: &Schema,
-    peer: u64,
+    committer: Committer,
     changes: impl IntoIterator<Item = Change>,
 ) -> Result<Vec<ItemId>> {
     let mut touched = BTreeSet::new();
     let mut ids = Vec::new();
     for change in changes {
-        ids.push(put_in(tx, schema, peer, change, &mut touched)?);
+        ids.push(put_in(tx, schema, committer, change, &mut touched)?);
     }
     derive::refresh(tx, schema, &touched)?;
     Ok(ids)
@@ -327,7 +354,7 @@ fn put_in_all(
 fn put_in(
     tx: &Transaction<'_>,
     schema: &Schema,
-    peer: u64,
+    committer: Committer,
     change: Change,
     changed: &mut BTreeSet<ItemId>,
 ) -> Result<ItemId> {
@@ -345,7 +372,7 @@ fn put_in(
     check(tx, id, &kind, kind_schema, &doc, &change.ops)?;
     let loaded = matches!(change.target, ChangeTarget::Update(_)).then(|| doc.oplog_vv());
 
-    doc.set_peer_id(peer)?;
+    doc.set_peer_id(committer.peer)?;
     if matches!(change.target, ChangeTarget::Create(_)) {
         let meta = doc.get_map(ITEM);
         meta.insert("id", id.to_string())?;
@@ -357,8 +384,9 @@ fn put_in(
     if let Some(message) = &change.message {
         doc.set_next_commit_message(message);
     }
-    // Its time, for the history (to the second, as Loro keeps it)
+    // Its time, for the history (to the second, as Loro keeps it), from the store's clock
     doc.set_record_timestamp(true);
+    doc.set_next_commit_timestamp(committer.seconds);
     doc.commit();
     let item = Item::read(id, &doc)?;
     let former_targets = db::write(

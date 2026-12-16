@@ -13,9 +13,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 
 use loro::LoroDoc;
 
@@ -27,10 +27,87 @@ use crate::{ItemId, ReplicaId};
 const STORE_FORMAT: u64 = 1;
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 
+/// The git command line, in one repository: every git command [`GitTransport`] runs goes through it, so its unit tests
+/// put a scripted git in its place.
+pub(crate) trait Git: std::fmt::Debug + Send {
+    /// Runs `git <args>` with `input` on its stdin and `env` added to its environment, in the C locale; what it
+    /// printed, and whether it succeeded. An error is git failing to start, or its pipes failing.
+    fn run(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> std::io::Result<GitOutput>;
+}
+
+/// What a git command printed, and whether it exited with success.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GitOutput {
+    pub(crate) success: bool,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+/// The `git` program, run in a clone.
+#[derive(Debug)]
+struct GitCommandLine {
+    repo: PathBuf,
+}
+
+impl Git for GitCommandLine {
+    fn run(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> std::io::Result<GitOutput> {
+        let mut command = Command::new("git");
+        command
+            .current_dir(&self.repo)
+            .env("LC_ALL", "C")
+            .args(args)
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let mut child = command.spawn()?;
+        // Written from a thread: git may answer while it reads, and a full pipe both ways would stall
+        let writer = input.map(|input| {
+            let mut stdin = child
+                .stdin
+                .take()
+                .expect("stdin is piped when there is input");
+            let input = input.to_vec();
+            std::thread::spawn(move || stdin.write_all(&input))
+        });
+        let output = child.wait_with_output()?;
+        if let Some(writer) = writer {
+            let written = writer
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("writing to git's stdin panicked")));
+            // A git that failed may have stopped reading: its own error says more than the broken pipe
+            if output.status.success() {
+                written?;
+            }
+        }
+        Ok(GitOutput {
+            success: output.status.success(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        })
+    }
+}
+
 /// One ref of a remote, through a clone.
 #[derive(Debug)]
 pub struct GitTransport {
-    repo: PathBuf,
+    git: Box<dyn Git>,
     remote: String,
     data_ref: String,
     tracking_ref: String,
@@ -74,9 +151,19 @@ impl GitTransport {
         remote: impl Into<String>,
         data_ref: impl Into<String>,
     ) -> Result<Self, TransportError> {
-        let repo = repo.into();
-        let remote = remote.into();
-        let data_ref = data_ref.into();
+        Self::with_git(
+            Box::new(GitCommandLine { repo: repo.into() }),
+            remote.into(),
+            data_ref.into(),
+        )
+    }
+
+    /// [`GitTransport::new`], running its commands through `git`.
+    pub(crate) fn with_git(
+        git: Box<dyn Git>,
+        remote: String,
+        data_ref: String,
+    ) -> Result<Self, TransportError> {
         let invalid = |why: &str| TransportError::Git {
             command: "check-ref-format".into(),
             stderr: format!("{data_ref}: {why}"),
@@ -89,9 +176,9 @@ impl GitTransport {
                 "a data ref is under refs/, outside refs/heads/ and refs/tags/",
             ));
         }
-        run(&repo, &["check-ref-format", &data_ref], None, &[])?;
-        let git_dir = PathBuf::from(text(&run(
-            &repo,
+        checked(&*git, &["check-ref-format", &data_ref], None, &[])?;
+        let git_dir = PathBuf::from(text(&checked(
+            &*git,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
             None,
             &[],
@@ -102,7 +189,7 @@ impl GitTransport {
             &data_ref["refs/".len()..]
         );
         let mut transport = Self {
-            repo,
+            git,
             remote,
             data_ref,
             tracking_ref,
@@ -139,8 +226,39 @@ impl GitTransport {
         self
     }
 
-    fn git(&self, args: &[&str]) -> Result<Output, TransportError> {
-        run(&self.repo, args, None, &[])
+    fn git(&self, args: &[&str]) -> Result<GitOutput, TransportError> {
+        checked(&*self.git, args, None, &[])
+    }
+
+    fn git_with(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> Result<GitOutput, TransportError> {
+        checked(&*self.git, args, input, env)
+    }
+
+    /// Reads blobs through one `git cat-file --batch`; a blob git lacks is left out.
+    fn cat_blobs(&self, oids: &[&str]) -> Result<Vec<(String, Vec<u8>)>, TransportError> {
+        if oids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let request: String = oids.iter().fold(String::new(), |mut request, oid| {
+            let _ = writeln!(request, "{oid}");
+            request
+        });
+        let output = self.git_with(&["cat-file", "--batch"], Some(request.as_bytes()), &[])?;
+        parse_batch(oids, &output.stdout)
+    }
+
+    /// One blob, through `git cat-file --batch`: empty when git lacks it.
+    fn cat_blob(&self, oid: &str) -> Result<Vec<u8>, TransportError> {
+        Ok(self
+            .cat_blobs(&[oid])?
+            .pop()
+            .map(|(_, bytes)| bytes)
+            .unwrap_or_default())
     }
 
     fn cache_path(&self) -> PathBuf {
@@ -260,11 +378,7 @@ impl Transport for GitTransport {
         } = TreeListing::parse(&tree.stdout);
         match store_json {
             Some(oid) if self.checked_store_json.as_ref() != Some(&oid) => {
-                let bytes = cat_blobs(&self.repo, &[&oid])?
-                    .pop()
-                    .map(|(_, bytes)| bytes)
-                    .unwrap_or_default();
-                self.newer_loro = check_store_json(&bytes)?;
+                self.newer_loro = check_store_json(&self.cat_blob(&oid)?)?;
                 self.checked_store_json = Some(oid);
             }
             Some(_) => {}
@@ -275,12 +389,7 @@ impl Transport for GitTransport {
         }
         if replicas != self.replicas_blob {
             self.replicas = match &replicas {
-                Some(oid) => parse_replicas(
-                    &cat_blobs(&self.repo, &[oid])?
-                        .pop()
-                        .map(|(_, bytes)| bytes)
-                        .unwrap_or_default(),
-                ),
+                Some(oid) => parse_replicas(&self.cat_blob(oid)?),
                 None => BTreeMap::new(),
             };
             self.replicas_blob = replicas;
@@ -291,7 +400,7 @@ impl Transport for GitTransport {
             .map(|(_, oid)| oid.as_str())
             .filter(|oid| !self.versions.contains_key(*oid))
             .collect();
-        for (oid, bytes) in cat_blobs(&self.repo, &unknown)? {
+        for (oid, bytes) in self.cat_blobs(&unknown)? {
             self.versions.insert(oid.clone(), version_of_blob(&bytes));
             self.versions_changed = true;
             self.read.insert(oid, bytes);
@@ -541,19 +650,21 @@ impl GitTransport {
         work: &Path,
     ) -> Result<(), TransportError> {
         // Every blob in one process: their paths on stdin, their IDs back in order
-        let mut paths = String::new();
-        for (n, (_, document)) in pending.iter().enumerate() {
-            let path = work.join(format!("{n}.loro"));
-            std::fs::write(&path, document)?;
-            let _ = writeln!(paths, "{}", path.display());
+        let mut oids: Vec<String> = Vec::new();
+        if !pending.is_empty() {
+            let mut paths = String::new();
+            for (n, (_, document)) in pending.iter().enumerate() {
+                let path = work.join(format!("{n}.loro"));
+                std::fs::write(&path, document)?;
+                let _ = writeln!(paths, "{}", path.display());
+            }
+            let hashed = self.git_with(
+                &["hash-object", "-w", "--stdin-paths"],
+                Some(paths.as_bytes()),
+                &[],
+            )?;
+            oids = text(&hashed).lines().map(str::to_owned).collect();
         }
-        let hashed = run(
-            &self.repo,
-            &["hash-object", "-w", "--stdin-paths"],
-            Some(paths.as_bytes()),
-            &[],
-        )?;
-        let oids: Vec<String> = text(&hashed).lines().map(str::to_owned).collect();
         // Our own blobs' versions, read from their headers here: the next list doesn't read them back
         for ((_, document), oid) in pending.iter().zip(&oids) {
             self.versions.insert(oid.clone(), version_of_blob(document));
@@ -561,8 +672,7 @@ impl GitTransport {
         }
         let store_json =
             format!("{{\"format\":{STORE_FORMAT},\"fan_out\":2,\"loro\":\"{LORO_VERSION}\"}}\n");
-        let store_json_oid = text(&run(
-            &self.repo,
+        let store_json_oid = text(&self.git_with(
             &["hash-object", "-w", "--stdin"],
             Some(store_json.as_bytes()),
             &[],
@@ -572,11 +682,10 @@ impl GitTransport {
         let index = work.join("index");
         let index_env = [("GIT_INDEX_FILE", index.as_os_str())];
         match &self.listed_commit {
-            Some(commit) => run(&self.repo, &["read-tree", commit], None, &index_env)?,
-            None => run(&self.repo, &["read-tree", "--empty"], None, &index_env)?,
+            Some(commit) => self.git_with(&["read-tree", commit], None, &index_env)?,
+            None => self.git_with(&["read-tree", "--empty"], None, &index_env)?,
         };
-        let replicas_oid = text(&run(
-            &self.repo,
+        let replicas_oid = text(&self.git_with(
             &["hash-object", "-w", "--stdin"],
             Some(format_replicas(replicas).as_bytes()),
             &[],
@@ -586,13 +695,12 @@ impl GitTransport {
         for ((id, _), oid) in pending.iter().zip(&oids) {
             let _ = writeln!(entries, "100644 {oid}\t{}", path_of_item(*id));
         }
-        run(
-            &self.repo,
+        self.git_with(
             &["update-index", "--index-info"],
             Some(entries.as_bytes()),
             &index_env,
         )?;
-        let tree = text(&run(&self.repo, &["write-tree"], None, &index_env)?);
+        let tree = text(&self.git_with(&["write-tree"], None, &index_env)?);
 
         let mut commit_args = vec!["commit-tree", tree.as_str(), "-m", self.message.as_str()];
         if let Some(parent) = &self.listed_commit {
@@ -607,21 +715,20 @@ impl GitTransport {
             ],
             None => Vec::new(),
         };
-        let commit = text(&run(&self.repo, &commit_args, None, &author_env)?);
+        let commit = text(&self.git_with(&commit_args, None, &author_env)?);
 
-        let push = Command::new("git")
-            .current_dir(&self.repo)
-            .env("LC_ALL", "C")
-            .args([
+        let push = self.git.run(
+            &[
                 "push",
                 "--porcelain",
                 "--",
                 &self.remote,
                 &format!("{commit}:{}", self.data_ref),
-            ])
-            .stdin(Stdio::null())
-            .output()?;
-        if !push.status.success() {
+            ],
+            None,
+            &[],
+        )?;
+        if !push.success {
             let said = format!(
                 "{}{}",
                 String::from_utf8_lossy(&push.stdout),
@@ -646,38 +753,15 @@ impl GitTransport {
     }
 }
 
-/// Runs git in `repo` with `input` on stdin; a failure is [`TransportError::Git`] with its stderr.
-fn run(
-    repo: &Path,
+/// Runs git; a failure is [`TransportError::Git`] with its stderr.
+fn checked(
+    git: &dyn Git,
     args: &[&str],
     input: Option<&[u8]>,
     env: &[(&str, &std::ffi::OsStr)],
-) -> Result<Output, TransportError> {
-    let mut command = Command::new("git");
-    command
-        .current_dir(repo)
-        .env("LC_ALL", "C")
-        .args(args)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    let mut child = command.spawn()?;
-    if let Some(input) = input {
-        let mut stdin = child
-            .stdin
-            .take()
-            .expect("stdin is piped when there is input");
-        stdin.write_all(input)?;
-    }
-    let output = child.wait_with_output()?;
-    if output.status.success() {
+) -> Result<GitOutput, TransportError> {
+    let output = git.run(args, input, env)?;
+    if output.success {
         Ok(output)
     } else {
         Err(TransportError::Git {
@@ -687,49 +771,37 @@ fn run(
     }
 }
 
-/// Reads blobs through one `git cat-file --batch`.
-fn cat_blobs(repo: &Path, oids: &[&str]) -> Result<Vec<(String, Vec<u8>)>, TransportError> {
-    if oids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut child = Command::new("git")
-        .current_dir(repo)
-        .env("LC_ALL", "C")
-        .args(["cat-file", "--batch"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    let request: String = oids.iter().fold(String::new(), |mut request, oid| {
-        let _ = writeln!(request, "{oid}");
-        request
-    });
-    // Written from a thread: git answers while it reads, and a full pipe both ways would stall
-    let writer = std::thread::spawn(move || stdin.write_all(request.as_bytes()));
-    let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
+/// The blobs in `git cat-file --batch`'s answer to `oids`, in their order: each is `<oid> <type> <size>`, then its
+/// bytes and a newline, or `<oid> missing`. A missing object or one that isn't a blob is left out.
+fn parse_batch(oids: &[&str], stdout: &[u8]) -> Result<Vec<(String, Vec<u8>)>, TransportError> {
+    let unreadable = |what: String| TransportError::Git {
+        command: "cat-file".into(),
+        stderr: what,
+    };
+    let mut rest = stdout;
     let mut blobs = Vec::new();
     for oid in oids {
-        let mut header = String::new();
-        stdout.read_line(&mut header)?;
+        let end = rest
+            .iter()
+            .position(|b| *b == b'\n')
+            .ok_or_else(|| unreadable(format!("no answer for {oid}")))?;
+        let header = String::from_utf8_lossy(&rest[..end]).into_owned();
+        rest = &rest[end + 1..];
         let mut parts = header.split_whitespace();
         let (Some(_), Some(kind), Some(size)) = (parts.next(), parts.next(), parts.next()) else {
             continue; // "<oid> missing"
         };
-        let size: usize = size.parse().map_err(|_| TransportError::Git {
-            command: "cat-file".into(),
-            stderr: format!("unreadable header {header:?}"),
-        })?;
-        let mut bytes = vec![0; size];
-        stdout.read_exact(&mut bytes)?;
-        let mut newline = [0; 1];
-        stdout.read_exact(&mut newline)?;
+        let size: usize = size
+            .parse()
+            .map_err(|_| unreadable(format!("unreadable header {header:?}")))?;
+        let bytes = rest
+            .get(..size)
+            .ok_or_else(|| unreadable(format!("{oid}: fewer than {size} bytes")))?;
         if kind == "blob" {
-            blobs.push(((*oid).to_owned(), bytes));
+            blobs.push(((*oid).to_owned(), bytes.to_vec()));
         }
+        rest = rest.get(size + 1..).unwrap_or_default();
     }
-    let _ = writer.join();
-    child.wait()?;
     Ok(blobs)
 }
 
@@ -798,7 +870,7 @@ fn item_of_path(path: &str) -> Option<ItemId> {
     (path_of_item(id) == path).then_some(id)
 }
 
-fn text(output: &Output) -> String {
+fn text(output: &GitOutput) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
@@ -824,6 +896,9 @@ fn from_hex(hex: &str) -> Option<Vec<u8>> {
         .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
         .collect()
 }
+
+#[cfg(test)]
+mod transport_tests;
 
 #[cfg(test)]
 mod tests {

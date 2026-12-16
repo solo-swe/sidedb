@@ -7,10 +7,12 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::Arc;
+use std::time::Duration;
 
 use super::{RemoteItem, Transport, TransportError, Version};
 use crate::ItemId;
+use crate::clock::{Clock, SystemClock};
 
 /// How long a store waits for another replica's lock before it takes it as left behind by a crash.
 const STALE_LOCK: Duration = Duration::from_secs(30);
@@ -18,13 +20,24 @@ const STALE_LOCK: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone)]
 pub struct FolderTransport {
     root: PathBuf,
+    /// The time a lock's age and the wait for it are measured with.
+    clock: Arc<dyn Clock>,
 }
 
 impl FolderTransport {
     /// The folder at `root`, created on the first store when it doesn't exist.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     fn item_path(&self, id: ItemId, extension: &str) -> PathBuf {
@@ -39,7 +52,7 @@ impl FolderTransport {
     fn lock(&self) -> Result<FolderLock, TransportError> {
         fs::create_dir_all(&self.root)?;
         let path = self.root.join("lock");
-        let start = Instant::now();
+        let start = self.clock.now();
         loop {
             match fs::OpenOptions::new()
                 .write(true)
@@ -48,15 +61,17 @@ impl FolderTransport {
             {
                 Ok(_) => return Ok(FolderLock { path }),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    let now = self.clock.now();
                     let age = fs::metadata(&path)
                         .and_then(|m| m.modified())
                         .ok()
-                        .and_then(|modified| SystemTime::now().duration_since(modified).ok());
-                    if lock_is_stale(age, start.elapsed()) {
+                        .and_then(|modified| now.duration_since(modified).ok());
+                    let waited = now.duration_since(start).unwrap_or_default();
+                    if lock_is_stale(age, waited) {
                         // Left behind by a replica that crashed while holding it
                         let _ = fs::remove_file(&path);
                     } else {
-                        std::thread::sleep(Duration::from_millis(5));
+                        self.clock.sleep(Duration::from_millis(5));
                     }
                 }
                 Err(e) => return Err(e.into()),
@@ -168,6 +183,7 @@ mod tests {
     use loro::LoroDoc;
 
     use super::*;
+    use crate::clock::FakeClock;
 
     fn folder() -> PathBuf {
         std::env::temp_dir().join(format!("sidedb-folder-{}", ItemId::generate()))
@@ -186,6 +202,26 @@ mod tests {
     #[test]
     fn a_folder_that_doesnt_exist_lists_nothing() {
         assert!(FolderTransport::new(folder()).list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_folder_keeps_no_record_of_replicas_and_names_no_trim_floor() {
+        let mut transport = FolderTransport::new(folder());
+        let record = crate::ReplicaRecord {
+            replica: crate::ReplicaId::generate(),
+            time: 1,
+            merged_all: true,
+            forget_before: 0,
+        };
+        assert_eq!(transport.finish(&record).unwrap(), []);
+        assert_eq!(transport.trim_floor(ItemId::generate(), 0).unwrap(), None);
+    }
+
+    #[test]
+    fn a_version_shows_the_changes_it_holds() {
+        let shown = format!("{:?}", version(7, 2));
+        assert!(shown.starts_with("Version("), "{shown}");
+        assert!(shown.contains('7'), "{shown}");
     }
 
     #[test]
@@ -267,20 +303,55 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_lock_left_by_a_crash_is_taken_once_stale() {
+    /// A folder holding another replica's lock, written at `written` on the fake clock's time line, and a transport
+    /// whose clock reads `now`.
+    fn locked_folder(
+        written: Duration,
+        now: Duration,
+    ) -> (PathBuf, FolderTransport, Arc<FakeClock>) {
         let root = folder();
         fs::create_dir_all(&root).unwrap();
+        let start = 1_000_000_000_000;
         let lock = fs::File::create(root.join("lock")).unwrap();
-        lock.set_modified(SystemTime::now() - STALE_LOCK * 2)
+        lock.set_modified(std::time::UNIX_EPOCH + Duration::from_millis(start) + written)
             .unwrap();
         drop(lock);
-        let mut transport = FolderTransport::new(&root);
+        let clock = Arc::new(FakeClock::at_millis(start));
+        clock.advance(now);
+        let transport = FolderTransport::new(&root).with_clock(clock.clone());
+        (root, transport, clock)
+    }
+
+    #[test]
+    fn a_lock_left_by_a_crash_is_taken_at_once_when_stale() {
+        let (root, mut transport, clock) = locked_folder(Duration::ZERO, STALE_LOCK * 2);
+        let before = clock.now();
         transport
             .store(ItemId::generate(), b"doc", &version(1, 1), None)
             .unwrap();
+        assert_eq!(clock.now(), before, "taken without waiting");
         assert!(!root.join("lock").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_fresh_lock_is_waited_for_and_taken_once_the_wait_passes_the_limit() {
+        // Written just now, or ahead of this machine's clock: its age doesn't decide, the wait does
+        for written in [Duration::ZERO, STALE_LOCK * 10] {
+            let (root, mut transport, clock) = locked_folder(written, Duration::ZERO);
+            let before = clock.now();
+            transport
+                .store(ItemId::generate(), b"doc", &version(1, 1), None)
+                .unwrap();
+            let waited = clock.now().duration_since(before).unwrap();
+            assert!(waited > STALE_LOCK, "{written:?}: waited {waited:?}");
+            assert!(
+                waited <= STALE_LOCK + Duration::from_millis(5),
+                "{written:?}: waited {waited:?}"
+            );
+            assert!(!root.join("lock").exists());
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
