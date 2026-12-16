@@ -1,0 +1,341 @@
+{
+  "number": 7,
+  "kind": {
+    "kind": "commits",
+    "base": "7f13462f2396d4fb42314606fd9aac5e86928de1",
+    "head": "cedd721029baa1f8cdb2746160308beec756b920",
+    "commits": [
+      "e1299d38bf0e27c3b7c2b0bcb40d3b6da10a20b6",
+      "cedd721029baa1f8cdb2746160308beec756b920"
+    ]
+  },
+  "files": [
+    {
+      "path": "Cargo.lock",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "Cargo.toml",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "Makefile.toml",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/src/main.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/src/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/tests/command.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "docs/adr/ADR-004-the-schema-lives-in-the-database.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/main.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/model.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "fuzz/Cargo.lock",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "fuzz/Cargo.toml",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "fuzz/fuzz_targets/schema_record.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "fuzz/src/lib.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "proptest-regressions/store/merge_props.txt",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/change.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/changes.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/changes/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/derive.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/error.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/export.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/history.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/item.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/lib.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/schema.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/schema/chain.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/schema/lens.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/schema/tests.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/changes.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/changes/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/databases.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/databases/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/db.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/deletion.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/derive.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/index.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/index/plan_tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/index/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/merge_props.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/migrate.rs",
+      "status": "deleted",
+      "binary": false
+    },
+    {
+      "path": "src/store/migrate/tests.rs",
+      "status": "deleted",
+      "binary": false
+    },
+    {
+      "path": "src/store/revert.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/revert/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/sync.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/sync/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/versions.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/watch.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/watch/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git/command_line.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/compose.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/replica/Cargo.lock",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/replica/src/main.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/encoding_fixtures.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/fixtures/loro-1.21.1/versioned.txt",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/git_transport.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/migration.rs",
+      "status": "deleted",
+      "binary": false
+    },
+    {
+      "path": "tests/schema_versions.rs",
+      "status": "added",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T22:24:54Z"
+}
