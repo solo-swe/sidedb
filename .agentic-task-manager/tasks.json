@@ -1792,7 +1792,7 @@
       "description": "Implement the first half of the migrations design ([§2.6](docs/design.md#26-schema-versions-and-migrations), approved in CR-12): the version itself.\n\n## Change\n- `KindSchema::version(n)` and `KindSchema::writable_from(m)` (at most the version; the version when not set), default 0.\n- `put` writes the version into each item it creates or migrates: the root map `schema`, key = the version, value = its `writable_from`. `Item::schema_version()` reads it; an item without one reads as 0.\n- Every commit's message starts with the line `sidedb:v<n>`; `Store::history` and the export split it from the application's message (`Commit::schema_version`).\n- `put` on an item whose floor (its highest key's value) is above the application's version refuses with `Error::NewerItem`; `get`, `query`, `search` and sync still serve it.\n- Import checks the `schema` map (design §5): a key that isn't a decimal `u32`, or a value that isn't a `u32` at most the key, is a refusal, like any malformed item.\n- The index keeps each item's version (a column of `item_index`); it isn't part of the index's signature.\n- Encoding: a fixture written by this version goes into `tests/encoding_fixtures.rs`, and the existing fixtures still read, as version 0 (§4.3).\n- The fuzz target for the import covers the new map and the message line; add seeds with them.\n\n## Tests\nUnit tests for every case: no version, each version below, equal, above; each floor (refused below it, written at and above); a malformed map (each wrong key and value type, negative, too large, value above its key); a message with and without the line; create and update both write them; the refusal's message.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [
         "01a27d53-0daf-72e2-9752-3dda39b48329"
       ],
@@ -1806,7 +1806,7 @@
         "fuzz/"
       ],
       "created_at": "2026-12-16T05:28:44Z",
-      "updated_at": "2026-12-16T07:31:11Z",
+      "updated_at": "2026-12-16T07:38:05Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1823,7 +1823,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "8bb1c8a48d34b7d63775adde011bc758b838b219",
+      "code_reviews": [
+        {
+          "id": "01a27dc9-78c8-70d1-b1ec-449f41d99dd8",
+          "ref": "CR-13"
+        }
+      ],
+      "review_requested_at": "2026-12-16T07:38:05Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-16T07:38:05Z",
+          "kind": "review",
+          "text": "CR-13: Schema versions: the version in each item, and refusing writes to newer items",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     },
     {
       "id": "01a27d53-0daf-72e2-9752-3ddc02a22add",

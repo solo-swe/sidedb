@@ -1,0 +1,993 @@
+diff --git a/docs/design.md b/docs/design.md
+index 74b806d..c64dbf8 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -317,6 +317,16 @@ as a field; version 2 adds a link `in_project`, keeps the field in step, and is
+   key, is a malformed item: refused on import like any other. A forged commit message can claim any version; the most it does
+   is skip the migration of the forger's own edits, and anyone who can push can do worse to the ref.
+ 
++#### As built
++
++- **SDB-28,** the version: `KindSchema::version` and `writable_from` (a floor above the version counts as the
++  version); `Item::schema_version` and `writable_from`; `Commit::schema_version`, with `Commit::message` the
++  application's alone; `Error::NewerItem`; the index's `item_index.version` column (index format 3); `schema_version`
++  in the export. A kind at version 0 writes no `schema` map, so its documents are as before; every commit is stamped,
++  `sidedb:v0` included. A malformed `schema` map makes the document's item unreadable, so a sync refuses it as
++  `Refusal::WrongItem`. The fixture `versioned.loro` holds an item at version 2, writable from 1, and seeds the fuzz
++  targets, whose schema is at version 1.
++
+ #### Tests (SDB-28 to SDB-30)
+ 
+ - **Unit,** with fakes: every case of reading the version and the message (none, each value, malformed); create and
+diff --git a/fuzz/Cargo.lock b/fuzz/Cargo.lock
+index b190cc4..ee8d487 100644
+--- a/fuzz/Cargo.lock
++++ b/fuzz/Cargo.lock
+@@ -1150,7 +1150,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+ 
+ [[package]]
+ name = "sidedb"
+-version = "0.0.0"
++version = "0.1.0"
+ dependencies = [
+  "loro",
+  "rusqlite",
+diff --git a/fuzz/src/lib.rs b/fuzz/src/lib.rs
+index b6c8bf1..991e245 100644
+--- a/fuzz/src/lib.rs
++++ b/fuzz/src/lib.rs
+@@ -14,11 +14,13 @@ use sidedb::{
+ 
+ /// The fixtures written by the pinned Loro (S8): real documents a store already holds before the fuzzed ones arrive,
+ /// so an import merges into history and not only into an empty store.
+-pub const FIXTURES: [&[u8]; 4] = [
++pub const FIXTURES: [&[u8]; 5] = [
+     include_bytes!("../../tests/fixtures/loro-1.21.1/every-field.loro"),
+     include_bytes!("../../tests/fixtures/loro-1.21.1/concurrent.loro"),
+     include_bytes!("../../tests/fixtures/loro-1.21.1/deleted.loro"),
+     include_bytes!("../../tests/fixtures/loro-1.21.1/shallow.loro"),
++    // An item at version 2 (design §2.6): its `schema` map and stamped commits, newer than the schema below
++    include_bytes!("../../tests/fixtures/loro-1.21.1/versioned.loro"),
+ ];
+ 
+ pub fn schema() -> Schema {
+@@ -37,7 +39,8 @@ pub fn schema() -> Schema {
+             .link("depends_on", ["task"])
+             .index("status")
+             .index("estimate")
+-            .search("description"),
++            .search("description")
++            .version(1),
+     )
+ }
+ 
+diff --git a/src/error.rs b/src/error.rs
+index 9f2c99b..4b84f79 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -27,13 +27,25 @@ pub enum Error {
+     UnknownLink { item: ItemId, link: LinkId },
+     #[error("no item {0}")]
+     ItemNotFound(ItemId),
++    /// A change to an item a newer application wrote, whose version only an application at `writable_from` or later
++    /// may write (design §2.6): it's read, and synced, never written by this one.
++    #[error(
++        "item {item} is a {kind} at version {item_version}, writable from version {writable_from}: this application's {kind} is version {schema_version}; upgrade it to change the item"
++    )]
++    NewerItem {
++        item: ItemId,
++        kind: Kind,
++        item_version: u32,
++        writable_from: u32,
++        schema_version: u32,
++    },
+     #[error("text field {field} is {len} characters long: {position} is past its end")]
+     TextOutOfRange {
+         field: String,
+         position: usize,
+         len: usize,
+     },
+-    #[error("item {0}'s document has no valid ID or kind")]
++    #[error("item {0}'s document has no valid ID, kind or schema versions")]
+     MalformedDocument(ItemId),
+     #[error("Loro refused the change: {0}")]
+     Loro(#[from] loro::LoroError),
+diff --git a/src/export.rs b/src/export.rs
+index 1872ab2..b49c270 100644
+--- a/src/export.rs
++++ b/src/export.rs
+@@ -30,7 +30,9 @@ pub(crate) fn write_item(
+     string(out, &item.id().to_string())?;
+     out.write_all(b",\"kind\":")?;
+     string(out, item.kind().as_str())?;
+-    write!(out, ",\"deleted\":{},\"fields\":{{", item.is_deleted())?;
++    let (deleted, version) = (item.is_deleted(), item.schema_version());
++    write!(out, ",\"deleted\":{deleted},\"schema_version\":{version}")?;
++    out.write_all(b",\"fields\":{")?;
+     for (n, (name, value)) in item.fields().enumerate() {
+         if n > 0 {
+             out.write_all(b",")?;
+diff --git a/src/history.rs b/src/history.rs
+index bf93396..1a5c556 100644
+--- a/src/history.rs
++++ b/src/history.rs
+@@ -24,8 +24,10 @@ pub struct Commit {
+     /// When it was written, in milliseconds since the Unix epoch, to the second; `None` when the writer didn't record
+     /// it (sidedb records it from 0.1).
+     pub time: Option<i64>,
+-    /// The [`Change::message`](crate::Change::message) it was written with.
++    /// The [`Change::message`](crate::Change::message) it was written with, without sidedb's own first line.
+     pub message: Option<String>,
++    /// The version of its item's kind the writer's schema had (design §2.6): 0 for a commit that records none.
++    pub schema_version: u32,
+     /// How many operations it holds.
+     pub operations: u32,
+ }
+@@ -41,11 +43,13 @@ impl History {
+                 let Some(change) = doc.get_change(ID::new(*peer, counter)) else {
+                     break;
+                 };
++                let (schema_version, message) = unstamped(change.message.as_deref());
+                 commits.push(Commit {
+                     peer: *peer,
+                     lamport: change.lamport,
+                     time: (change.timestamp != 0).then(|| change.timestamp.saturating_mul(1000)),
+-                    message: change.message.as_deref().map(str::to_owned),
++                    message: message.map(str::to_owned),
++                    schema_version,
+                     operations: u32::try_from(change.len).unwrap_or(u32::MAX),
+                 });
+                 let next = change
+@@ -63,6 +67,38 @@ impl History {
+     }
+ }
+ 
++/// The start of sidedb's line in a commit's message (design §2.6), followed by the version.
++const STAMP: &str = "sidedb:v";
++
++/// A commit's message as sidedb writes it: its line with the writer's version, then the application's message.
++pub(crate) fn stamped(version: u32, message: Option<&str>) -> String {
++    match message {
++        Some(message) => format!("{STAMP}{version}\n{message}"),
++        None => format!("{STAMP}{version}"),
++    }
++}
++
++/// The writer's version and the application's message from a commit's message. A message without sidedb's line, or
++/// with one sidedb didn't write (a version that isn't decimal, signed or with a leading zero, or past `u32`), is all the
++/// application's, at version 0: a message is data from a remote (design §5), and the most a forged one does is
++/// misstate its own commit's version.
++pub(crate) fn unstamped(message: Option<&str>) -> (u32, Option<&str>) {
++    let Some(message) = message else {
++        return (0, None);
++    };
++    let Some(rest) = message.strip_prefix(STAMP) else {
++        return (0, Some(message));
++    };
++    let (number, own) = match rest.split_once('\n') {
++        Some((number, own)) => (number, Some(own)),
++        None => (rest, None),
++    };
++    match number.parse::<u32>() {
++        Ok(version) if version.to_string() == number => (version, own),
++        _ => (0, Some(message)),
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use loro::ExportMode;
+@@ -114,6 +150,51 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn a_stamped_message_splits_into_the_version_and_the_applications_message() {
++        type VersionAndMessage<'a> = (u32, Option<&'a str>);
++        let cases: [(Option<&str>, VersionAndMessage); 12] = [
++            (None, (0, None)),
++            (Some("plain"), (0, Some("plain"))),
++            (Some(""), (0, Some(""))),
++            (Some("sidedb:v0"), (0, None)),
++            (Some("sidedb:v3"), (3, None)),
++            (Some("sidedb:v3\nadd the task"), (3, Some("add the task"))),
++            (Some("sidedb:v3\n"), (3, Some(""))),
++            (Some("sidedb:v3\ntwo\nlines"), (3, Some("two\nlines"))),
++            (Some("sidedb:v4294967295\nx"), (u32::MAX, Some("x"))),
++            // Not sidedb's line: the whole message is the application's
++            (Some("sidedb:v03\nx"), (0, Some("sidedb:v03\nx"))),
++            (Some("sidedb:v-1"), (0, Some("sidedb:v-1"))),
++            (Some("sidedb:v4294967296"), (0, Some("sidedb:v4294967296"))),
++        ];
++        for (message, want) in cases {
++            assert_eq!(unstamped(message), want, "{message:?}");
++        }
++        for (version, message) in [(0, None), (7, None), (7, Some("m")), (2, Some("a\nb"))] {
++            assert_eq!(
++                unstamped(Some(&stamped(version, message))),
++                (version, message)
++            );
++        }
++        assert_eq!(unstamped(Some("sidedb:vx")), (0, Some("sidedb:vx")));
++        assert_eq!(unstamped(Some("sidedb:v+1")), (0, Some("sidedb:v+1")));
++    }
++
++    #[test]
++    fn a_commits_version_and_message_are_read_from_its_stamp() {
++        let doc = LoroDoc::new();
++        commit(&doc, "a", Some(&stamped(2, Some("by sidedb"))));
++        commit(&doc, "b", Some("by hand"));
++        let history = History::of(&doc);
++        let read: Vec<(u32, Option<&str>)> = history
++            .commits
++            .iter()
++            .map(|c| (c.schema_version, c.message.as_deref()))
++            .collect();
++        assert_eq!(read, [(2, Some("by sidedb")), (0, Some("by hand"))]);
++    }
++
+     #[test]
+     fn a_trimmed_document_keeps_only_the_commits_since_its_trim() {
+         let doc = LoroDoc::new();
+diff --git a/src/item.rs b/src/item.rs
+index f22dca1..af3b7b7 100644
+--- a/src/item.rs
++++ b/src/item.rs
+@@ -6,7 +6,10 @@
+ //! - a root container per text, list and counter field, named `text:<field>`, `list:<field>`, `counter:<field>`. Root
+ //!   containers, not containers inside `fields`: two replicas creating the same child container concurrently would
+ //!   keep only one of them, and a root container is the same container on every replica;
+-//! - the root map `links`: link ID → `{rel, target, attrs}`, kept whole, so two replicas adding links keep both.
++//! - the root map `links`: link ID → `{rel, target, attrs}`, kept whole, so two replicas adding links keep both;
++//! - the root map `schema` (design §2.6): one key per version of its kind the item was written or migrated at, its
++//!   decimal number, with that version's floor (the oldest version that may still write it) as the value. Keys only
++//!   accumulate, so a merge keeps the highest; an item without the map is at version 0.
+ 
+ use std::collections::BTreeMap;
+ use std::fmt;
+@@ -20,6 +23,7 @@ use crate::{Error, Kind, Result, Scalar, Value};
+ pub(crate) const ITEM: &str = "item";
+ pub(crate) const FIELDS: &str = "fields";
+ pub(crate) const LINKS: &str = "links";
++pub(crate) const SCHEMA: &str = "schema";
+ pub(crate) const TEXT_PREFIX: &str = "text:";
+ pub(crate) const LIST_PREFIX: &str = "list:";
+ pub(crate) const COUNTER_PREFIX: &str = "counter:";
+@@ -84,9 +88,23 @@ pub struct Item {
+     deleted: bool,
+     fields: BTreeMap<String, Value>,
+     links: BTreeMap<LinkId, Link>,
++    version: u32,
++    floor: u32,
+ }
+ 
+ impl Item {
++    /// The version of its kind it was last written or migrated at (design §2.6); 0 for an item that records none.
++    #[must_use]
++    pub fn schema_version(&self) -> u32 {
++        self.version
++    }
++
++    /// The oldest version of its kind that may write it: its version's floor, as the application that wrote that
++    /// version declared it ([`KindSchema::writable_from`](crate::KindSchema::writable_from)).
++    #[must_use]
++    pub fn writable_from(&self) -> u32 {
++        self.floor
++    }
+     #[must_use]
+     pub fn id(&self) -> ItemId {
+         self.id
+@@ -134,6 +152,10 @@ impl Item {
+         }
+         let kind = Kind::new(meta.get("kind").and_then(as_str).ok_or_else(malformed)?);
+         let deleted = matches!(meta.get("deleted"), Some(LoroValue::Bool(true)));
++        let (version, floor) = match roots.get(SCHEMA) {
++            None => (0, 0),
++            Some(value) => read_versions(value).ok_or_else(malformed)?,
++        };
+ 
+         let mut fields = BTreeMap::new();
+         for (name, value) in roots.iter() {
+@@ -173,10 +195,38 @@ impl Item {
+             deleted,
+             fields,
+             links,
++            version,
++            floor,
+         })
+     }
+ }
+ 
++/// The item's version and its floor from its `schema` map: the highest key, and that key's value. `None` when the map
++/// isn't one, or holds a key that isn't a version written as sidedb writes it (decimal, no sign, no leading zero) or a
++/// value that isn't a version at most its key: data from a remote, checked before it's trusted (design §5).
++fn read_versions(value: &LoroValue) -> Option<(u32, u32)> {
++    let mut highest = (0, 0);
++    for (key, floor) in as_map(value)?.iter() {
++        let version: u32 = key.parse().ok()?;
++        if version.to_string() != *key {
++            return None;
++        }
++        let LoroValue::I64(floor) = floor else {
++            return None;
++        };
++        let floor = u32::try_from(*floor).ok().filter(|f| *f <= version)?;
++        if version >= highest.0 {
++            highest = (version, floor);
++        }
++    }
++    Some(highest)
++}
++
++/// The `schema` map's entry for `version` with its `floor`, as [`read_versions`] reads it back.
++pub(crate) fn version_entry(version: u32, floor: u32) -> (String, LoroValue) {
++    (version.to_string(), LoroValue::I64(i64::from(floor)))
++}
++
+ pub(crate) fn link_value(link: &Link) -> LoroValue {
+     let attrs = Scalar::Map(link.attrs.clone());
+     Scalar::Map(BTreeMap::from([
+@@ -346,4 +396,99 @@ mod tests {
+             );
+         }
+     }
++
++    /// A task's document whose `schema` map holds `entries`
++    /// A `schema` map's entries, as a test writes them
++    type Entries<'a> = &'a [(&'a str, LoroValue)];
++
++    fn versioned(id: ItemId, entries: Entries) -> LoroDoc {
++        let doc = LoroDoc::new();
++        let meta = doc.get_map(ITEM);
++        meta.insert("id", id.to_string()).unwrap();
++        meta.insert("kind", "task").unwrap();
++        let schema = doc.get_map(SCHEMA);
++        for (key, value) in entries {
++            schema.insert(key, value.clone()).unwrap();
++        }
++        doc
++    }
++
++    #[test]
++    fn an_items_version_is_its_highest_key_and_its_floor_that_keys_value() {
++        let id = ItemId::generate();
++        let cases: [(Entries, (u32, u32)); 6] = [
++            (&[], (0, 0)),
++            (&[("0", LoroValue::I64(0))], (0, 0)),
++            (&[("1", LoroValue::I64(1))], (1, 1)),
++            (&[("3", LoroValue::I64(1))], (3, 1)),
++            // Keys accumulate as an item is migrated: the highest decides, compared as numbers, not as text
++            (
++                &[
++                    ("1", LoroValue::I64(1)),
++                    ("10", LoroValue::I64(4)),
++                    ("9", LoroValue::I64(9)),
++                ],
++                (10, 4),
++            ),
++            (&[("4294967295", LoroValue::I64(0))], (u32::MAX, 0)),
++        ];
++        for (entries, want) in cases {
++            let item = Item::read(id, &versioned(id, entries)).unwrap();
++            assert_eq!(
++                (item.schema_version(), item.writable_from()),
++                want,
++                "{entries:?}"
++            );
++        }
++    }
++
++    #[test]
++    fn a_schema_map_that_isnt_as_sidedb_writes_it_is_malformed() {
++        let id = ItemId::generate();
++        let cases: [(&str, Entries); 12] = [
++            ("a key that isn't a number", &[("two", LoroValue::I64(1))]),
++            ("an empty key", &[("", LoroValue::I64(0))]),
++            ("a negative key", &[("-1", LoroValue::I64(0))]),
++            ("a signed key", &[("+2", LoroValue::I64(1))]),
++            ("a leading zero", &[("02", LoroValue::I64(1))]),
++            ("a key past u32", &[("4294967296", LoroValue::I64(1))]),
++            (
++                "a value that isn't a number",
++                &[("2", LoroValue::Bool(true))],
++            ),
++            ("a value as text", &[("2", LoroValue::String("1".into()))]),
++            ("a float value", &[("2", LoroValue::Double(1.0))]),
++            ("a negative value", &[("2", LoroValue::I64(-1))]),
++            ("a value above its key", &[("2", LoroValue::I64(3))]),
++            (
++                "one bad key among good ones",
++                &[("1", LoroValue::I64(1)), ("x", LoroValue::I64(1))],
++            ),
++        ];
++        let read: Vec<&str> = cases
++            .into_iter()
++            // Reading fails only as `MalformedDocument`: the other tests above say so
++            .filter(|(_, entries)| Item::read(id, &versioned(id, entries)).is_ok())
++            .map(|(case, _)| case)
++            .collect();
++        assert_eq!(read, Vec::<&str>::new(), "read as an item");
++        // The root holds a list named `schema`, not a map
++        let doc = LoroDoc::new();
++        let meta = doc.get_map(ITEM);
++        meta.insert("id", id.to_string()).unwrap();
++        meta.insert("kind", "task").unwrap();
++        doc.get_list(SCHEMA).push(1).unwrap();
++        assert!(matches!(
++            Item::read(id, &doc),
++            Err(Error::MalformedDocument(_))
++        ));
++    }
++
++    #[test]
++    fn a_version_entry_reads_back() {
++        let id = ItemId::generate();
++        let (key, value) = version_entry(7, 2);
++        let item = Item::read(id, &versioned(id, &[(&key, value)])).unwrap();
++        assert_eq!((item.schema_version(), item.writable_from()), (7, 2));
++    }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 76df6fc..2d7f956 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -32,6 +32,9 @@
+ //! - **A link** is a typed edge to another item, with its own [`LinkId`], so links two replicas add are both kept.
+ //! - **A schema** ([`Schema`]) says which kinds exist and which fields and links each has, and which are indexed and
+ //!   searched. A write it doesn't allow is refused. Fields a newer schema wrote are carried through untouched.
++//! - **A kind's version** ([`KindSchema::version`]) is recorded in every item and every commit sidedb writes. An item
++//!   a newer application wrote is read, and written only by an application at its floor or later
++//!   ([`KindSchema::writable_from`]); otherwise [`Error::NewerItem`].
+ //! - **A [`Change`]** is one commit: its fields, links and an optional message, kept in the item's [`History`].
+ //! - **Derived data**: a [`Hook`] the application sets on the schema computes fields and [`Event`]s from an item and
+ //!   its linked neighbors, after every write and merge. They're stored in the index, never in the document, so every
+@@ -85,15 +88,17 @@
+ //!
+ //! ```json
+ //! {"sidedb_export":1,"items":[
+-//! {"id":"…","kind":"task","deleted":false,"fields":{"title":"…","votes":2.0},"links":[{"id":"…","rel":"depends_on","target":"…","attrs":{}}],"history":{"commits":3,"peers":2,"first":1765843200000,"last":1765843260000,"trimmed":false}}
++//! {"id":"…","kind":"task","deleted":false,"schema_version":2,"fields":{"title":"…","votes":2.0},"links":[{"id":"…","rel":"depends_on","target":"…","attrs":{}}],"history":{"commits":3,"peers":2,"first":1765843200000,"last":1765843260000,"trimmed":false}}
+ //! ]}
+ //! ```
+ //!
+ //! - Items come in creation order, deleted ones included.
+ //! - A field's value is its JSON: a scalar as itself, text as a string, a list as an array, a counter as a number.
+ //!   The schema says which. A float that isn't finite is `null`.
++//! - `schema_version` is the version of its kind the item was last written or migrated at, 0 when it records none.
+ //! - `first` and `last` are the history's first and last commit times in milliseconds since the Unix epoch, or `null`
+-//!   when none was recorded. A change in a field's meaning would be a new `sidedb_export` number.
++//!   when none was recorded. A change in a field's meaning would be a new `sidedb_export` number; a field added, as
++//!   `schema_version` was in 0.1, isn't.
+ 
+ mod change;
+ mod clock;
+diff --git a/src/schema.rs b/src/schema.rs
+index 68d52a8..a660e54 100644
+--- a/src/schema.rs
++++ b/src/schema.rs
+@@ -55,6 +55,8 @@ pub struct KindSchema {
+     indexed: BTreeSet<String>,
+     searched: BTreeSet<String>,
+     derived: BTreeSet<String>,
++    version: u32,
++    writable_from: Option<u32>,
+ }
+ 
+ impl KindSchema {
+@@ -63,6 +65,37 @@ impl KindSchema {
+         Self::default()
+     }
+ 
++    /// The kind's version (design §2.6), 0 when not set: written into every item of the kind sidedb creates or
++    /// migrates, and into every commit's message. Raise it when the kind's shape changes, with a
++    /// [`Hook::migrate`](crate::Hook) step to bring each item there.
++    #[must_use]
++    pub fn version(mut self, version: u32) -> Self {
++        self.version = version;
++        self
++    }
++
++    /// The oldest version of the kind that may still write an item at this version: the application's promise that
++    /// its migration steps absorb what that version writes (design §2.6). The version itself when not set, so an older
++    /// application writes no item a newer one wrote; a value above the version counts as the version.
++    #[must_use]
++    pub fn writable_from(mut self, version: u32) -> Self {
++        self.writable_from = Some(version);
++        self
++    }
++
++    /// The version set with [`KindSchema::version`].
++    #[must_use]
++    pub fn schema_version(&self) -> u32 {
++        self.version
++    }
++
++    /// The oldest version that may write an item at this version: [`KindSchema::writable_from`], at most the version.
++    #[must_use]
++    pub fn floor(&self) -> u32 {
++        self.writable_from
++            .map_or(self.version, |m| m.min(self.version))
++    }
++
+     #[must_use]
+     pub fn field(mut self, name: impl Into<String>, field_type: FieldType) -> Self {
+         self.fields.insert(name.into(), field_type);
+@@ -221,6 +254,17 @@ mod tests {
+         assert_eq!(task.link_targets("blocks"), None);
+     }
+ 
++    #[test]
++    fn a_kinds_floor_is_its_writable_from_at_most_its_version() {
++        let floor = |schema: KindSchema| (schema.schema_version(), schema.floor());
++        assert_eq!(floor(KindSchema::new()), (0, 0));
++        assert_eq!(floor(KindSchema::new().version(3)), (3, 3));
++        assert_eq!(floor(KindSchema::new().version(3).writable_from(1)), (3, 1));
++        assert_eq!(floor(KindSchema::new().version(3).writable_from(3)), (3, 3));
++        assert_eq!(floor(KindSchema::new().version(3).writable_from(9)), (3, 3));
++        assert_eq!(floor(KindSchema::new().writable_from(0)), (0, 0));
++    }
++
+     #[test]
+     fn a_schema_finds_only_registered_kinds() {
+         let schema = Schema::new().kind("task", KindSchema::new());
+diff --git a/src/store.rs b/src/store.rs
+index 1ca4f2c..7957c26 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -17,7 +17,9 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
+ 
+ use crate::change::{ChangeTarget, FieldOp};
+ use crate::clock::{Clock, SystemClock};
+-use crate::item::{self, COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, Link, TEXT_PREFIX};
++use crate::item::{
++    self, COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, Link, SCHEMA, TEXT_PREFIX,
++};
+ use crate::query::{Direction, Edge, Query};
+ use crate::{Change, Error, Item, ItemId, Kind, KindSchema, Result, Schema};
+ 
+@@ -220,6 +222,8 @@ impl Store {
+     /// - [`Error::UnknownRelation`] or [`Error::LinkTargetKind`] for a link the kind doesn't allow; a target this
+     ///   replica doesn't have yet is allowed, since a sync may bring it;
+     /// - [`Error::UnknownLink`] for removing a link the item doesn't have;
++    /// - [`Error::NewerItem`] for an item a newer application wrote, which this one's version of its kind may not
++    ///   write (design §2.6);
+     /// - [`Error::NewerLoro`] for a store a later Loro wrote: it's read, never written.
+     pub fn put(&mut self, change: Change) -> Result<ItemId> {
+         let mut ids = self.put_all([change])?;
+@@ -358,17 +362,28 @@ fn put_in(
+     change: Change,
+     changed: &mut BTreeSet<ItemId>,
+ ) -> Result<ItemId> {
+-    let (id, doc, kind) = match &change.target {
+-        ChangeTarget::Create(kind) => (ItemId::generate(), LoroDoc::new(), kind.clone()),
++    let (id, doc, kind, current) = match &change.target {
++        ChangeTarget::Create(kind) => (ItemId::generate(), LoroDoc::new(), kind.clone(), None),
+         ChangeTarget::Update(id) => {
+             let doc = db::load(tx, *id)?.ok_or(Error::ItemNotFound(*id))?;
+-            let kind = Item::read(*id, &doc)?.kind().clone();
+-            (*id, doc, kind)
++            let item = Item::read(*id, &doc)?;
++            (*id, doc, item.kind().clone(), Some(item))
+         }
+     };
+     let kind_schema = schema
+         .get(&kind)
+         .ok_or_else(|| Error::UnknownKind(kind.clone()))?;
++    if let Some(item) = &current
++        && item.writable_from() > kind_schema.schema_version()
++    {
++        return Err(Error::NewerItem {
++            item: id,
++            kind,
++            item_version: item.schema_version(),
++            writable_from: item.writable_from(),
++            schema_version: kind_schema.schema_version(),
++        });
++    }
+     check(tx, id, &kind, kind_schema, &doc, &change.ops)?;
+     let loaded = matches!(change.target, ChangeTarget::Update(_)).then(|| doc.oplog_vv());
+ 
+@@ -377,13 +392,20 @@ fn put_in(
+         let meta = doc.get_map(ITEM);
+         meta.insert("id", id.to_string())?;
+         meta.insert("kind", kind.as_str())?;
++        if kind_schema.schema_version() > 0 {
++            let (key, floor) =
++                item::version_entry(kind_schema.schema_version(), kind_schema.floor());
++            doc.get_map(SCHEMA).insert(&key, floor)?;
++        }
+     }
+     for op in change.ops {
+         apply(&doc, op)?;
+     }
+-    if let Some(message) = &change.message {
+-        doc.set_next_commit_message(message);
+-    }
++    // Every commit says which version of the kind wrote it, so a merge can tell an older writer's (design §2.6)
++    doc.set_next_commit_message(&crate::history::stamped(
++        kind_schema.schema_version(),
++        change.message.as_deref(),
++    ));
+     // Its time, for the history (to the second, as Loro keeps it), from the store's clock
+     doc.set_record_timestamp(true);
+     doc.set_next_commit_timestamp(committer.seconds);
+diff --git a/src/store/index.rs b/src/store/index.rs
+index 88961b4..3342b5a 100644
+--- a/src/store/index.rs
++++ b/src/store/index.rs
+@@ -1,7 +1,8 @@
+ //! The index (design §2.4): derived from the documents, never synced, and rebuilt from them whenever it's missing or
+ //! was built for another schema's indexed and searched fields.
+ //!
+-//! - `item_index`: each item's kind and tombstone;
++//! - `item_index`: each item's kind, tombstone and schema version (design §2.6), so the items a migration is due
++//!   for are one lookup;
+ //! - `field_index`: one row per indexed field with a value;
+ //! - `link_index`: each link, looked up from either end;
+ //! - `search`: FTS5, contentless: it keeps the words' index but not the text, which the documents hold. Measured on
+@@ -20,16 +21,18 @@ use crate::{
+ };
+ 
+ /// The index's own format: a change to its tables or to what it stores bumps it, and every index is rebuilt.
+-const INDEX_FORMAT: u32 = 2;
++const INDEX_FORMAT: u32 = 3;
+ 
+ const TABLES: &str = "
+     CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+     CREATE TABLE item_index (
+         id TEXT PRIMARY KEY REFERENCES items (id),
+         kind TEXT NOT NULL,
+-        deleted INTEGER NOT NULL
++        deleted INTEGER NOT NULL,
++        version INTEGER NOT NULL
+     ) STRICT;
+     CREATE INDEX item_index_kind ON item_index (kind, deleted, id);
++    CREATE INDEX item_index_version ON item_index (kind, version);
+     CREATE TABLE field_index (
+         item TEXT NOT NULL REFERENCES items (id),
+         field TEXT NOT NULL,
+@@ -144,9 +147,15 @@ pub(crate) fn write(
+         tx.execute(&format!("DELETE FROM {table} WHERE item = ?1"), [&key])?;
+     }
+     tx.execute(
+-        "INSERT INTO item_index (id, kind, deleted) VALUES (?1, ?2, ?3)
+-         ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, deleted = excluded.deleted",
+-        params![key, item.kind().as_str(), item.is_deleted()],
++        "INSERT INTO item_index (id, kind, deleted, version) VALUES (?1, ?2, ?3, ?4)
++         ON CONFLICT (id) DO UPDATE
++         SET kind = excluded.kind, deleted = excluded.deleted, version = excluded.version",
++        params![
++            key,
++            item.kind().as_str(),
++            item.is_deleted(),
++            item.schema_version()
++        ],
+     )?;
+     for (link, edge) in item.links() {
+         tx.execute(
+diff --git a/src/store/tests.rs b/src/store/tests.rs
+index 336c816..31abf60 100644
+--- a/src/store/tests.rs
++++ b/src/store/tests.rs
+@@ -648,7 +648,16 @@ fn the_message_is_kept_in_the_history() {
+     let change = doc
+         .get_change(doc.oplog_frontiers().as_single().unwrap())
+         .unwrap();
+-    assert_eq!(change.message.as_deref(), Some("create the task"));
++    // In the document, after sidedb's line with the writer's version; in the history, the application's alone
++    assert_eq!(
++        change.message.as_deref(),
++        Some("sidedb:v0\ncreate the task")
++    );
++    let commit = &store.history(id).unwrap().unwrap().commits[0];
++    assert_eq!(
++        (commit.schema_version, commit.message.as_deref()),
++        (0, Some("create the task"))
++    );
+ }
+ 
+ #[test]
+@@ -920,21 +929,21 @@ fn every_item_is_exported_with_its_fields_links_and_history() {
+     assert_eq!(
+         lines[1],
+         format!(
+-            "{{\"id\":\"{first}\",\"kind\":\"task\",\"deleted\":false,\"fields\":{{\"description\":\"Line one\\nline two\",\"status\":\"todo\",\"title\":\"Say \\\"hi\\\"\"}},\"links\":[],{},",
++            "{{\"id\":\"{first}\",\"kind\":\"task\",\"deleted\":false,\"schema_version\":0,\"fields\":{{\"description\":\"Line one\\nline two\",\"status\":\"todo\",\"title\":\"Say \\\"hi\\\"\"}},\"links\":[],{},",
+             history(first)
+         )
+     );
+     assert_eq!(
+         lines[2],
+         format!(
+-            "{{\"id\":\"{second}\",\"kind\":\"task\",\"deleted\":true,\"fields\":{{\"notes\":[7],\"title\":\"Second\",\"votes\":2.5}},\"links\":[{{\"id\":\"{link}\",\"rel\":\"depends_on\",\"target\":\"{first}\",\"attrs\":{{}}}}],{},",
++            "{{\"id\":\"{second}\",\"kind\":\"task\",\"deleted\":true,\"schema_version\":0,\"fields\":{{\"notes\":[7],\"title\":\"Second\",\"votes\":2.5}},\"links\":[{{\"id\":\"{link}\",\"rel\":\"depends_on\",\"target\":\"{first}\",\"attrs\":{{}}}}],{},",
+             history(second)
+         )
+     );
+     assert_eq!(
+         lines[3],
+         format!(
+-            "{{\"id\":\"{review}\",\"kind\":\"review\",\"deleted\":false,\"fields\":{{\"title\":\"R\"}},\"links\":[],{}",
++            "{{\"id\":\"{review}\",\"kind\":\"review\",\"deleted\":false,\"schema_version\":0,\"fields\":{{\"title\":\"R\"}},\"links\":[],{}",
+             history(review)
+         )
+     );
+@@ -1040,3 +1049,203 @@ fn a_read_only_open_refuses_what_it_cant_read_as_is() {
+     ));
+     std::fs::remove_dir_all(dir).unwrap();
+ }
++
++/// The test schema's task kind at `version`, writable from `floor` (`None`: not set)
++fn task_schema_at(version: u32, floor: Option<u32>) -> Schema {
++    let mut task = KindSchema::new()
++        .field("title", FieldType::Scalar)
++        .field("status", FieldType::Scalar)
++        .version(version);
++    if let Some(floor) = floor {
++        task = task.writable_from(floor);
++    }
++    Schema::new().kind("task", task)
++}
++
++fn versions(store: &Store, id: ItemId) -> (u32, u32) {
++    let item = store.get(id).unwrap().unwrap();
++    (item.schema_version(), item.writable_from())
++}
++
++fn index_version(store: &Store, id: ItemId) -> i64 {
++    store
++        .conn
++        .query_row(
++            "SELECT version FROM item_index WHERE id = ?1",
++            [id.to_string()],
++            |r| r.get(0),
++        )
++        .unwrap()
++}
++
++#[test]
++fn a_created_item_records_its_kinds_version_and_floor() {
++    let cases: [(u32, Option<u32>, (u32, u32)); 5] = [
++        (0, None, (0, 0)),
++        (1, None, (1, 1)),
++        (3, None, (3, 3)),
++        (3, Some(1), (3, 1)),
++        (3, Some(7), (3, 3)),
++    ];
++    for (version, floor, want) in cases {
++        let mut store = memory(task_schema_at(version, floor));
++        let id = store.put(Change::create("task").set("title", "T")).unwrap();
++        assert_eq!(versions(&store, id), want, "{version} {floor:?}");
++        assert_eq!(index_version(&store, id), i64::from(want.0));
++    }
++    // Version 0 writes no map at all: the document is as sidedb wrote it before versions
++    let mut store = memory(task_schema_at(0, None));
++    let id = store.put(Change::create("task")).unwrap();
++    let doc = load(&store.snapshot(id)).unwrap();
++    let LoroValue::Map(roots) = doc.get_deep_value() else {
++        panic!()
++    };
++    assert!(roots.get(SCHEMA).is_none());
++}
++
++#[test]
++fn every_commit_records_the_writers_version() {
++    let mut store = memory(task_schema_at(2, None));
++    let id = store
++        .put(Change::create("task").set("title", "T").message("add"))
++        .unwrap();
++    store.put(Change::update(id).set("status", "done")).unwrap();
++    let commits: Vec<(u32, Option<String>)> = store
++        .history(id)
++        .unwrap()
++        .unwrap()
++        .commits
++        .into_iter()
++        .map(|c| (c.schema_version, c.message))
++        .collect();
++    assert_eq!(commits, [(2, Some("add".to_owned())), (2, None)]);
++}
++
++#[test]
++fn an_update_leaves_the_items_version_as_it_was() {
++    // An item at version 1, updated by an application at version 3: it keeps its version until a migration moves it
++    let mut old = memory(task_schema_at(1, None));
++    let id = old.put(Change::create("task").set("title", "T")).unwrap();
++    let mut new = replica_of(&old, id, task_schema_at(3, None));
++    new.put(Change::update(id).set("status", "done")).unwrap();
++    assert_eq!(versions(&new, id), (1, 1));
++    let last = new.history(id).unwrap().unwrap().commits.pop().unwrap();
++    assert_eq!(last.schema_version, 3);
++}
++
++#[test]
++fn an_item_is_written_only_by_an_application_at_its_floor_or_later() {
++    // (the item's version, its floor; the writer's version, whether its write is refused)
++    let cases: [((u32, Option<u32>), u32, bool); 7] = [
++        ((2, None), 1, true),
++        ((2, None), 2, false),
++        ((2, None), 3, false),
++        ((2, Some(1)), 1, false),
++        ((2, Some(1)), 0, true),
++        ((3, Some(2)), 1, true),
++        ((0, None), 0, false),
++    ];
++    for ((version, floor), writer, refused) in cases {
++        let mut newer = memory(task_schema_at(version, floor));
++        let id = newer.put(Change::create("task").set("title", "T")).unwrap();
++        let mut older = replica_of(&newer, id, task_schema_at(writer, None));
++        let result = older.put(Change::update(id).set("status", "done"));
++        assert_eq!(result.is_err(), refused, "{version} {floor:?} by {writer}");
++        if refused {
++            let item_floor = floor.unwrap_or(version);
++            assert!(
++                matches!(
++                    result,
++                    Err(Error::NewerItem { item, ref kind, item_version, writable_from, schema_version })
++                        if item == id && kind.as_str() == "task" && item_version == version
++                            && writable_from == item_floor && schema_version == writer
++                ),
++                "{result:?}"
++            );
++            assert_eq!(field(&older, id, "status"), None, "nothing written");
++        }
++    }
++}
++
++#[test]
++fn a_refusal_names_both_versions_and_says_to_upgrade() {
++    let mut newer = memory(task_schema_at(3, Some(2)));
++    let id = newer.put(Change::create("task")).unwrap();
++    let mut older = replica_of(&newer, id, task_schema_at(1, None));
++    let message = older
++        .put(Change::update(id).delete())
++        .unwrap_err()
++        .to_string();
++    assert_eq!(
++        message,
++        format!(
++            "item {id} is a task at version 3, writable from version 2: this application's task is version 1; upgrade it to change the item"
++        )
++    );
++}
++
++#[test]
++fn a_refused_newer_item_refuses_the_whole_batch() {
++    let mut newer = memory(task_schema_at(2, None));
++    let id = newer.put(Change::create("task")).unwrap();
++    let mut older = replica_of(&newer, id, task_schema_at(1, None));
++    let result = older.put_all([
++        Change::create("task").set("title", "written first"),
++        Change::update(id).set("title", "refused"),
++    ]);
++    assert!(matches!(result, Err(Error::NewerItem { .. })));
++    assert_eq!(older.query(&Query::kind("task")).unwrap(), [id]);
++}
++
++#[test]
++fn an_item_newer_than_the_application_is_read_queried_and_merged() {
++    let indexed = |version| {
++        Schema::new().kind(
++            "task",
++            KindSchema::new()
++                .field("title", FieldType::Scalar)
++                .field("status", FieldType::Scalar)
++                .index("status")
++                .search("title")
++                .version(version),
++        )
++    };
++    let mut newer = memory(indexed(2));
++    let id = newer
++        .put(
++            Change::create("task")
++                .set("title", "Upgrade")
++                .set("status", "todo"),
++        )
++        .unwrap();
++    let mut older = replica_of(&newer, id, indexed(1));
++    assert_eq!(versions(&older, id), (2, 2));
++    assert_eq!(
++        older
++            .query(&Query::kind("task").eq("status", "todo"))
++            .unwrap(),
++        [id]
++    );
++    assert_eq!(older.search("upgrade").unwrap(), [id]);
++    assert_eq!(index_version(&older, id), 2);
++    // The newer replica writes on, and the older one merges it
++    newer.put(Change::update(id).set("status", "done")).unwrap();
++    older.merge(id, &newer.snapshot(id)).unwrap().unwrap();
++    assert_eq!(field(&older, id, "status"), scalar("done"));
++}
++
++#[test]
++fn a_document_with_a_malformed_schema_map_is_refused_on_merge() {
++    let mut store = memory(task_schema_at(1, None));
++    let id = store.put(Change::create("task")).unwrap();
++    let doc = load(&store.snapshot(id)).unwrap();
++    doc.get_map(SCHEMA).insert("1", "not a version").unwrap();
++    doc.commit();
++    let bytes = doc.export(loro::ExportMode::snapshot()).unwrap();
++    let mut other = memory(task_schema_at(1, None));
++    assert_eq!(
++        other.merge(id, &bytes).unwrap(),
++        Err(crate::Refusal::WrongItem)
++    );
++    assert!(other.get(id).unwrap().is_none());
++}
+diff --git a/tests/encoding_fixtures.rs b/tests/encoding_fixtures.rs
+index 9b040fb..5a054ab 100644
+--- a/tests/encoding_fixtures.rs
++++ b/tests/encoding_fixtures.rs
+@@ -44,6 +44,15 @@ fn dump(item: &Item) -> String {
+     let _ = writeln!(out, "id {}", item.id());
+     let _ = writeln!(out, "kind {}", item.kind());
+     let _ = writeln!(out, "deleted {}", item.is_deleted());
++    // Only for an item that records a version (design §2.6), so the fixtures written before versions read as they were
++    if item.schema_version() > 0 {
++        let _ = writeln!(
++            out,
++            "schema {} writable from {}",
++            item.schema_version(),
++            item.writable_from()
++        );
++    }
+     let fields: BTreeMap<&str, String> = item
+         .fields()
+         .map(|(name, value)| (name, format!("{value:?}")))
+@@ -271,6 +280,38 @@ fn write_fixtures_for_the_pinned_loro() {
+     std::fs::remove_dir_all(work).unwrap();
+ }
+ 
++#[test]
++#[ignore = "writes the versioned item's fixture once: run by hand when it's missing"]
++fn write_the_versioned_fixture_for_the_pinned_loro() {
++    let dir = fixtures().join(format!("loro-{}", loro::LORO_VERSION));
++    assert!(
++        !dir.join("versioned.loro").exists(),
++        "the versioned fixture exists: fixtures are never rewritten"
++    );
++    let versioned = Schema::new().kind(
++        "task",
++        KindSchema::new()
++            .field("title", FieldType::Scalar)
++            .field("status", FieldType::Scalar)
++            .version(2)
++            .writable_from(1),
++    );
++    let mut store = Store::in_memory(versioned).unwrap();
++    let id = store
++        .put(
++            Change::create("task")
++                .set("title", "Versioned")
++                .message("created at version 2"),
++        )
++        .unwrap();
++    store.put(Change::update(id).set("status", "todo")).unwrap();
++    let work = temp("versioned");
++    let mut folder = FolderTransport::new(&work);
++    store.sync(&mut folder).unwrap();
++    write_case(&dir, "versioned", &document_in(&work, id), &store, id);
++    std::fs::remove_dir_all(work).unwrap();
++}
++
+ /// Writes `<case>.loro`, the document, and `<case>.txt`, the item as `store` reads it
+ fn write_case(dir: &Path, case: &str, bytes: &[u8], store: &Store, id: ItemId) {
+     std::fs::write(dir.join(format!("{case}.loro")), bytes).unwrap();
+diff --git a/tests/fixtures/loro-1.21.1/versioned.loro b/tests/fixtures/loro-1.21.1/versioned.loro
+new file mode 100644
+index 0000000..0a9c969
+Binary files /dev/null and b/tests/fixtures/loro-1.21.1/versioned.loro differ
+diff --git a/tests/fixtures/loro-1.21.1/versioned.txt b/tests/fixtures/loro-1.21.1/versioned.txt
+new file mode 100644
+index 0000000..b6ca814
+--- /dev/null
++++ b/tests/fixtures/loro-1.21.1/versioned.txt
+@@ -0,0 +1,6 @@
++id 01a27dc7-48a9-744c-ab7c-4584ebf0898c
++kind task
++deleted false
++schema 2 writable from 1
++field status Scalar(String("todo"))
++field title Scalar(String("Versioned"))

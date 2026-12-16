@@ -1,0 +1,87 @@
+{
+  "number": 1,
+  "kind": {
+    "kind": "range",
+    "base": "7173b9abc8d6d68e65fbe82afba6c7e4bd1cd720",
+    "head": "8bb1c8a48d34b7d63775adde011bc758b838b219"
+  },
+  "files": [
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "fuzz/Cargo.lock",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "fuzz/src/lib.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/error.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/export.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/history.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/item.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/lib.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/schema.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/index.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/encoding_fixtures.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/fixtures/loro-1.21.1/versioned.loro",
+      "status": "added",
+      "binary": true
+    },
+    {
+      "path": "tests/fixtures/loro-1.21.1/versioned.txt",
+      "status": "added",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T07:38:05Z"
+}
