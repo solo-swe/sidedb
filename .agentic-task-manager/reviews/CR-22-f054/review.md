@@ -2,12 +2,12 @@
 id = "01a27e40-d8b8-75f6-a8bf-f9d6e70ff054"
 number = 22
 title = "Changes API: the change log, the cursor, the sync policy and Store::changes"
-status = "open"
+status = "approved"
 tasks = ["SDB-35"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T09:48:28Z
-updated = 2026-12-16T09:48:28Z
+updated = 2026-12-16T17:01:06Z
 +++
 
 ## What changed

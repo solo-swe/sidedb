@@ -2,12 +2,12 @@
 id = "01a27e49-be3c-75ed-b83b-857b6fd46417"
 number = 23
 title = "Sidelist: the web example page, quick add and its security headers"
-status = "open"
+status = "approved"
 tasks = ["SDB-25"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T09:58:11Z
-updated = 2026-12-16T09:58:11Z
+updated = 2026-12-16T17:02:05Z
 +++
 
 ## What changed

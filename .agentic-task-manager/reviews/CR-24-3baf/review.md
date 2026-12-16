@@ -2,12 +2,12 @@
 id = "01a27e4c-67b2-7279-8b49-ab30e4293baf"
 number = 24
 title = "The tasks example migrates to lower-case labels (task version 2)"
-status = "open"
+status = "approved"
 tasks = ["SDB-31"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T10:01:06Z
-updated = 2026-12-16T10:01:06Z
+updated = 2026-12-16T17:00:35Z
 +++
 
 ## What changed
