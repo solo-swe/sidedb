@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{DatabaseSummary, delete_with, restore_with, summaries_in};
+use super::{DatabaseSummary, delete_with, open_read_only_named, restore_with, summaries_in};
 use crate::changes::Since;
 use crate::clock::SystemClock;
 use crate::{Change, Error, FieldType, KindSchema, Schema, Store};
@@ -111,7 +111,44 @@ fn a_database_no_application_opened_is_refused_by_name() {
         restore_with(&folder, "ghost", &SystemClock),
         Err(Error::DatabaseNotFound(_))
     ));
+    assert!(matches!(
+        open_read_only_named(&folder, "ghost"),
+        Err(Error::DatabaseNotFound(_))
+    ));
     assert!(!folder.exists());
+}
+
+#[test]
+fn a_database_is_read_by_name_and_its_items_exported_by_id() {
+    let stores = tempdir();
+    let (folder, mut store) = named(&stores, "a", "tasks", 3);
+    let ids: Vec<_> = (0..2)
+        .map(|n| {
+            store
+                .put(Change::create("task").set("title", format!("chosen {n}").as_str()))
+                .unwrap()
+        })
+        .collect();
+    drop(store);
+    let reader = open_read_only_named(&folder, "tasks").unwrap();
+    let exported = |ids: &[crate::ItemId]| {
+        let mut out = Vec::new();
+        reader.export_items(ids, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    // Every item, or the chosen ones once each, in creation order whatever order they're named in
+    assert_eq!(exported(&[]).matches("\"kind\":\"task\"").count(), 5);
+    let chosen = exported(&[ids[1], ids[0], ids[1]]);
+    assert_eq!(chosen.matches("\"kind\":\"task\"").count(), 2);
+    assert!(chosen.find("chosen 0").unwrap() < chosen.find("chosen 1").unwrap());
+    // An ID the database doesn't hold fails before anything is written
+    let missing = crate::ItemId::generate();
+    let mut out = Vec::new();
+    assert!(matches!(
+        reader.export_items(&[ids[0], missing], &mut out),
+        Err(Error::ItemNotFound(id)) if id == missing
+    ));
+    assert_eq!(out, Vec::<u8>::new());
 }
 
 #[test]

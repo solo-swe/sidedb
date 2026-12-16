@@ -8,7 +8,7 @@ use loro::LoroDoc;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use super::deletion::{self, DeletionRecord};
-use super::{Committer, database_in, db};
+use super::{Committer, Store, database_in, db};
 use crate::clock::{Clock, SystemClock};
 use crate::{Error, ItemId, Result};
 
@@ -80,6 +80,14 @@ fn open(folder: &Path, name: &str) -> Result<Connection> {
     let mut conn = Connection::open(database)?;
     db::prepare(&mut conn)?;
     Ok(conn)
+}
+
+/// The store the database `name` keeps in `folder`, opened to read, without its application's schema.
+pub(crate) fn open_read_only_named(folder: &Path, name: &str) -> Result<Store> {
+    if !database_in(folder).is_file() {
+        return Err(Error::DatabaseNotFound(name.to_owned()));
+    }
+    Store::open_read_only(folder)
 }
 
 /// A commit by a peer of its own, now.

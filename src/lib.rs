@@ -150,11 +150,13 @@
 //!
 //! # Reading without Loro
 //!
-//! [`Store::export`] writes every item as JSON: its fields, links and a summary of its history. [`GitRepository`]
-//! writes the same from a git ref, without a store: [`GitRepository::databases`] finds the refs that hold a database
-//! (a `store.json` at their tree's root), and [`GitRepository::export`] reads one, checking each document as a sync
-//! does. It writes nothing. The `sidedb` command (the `sidedb-cli` crate) runs them in a clone:
-//! `sidedb export --json [--db <ref>] [ID ...]`. The format:
+//! [`Store::export`] writes every item as JSON: its fields, links and a summary of its history, and
+//! [`Store::export_items`] the items chosen by ID. [`Store::open_read_only_in_repository`] opens a clone's database by
+//! name to read it, without its application's schema. [`GitRepository`] writes the same from a git ref, without a
+//! store: [`GitRepository::last_sync_of`] and [`GitRepository::database`] find a database's shared history as the
+//! clone's last sync left it, and [`GitRepository::export`] reads it, checking each document as a sync does. It writes
+//! nothing. The `sidedb` command (the `sidedb-cli` crate) runs them in a clone:
+//! `sidedb export --json [--db <name>] [--at <commit or tag>] [ID ...]`. The format:
 //!
 //! ```json
 //! {"sidedb_export":1,"items":[

@@ -117,6 +117,22 @@ impl crate::Store {
         Self::open_named(&folder, name, schema)
     }
 
+    /// Opens the database `name` of the clone at `repo` to read it, without its application's schema, as
+    /// [`Store::open_read_only`] does: what the `sidedb` command exports.
+    ///
+    /// [`Store::open_read_only`]: crate::Store::open_read_only
+    ///
+    /// # Errors
+    /// [`Error::DatabaseNotFound`](crate::Error::DatabaseNotFound) for a name no application opened there; otherwise
+    /// as [`Store::open_read_only`] and [`Store::open_in_repository`](crate::Store::open_in_repository).
+    pub fn open_read_only_in_repository(
+        repo: impl Into<PathBuf>,
+        name: &str,
+    ) -> crate::Result<Self> {
+        let folder = super::store_folder(&GitCommandLine { repo: repo.into() }, name)?;
+        crate::store::open_read_only_named(&folder, name)
+    }
+
     /// The databases applications opened with [`Store::open_in_repository`] in the clone at `repo`, by name: deleted
     /// ones only with `include_deleted` (design §3.6).
     ///

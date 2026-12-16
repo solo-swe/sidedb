@@ -1,65 +1,16 @@
-//! The command's own logic: its arguments, which database it reads, and what it says. Reading the refs is the
-//! library's, unit-tested there against a scripted git; the binary on real git is in `tests/`.
+//! The command's own logic: its arguments, which database it reads, and what it says. Reading a database is the
+//! library's, unit-tested there; the binary on real git is in `tests/`.
 
 use super::*;
 
-fn remote() -> RefSource {
-    RefSource::Remote("origin".into())
-}
-
-fn offline() -> RefSource {
-    RefSource::LastSync("origin".into())
-}
-
-fn message(result: anyhow::Result<usize>) -> String {
-    format!("{:#}", result.unwrap_err())
-}
-
 #[test]
-fn without_db_the_only_database_is_read() {
-    assert_eq!(choose(&["refs/app/data"], None, &remote()).unwrap(), 0);
-}
-
-#[test]
-fn without_db_no_database_or_several_fail_saying_so() {
+fn without_db_the_only_database_is_read_and_none_or_several_fail_saying_so() {
+    assert_eq!(only(&["tasks"]).unwrap(), "tasks");
+    let message = |names: &[&str]| format!("{:#}", only(names).unwrap_err());
+    assert_eq!(message(&[]), "no database in this repository");
     assert_eq!(
-        message(choose(&[], None, &remote())),
-        "no database among the refs of origin"
-    );
-    assert_eq!(
-        message(choose(&[], None, &offline())),
-        "no database among the clone's copy of origin's refs, as its last sync left them (without --offline, the remote is read)"
-    );
-    assert_eq!(
-        message(choose(&["refs/a/data", "refs/b/data"], None, &remote())),
-        "the refs of origin hold several databases, refs/a/data, refs/b/data: name one with --db"
-    );
-}
-
-#[test]
-fn db_names_the_database_read() {
-    let names = ["refs/a/data", "refs/b/data"];
-    for (at, name) in names.iter().enumerate() {
-        assert_eq!(choose(&names, Some(name), &remote()).unwrap(), at);
-    }
-}
-
-#[test]
-fn db_naming_a_ref_that_holds_none_fails_listing_those_that_do() {
-    assert_eq!(
-        message(choose(
-            &["refs/a/data", "refs/b/data"],
-            Some("refs/c/data"),
-            &remote()
-        )),
-        "no database refs/c/data among the refs of origin: there are refs/a/data, refs/b/data"
-    );
-    // The ref's name exactly: no prefix, no short form
-    assert!(choose(&["refs/a/data"], Some("a/data"), &remote()).is_err());
-    assert!(choose(&["refs/a/data"], Some("refs/a"), &remote()).is_err());
-    assert_eq!(
-        message(choose(&[], Some("refs/c/data"), &remote())),
-        "no database refs/c/data: no database among the refs of origin"
+        message(&["notes", "tasks"]),
+        "this repository has several databases, notes, tasks: name one with --db"
     );
 }
 
@@ -112,10 +63,10 @@ fn the_database_commands_take_a_name_and_listdbs_may_include_deleted_ones() {
 #[test]
 fn the_arguments_parse_with_their_defaults() {
     let cli = Cli::try_parse_from(["sidedb", "export", "--json"]).unwrap();
-    let Command::Export { refs, .. } = cli.command else {
+    let Command::Export { db, at, ids, .. } = cli.command else {
         panic!("not an export");
     };
-    assert_eq!(refs.source(), RefSource::Remote("origin".into()));
+    assert_eq!((db, at, ids.len()), (None, None, 0));
 
     let id: ItemId = "0190f0e0-1111-7000-8000-000000000001".parse().unwrap();
     let other: ItemId = "0190f0e0-1111-7000-8000-000000000002".parse().unwrap();
@@ -124,30 +75,22 @@ fn the_arguments_parse_with_their_defaults() {
         "export",
         "--json",
         "--db",
-        "refs/app/data",
+        "tasks",
         &id.to_string(),
         &other.to_string(),
         "-C",
         "clone",
-        "--remote",
-        "upstream",
-        "--offline",
     ])
     .unwrap();
     assert_eq!(cli.folder, PathBuf::from("clone"));
     let Command::Export {
-        json,
-        db,
-        at,
-        ids,
-        refs,
+        json, db, at, ids, ..
     } = cli.command
     else {
         panic!("not an export");
     };
-    assert_eq!(refs.source(), RefSource::LastSync("upstream".into()));
     assert!(json);
-    assert_eq!(db.as_deref(), Some("refs/app/data"));
+    assert_eq!(db.as_deref(), Some("tasks"));
     assert_eq!(at, None);
     assert_eq!(ids, [id, other]);
 }
@@ -170,12 +113,11 @@ fn log_lists_a_hundred_commits_unless_told_otherwise() {
         panic!("not a log");
     };
     assert_eq!((db, limit), (None, 100));
-    let cli =
-        Cli::try_parse_from(["sidedb", "log", "--db", "refs/a/data", "--limit", "3"]).unwrap();
+    let cli = Cli::try_parse_from(["sidedb", "log", "--db", "tasks", "--limit", "3"]).unwrap();
     let Command::Log { db, limit, .. } = cli.command else {
         panic!("not a log");
     };
-    assert_eq!((db.as_deref(), limit), (Some("refs/a/data"), 3));
+    assert_eq!((db.as_deref(), limit), (Some("tasks"), 3));
 }
 
 #[test]
@@ -224,14 +166,17 @@ fn a_time_reads_as_its_utc_date_and_time() {
 
 #[test]
 fn wrong_arguments_are_refused() {
-    let cases: [&[&str]; 17] = [
+    let cases: [&[&str]; 20] = [
         &["sidedb"],
         &["sidedb", "deletedb"],
         &["sidedb", "restoredb"],
         &["sidedb", "deletedb", "a", "b"],
-        // The shared refs are export's and log's: the database commands name a database, not a remote
+        // Every command works on the clone, by a database's name: none takes a remote
         &["sidedb", "listdbs", "--remote", "origin"],
         &["sidedb", "deletedb", "tasks", "--offline"],
+        &["sidedb", "export", "--json", "--remote", "origin"],
+        &["sidedb", "export", "--json", "--offline"],
+        &["sidedb", "log", "--offline"],
         &["sidedb", "listdbs", "--include-deleted", "yes"],
         &["sidedb", "export"],
         &["sidedb", "export", "--yaml"],

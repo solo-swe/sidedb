@@ -17,7 +17,7 @@ mod sync;
 mod watch;
 
 pub use databases::DatabaseSummary;
-pub(crate) use databases::{delete_in, restore_in, summaries_in};
+pub(crate) use databases::{delete_in, open_read_only_named, restore_in, summaries_in};
 pub use revert::RevertReport;
 pub use watch::{Notice, Update, Watch};
 
@@ -242,15 +242,34 @@ impl Store {
     /// [`Error::Io`] when `out` can't be written; [`Error::Sqlite`], [`Error::Loro`] or
     /// [`Error::MalformedDocument`] when an item can't be read.
     pub fn export(&self, out: &mut dyn std::io::Write) -> Result<()> {
+        self.export_items(&[], out)
+    }
+
+    /// Writes the items `ids` as JSON to `out`, as [`Store::export`] does, each once and in creation order; every item
+    /// when `ids` is empty.
+    ///
+    /// # Errors
+    /// [`Error::ItemNotFound`] for the first of `ids` the store doesn't hold, before anything is written; otherwise as
+    /// [`Store::export`].
+    pub fn export_items(&self, ids: &[ItemId], out: &mut dyn std::io::Write) -> Result<()> {
+        let mut chosen: Vec<ItemId> = db::versions(&self.conn)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        if !ids.is_empty() {
+            if let Some(missing) = ids.iter().find(|id| chosen.binary_search(id).is_err()) {
+                return Err(Error::ItemNotFound(*missing));
+            }
+            chosen.retain(|id| ids.contains(id));
+        }
         crate::export::write_header(out)?;
         let mut first = true;
-        for (id, _) in db::versions(&self.conn)? {
-            let Some(doc) = db::load(&self.conn, id)? else {
-                continue;
-            };
-            let item = Item::read(id, &doc)?;
-            crate::export::write_item(out, &item, &crate::History::of(&doc), first)?;
-            first = false;
+        for id in chosen {
+            if let Some(doc) = db::load(&self.conn, id)? {
+                let item = Item::read(id, &doc)?;
+                crate::export::write_item(out, &item, &crate::History::of(&doc), first)?;
+                first = false;
+            }
         }
         crate::export::write_footer(out)?;
         Ok(())

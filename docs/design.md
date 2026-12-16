@@ -983,30 +983,34 @@ for debugging, and what an application's checks read against its schema.
   - Loro may fold a peer's consecutive commits without a message into one.
 
 **The command (SDB-21; CR-25):** `sidedb`, in its own crate (`crates/sidedb-cli`, clap and anyhow), runs in a clone
-and never takes a store's path.
-- **The clone's databases, by name** (§3.6): `sidedb listdbs [--include-deleted]` prints each name the clone's
-  applications opened a store by, with its item count; a deleted one, only with `--include-deleted`, with how many
-  items a restore brings back. `sidedb deletedb <name>` and `sidedb restoredb <name>` delete and restore one.
-- **What a sync shared, on git refs:** `export` and `log` read the refs, with `--remote` and `--offline`, which are
-  theirs alone. There, a database is a ref whose tree holds `store.json` at its root (§3.2); sidedb doesn't fix the
-  ref's name: the application picks it. The database's own record (§3.6, the nil ID) is never exported, counted or
-  logged as an item. Before CR-25, `listdbs` listed these refs, with their format and Loro version.
-- `sidedb export --json [--db <ref>] [ID ...]` prints a database's items, every one without IDs, in the format of
-  `Store::export`. `--db` names the database; without it the only one is read, and none or several fail, saying so.
-  An ID the database doesn't hold fails, naming it, before anything is printed.
-- **Reading never writes:** no push, no replica record, no store file, no ref. Each document gets the checks a sync
-  gives it (§5): one that fails is left out of the export and named on stderr, and the command exits with 1.
-- In the library, `GitRepository::databases` and `GitRepository::export` do the reading, so an application can too.
-- **Where the refs are read from,** and what each costs:
+and never takes a store's path. Every command names a database by the name its application opened it with, and works
+on the clone's own copy, without the network: a user works with a database and its sync, never with remotes or refs.
+A command that reads one takes `--db <name>`; without it the clone's only database is read, and none or several fail,
+saying so.
+- **The clone's databases** (§3.6): `sidedb listdbs [--include-deleted]` prints each name the clone's applications
+  opened a store by, with its item count; a deleted one, only with `--include-deleted`, with how many items a restore
+  brings back. `sidedb deletedb <name>` and `sidedb restoredb <name>` delete and restore one.
+- `sidedb export --json [--db <name>] [ID ...]` prints a database's items, every one without IDs, from the clone's
+  store (`Store::open_read_only_in_repository`, then `Store::export_items`), writes not yet synced included. An ID the
+  database doesn't hold fails, naming it, before anything is printed.
+- `export --at` and `log` read the database's shared history as the clone's last sync left it
+  (`GitRepository::last_sync_of(repo, name)`, then `database(name)`, §3.2's ref); a database that never synced has
+  none, and they say so. The database's own record (§3.6, the nil ID) is never exported, counted or logged as an item.
+- **Reading never writes:** no push, no replica record, no store file, no ref. Each document read from the shared
+  history gets the checks a sync gives it (§5): one that fails is left out of the export and named on stderr, and the
+  command exits with 1.
+- Until CR-25, `export` and `log` read the remote's refs (`--remote`, `--offline`), and `--db` named a ref. The
+  library keeps that reading for an application that wants it: `GitRepository::new` with a `RefSource`,
+  `databases`, `export`, and the table below.
+- **Where the library reads the refs from,** and what each costs:
 
   | Source | How | Cost | Sees |
   |---|---|---|---|
   | The remote (the default; `--remote` names it, `origin` by default, or a URL) | `git ls-remote`, then one `git fetch` of the refs that may hold a database, with no destination ref | two round trips, and the objects the clone lacks; the fetch adds objects to the clone (pruned by git's gc while no ref holds them) and writes no ref, not even `FETCH_HEAD` | the remote as it is now, also from a clone that never synced |
   | The last sync (`--offline`) | `git for-each-ref` on the refs a `GitTransport` fetched (`refs/sidedb/<the remote's hash>/<ref>`), named back as the remote names them | no network, nothing written | the remote as the clone's last sync left it; nothing in a clone that never synced |
 
-  The remote is the default because the command is for looking at what the replicas share: a clone that hasn't
-  synced, or synced long ago, would show a stale or empty answer without saying so. `--offline` is for no network, or
-  to see what this clone last merged.
+  The command reads the last sync: what it shows is what the clone merged, and the sync (§4.1) is what brings it up to
+  date.
 - A remote's refs that may hold a database are those under `refs/`, outside `refs/heads/`, `refs/tags/` and the refs
   hosts keep for reviews and builds (GitHub's `refs/pull/`; GitLab's `refs/merge-requests/`, `refs/keep-around/`,
   `refs/pipelines/`, `refs/environments/`; Gerrit's `refs/changes/`). Each is read with one `git ls-tree`.
@@ -1037,8 +1041,8 @@ names a point and keeps it alive (a forced rewrite of the remote ref would other
     ref's data by mistake. A tag may point anywhere, since naming one is choosing it, but its tree must hold
     `store.json`, like any database.
   - The `GitDatabase` it returns works with `export` as it is: an export at a point is `export(&database_at(…))`.
-- The command: `sidedb log [--db <ref>] [--limit N]`, and `sidedb export --at <commit or tag>`. Both write nothing,
-  like the rest of the command.
+- The command: `sidedb log [--db <name>] [--limit N]`, and `sidedb export --at <commit or tag>`, on the clone's last
+  sync (§4.4). Both write nothing, like the rest of the command.
 
 *As built (SDB-32):*
 - **`DataCommit`** has `id`, `time` (milliseconds, from the commit time), `author`, `email`, `message` and `items`.

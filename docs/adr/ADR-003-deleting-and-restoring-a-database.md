@@ -37,8 +37,8 @@ win would lose what others wrote and hadn't pushed yet.
 - **No purge.** Data that went into a sidedb database can't be erased with sidedb's commands: it stays in the
   replicas, in the remote, and in the git history of the ref sync shares. Erasing it means rewriting the git history
   of every replica and remote, which is beyond sidedb.
-- **`listdbs` now lists the clone's databases.** `export` and `log` still read the refs a sync shared, with
-  `--remote` and `--offline`, which are theirs alone now.
+- **`listdbs` now lists the clone's databases.** `export` and `log` name a database the same way, by name, and read
+  the clone: `--remote` and `--offline` are gone from the command (design §4.4).
 
 ## Consequences
 
