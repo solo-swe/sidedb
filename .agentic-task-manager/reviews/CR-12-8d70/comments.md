@@ -146,7 +146,7 @@
             The README's example uses the API SDB-28 and SDB-29 will add, and the README isn't compiled as a doctest. SDB-31 puts the same migration into the task manager example, where it is compiled and tested.
 
 ## (the review) · round 2 · t2
-- [ ] **Hakan Serce** · 2026-12-16T06:09:19Z · c7
+- [x] **Hakan Serce** · 2026-12-16T06:09:19Z · c7
   Can we use git tagging or commit history to go back in time with the db or is it not possible with refs?
   - **claude:dfa9ff76** · 2026-12-16T06:09:52Z · c8
     Yes, the data is there. Reading it is half built, and going back has to be done as a forward change, never by moving the ref.

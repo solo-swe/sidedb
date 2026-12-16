@@ -2,12 +2,12 @@
 id = "01a27d57-0142-74ea-8091-e943d4278d70"
 number = 12
 title = "Design: schema versions and migrations"
-status = "open"
+status = "approved"
 tasks = ["SDB-27"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T05:33:03Z
-updated = 2026-12-16T06:47:27Z
+updated = 2026-12-16T07:30:48Z
 +++
 
 ## What this is
