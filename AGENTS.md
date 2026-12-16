@@ -44,6 +44,8 @@ From the repository root:
 - `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all`, `cargo deny check`
 - `cargo make fuzz` fuzzes the import, 5 minutes a target (`FUZZ_SECONDS` sets it; by hand, never over 15 minutes);
   it needs a nightly toolchain and cargo-fuzz. `cargo make deny-fuzz` checks the fuzz crate's dependencies
+- `cargo make proptest` runs the merge's property tests with 4,096 cases each (the unit suite runs 64, to stay within
+  its second; `PROPTEST_CASES` sets it). A regression file proptest writes, in `proptest-regressions/`, is committed
 - `cargo publish --dry-run` before a release; publishing is the maintainer's to approve
 - `ci/windows/vm.sh up`, `wait`, `check`, `down`: `cargo make check` on Windows, in this project's own
   [dockur/windows](https://github.com/dockur/windows) VM (Windows 11 LTSC). It needs KVM and access to Docker, and

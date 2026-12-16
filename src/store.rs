@@ -4,6 +4,8 @@
 mod db;
 mod derive;
 mod index;
+#[cfg(test)]
+mod merge_props;
 mod sync;
 
 use std::collections::{BTreeMap, BTreeSet};

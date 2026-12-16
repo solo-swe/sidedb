@@ -40,8 +40,14 @@ thiserror = "2"
 uuid = { version = "1", default-features = false, features = ["v7", "std"] }
 
 # SQLite's C code optimized in debug builds too: tests and timing checks then measure what users get
-[profile.dev.package.libsqlite3-sys]
+# Dependencies optimized in debug builds too: SQLite and Loro unoptimized make the unit tests ten times slower, and
+# sidedb's own code stays unoptimized, so it still debugs as usual
+[profile.dev.package."*"]
 opt-level = 3
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# The merge's property tests (AGENTS.md); no forking or timeouts, so fewer crates
+proptest = { version = "1.12", default-features = false, features = ["std"] }

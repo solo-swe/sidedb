@@ -654,14 +654,14 @@
       "description": "Run `cargo make check` on Windows locally, before CI does.\n\n## Change\n- A compose file in `ci/windows/` for a [dockur/windows](https://github.com/dockur/windows) container of this project's own: its own container name, ports and storage folder, set up from scratch (not copied from another project), so it never collides with another instance.\n- A script that copies the repository into the VM (the shared folder dockur offers) and runs `cargo make check` there, with the toolchain and git installed unattended.\n- AGENTS.md says how to start it, run the checks and stop it.\n\n## Limits\nThe machine is shared with other projects. The VM gets at most 4 CPUs, and it never runs while the macOS VM (SDB-18) or the compose tests (SDB-17) do. Stop it when the checks end.\n\n## Notes\nNeeds KVM and about 30 to 40 GB of disk. The first start downloads Windows from Microsoft and installs it unattended.\n\n## Done when\n`cargo make check` passes in the VM, or what fails on Windows is fixed.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "blocked",
       "dependencies": [],
       "files": [
         "ci/windows/",
         "AGENTS.md"
       ],
       "created_at": "2026-12-16T00:30:43Z",
-      "updated_at": "2026-12-16T00:56:40Z",
+      "updated_at": "2026-12-16T00:59:10Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -678,7 +678,13 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "541c64b98d65273f8a13b9f5b75fb91d1277efee",
+      "waiting_on": "user",
+      "questions": [
+        "My account cannot reach Docker: permission denied on /var/run/docker.sock. The VM setup is committed (541c64b, ci/windows/). Can you give this account Docker access (for example add it to the docker group and start a new login), or run ci/windows/vm.sh up yourself? The same access is needed for SDB-17 (compose tests) and SDB-18 (macOS VM)."
+      ],
+      "blocked_at": "2026-12-16T00:59:10Z"
     },
     {
       "id": "01a27c42-3574-7555-8048-91ab754ce69d",
@@ -691,7 +697,7 @@
       "description": "AGENTS.md's rule: any order of the same changes converges.\n\n## Change\n- `proptest` as a dev-dependency (approved by the user).\n- Generated changes over every field type (scalar, text, list, counter), links, delete and restore, applied on two or three replicas.\n- Properties:\n  - every replica ends with the same item, whatever order the documents are exchanged in;\n  - a sync applied twice changes nothing;\n  - the index agrees with the documents after every merge.\n\n## Done when\nThe properties pass with proptest's default case count, and the regression files it writes are committed when it finds one.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [],
       "files": [
         "Cargo.toml",
@@ -699,7 +705,7 @@
         "tests/"
       ],
       "created_at": "2026-12-16T00:30:43Z",
-      "updated_at": "2026-12-16T00:30:43Z",
+      "updated_at": "2026-12-16T00:59:13Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -710,7 +716,13 @@
       ],
       "sprint": "0.1",
       "review": "async",
-      "number": 13
+      "number": 13,
+      "started_at": "2026-12-16T00:59:13Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27c42-3574-7555-8048-91acc2c76c5d",

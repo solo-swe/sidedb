@@ -71,3 +71,9 @@ description = "Check the fuzz crate's dependencies (fuzz/deny.toml)"
 install_crate = { crate_name = "cargo-deny", binary = "cargo-deny", test_arg = "--version" }
 command = "cargo"
 args = ["deny", "--manifest-path", "fuzz/Cargo.toml", "check"]
+
+[tasks.proptest]
+description = "The merge's property tests with 4,096 cases each, where the unit suite runs 64 (PROPTEST_CASES sets it)"
+env = { PROPTEST_CASES = { value = "4096", condition = { env_not_set = ["PROPTEST_CASES"] } } }
+command = "cargo"
+args = ["test", "--release", "--lib", "merge_props"]
