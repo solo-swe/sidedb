@@ -1,0 +1,201 @@
+//! Every query the index runs is answered from an index, never by reading every row (design §2.4): checked on
+//! SQLite's query plan, which is fixed by the schema and the SQL, not by the data or the machine's speed. The store
+//! never runs `ANALYZE`, so the planner has no statistics to change its mind with.
+
+use rusqlite::params_from_iter;
+use rusqlite::types::Value as SqlValue;
+
+use super::{
+    event_counts_statement, events_statement, links_statement, query_statement, search_statement,
+};
+use crate::{Direction, EventQuery, FieldType, ItemId, KindSchema, Query, Scalar, Schema, Store};
+
+fn store() -> Store {
+    Store::in_memory(
+        Schema::new().kind(
+            "task",
+            KindSchema::new()
+                .field("status", FieldType::Scalar)
+                .field("sprint", FieldType::Scalar)
+                .field("description", FieldType::Text)
+                .index("status")
+                .index("sprint")
+                .search("description")
+                .link("depends_on", ["task"]),
+        ),
+    )
+    .unwrap()
+}
+
+/// SQLite's plan for the statement: one line per step, as `EXPLAIN QUERY PLAN` details it.
+fn plan(store: &Store, (sql, args): (String, Vec<SqlValue>)) -> Vec<String> {
+    let mut stmt = store
+        .conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap();
+    stmt.query_map(params_from_iter(args), |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// A step that reads a whole table: `SCAN <table>` (or its alias), not the search of an index or a virtual table.
+fn full_scans(plan: &[String]) -> Vec<&String> {
+    plan.iter()
+        .filter(|step| step.starts_with("SCAN ") && !step.contains("VIRTUAL TABLE"))
+        .collect()
+}
+
+/// A statement the index runs: its SQL and its arguments.
+type Statement = (String, Vec<SqlValue>);
+
+/// Each shape's plan reads no table whole, and has a step using the index named.
+fn assert_indexed(shapes: Vec<(&str, Statement, &str)>) {
+    let store = store();
+    for (shape, statement, index) in shapes {
+        let plan = plan(&store, statement);
+        assert_eq!(
+            full_scans(&plan),
+            Vec::<&String>::new(),
+            "{shape}: {plan:?}"
+        );
+        assert!(
+            plan.iter().any(|step| step.contains(index)),
+            "{shape}: no step uses {index}: {plan:?}"
+        );
+    }
+}
+
+#[test]
+fn every_item_query_shape_is_answered_from_an_index() {
+    assert_indexed(vec![
+        (
+            "a kind",
+            query_statement(&Query::kind("task")).unwrap(),
+            "item_index_kind",
+        ),
+        (
+            "a kind, deleted ones too",
+            query_statement(&Query::kind("task").with_deleted()).unwrap(),
+            "item_index_kind",
+        ),
+        (
+            "a kind and a field",
+            query_statement(&Query::kind("task").eq("status", "todo")).unwrap(),
+            "field_index_value",
+        ),
+        (
+            "a kind, a field in a set, another field (the spike's query)",
+            query_statement(
+                &Query::kind("task")
+                    .is_in("status", [Scalar::from("todo"), Scalar::from("doing")])
+                    .eq("sprint", "S3"),
+            )
+            .unwrap(),
+            "field_index_value",
+        ),
+        (
+            "a field alone",
+            query_statement(&Query::all().eq("status", "todo")).unwrap(),
+            "field_index_value",
+        ),
+        (
+            "a field that is null",
+            query_statement(&Query::kind("task").eq("status", Scalar::Null)).unwrap(),
+            "field_index_value",
+        ),
+        (
+            "a field null or a value",
+            query_statement(
+                &Query::kind("task").is_in("status", [Scalar::Null, Scalar::from("todo")]),
+            )
+            .unwrap(),
+            "field_index_value",
+        ),
+        (
+            "a limit",
+            query_statement(&Query::kind("task").eq("status", "todo").limit(5)).unwrap(),
+            "field_index_value",
+        ),
+    ]);
+}
+
+#[test]
+fn every_links_query_shape_is_answered_from_an_index() {
+    let id = ItemId::generate();
+    assert_indexed(vec![
+        (
+            "links from an item",
+            links_statement(id, None, Direction::Outgoing),
+            "link_index",
+        ),
+        (
+            "links from an item, one relation",
+            links_statement(id, Some("depends_on"), Direction::Outgoing),
+            "link_index",
+        ),
+        (
+            "links to an item",
+            links_statement(id, None, Direction::Incoming),
+            "link_index_target",
+        ),
+        (
+            "links to an item, one relation",
+            links_statement(id, Some("depends_on"), Direction::Incoming),
+            "link_index_target",
+        ),
+    ]);
+}
+
+#[test]
+fn a_search_and_every_events_query_shape_are_answered_from_an_index() {
+    let id = ItemId::generate();
+    assert_indexed(vec![
+        // The FTS5 table answers MATCH from its own index: the VIRTUAL TABLE step, under the statement's alias
+        (
+            "a search",
+            search_statement("loro AND page", 1000),
+            "VIRTUAL TABLE INDEX 0:M",
+        ),
+        (
+            "events in a time window",
+            events_statement(&EventQuery::new().from(0).until(100)),
+            "events_time",
+        ),
+        (
+            "events of a kind",
+            events_statement(&EventQuery::new().kind("done")),
+            "events_kind",
+        ),
+        (
+            "events of an item",
+            events_statement(&EventQuery::new().item(id)),
+            "events_item",
+        ),
+        (
+            "events of an actor",
+            events_statement(&EventQuery::new().actor("ana")),
+            "events_actor",
+        ),
+        (
+            "event counts of a kind in a window",
+            event_counts_statement(&EventQuery::new().kind("done").from(0).until(100), 10),
+            "events_",
+        ),
+    ]);
+}
+
+#[test]
+fn only_a_query_with_no_kind_and_no_condition_reads_every_item() {
+    let store = store();
+    for query in [Query::all(), Query::all().with_deleted()] {
+        let plan = plan(&store, query_statement(&query).unwrap());
+        assert_eq!(full_scans(&plan).len(), 1, "{plan:?}");
+    }
+}
+
+#[test]
+fn a_condition_on_values_never_indexed_needs_no_statement() {
+    let lists = Query::kind("task").eq("status", Scalar::List(vec![]));
+    assert!(query_statement(&lists).is_none());
+}

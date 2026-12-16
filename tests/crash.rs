@@ -1,16 +1,20 @@
 //! A write killed midway leaves its document and its index rows both written or neither (design §4.1).
 //!
-//! The test runs its own binary again as a writer that never stops, kills it at a random moment, and checks the file;
-//! twenty times. Each write carries a large text, so a kill most often lands inside a transaction.
+//! The test runs its own binary again as a writer that never stops, kills it once it has reported some writes, and
+//! checks the file; twenty times. Each write carries a large text, so a kill most often lands inside a transaction.
+//! The kill waits on the writer's reports, never on a timer: a slow machine changes where it lands, never whether
+//! the test passes.
 
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sidedb::{Change, FieldType, ItemId, KindSchema, Schema, Store};
 
 const WRITER_ENV: &str = "SIDEDB_CRASH_WRITER";
 const ROUNDS: u32 = 20;
+/// What the writer prints after each item it created, committed
+const WROTE: &str = "sidedb-crash-wrote";
 
 fn schema() -> Schema {
     Schema::new().kind(
@@ -48,6 +52,7 @@ fn crash_writer() {
                 .unwrap();
         }
         last = Some(store.put(change).unwrap());
+        println!("{WROTE}");
         if n % 7 == 0 {
             store.put(Change::update(last.unwrap()).delete()).unwrap();
         }
@@ -64,13 +69,28 @@ fn a_killed_write_leaves_both_or_neither() {
         let mut writer = Command::new(&exe)
             .args(["crash_writer", "--exact", "--ignored", "--nocapture"])
             .env(WRITER_ENV, &path)
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        std::thread::sleep(Duration::from_millis(50 + random_below(250)));
+        // One to three writes reported, then killed during whatever it does next: a later write, an update, a delete
+        let kill_after = 1 + round % 3;
+        let reports = BufReader::new(writer.stdout.take().unwrap());
+        let mut reported = 0;
+        for line in reports.lines() {
+            if line.unwrap() == WROTE {
+                reported += 1;
+                if reported == kill_after {
+                    break;
+                }
+            }
+        }
         writer.kill().unwrap();
         writer.wait().unwrap();
+        assert_eq!(
+            reported, kill_after,
+            "round {round}: the writer stopped early"
+        );
         check(&path, round);
     }
     let written: i64 = rusqlite::Connection::open(&path)
@@ -78,7 +98,7 @@ fn a_killed_write_leaves_both_or_neither() {
         .query_row("SELECT count(*) FROM items", [], |r| r.get(0))
         .unwrap();
     assert!(
-        written > i64::from(ROUNDS),
+        written >= i64::from(ROUNDS),
         "the writers wrote only {written} items"
     );
     std::fs::remove_dir_all(dir).unwrap();
@@ -159,12 +179,4 @@ fn document_version(db: &rusqlite::Connection, id: &str) -> loro::VersionVector 
         doc.import(&update.unwrap()).unwrap();
     }
     doc.oplog_vv()
-}
-
-fn random_below(bound: u64) -> u64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .subsec_nanos();
-    u64::from(nanos) % bound
 }

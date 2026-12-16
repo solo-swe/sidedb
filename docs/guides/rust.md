@@ -83,5 +83,10 @@ The rules in [AGENTS.md](../../AGENTS.md) (Naming and types), as they apply in R
 - **Integration tests** are in `tests/`, one file per area (`tests/sync.rs`, `tests/git_transport.rs`).
 - **About 400 lines is a guideline for when a file reads badly, not a threshold.**
 - **Property tests** with `proptest` for the merge and anything algebraic.
+- **No test asserts on time,** and none waits on a timer: a test checks what code does (the query plan, the objects
+  written, the commands run) or controls the clock it reads. Elapsed time depends on the machine, so such a test
+  flakes.
+- **Measurements** for the design's numbers are examples, `examples/measure_*.rs`, run by hand with
+  `cargo run --release --example …`: they print and check nothing.
 - **Benchmarks** use `criterion`, in `benches/`; targets are percentiles, computed from `iter_custom`'s samples.
 - Test names say the behavior: `pull_refuses_a_corrupt_blob`, not `test_pull`.

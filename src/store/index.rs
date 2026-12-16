@@ -282,11 +282,16 @@ fn event_conditions(query: &EventQuery) -> (String, Vec<SqlValue>) {
     (sql, args)
 }
 
-pub(crate) fn events(conn: &Connection, query: &EventQuery) -> Result<Vec<(ItemId, Event)>> {
+fn events_statement(query: &EventQuery) -> (String, Vec<SqlValue>) {
     let (wheres, args) = event_conditions(query);
     let sql = format!(
         "SELECT item, time, kind, actor, what FROM events{wheres} ORDER BY time, item, seq"
     );
+    (sql, args)
+}
+
+pub(crate) fn events(conn: &Connection, query: &EventQuery) -> Result<Vec<(ItemId, Event)>> {
+    let (sql, args) = events_statement(query);
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(params_from_iter(args), |r| {
         Ok((
@@ -311,11 +316,7 @@ pub(crate) fn events(conn: &Connection, query: &EventQuery) -> Result<Vec<(ItemI
 
 /// How many events fall in each bucket of `width`: buckets start at multiples of `width`, and only those with events
 /// are given, in time order.
-pub(crate) fn event_counts(
-    conn: &Connection,
-    query: &EventQuery,
-    width: i64,
-) -> Result<Vec<(i64, u64)>> {
+fn event_counts_statement(query: &EventQuery, width: i64) -> (String, Vec<SqlValue>) {
     let (wheres, mut args) = event_conditions(query);
     // The start of a time's bucket, rounded down for negative times too. ?1 is the width: SQLite numbers each bare ?
     // of the conditions one past the largest before it, so they are ?2, ?3, …
@@ -324,6 +325,15 @@ pub(crate) fn event_counts(
          GROUP BY bucket ORDER BY bucket"
     );
     args.insert(0, SqlValue::Integer(width));
+    (sql, args)
+}
+
+pub(crate) fn event_counts(
+    conn: &Connection,
+    query: &EventQuery,
+    width: i64,
+) -> Result<Vec<(i64, u64)>> {
+    let (sql, args) = event_counts_statement(query, width);
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(params_from_iter(args), |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
@@ -366,6 +376,15 @@ fn searched_text(value: &Value) -> Option<&str> {
 /// joined with `item_index` for the kind and the tombstone: driven from the kind instead, a query probes every item of
 /// the kind (measured: 2.2 ms against well under one for 10,000 items).
 pub(crate) fn query(conn: &Connection, query: &Query) -> Result<Vec<ItemId>> {
+    match query_statement(query) {
+        Some((sql, args)) => ids(conn, &sql, args),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The SQL of a query and its arguments; `None` when a condition can't match anything (only values that aren't
+/// indexed).
+fn query_statement(query: &Query) -> Option<(String, Vec<SqlValue>)> {
     let mut sql = String::from("SELECT i.id FROM item_index i");
     let mut args: Vec<SqlValue> = Vec::new();
     let mut wheres: Vec<String> = Vec::new();
@@ -379,7 +398,7 @@ pub(crate) fn query(conn: &Connection, query: &Query) -> Result<Vec<ItemId>> {
         .filter_map(scalar_value)
         .collect();
         if values.is_empty() {
-            return Ok(Vec::new());
+            return None;
         }
         // Null never equals anything in SQL: a condition on null matches a field indexed as null
         let (nulls, others): (Vec<_>, Vec<_>) = values
@@ -417,7 +436,7 @@ pub(crate) fn query(conn: &Connection, query: &Query) -> Result<Vec<ItemId>> {
     if let Some(limit) = query.limit {
         let _ = write!(sql, " LIMIT {limit}");
     }
-    ids(conn, &sql, args)
+    Some((sql, args))
 }
 
 pub(crate) fn links_of(
@@ -426,17 +445,7 @@ pub(crate) fn links_of(
     rel: Option<&str>,
     direction: Direction,
 ) -> Result<Vec<Edge>> {
-    let end = match direction {
-        Direction::Outgoing => "item",
-        Direction::Incoming => "target",
-    };
-    let mut sql = format!("SELECT link, rel, item, target FROM link_index WHERE {end} = ?1");
-    let mut args = vec![SqlValue::Text(id.to_string())];
-    if let Some(rel) = rel {
-        sql.push_str(" AND rel = ?2");
-        args.push(SqlValue::Text(rel.to_owned()));
-    }
-    sql.push_str(" ORDER BY item, link");
+    let (sql, args) = links_statement(id, rel, direction);
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(params_from_iter(args), |r| {
         Ok((
@@ -461,8 +470,28 @@ pub(crate) fn links_of(
     Ok(edges)
 }
 
+fn links_statement(id: ItemId, rel: Option<&str>, direction: Direction) -> (String, Vec<SqlValue>) {
+    let end = match direction {
+        Direction::Outgoing => "item",
+        Direction::Incoming => "target",
+    };
+    let mut sql = format!("SELECT link, rel, item, target FROM link_index WHERE {end} = ?1");
+    let mut args = vec![SqlValue::Text(id.to_string())];
+    if let Some(rel) = rel {
+        sql.push_str(" AND rel = ?2");
+        args.push(SqlValue::Text(rel.to_owned()));
+    }
+    sql.push_str(" ORDER BY item, link");
+    (sql, args)
+}
+
 /// Items whose searched fields match `fts`, an FTS5 query, best match first; items with the tombstone left out.
 pub(crate) fn search(conn: &Connection, fts: &str, limit: u32) -> Result<Vec<ItemId>> {
+    let (sql, args) = search_statement(fts, limit);
+    ids(conn, &sql, args)
+}
+
+fn search_statement(fts: &str, limit: u32) -> (String, Vec<SqlValue>) {
     let sql = format!(
         "SELECT r.item FROM search s
          JOIN search_rows r ON r.row = s.rowid
@@ -472,9 +501,11 @@ pub(crate) fn search(conn: &Connection, fts: &str, limit: u32) -> Result<Vec<Ite
          ORDER BY min(s.rank), r.item
          LIMIT {limit}"
     );
-    ids(conn, &sql, vec![SqlValue::Text(fts.to_owned())])
+    (sql, vec![SqlValue::Text(fts.to_owned())])
 }
 
+#[cfg(test)]
+mod plan_tests;
 #[cfg(test)]
 mod tests;
 

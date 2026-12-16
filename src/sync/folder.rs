@@ -52,7 +52,7 @@ impl FolderTransport {
                         .and_then(|m| m.modified())
                         .ok()
                         .and_then(|modified| SystemTime::now().duration_since(modified).ok());
-                    if age.is_some_and(|age| age > STALE_LOCK) || start.elapsed() > STALE_LOCK {
+                    if lock_is_stale(age, start.elapsed()) {
                         // Left behind by a replica that crashed while holding it
                         let _ = fs::remove_file(&path);
                     } else {
@@ -63,6 +63,13 @@ impl FolderTransport {
             }
         }
     }
+}
+
+/// Whether another replica's lock is taken as left behind by a crash: it is older than [`STALE_LOCK`], or this store
+/// has waited that long for it. `age` is `None` when the file's time can't be read, or lies in the future (a clock
+/// set differently on another machine): only the wait decides then.
+fn lock_is_stale(age: Option<Duration>, waited: Duration) -> bool {
+    age.is_some_and(|age| age > STALE_LOCK) || waited > STALE_LOCK
 }
 
 /// The folder's lock, released when dropped.
@@ -274,5 +281,26 @@ mod tests {
             .unwrap();
         assert!(!root.join("lock").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_lock_is_stale_past_its_age_or_the_wait_never_at_them() {
+        let just = STALE_LOCK + Duration::from_millis(1);
+        let cases = [
+            (Some(Duration::ZERO), Duration::ZERO, false),
+            (Some(STALE_LOCK), Duration::ZERO, false),
+            (Some(just), Duration::ZERO, true),
+            (Some(Duration::ZERO), STALE_LOCK, false),
+            (Some(Duration::ZERO), just, true),
+            (Some(STALE_LOCK), STALE_LOCK, false),
+            (Some(just), just, true),
+            // The file's time unknown, or ahead of this machine's clock: only the wait counts
+            (None, Duration::ZERO, false),
+            (None, STALE_LOCK, false),
+            (None, just, true),
+        ];
+        for (age, waited, stale) in cases {
+            assert_eq!(lock_is_stale(age, waited), stale, "{age:?}, {waited:?}");
+        }
     }
 }
