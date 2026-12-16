@@ -47,6 +47,8 @@ From the repository root:
 - `cargo make compose-test`: git push, pull and merge between three replica containers through a git server
   (`tests/compose/README.md`), about 20 s. It needs Docker, uses 4 CPUs, refuses to start while another `sidedb-*`
   container runs, and removes its containers after
+- `cargo bench --bench index` and `--bench sync`: criterion benchmarks for the design's numbers (§3.2), by hand; no
+  test asserts on time
 - `cargo make proptest` runs the merge's property tests with 4,096 cases each (the unit suite runs 64, to stay within
   its second; `PROPTEST_CASES` sets it). A regression file proptest writes, in `proptest-regressions/`, is committed
 - `cargo publish --dry-run` before a release; publishing is the maintainer's to approve

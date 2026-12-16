@@ -49,5 +49,15 @@ opt-level = 3
 workspace = true
 
 [dev-dependencies]
+# The benchmarks in benches/ (the Rust guide); no plots or HTML reports
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 # The merge's property tests (AGENTS.md); no forking or timeouts, so fewer crates
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[[bench]]
+name = "index"
+harness = false
+
+[[bench]]
+name = "sync"
+harness = false

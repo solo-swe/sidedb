@@ -1,6 +1,6 @@
 //! A sync's cost follows its change, not the store (design §3.2, S10): counted in what it writes to the remote (the
 //! git objects a push adds), never in how long it takes, so the machine's speed can't fail it. The timings are
-//! measured by hand: `cargo run --release --example measure_sync`.
+//! measured by hand: `cargo bench --bench sync`.
 
 mod common;
 

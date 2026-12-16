@@ -206,7 +206,7 @@ next one picks up.
   application's (`with_message`), never item text.
 - **The git command line,** not a library: no new dependency, and the user's own git configuration and credentials.
 
-**Measured** (S10, `cargo run --release --example measure_sync`, on Linux with a local bare remote, 1,000 items):
+**Measured** (S10, on Linux with a local bare remote, 1,000 items; `cargo bench --bench sync` measures it again):
 
 | A sync | Push | Listing after another replica's push (the tree diff) | Pull |
 |---|---|---|---|
@@ -223,7 +223,7 @@ The tests check this on what a sync writes, never on its time (`tests/git_costs.
 adds at most `2k + 4` objects to the ref (a blob per item, the trees on their paths, the commit and the replicas file)
 whatever the store's size, and a sync with nothing new leaves the ref as it was. That every query is answered from an
 index is checked on SQLite's query plan (`src/store/index/plan_tests.rs`); the query times are measured by
-`cargo run --release --example measure_index`.
+`cargo bench --bench index`.
 
 A snapshot per item rewrites that item's whole blob on every change. git's deltas keep the pack small, and an item is
 kilobytes. Storing updates as separate blobs and compacting them now and then is the alternative if measuring shows a
