@@ -1,0 +1,832 @@
+diff --git a/docs/design.md b/docs/design.md
+index cc4333d..391346e 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -203,7 +203,7 @@ next one picks up.
+   application's (`with_message`), never item text.
+ - **The git command line,** not a library: no new dependency, and the user's own git configuration and credentials.
+ 
+-**Measured** (S10, `tests/git_costs.rs`, a release build on Linux with a local bare remote, 1,000 items):
++**Measured** (S10, `cargo run --release --example measure_sync`, on Linux with a local bare remote, 1,000 items):
+ 
+ | A sync | Push | Listing after another replica's push (the tree diff) | Pull |
+ |---|---|---|---|
+@@ -216,6 +216,12 @@ next one picks up.
+ The cost follows the change, not the store. A real remote adds its round trips: one for a sync with nothing new, and a
+ fetch and a push otherwise.
+ 
++The tests check this on what a sync writes, never on its time (`tests/git_costs.rs`): a push of `k` changed items
++adds at most `2k + 4` objects to the ref (a blob per item, the trees on their paths, the commit and the replicas file)
++whatever the store's size, and a sync with nothing new leaves the ref as it was. That every query is answered from an
++index is checked on SQLite's query plan (`src/store/index/plan_tests.rs`); the query times are measured by
++`cargo run --release --example measure_index`.
++
+ A snapshot per item rewrites that item's whole blob on every change. git's deltas keep the pack small, and an item is
+ kilobytes. Storing updates as separate blobs and compacting them now and then is the alternative if measuring shows a
+ need.
+diff --git a/docs/guides/rust.md b/docs/guides/rust.md
+index 26c0766..39125d7 100644
+--- a/docs/guides/rust.md
++++ b/docs/guides/rust.md
+@@ -83,5 +83,10 @@ The rules in [AGENTS.md](../../AGENTS.md) (Naming and types), as they apply in R
+ - **Integration tests** are in `tests/`, one file per area (`tests/sync.rs`, `tests/git_transport.rs`).
+ - **About 400 lines is a guideline for when a file reads badly, not a threshold.**
+ - **Property tests** with `proptest` for the merge and anything algebraic.
++- **No test asserts on time,** and none waits on a timer: a test checks what code does (the query plan, the objects
++  written, the commands run) or controls the clock it reads. Elapsed time depends on the machine, so such a test
++  flakes.
++- **Measurements** for the design's numbers are examples, `examples/measure_*.rs`, run by hand with
++  `cargo run --release --example …`: they print and check nothing.
+ - **Benchmarks** use `criterion`, in `benches/`; targets are percentiles, computed from `iter_custom`'s samples.
+ - Test names say the behavior: `pull_refuses_a_corrupt_blob`, not `test_pull`.
+diff --git a/tests/index_speed.rs b/examples/measure_index.rs
+similarity index 65%
+rename from tests/index_speed.rs
+rename to examples/measure_index.rs
+index aa2a6ba..1441a39 100644
+--- a/tests/index_speed.rs
++++ b/examples/measure_index.rs
+@@ -1,5 +1,6 @@
+-//! 10,000 items queried in under a millisecond, as in the spike (design §7.1, S4): the median of many runs, so one
+-//! slow run on a busy machine doesn't fail it.
++//! Measures queries over 10,000 items, as the spike did (design §7.1, S4), for refreshing the design's numbers:
++//! `cargo run --release --example measure_index`. It prints medians and checks nothing: that every query is answered
++//! from an index is tested on SQLite's query plan (`src/store/index/plan_tests.rs`), which no machine's speed changes.
+ 
+ use std::time::{Duration, Instant};
+ 
+@@ -21,6 +22,7 @@ const WORDS: [&str; 12] = [
+     "build", "cache",
+ ];
+ 
++/// The median of 51 runs, so one slow run doesn't skew it
+ fn median(mut run: impl FnMut()) -> Duration {
+     let mut times: Vec<Duration> = (0..51)
+         .map(|_| {
+@@ -33,8 +35,7 @@ fn median(mut run: impl FnMut()) -> Duration {
+     times[times.len() / 2]
+ }
+ 
+-#[test]
+-fn ten_thousand_items_are_queried_in_under_a_millisecond() {
++fn main() -> Result<(), sidedb::Error> {
+     let schema = Schema::new().kind(
+         "task",
+         KindSchema::new()
+@@ -46,7 +47,7 @@ fn ten_thousand_items_are_queried_in_under_a_millisecond() {
+             .search("description")
+             .link("depends_on", ["task"]),
+     );
+-    let mut store = Store::in_memory(schema).unwrap();
++    let mut store = Store::in_memory(schema)?;
+     let mut first = None;
+     for chunk in 0..ITEMS / 1_000 {
+         let changes = (0..1_000).map(|i| {
+@@ -63,8 +64,8 @@ fn ten_thousand_items_are_queried_in_under_a_millisecond() {
+             }
+             change
+         });
+-        let ids = store.put_all(changes.collect::<Vec<_>>()).unwrap();
+-        first.get_or_insert(ids[0]);
++        let ids = store.put_all(changes.collect::<Vec<_>>())?;
++        first = first.or(ids.first().copied());
+     }
+ 
+     let open = Query::kind("task")
+@@ -74,22 +75,20 @@ fn ten_thousand_items_are_queried_in_under_a_millisecond() {
+         )
+         .eq("sprint", "S3");
+     let mut found = 0;
+-    let took = median(|| found = store.query(&open).unwrap().len());
+-    assert!(found > 0);
++    let took = median(|| found = store.query(&open).map_or(0, |ids| ids.len()));
+     println!("query: {found} of {ITEMS} items, median {took:?}");
+-    assert!(took < Duration::from_millis(1), "a query took {took:?}");
+ 
+-    let first = first.unwrap();
+-    let mut linked = 0;
+-    let took = median(|| {
+-        linked = store
+-            .links_of(first, Some("depends_on"), Direction::Incoming)
+-            .unwrap()
+-            .len();
+-    });
+-    println!("links to one item: {linked}, median {took:?}");
++    if let Some(first) = first {
++        let mut linked = 0;
++        let took = median(|| {
++            linked = store
++                .links_of(first, Some("depends_on"), Direction::Incoming)
++                .map_or(0, |edges| edges.len());
++        });
++        println!("links to one item: {linked}, median {took:?}");
++    }
+ 
+-    let took = median(|| found = store.search("loro AND page").unwrap().len());
+-    assert!(found > 0);
++    let took = median(|| found = store.search("loro AND page").map_or(0, |ids| ids.len()));
+     println!("search: {found} items, median {took:?}");
++    Ok(())
+ }
+diff --git a/examples/measure_sync.rs b/examples/measure_sync.rs
+new file mode 100644
+index 0000000..400c6f4
+--- /dev/null
++++ b/examples/measure_sync.rs
+@@ -0,0 +1,89 @@
++//! Measures syncs over git, for refreshing the design's numbers (§3.2, S10): a push and a pull of 1,000 new items,
++//! then 1, 20 and 1,000 changed, and a sync with nothing new. `cargo run --release --example measure_sync`; it needs
++//! git, works in a folder of its own under the system's temporary folder, prints the times and checks nothing. That a
++//! sync's cost follows its change is tested in `tests/git_costs.rs`, on what it writes.
++
++use std::path::{Path, PathBuf};
++use std::process::Command;
++use std::time::{Duration, Instant};
++
++use sidedb::{Change, FieldType, GitTransport, ItemId, KindSchema, Schema, Store};
++
++const ITEMS: usize = 1_000;
++
++fn timed<T>(f: impl FnOnce() -> T) -> (T, Duration) {
++    let start = Instant::now();
++    let value = f();
++    (value, start.elapsed())
++}
++
++fn git_init(path: &Path, bare: bool) -> std::io::Result<()> {
++    std::fs::create_dir_all(path)?;
++    let mut command = Command::new("git");
++    command.current_dir(path).args(["init", "--quiet"]);
++    if bare {
++        command.arg("--bare");
++    }
++    let status = command.status()?;
++    if status.success() {
++        Ok(())
++    } else {
++        Err(std::io::Error::other(format!("git init: {status}")))
++    }
++}
++
++fn replica(
++    dir: &Path,
++    name: &str,
++    bare: &Path,
++) -> Result<(Store, GitTransport), Box<dyn std::error::Error>> {
++    let schema = Schema::new().kind(
++        "task",
++        KindSchema::new()
++            .field("title", FieldType::Scalar)
++            .field("status", FieldType::Scalar),
++    );
++    let clone = dir.join(name);
++    git_init(&clone, false)?;
++    let store = Store::open(dir.join(format!("{name}.sqlite")), schema)?;
++    let remote = bare.to_str().ok_or("a temporary folder that isn't UTF-8")?;
++    let transport = GitTransport::new(&clone, remote, "refs/sidedb-measure/data")?
++        .with_author("sidedb measure", "measure@example.invalid");
++    Ok((store, transport))
++}
++
++fn main() -> Result<(), Box<dyn std::error::Error>> {
++    let dir: PathBuf = std::env::temp_dir().join(format!("sidedb-measure-{}", std::process::id()));
++    let bare = dir.join("remote.git");
++    git_init(&bare, true)?;
++    let (mut a, mut to_a) = replica(&dir, "a", &bare)?;
++    let (mut b, mut to_b) = replica(&dir, "b", &bare)?;
++
++    let changes: Vec<Change> = (0..ITEMS)
++        .map(|n| Change::create("task").set("title", format!("Item {n}")))
++        .collect();
++    let ids: Vec<ItemId> = a.put_all(changes)?;
++    let (_, push) = timed(|| a.sync(&mut to_a));
++    let (_, pull) = timed(|| b.sync(&mut to_b));
++    println!("{ITEMS} new items: push {push:?}, pull into an empty store {pull:?}");
++
++    for count in [1, 20, ITEMS] {
++        let changes: Vec<Change> = ids[..count]
++            .iter()
++            .map(|id| Change::update(*id).set("status", format!("s{count}")))
++            .collect();
++        a.put_all(changes)?;
++        let (pushed, push) = timed(|| a.sync(&mut to_a));
++        let (pulled, pull) = timed(|| b.sync(&mut to_b));
++        println!(
++            "{count} changed of {ITEMS}: push {push:?} ({} items), pull {pull:?} ({} items)",
++            pushed?.pushed.len(),
++            pulled?.pulled.len()
++        );
++    }
++
++    let (_, quiet) = timed(|| b.sync(&mut to_b));
++    println!("nothing new: {quiet:?}");
++    std::fs::remove_dir_all(dir)?;
++    Ok(())
++}
+diff --git a/src/store/index.rs b/src/store/index.rs
+index 23b9500..88961b4 100644
+--- a/src/store/index.rs
++++ b/src/store/index.rs
+@@ -282,11 +282,16 @@ fn event_conditions(query: &EventQuery) -> (String, Vec<SqlValue>) {
+     (sql, args)
+ }
+ 
+-pub(crate) fn events(conn: &Connection, query: &EventQuery) -> Result<Vec<(ItemId, Event)>> {
++fn events_statement(query: &EventQuery) -> (String, Vec<SqlValue>) {
+     let (wheres, args) = event_conditions(query);
+     let sql = format!(
+         "SELECT item, time, kind, actor, what FROM events{wheres} ORDER BY time, item, seq"
+     );
++    (sql, args)
++}
++
++pub(crate) fn events(conn: &Connection, query: &EventQuery) -> Result<Vec<(ItemId, Event)>> {
++    let (sql, args) = events_statement(query);
+     let mut stmt = conn.prepare_cached(&sql)?;
+     let rows = stmt.query_map(params_from_iter(args), |r| {
+         Ok((
+@@ -311,11 +316,7 @@ pub(crate) fn events(conn: &Connection, query: &EventQuery) -> Result<Vec<(ItemI
+ 
+ /// How many events fall in each bucket of `width`: buckets start at multiples of `width`, and only those with events
+ /// are given, in time order.
+-pub(crate) fn event_counts(
+-    conn: &Connection,
+-    query: &EventQuery,
+-    width: i64,
+-) -> Result<Vec<(i64, u64)>> {
++fn event_counts_statement(query: &EventQuery, width: i64) -> (String, Vec<SqlValue>) {
+     let (wheres, mut args) = event_conditions(query);
+     // The start of a time's bucket, rounded down for negative times too. ?1 is the width: SQLite numbers each bare ?
+     // of the conditions one past the largest before it, so they are ?2, ?3, …
+@@ -324,6 +325,15 @@ pub(crate) fn event_counts(
+          GROUP BY bucket ORDER BY bucket"
+     );
+     args.insert(0, SqlValue::Integer(width));
++    (sql, args)
++}
++
++pub(crate) fn event_counts(
++    conn: &Connection,
++    query: &EventQuery,
++    width: i64,
++) -> Result<Vec<(i64, u64)>> {
++    let (sql, args) = event_counts_statement(query, width);
+     let mut stmt = conn.prepare_cached(&sql)?;
+     let rows = stmt.query_map(params_from_iter(args), |r| {
+         Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+@@ -366,6 +376,15 @@ fn searched_text(value: &Value) -> Option<&str> {
+ /// joined with `item_index` for the kind and the tombstone: driven from the kind instead, a query probes every item of
+ /// the kind (measured: 2.2 ms against well under one for 10,000 items).
+ pub(crate) fn query(conn: &Connection, query: &Query) -> Result<Vec<ItemId>> {
++    match query_statement(query) {
++        Some((sql, args)) => ids(conn, &sql, args),
++        None => Ok(Vec::new()),
++    }
++}
++
++/// The SQL of a query and its arguments; `None` when a condition can't match anything (only values that aren't
++/// indexed).
++fn query_statement(query: &Query) -> Option<(String, Vec<SqlValue>)> {
+     let mut sql = String::from("SELECT i.id FROM item_index i");
+     let mut args: Vec<SqlValue> = Vec::new();
+     let mut wheres: Vec<String> = Vec::new();
+@@ -379,7 +398,7 @@ pub(crate) fn query(conn: &Connection, query: &Query) -> Result<Vec<ItemId>> {
+         .filter_map(scalar_value)
+         .collect();
+         if values.is_empty() {
+-            return Ok(Vec::new());
++            return None;
+         }
+         // Null never equals anything in SQL: a condition on null matches a field indexed as null
+         let (nulls, others): (Vec<_>, Vec<_>) = values
+@@ -417,7 +436,7 @@ pub(crate) fn query(conn: &Connection, query: &Query) -> Result<Vec<ItemId>> {
+     if let Some(limit) = query.limit {
+         let _ = write!(sql, " LIMIT {limit}");
+     }
+-    ids(conn, &sql, args)
++    Some((sql, args))
+ }
+ 
+ pub(crate) fn links_of(
+@@ -426,17 +445,7 @@ pub(crate) fn links_of(
+     rel: Option<&str>,
+     direction: Direction,
+ ) -> Result<Vec<Edge>> {
+-    let end = match direction {
+-        Direction::Outgoing => "item",
+-        Direction::Incoming => "target",
+-    };
+-    let mut sql = format!("SELECT link, rel, item, target FROM link_index WHERE {end} = ?1");
+-    let mut args = vec![SqlValue::Text(id.to_string())];
+-    if let Some(rel) = rel {
+-        sql.push_str(" AND rel = ?2");
+-        args.push(SqlValue::Text(rel.to_owned()));
+-    }
+-    sql.push_str(" ORDER BY item, link");
++    let (sql, args) = links_statement(id, rel, direction);
+     let mut stmt = conn.prepare_cached(&sql)?;
+     let rows = stmt.query_map(params_from_iter(args), |r| {
+         Ok((
+@@ -461,8 +470,28 @@ pub(crate) fn links_of(
+     Ok(edges)
+ }
+ 
++fn links_statement(id: ItemId, rel: Option<&str>, direction: Direction) -> (String, Vec<SqlValue>) {
++    let end = match direction {
++        Direction::Outgoing => "item",
++        Direction::Incoming => "target",
++    };
++    let mut sql = format!("SELECT link, rel, item, target FROM link_index WHERE {end} = ?1");
++    let mut args = vec![SqlValue::Text(id.to_string())];
++    if let Some(rel) = rel {
++        sql.push_str(" AND rel = ?2");
++        args.push(SqlValue::Text(rel.to_owned()));
++    }
++    sql.push_str(" ORDER BY item, link");
++    (sql, args)
++}
++
+ /// Items whose searched fields match `fts`, an FTS5 query, best match first; items with the tombstone left out.
+ pub(crate) fn search(conn: &Connection, fts: &str, limit: u32) -> Result<Vec<ItemId>> {
++    let (sql, args) = search_statement(fts, limit);
++    ids(conn, &sql, args)
++}
++
++fn search_statement(fts: &str, limit: u32) -> (String, Vec<SqlValue>) {
+     let sql = format!(
+         "SELECT r.item FROM search s
+          JOIN search_rows r ON r.row = s.rowid
+@@ -472,9 +501,11 @@ pub(crate) fn search(conn: &Connection, fts: &str, limit: u32) -> Result<Vec<Ite
+          ORDER BY min(s.rank), r.item
+          LIMIT {limit}"
+     );
+-    ids(conn, &sql, vec![SqlValue::Text(fts.to_owned())])
++    (sql, vec![SqlValue::Text(fts.to_owned())])
+ }
+ 
++#[cfg(test)]
++mod plan_tests;
+ #[cfg(test)]
+ mod tests;
+ 
+diff --git a/src/store/index/plan_tests.rs b/src/store/index/plan_tests.rs
+new file mode 100644
+index 0000000..c6256e6
+--- /dev/null
++++ b/src/store/index/plan_tests.rs
+@@ -0,0 +1,201 @@
++//! Every query the index runs is answered from an index, never by reading every row (design §2.4): checked on
++//! SQLite's query plan, which is fixed by the schema and the SQL, not by the data or the machine's speed. The store
++//! never runs `ANALYZE`, so the planner has no statistics to change its mind with.
++
++use rusqlite::params_from_iter;
++use rusqlite::types::Value as SqlValue;
++
++use super::{
++    event_counts_statement, events_statement, links_statement, query_statement, search_statement,
++};
++use crate::{Direction, EventQuery, FieldType, ItemId, KindSchema, Query, Scalar, Schema, Store};
++
++fn store() -> Store {
++    Store::in_memory(
++        Schema::new().kind(
++            "task",
++            KindSchema::new()
++                .field("status", FieldType::Scalar)
++                .field("sprint", FieldType::Scalar)
++                .field("description", FieldType::Text)
++                .index("status")
++                .index("sprint")
++                .search("description")
++                .link("depends_on", ["task"]),
++        ),
++    )
++    .unwrap()
++}
++
++/// SQLite's plan for the statement: one line per step, as `EXPLAIN QUERY PLAN` details it.
++fn plan(store: &Store, (sql, args): (String, Vec<SqlValue>)) -> Vec<String> {
++    let mut stmt = store
++        .conn
++        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
++        .unwrap();
++    stmt.query_map(params_from_iter(args), |row| row.get::<_, String>(3))
++        .unwrap()
++        .collect::<rusqlite::Result<_>>()
++        .unwrap()
++}
++
++/// A step that reads a whole table: `SCAN <table>` (or its alias), not the search of an index or a virtual table.
++fn full_scans(plan: &[String]) -> Vec<&String> {
++    plan.iter()
++        .filter(|step| step.starts_with("SCAN ") && !step.contains("VIRTUAL TABLE"))
++        .collect()
++}
++
++/// A statement the index runs: its SQL and its arguments.
++type Statement = (String, Vec<SqlValue>);
++
++/// Each shape's plan reads no table whole, and has a step using the index named.
++fn assert_indexed(shapes: Vec<(&str, Statement, &str)>) {
++    let store = store();
++    for (shape, statement, index) in shapes {
++        let plan = plan(&store, statement);
++        assert_eq!(
++            full_scans(&plan),
++            Vec::<&String>::new(),
++            "{shape}: {plan:?}"
++        );
++        assert!(
++            plan.iter().any(|step| step.contains(index)),
++            "{shape}: no step uses {index}: {plan:?}"
++        );
++    }
++}
++
++#[test]
++fn every_item_query_shape_is_answered_from_an_index() {
++    assert_indexed(vec![
++        (
++            "a kind",
++            query_statement(&Query::kind("task")).unwrap(),
++            "item_index_kind",
++        ),
++        (
++            "a kind, deleted ones too",
++            query_statement(&Query::kind("task").with_deleted()).unwrap(),
++            "item_index_kind",
++        ),
++        (
++            "a kind and a field",
++            query_statement(&Query::kind("task").eq("status", "todo")).unwrap(),
++            "field_index_value",
++        ),
++        (
++            "a kind, a field in a set, another field (the spike's query)",
++            query_statement(
++                &Query::kind("task")
++                    .is_in("status", [Scalar::from("todo"), Scalar::from("doing")])
++                    .eq("sprint", "S3"),
++            )
++            .unwrap(),
++            "field_index_value",
++        ),
++        (
++            "a field alone",
++            query_statement(&Query::all().eq("status", "todo")).unwrap(),
++            "field_index_value",
++        ),
++        (
++            "a field that is null",
++            query_statement(&Query::kind("task").eq("status", Scalar::Null)).unwrap(),
++            "field_index_value",
++        ),
++        (
++            "a field null or a value",
++            query_statement(
++                &Query::kind("task").is_in("status", [Scalar::Null, Scalar::from("todo")]),
++            )
++            .unwrap(),
++            "field_index_value",
++        ),
++        (
++            "a limit",
++            query_statement(&Query::kind("task").eq("status", "todo").limit(5)).unwrap(),
++            "field_index_value",
++        ),
++    ]);
++}
++
++#[test]
++fn every_links_query_shape_is_answered_from_an_index() {
++    let id = ItemId::generate();
++    assert_indexed(vec![
++        (
++            "links from an item",
++            links_statement(id, None, Direction::Outgoing),
++            "link_index",
++        ),
++        (
++            "links from an item, one relation",
++            links_statement(id, Some("depends_on"), Direction::Outgoing),
++            "link_index",
++        ),
++        (
++            "links to an item",
++            links_statement(id, None, Direction::Incoming),
++            "link_index_target",
++        ),
++        (
++            "links to an item, one relation",
++            links_statement(id, Some("depends_on"), Direction::Incoming),
++            "link_index_target",
++        ),
++    ]);
++}
++
++#[test]
++fn a_search_and_every_events_query_shape_are_answered_from_an_index() {
++    let id = ItemId::generate();
++    assert_indexed(vec![
++        // The FTS5 table answers MATCH from its own index: the VIRTUAL TABLE step, under the statement's alias
++        (
++            "a search",
++            search_statement("loro AND page", 1000),
++            "VIRTUAL TABLE INDEX 0:M",
++        ),
++        (
++            "events in a time window",
++            events_statement(&EventQuery::new().from(0).until(100)),
++            "events_time",
++        ),
++        (
++            "events of a kind",
++            events_statement(&EventQuery::new().kind("done")),
++            "events_kind",
++        ),
++        (
++            "events of an item",
++            events_statement(&EventQuery::new().item(id)),
++            "events_item",
++        ),
++        (
++            "events of an actor",
++            events_statement(&EventQuery::new().actor("ana")),
++            "events_actor",
++        ),
++        (
++            "event counts of a kind in a window",
++            event_counts_statement(&EventQuery::new().kind("done").from(0).until(100), 10),
++            "events_",
++        ),
++    ]);
++}
++
++#[test]
++fn only_a_query_with_no_kind_and_no_condition_reads_every_item() {
++    let store = store();
++    for query in [Query::all(), Query::all().with_deleted()] {
++        let plan = plan(&store, query_statement(&query).unwrap());
++        assert_eq!(full_scans(&plan).len(), 1, "{plan:?}");
++    }
++}
++
++#[test]
++fn a_condition_on_values_never_indexed_needs_no_statement() {
++    let lists = Query::kind("task").eq("status", Scalar::List(vec![]));
++    assert!(query_statement(&lists).is_none());
++}
+diff --git a/src/sync/folder.rs b/src/sync/folder.rs
+index 5df7a2e..fd6f0f3 100644
+--- a/src/sync/folder.rs
++++ b/src/sync/folder.rs
+@@ -52,7 +52,7 @@ impl FolderTransport {
+                         .and_then(|m| m.modified())
+                         .ok()
+                         .and_then(|modified| SystemTime::now().duration_since(modified).ok());
+-                    if age.is_some_and(|age| age > STALE_LOCK) || start.elapsed() > STALE_LOCK {
++                    if lock_is_stale(age, start.elapsed()) {
+                         // Left behind by a replica that crashed while holding it
+                         let _ = fs::remove_file(&path);
+                     } else {
+@@ -65,6 +65,13 @@ impl FolderTransport {
+     }
+ }
+ 
++/// Whether another replica's lock is taken as left behind by a crash: it is older than [`STALE_LOCK`], or this store
++/// has waited that long for it. `age` is `None` when the file's time can't be read, or lies in the future (a clock
++/// set differently on another machine): only the wait decides then.
++fn lock_is_stale(age: Option<Duration>, waited: Duration) -> bool {
++    age.is_some_and(|age| age > STALE_LOCK) || waited > STALE_LOCK
++}
++
+ /// The folder's lock, released when dropped.
+ struct FolderLock {
+     path: PathBuf,
+@@ -275,4 +282,25 @@ mod tests {
+         assert!(!root.join("lock").exists());
+         fs::remove_dir_all(root).unwrap();
+     }
++
++    #[test]
++    fn a_lock_is_stale_past_its_age_or_the_wait_never_at_them() {
++        let just = STALE_LOCK + Duration::from_millis(1);
++        let cases = [
++            (Some(Duration::ZERO), Duration::ZERO, false),
++            (Some(STALE_LOCK), Duration::ZERO, false),
++            (Some(just), Duration::ZERO, true),
++            (Some(Duration::ZERO), STALE_LOCK, false),
++            (Some(Duration::ZERO), just, true),
++            (Some(STALE_LOCK), STALE_LOCK, false),
++            (Some(just), just, true),
++            // The file's time unknown, or ahead of this machine's clock: only the wait counts
++            (None, Duration::ZERO, false),
++            (None, STALE_LOCK, false),
++            (None, just, true),
++        ];
++        for (age, waited, stale) in cases {
++            assert_eq!(lock_is_stale(age, waited), stale, "{age:?}, {waited:?}");
++        }
++    }
+ }
+diff --git a/tests/crash.rs b/tests/crash.rs
+index 5588d29..d68e6c0 100644
+--- a/tests/crash.rs
++++ b/tests/crash.rs
+@@ -1,16 +1,20 @@
+ //! A write killed midway leaves its document and its index rows both written or neither (design §4.1).
+ //!
+-//! The test runs its own binary again as a writer that never stops, kills it at a random moment, and checks the file;
+-//! twenty times. Each write carries a large text, so a kill most often lands inside a transaction.
++//! The test runs its own binary again as a writer that never stops, kills it once it has reported some writes, and
++//! checks the file; twenty times. Each write carries a large text, so a kill most often lands inside a transaction.
++//! The kill waits on the writer's reports, never on a timer: a slow machine changes where it lands, never whether
++//! the test passes.
+ 
++use std::io::{BufRead, BufReader};
+ use std::path::Path;
+ use std::process::{Command, Stdio};
+-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+ 
+ use sidedb::{Change, FieldType, ItemId, KindSchema, Schema, Store};
+ 
+ const WRITER_ENV: &str = "SIDEDB_CRASH_WRITER";
+ const ROUNDS: u32 = 20;
++/// What the writer prints after each item it created, committed
++const WROTE: &str = "sidedb-crash-wrote";
+ 
+ fn schema() -> Schema {
+     Schema::new().kind(
+@@ -48,6 +52,7 @@ fn crash_writer() {
+                 .unwrap();
+         }
+         last = Some(store.put(change).unwrap());
++        println!("{WROTE}");
+         if n % 7 == 0 {
+             store.put(Change::update(last.unwrap()).delete()).unwrap();
+         }
+@@ -64,13 +69,28 @@ fn a_killed_write_leaves_both_or_neither() {
+         let mut writer = Command::new(&exe)
+             .args(["crash_writer", "--exact", "--ignored", "--nocapture"])
+             .env(WRITER_ENV, &path)
+-            .stdout(Stdio::null())
++            .stdout(Stdio::piped())
+             .stderr(Stdio::null())
+             .spawn()
+             .unwrap();
+-        std::thread::sleep(Duration::from_millis(50 + random_below(250)));
++        // One to three writes reported, then killed during whatever it does next: a later write, an update, a delete
++        let kill_after = 1 + round % 3;
++        let reports = BufReader::new(writer.stdout.take().unwrap());
++        let mut reported = 0;
++        for line in reports.lines() {
++            if line.unwrap() == WROTE {
++                reported += 1;
++                if reported == kill_after {
++                    break;
++                }
++            }
++        }
+         writer.kill().unwrap();
+         writer.wait().unwrap();
++        assert_eq!(
++            reported, kill_after,
++            "round {round}: the writer stopped early"
++        );
+         check(&path, round);
+     }
+     let written: i64 = rusqlite::Connection::open(&path)
+@@ -78,7 +98,7 @@ fn a_killed_write_leaves_both_or_neither() {
+         .query_row("SELECT count(*) FROM items", [], |r| r.get(0))
+         .unwrap();
+     assert!(
+-        written > i64::from(ROUNDS),
++        written >= i64::from(ROUNDS),
+         "the writers wrote only {written} items"
+     );
+     std::fs::remove_dir_all(dir).unwrap();
+@@ -160,11 +180,3 @@ fn document_version(db: &rusqlite::Connection, id: &str) -> loro::VersionVector
+     }
+     doc.oplog_vv()
+ }
+-
+-fn random_below(bound: u64) -> u64 {
+-    let nanos = SystemTime::now()
+-        .duration_since(UNIX_EPOCH)
+-        .unwrap()
+-        .subsec_nanos();
+-    u64::from(nanos) % bound
+-}
+diff --git a/tests/git_costs.rs b/tests/git_costs.rs
+index 58549c5..7aab4d9 100644
+--- a/tests/git_costs.rs
++++ b/tests/git_costs.rs
+@@ -1,58 +1,77 @@
+-//! What the spike didn't measure (S10): a sync's commit for 1, 20 and 1,000 changed items, the listing after another
+-//! replica's push (the tree diff), and a sync with nothing new. Printed with `--nocapture`; the bounds only catch a
+-//! cost that grows with the store instead of the change.
++//! A sync's cost follows its change, not the store (design §3.2, S10): counted in what it writes to the remote (the
++//! git objects a push adds), never in how long it takes, so the machine's speed can't fail it. The timings are
++//! measured by hand: `cargo run --release --example measure_sync`.
+ 
+ mod common;
+ 
+-use std::time::{Duration, Instant};
++use std::path::Path;
+ 
+-use common::{Scratch, transport};
+-use sidedb::{Change, ItemId, Transport};
++use common::{DATA_REF, Scratch, git, transport};
++use sidedb::{Change, ItemId};
+ 
+-fn timed<T>(f: impl FnOnce() -> T) -> (T, Duration) {
+-    let start = Instant::now();
+-    let value = f();
+-    (value, start.elapsed())
++const ITEMS: usize = 300;
++
++/// The objects the remote's ref holds that `before` didn't: what the last push wrote.
++fn objects_added(bare: &Path, before: &str) -> usize {
++    git(bare, &["rev-list", "--objects", DATA_REF, "--not", before])
++        .lines()
++        .count()
++}
++
++fn remote_head(bare: &Path) -> String {
++    git(bare, &["rev-parse", DATA_REF])
+ }
+ 
+ #[test]
+-fn a_syncs_cost_follows_its_change_not_the_store() {
++fn a_push_writes_objects_for_its_change_not_the_store() {
+     let scratch = Scratch::new("costs");
+     let bare = scratch.bare("remote.git");
+     let (clone_a, clone_b) = (scratch.clone_dir("a"), scratch.clone_dir("b"));
+     let (mut a, mut b) = (scratch.store("a"), scratch.store("b"));
+     let (mut to_a, mut to_b) = (transport(&clone_a, &bare), transport(&clone_b, &bare));
+ 
+-    let changes: Vec<Change> = (0..1000)
++    let changes: Vec<Change> = (0..ITEMS)
+         .map(|n| Change::create("task").set("title", format!("Item {n}")))
+         .collect();
+     let ids: Vec<ItemId> = a.put_all(changes).unwrap();
+-    let (report, first) = timed(|| a.sync(&mut to_a).unwrap());
+-    assert_eq!(report.pushed.len(), 1000);
+-    let (report, pulled) = timed(|| b.sync(&mut to_b).unwrap());
+-    assert_eq!(report.pulled.len(), 1000);
+-    println!("1000 new items: push {first:?}, pull into an empty store {pulled:?}");
++    assert_eq!(a.sync(&mut to_a).unwrap().pushed.len(), ITEMS);
++    assert_eq!(b.sync(&mut to_b).unwrap().pulled.len(), ITEMS);
+ 
+-    for count in [1, 20, 1000] {
++    for count in [1, 20, ITEMS] {
++        let before = remote_head(&bare);
+         let changes: Vec<Change> = ids[..count]
+             .iter()
+             .map(|id| Change::update(*id).set("status", format!("s{count}")))
+             .collect();
+         a.put_all(changes).unwrap();
+-        let (report, push) = timed(|| a.sync(&mut to_a).unwrap());
+-        assert_eq!(report.pushed.len(), count);
+-        let (listed, list) = timed(|| to_b.list().unwrap());
+-        assert_eq!(listed.len(), 1000);
+-        let (report, pull) = timed(|| b.sync(&mut to_b).unwrap());
+-        assert_eq!(report.pulled.len(), count);
+-        println!("{count} changed of 1000: push {push:?}, the tree diff {list:?}, pull {pull:?}");
++        assert_eq!(a.sync(&mut to_a).unwrap().pushed.len(), count);
++        // A blob per changed item, the trees on their paths (the root, `items`, and at most one folder per item),
++        // the commit, and the replicas file when it changed
++        let added = objects_added(&bare, &before);
++        let most = 2 * count + 4;
++        assert!(
++            added <= most,
++            "{count} changed of {ITEMS}: {added} objects, more than {most}"
++        );
++        assert!(added > count, "{count} changed: only {added} objects");
++        assert_eq!(b.sync(&mut to_b).unwrap().pulled.len(), count);
+     }
++}
++
++#[test]
++fn a_sync_with_nothing_new_writes_nothing() {
++    let scratch = Scratch::new("quiet");
++    let bare = scratch.bare("remote.git");
++    let clone = scratch.clone_dir("a");
++    let mut store = scratch.store("a");
++    let mut to_remote = transport(&clone, &bare);
++    store
++        .put(Change::create("task").set("title", "One"))
++        .unwrap();
++    store.sync(&mut to_remote).unwrap();
++    let before = remote_head(&bare);
+ 
+-    let (report, quiet) = timed(|| b.sync(&mut to_b).unwrap());
++    let report = store.sync(&mut to_remote).unwrap();
+     assert!(report.pulled.is_empty() && report.pushed.is_empty());
+-    println!("nothing new: {quiet:?}");
+-    assert!(
+-        quiet < Duration::from_secs(2),
+-        "a sync with nothing new took {quiet:?}"
+-    );
++    assert_eq!(remote_head(&bare), before);
+ }

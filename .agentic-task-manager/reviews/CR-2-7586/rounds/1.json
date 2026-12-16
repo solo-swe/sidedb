@@ -1,0 +1,61 @@
+{
+  "number": 1,
+  "kind": {
+    "kind": "range",
+    "base": "3f032e744382dd558c5003ee6d64ba990c6c4615",
+    "head": "b27c110f44eebacbb540aa15707a31d060e165e7"
+  },
+  "files": [
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "docs/guides/rust.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/measure_index.rs",
+      "status": {
+        "renamed": {
+          "from": "tests/index_speed.rs"
+        }
+      },
+      "binary": false
+    },
+    {
+      "path": "examples/measure_sync.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/index.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/index/plan_tests.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/sync/folder.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/crash.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/git_costs.rs",
+      "status": "modified",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T00:56:30Z"
+}

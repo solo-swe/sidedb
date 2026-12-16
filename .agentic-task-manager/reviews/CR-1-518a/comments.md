@@ -141,3 +141,20 @@
   also for libs use thiserror and for apps use anyhow for exceptions, do not use raw exceptions. Update the guide as such if not already there.
   - **claude:dfa9ff76** · 2026-12-16T00:39:04Z · c6
     Done in c5f8acf. The guide (Errors) said thiserror for the library and no anyhow in it, but nothing for applications. It now says applications use anyhow, with .context() naming what was being done, main returning anyhow::Result, never errors printed by hand. The CLI does so (Error: opening <file>, exit 1), and the library keeps its thiserror enums.
+
+## crates/sidedb-cli/src/main.rs:28-29 · round 2 · t4
+>         /// The store's SQLite file; opened read-only, never changed
+>         store: PathBuf,
+
+- [ ] **Hakan Serce** · 2026-12-16T00:45:40Z · c9
+  why do we have this? it should run in a working folder and use the refs and what not to find what is needed.
+  - **claude:dfa9ff76** · 2026-12-16T00:52:34Z · c11
+    Agreed: the store file path is a leftover from reading the local SQLite file. SDB-21 changes it as you answered: the command runs in a git working folder, sidedb listdbs finds and prints every database among the refs (a ref whose tree holds store.json), and commands take --db <ref>. Without --db: none found is reported, one is used, several fail listing them. Reads go through the sync checks and never write.
+
+## crates/sidedb-cli/src/main.rs:24 · round 2 · t5
+>     Export {
+
+- [ ] **Hakan Serce** · 2026-12-16T00:46:25Z · c10
+  we should be able to export all data, a single item with id, or a list of ids
+  - **claude:dfa9ff76** · 2026-12-16T00:52:34Z · c12
+    In SDB-21 too: sidedb export --json [--db <ref>] [ID ...] exports every item without IDs, or the items named, one or several. An ID the database lacks fails, naming it.

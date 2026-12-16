@@ -717,7 +717,7 @@
       "description": "No test may depend on how fast the machine is.\n\n## Change\n- `tests/index_speed.rs`: instead of a query under 1 ms, check with SQLite's `EXPLAIN QUERY PLAN` that each query shape uses an index and never scans every item.\n- `tests/git_costs.rs`: instead of a sync under 2 s, count what a sync does (git commands run, remote queries, objects written) and check it follows the change, not the store's size.\n- The timings move to a measurement run by hand, which prints and asserts nothing, so design §3.2 can still be refreshed.\n\n## Done when\nNo test asserts on elapsed time (also `tests/crash.rs` and the folder lock's staleness: checked against a clock it controls).",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [],
       "files": [
         "tests/index_speed.rs",
@@ -726,7 +726,7 @@
         "src/sync/folder.rs"
       ],
       "created_at": "2026-12-16T00:30:43Z",
-      "updated_at": "2026-12-16T00:44:08Z",
+      "updated_at": "2026-12-16T00:56:30Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -743,7 +743,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "b27c110f44eebacbb540aa15707a31d060e165e7",
+      "code_reviews": [
+        {
+          "id": "01a27c59-d1df-7074-b3e1-9c97536a7586",
+          "ref": "CR-2"
+        }
+      ],
+      "review_requested_at": "2026-12-16T00:56:30Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-16T00:56:30Z",
+          "kind": "review",
+          "text": "CR-2: SDB-14: no timing assertions, deterministic checks instead",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     },
     {
       "id": "01a27c42-3574-7555-8048-91ad08165ea0",
