@@ -25,9 +25,9 @@ add() {
     t add "$@" | sed 's/^added //'
 }
 
-t project-add Home --color '#db4035' >/dev/null
-t project-add Work --color '#4073ff' >/dev/null
-t project-add 'Side project' --color '#7ecc49' >/dev/null
+t project-add Home --color '#c8553d' >/dev/null
+t project-add Work --color '#3d7ea6' >/dev/null
+t project-add 'Side project' --color '#5f8a3a' >/dev/null
 
 # The inbox: no project
 add 'Call the dentist' -P 2 -d today -l phone >/dev/null

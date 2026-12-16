@@ -100,7 +100,7 @@ struct Tasks {
 /// Projects and tasks
 fn adds(a: &Session) -> Tasks {
     assert_eq!(
-        a.run(&["project-add", "Home", "--color", "#db4035"]),
+        a.run(&["project-add", "Home", "--color", "#c8553d"]),
         "added the project Home\n"
     );
     a.run(&["project-add", "Work"]);
@@ -240,7 +240,7 @@ fn changes(
     // Projects, labels, history
     assert_eq!(
         a.run(&["projects"]),
-        "Inbox  1\nHome  3  #db4035\nWork  1  #808080\n"
+        "Inbox  1\nHome  3  #c8553d\nWork  1  #808080\n"
     );
     assert_eq!(a.run(&["labels"]), "@bills  2\n@phone  1\n@writing  1\n");
     let history = a.run(&["history", dentist]);

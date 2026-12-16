@@ -213,7 +213,7 @@ fn tasks_are_added_listed_by_view_and_found() {
         &mut store,
         "POST",
         "/api/projects",
-        r##"{"name": "Home", "color": "#db4035"}"##,
+        r##"{"name": "Home", "color": "#c8553d"}"##,
     );
     let home_id = field(&home, "id").to_owned();
     let today = Date::today();
@@ -298,7 +298,7 @@ fn tasks_are_added_listed_by_view_and_found() {
         panic!()
     };
     assert_eq!(field(&projects[0], "name"), "Home");
-    assert_eq!(field(&projects[0], "color"), "#db4035");
+    assert_eq!(field(&projects[0], "color"), "#c8553d");
     assert_eq!(projects[0].get("open"), Some(&Json::Number(1.0)));
     assert_eq!(
         ok(&mut store, "GET", "/api/labels", "").to_string(),
@@ -579,6 +579,132 @@ fn what_isnt_allowed_is_refused_with_its_status_and_why() {
     assert!(response.body.contains("UTF-8"), "{}", response.body);
     // Nothing refused was written
     assert_eq!(titles(&ok(&mut store, "GET", "/api/tasks", "")), ["One"]);
+}
+
+#[test]
+fn the_quick_add_bar_writes_a_task_with_the_views_defaults_and_its_own_words_win() {
+    let mut store = store();
+    let side = ok(
+        &mut store,
+        "POST",
+        "/api/projects",
+        r#"{"name": "Side project"}"#,
+    );
+    let work = ok(&mut store, "POST", "/api/projects", r#"{"name": "Work"}"#);
+    let (side_id, work_id) = (field(&side, "id"), field(&work, "id"));
+    let today = Date::today();
+
+    let rent = ok(
+        &mut store,
+        "POST",
+        "/api/quick-add",
+        r#"{"text": "Pay rent p1 #side_project @bills tomorrow"}"#,
+    );
+    assert_eq!(field(&rent, "title"), "Pay rent");
+    assert_eq!(rent.get("priority"), Some(&Json::Number(1.0)));
+    assert_eq!(field(&rent, "project"), side_id);
+    assert_eq!(rent.get("labels"), Some(&Json::from(vec!["bills"])));
+    assert_eq!(field(&rent, "due"), today.plus_days(1).to_string());
+
+    // The view's defaults: the project shown, today in Today
+    let call = ok(
+        &mut store,
+        "POST",
+        "/api/quick-add",
+        &format!(r#"{{"text": "Call the bank", "project": "{work_id}", "due": "today"}}"#),
+    );
+    assert_eq!(field(&call, "project"), work_id);
+    assert_eq!(field(&call, "due"), today.to_string());
+    assert_eq!(call.get("priority"), Some(&Json::Number(4.0)));
+    // What the text names wins over them
+    let named = ok(
+        &mut store,
+        "POST",
+        "/api/quick-add",
+        &format!(
+            r#"{{"text": "Plan #Side-Project 2030-01-31", "project": "{work_id}", "due": "today"}}"#
+        ),
+    );
+    assert_eq!(field(&named, "project"), side_id);
+    assert_eq!(field(&named, "due"), "2030-01-31");
+    // A subtask, from the edit panel
+    let sub = ok(
+        &mut store,
+        "POST",
+        "/api/quick-add",
+        &format!(
+            r#"{{"text": "Find the lease", "parent": "{}"}}"#,
+            field(&rent, "id")
+        ),
+    );
+    assert_eq!(field(&sub, "parent"), field(&rent, "id"));
+    assert_eq!(sub.get("project"), Some(&Json::Null));
+
+    let unknown = "01a27d37-f8bb-7372-9247-b95c19dc4be9";
+    for (body, says) in [
+        (
+            r#"{"text": "x #nowhere"}"#.to_owned(),
+            "no project named \"nowhere\"",
+        ),
+        (r#"{"text": "p1 #work @a"}"#.to_owned(), "needs a title"),
+        (r#"{}"#.to_owned(), "needs a title"),
+        (
+            r#"{"text": "x 2026-02-30"}"#.to_owned(),
+            "no day of the calendar",
+        ),
+        (r#"{"text": 1}"#.to_owned(), "text must be a string"),
+        (
+            r#"{"text": "x", "title": "y"}"#.to_owned(),
+            "unknown field \"title\"",
+        ),
+        (r#"{"text": "x", "due": "soon"}"#.to_owned(), "is no date"),
+        (
+            format!(r#"{{"text": "x", "project": "{unknown}"}}"#),
+            "no project",
+        ),
+        (
+            format!(r#"{{"text": "x", "parent": "{unknown}"}}"#),
+            "no task",
+        ),
+    ] {
+        let (status, message) = refused(&mut store, "POST", "/api/quick-add", &body);
+        assert_eq!(status, 400, "{body}: {message}");
+        assert!(message.contains(says), "{body}: {message:?} lacks {says:?}");
+    }
+    let (status, _) = refused(&mut store, "GET", "/api/quick-add", "");
+    assert_eq!(status, 405);
+    assert_eq!(
+        titles(&ok(&mut store, "GET", "/api/tasks", "")).len(),
+        4,
+        "nothing refused was written"
+    );
+}
+
+#[test]
+fn the_page_loads_nothing_from_elsewhere_and_shows_task_text_as_text() {
+    let mut store = store();
+    let page = api::handle(&mut store, "GET", "/", b"", NOW).body;
+    assert!(page.contains("<title>Sidelist</title>"));
+    // No address of another site: scripts, styles, fonts and images are all in the page
+    for elsewhere in [
+        "src=\"http",
+        "href=\"http",
+        "url(http",
+        "@import",
+        "fetch(\"http",
+    ] {
+        assert!(!page.contains(elsewhere), "{elsewhere}");
+    }
+    // Task text goes in with textContent; innerHTML takes only the page's own icons
+    assert_eq!(page.matches("innerHTML").count(), 1);
+    assert!(page.contains("t.innerHTML = ICONS[name];"));
+    for policy in [
+        "default-src 'none'",
+        "connect-src 'self'",
+        "frame-ancestors 'none'",
+    ] {
+        assert!(api::CONTENT_SECURITY_POLICY.contains(policy), "{policy}");
+    }
 }
 
 #[test]

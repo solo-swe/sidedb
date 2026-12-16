@@ -42,6 +42,19 @@ impl Server {
 
     /// Sends a request; its status and body. `headers` come after `Host`, which names the server.
     fn send(&self, method: &str, path: &str, headers: &[&str], body: &[u8]) -> (u16, String) {
+        let (head, body) = self.exchange(method, path, headers, body);
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, body)
+    }
+
+    /// Sends a request; the response's head (status line and headers) and body.
+    fn exchange(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[&str],
+        body: &[u8],
+    ) -> (String, String) {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         let mut request = format!(
             "{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -59,8 +72,7 @@ impl Server {
         stream.read_to_end(&mut response).unwrap();
         let response = String::from_utf8(response).unwrap();
         let (head, body) = response.split_once("\r\n\r\n").unwrap();
-        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-        (status, body.to_owned())
+        (head.to_owned(), body.to_owned())
     }
 
     fn host(&self) -> String {
@@ -105,9 +117,19 @@ fn every_endpoint_answers_over_http_and_refuses_what_it_should() {
     let db = dir.join("tasks.sqlite");
     let server = Server::start(&db);
 
-    let (status, page) = server.get("/");
-    assert_eq!(status, 200);
+    // The page, which may load nothing from elsewhere nor be framed
+    let (head, page) = server.exchange("GET", "/", &[&server.host()], b"");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert!(page.starts_with("<!DOCTYPE html>"), "{page}");
+    let head = head.to_ascii_lowercase();
+    for header in [
+        "content-security-policy: default-src 'none';",
+        "frame-ancestors 'none'",
+        "x-content-type-options: nosniff",
+        "referrer-policy: no-referrer",
+    ] {
+        assert!(head.contains(header), "{header} not in {head}");
+    }
 
     let (status, project) = server.json("POST", "/api/projects", r#"{"name": "Home"}"#);
     assert_eq!(status, 201, "{project}");
@@ -161,6 +183,23 @@ fn every_endpoint_answers_over_http_and_refuses_what_it_should() {
         (200, r#"{"labels":[{"name":"bills","open":1}]}"#.to_owned())
     );
     assert!(server.get("/api/projects").1.contains("\"open\":1"));
+
+    // The quick-add bar's text, read by the server
+    let (status, quick) = server.json(
+        "POST",
+        "/api/quick-add",
+        r#"{"text": "Water the plants p2 #home @garden today"}"#,
+    );
+    assert_eq!(status, 201, "{quick}");
+    assert_eq!(string_field(&quick, "title"), "Water the plants");
+    assert_eq!(string_field(&quick, "project"), home);
+    assert!(quick.contains("\"priority\":2,"), "{quick}");
+    assert!(
+        server
+            .get("/api/tasks?view=today")
+            .1
+            .contains("Water the plants")
+    );
 
     // The CLI writes the same file while the server runs, and the server sees it
     let cli = Command::new(example("tasks"))

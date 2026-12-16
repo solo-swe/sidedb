@@ -23,6 +23,20 @@ cargo run --example tasks -- log
 `reopen`, `remove`, `restore`, `projects`, `project-add`, `labels`, `history`, `undo`, `revert`, `log` and `sync`.
 A task is named by the short ID `list` prints (its ID's last 8 characters), more of its end, or its whole ID.
 
+## The web app
+
+`examples/tasks_web` serves the same database as a page, Sidelist, and a JSON API, on `127.0.0.1` only:
+
+```sh
+cargo run --example tasks_web -- --db tasks.sqlite      # then open the address it prints
+```
+
+The sidebar has Inbox, Today (overdue included), Upcoming by day, the projects and the labels. The bar at the top adds
+a task; anywhere in its text, `p1` to `p4` sets the priority, `#project` the project (`#side_project` for a name with
+a space), `@label` a label, and `today`, `tomorrow` or `2026-12-31` the due date. Clicking a task opens it to edit,
+with its subtasks. `q` focuses the bar, `/` the search, Esc closes the panel. The CLI may write the file while the
+server runs; the page shows it at its next load.
+
 ## Two replicas
 
 Two files are two replicas: each edits on its own, and `sync` merges them through a folder they share, or a git ref.

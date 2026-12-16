@@ -10,9 +10,15 @@ use sidedb::{ItemId, Store};
 
 use crate::json::Json;
 use crate::model::{self, Date, Due, Edit, NewTask, Task, TaskFilter, TaskUpdate};
+use crate::quick;
 
 /// The largest request body read; a longer one is refused with 413.
 pub const MAX_BODY: usize = 64 * 1024;
+/// Every response's: the page's own inline script and styles, requests to this server only, no frames, no forms
+/// elsewhere. Task text reaches the page as JSON and is shown as text, never as HTML.
+pub const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'unsafe-inline'; \
+     style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; \
+     frame-ancestors 'none'";
 /// A new project's color when the request gives none.
 const DEFAULT_COLOR: &str = "#808080";
 
@@ -115,6 +121,7 @@ pub fn handle(store: &mut Store, method: &str, url: &str, body: &[u8], now: i64)
         ("GET", [""]) => Ok(page()),
         ("GET", ["api", "tasks"]) => list(store, &query_pairs(query)),
         ("POST", ["api", "tasks"]) => add(store, body),
+        ("POST", ["api", "quick-add"]) => quick_add(store, body),
         ("GET", ["api", "tasks", id]) => task_id(store, id).and_then(|id| show(store, id)),
         ("PATCH", ["api", "tasks", id]) => {
             task_id(store, id).and_then(|id| update(store, id, body))
@@ -136,7 +143,7 @@ pub fn handle(store: &mut Store, method: &str, url: &str, body: &[u8], now: i64)
         (
             _,
             [""]
-            | ["api", "tasks" | "projects" | "labels"]
+            | ["api", "tasks" | "projects" | "labels" | "quick-add"]
             | ["api", "tasks", _]
             | ["api", "tasks", _, "complete" | "reopen" | "restore"],
         ) => Err(Refusal {
@@ -148,14 +155,12 @@ pub fn handle(store: &mut Store, method: &str, url: &str, body: &[u8], now: i64)
     answer.unwrap_or_else(|refusal| Response::error(refusal.status, &refusal.message))
 }
 
-/// The page; the web app's (SDB-25) replaces this one.
+/// The page: one file, its styles and script in it, loading nothing else.
 fn page() -> Response {
     Response {
         status: 200,
         content_type: "text/html; charset=utf-8",
-        body: "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Tasks</title></head>\
-               <body><p>The task manager's API is at <code>/api/tasks</code>.</p></body></html>"
-            .to_owned(),
+        body: include_str!("page.html").to_owned(),
     }
 }
 
@@ -408,6 +413,48 @@ fn add(store: &mut Store, body: &[u8]) -> Answer {
         parent,
     };
     let id = model::add(store, task)?;
+    Ok(Response::json(
+        201,
+        &task_json(store, &model::get(store, id)?)?,
+    ))
+}
+
+/// `POST /api/quick-add`: `text` as the quick-add bar reads it ([`quick::parse`]). `project`, `due` and `parent` are
+/// the view's defaults (the project shown, today in Today, the task being edited); what the text names wins.
+fn quick_add(store: &mut Store, body: &[u8]) -> Answer {
+    let body = object(body, &["text", "project", "due", "parent"])?;
+    let written = quick::parse(&string(&body, "text")?.unwrap_or_default())?;
+    let project = match &written.project {
+        Some(name) => Some(
+            model::projects(store)?
+                .into_iter()
+                .find(|p| quick::same_project(name, &p.name))
+                .map(|p| p.id)
+                .ok_or_else(|| bad(format!("no project named {name:?}")))?,
+        ),
+        None => string(&body, "project")?
+            .map(|p| project_id(store, &p))
+            .transpose()?,
+    };
+    let due = match written.due {
+        Some(due) => Some(due),
+        None => string(&body, "due")?.map(|d| date(&d)).transpose()?,
+    };
+    let parent = string(&body, "parent")?
+        .map(|p| task_id(store, &p).map_err(|r| bad(r.message)))
+        .transpose()?;
+    let id = model::add(
+        store,
+        NewTask {
+            title: written.title,
+            description: String::new(),
+            project,
+            priority: written.priority,
+            due,
+            labels: written.labels,
+            parent,
+        },
+    )?;
     Ok(Response::json(
         201,
         &task_json(store, &model::get(store, id)?)?,

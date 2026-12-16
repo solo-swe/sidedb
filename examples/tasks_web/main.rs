@@ -7,6 +7,7 @@ mod api;
 mod json;
 #[path = "../tasks/model.rs"]
 mod model;
+mod quick;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -81,9 +82,14 @@ fn answer(store: &mut sidedb::Store, port: u16, mut request: Request) -> std::io
         ("Content-Type", response.content_type),
         ("X-Content-Type-Options", "nosniff"),
         ("Cache-Control", "no-store"),
+        // The page loads nothing from elsewhere, talks only to this server, and isn't framed
+        ("Content-Security-Policy", api::CONTENT_SECURITY_POLICY),
+        ("Referrer-Policy", "no-referrer"),
     ];
-    let mut reply =
-        tiny_http::Response::from_string(response.body).with_status_code(response.status);
+    // Every body whole, with its length: none is large enough to stream
+    let mut reply = tiny_http::Response::from_string(response.body)
+        .with_status_code(response.status)
+        .with_chunked_threshold(usize::MAX);
     for (name, value) in headers {
         if let Ok(header) = Header::from_bytes(name, value) {
             reply = reply.with_header(header);
