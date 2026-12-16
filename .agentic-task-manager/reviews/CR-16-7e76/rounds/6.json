@@ -1,0 +1,26 @@
+{
+  "number": 6,
+  "kind": {
+    "kind": "commits",
+    "base": "cb96686b6b4e31619ae3952c1f8dacc88ebb55a2",
+    "head": "40446b59465bd43d81e4a7ebf13faf6874f92c05",
+    "commits": [
+      "c0a962ee712413ad50fd5fcfe8a50c87b1bac0e3",
+      "40446b59465bd43d81e4a7ebf13faf6874f92c05"
+    ]
+  },
+  "files": [
+    {
+      "path": "README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T08:40:11Z"
+}

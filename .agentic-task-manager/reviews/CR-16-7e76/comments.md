@@ -73,3 +73,13 @@
     Options go on a builder (`store.watching().kinds(["task"]).timeout(..).from(cursor).watch(...)`). A CLI's one line is `store.sync_if_due()?`. Still no threads in sidedb: `watch` blocks the caller's thread.
 
     Building it falls to SDB-36 (it's the loop), and I'll update that task once you're happy with the shape. Note that this commit (8th on the review) also carries SDB-30's two doc lines that were uncommitted in the same files: the README rule *It copies the old field…* and §2.6's *As built (SDB-30)*. SDB-30's review will list them.
+
+## README.md:89 · round 5 · t5
+>     ControlFlow::Continue(())
+
+- [ ] **Hakan Serce** · 2026-12-16T08:39:32Z · c11
+  why do we need this?
+  - **claude:dfa9ff76** · 2026-12-16T08:40:11Z · c12
+    We don't; dropped in 40446b5. It was only there so the closure could stop the watch, and nearly every app watches for as long as it runs.
+
+    Now the closure returns nothing: `store.watch(|update| match update { … })?`. An app that does stop, such as a server shutting down, sets a flag: `store.watching().until(&stop)`, an `&AtomicBool` set from any thread, checked between events and every 100 ms while waiting. `watch` then returns `Ok`. A `ControlFlow` couldn't have handled a stop from another thread anyway.
