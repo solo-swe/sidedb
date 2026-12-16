@@ -2,12 +2,12 @@
 id = "01a27d3e-9931-74b4-951c-67a4d86d20f0"
 number = 11
 title = "Example: the task manager model and CLI"
-status = "open"
+status = "approved"
 tasks = ["SDB-22"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T05:06:24Z
-updated = 2026-12-16T05:31:31Z
+updated = 2026-12-16T09:12:55Z
 +++
 
 ## What changed

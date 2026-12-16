@@ -1528,7 +1528,7 @@
       "description": "A task manager on sidedb, as a Cargo example of the lib (`cargo run --example tasks -- <command>`). The user tries it before the 0.1 release, so it should show the library at its best: the schema, links, a hook, search, history and sync.\n\n## Layout\n- `examples/tasks/main.rs`: the CLI (clap, anyhow: the Rust guide). `examples/tasks/model.rs`: the schema, the hook and the queries, shared with the web example (`examples/tasks_web/`, which includes it with `#[path]`).\n- `clap` and `anyhow` become dev-dependencies of `sidedb` (both already approved). Keep `examples/` out of the published package (check `include` in `Cargo.toml`; `cargo publish --dry-run` still passes).\n\n## The model\n- Kind `task`: `title` (scalar, searched), `description` (text, searched), `project` (scalar, indexed), `priority` (scalar 1 to 4, indexed), `due` (scalar date `YYYY-MM-DD`, indexed), `done` (scalar bool, indexed), `labels` (list); link `subtask_of` to a task.\n- Kind `project`: `name`, `color`.\n- A hook derives `open_subtasks` for a task (its subtasks not done) and an event when it's completed.\n\n## Commands\n`--db <file>` (default `tasks.sqlite`) on every command.\n- `add <title> [--project P] [--priority N] [--due DATE] [--label L]... [--parent ID] [--description TEXT]`, prints the new ID\n- `list [--project P] [--label L] [--priority N] [--due today|overdue|DATE] [--all]` (open tasks by default; `--all` includes completed), one line each: short ID, priority, due, title, labels\n- `find <words>`: full-text search\n- `show <ID>`: every field, subtasks, open subtasks count\n- `update <ID> [--title] [--project] [--priority] [--due] [--add-label] [--remove-label] [--description]`\n- `complete <ID>`, `reopen <ID>`, `remove <ID>`, `restore <ID>`\n- `projects` (with open task counts), `project-add <name> [--color]`, `labels`\n- `history <ID>`: the item's commits\n- `sync --git <clone> [--remote origin] [--ref refs/tasks/data]` or `sync --folder <dir>`: prints the sync report (pulled, pushed, concurrent writes, refused)\n- An ID may be given by a unique prefix of at least 8 characters, as `list` prints it; an ambiguous or unknown one fails, saying so.\n\n## Tests\nUnit tests in the example for what isn't glue (ID prefix matching, date filters, line formatting, the hook), run by `cargo test --examples`, which `cargo make unit` should include. Whole-command runs are new-2's integration test.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [],
       "files": [
         "examples/tasks/main.rs",
@@ -1537,7 +1537,7 @@
         "Makefile.toml"
       ],
       "created_at": "2026-12-16T04:59:09Z",
-      "updated_at": "2026-12-16T05:06:24Z",
+      "updated_at": "2026-12-16T09:13:04Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1563,15 +1563,39 @@
         }
       ],
       "review_requested_at": "2026-12-16T05:06:24Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-16T05:06:24Z",
           "kind": "review",
           "text": "CR-11: Example: the task manager model and CLI",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-16T09:12:55Z",
+          "kind": "note",
+          "text": "Approved: in CR-11 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-16T09:13:04Z",
+          "kind": "outcome",
+          "text": "CR-11 approved: the task manager example, its model and CLI",
+          "by": "claude:dfa9ff76"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-16T05:06:24Z",
+          "to": "2026-12-16T09:12:55Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-16T09:13:04Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27d37-f8bb-7372-9247-b95b17fc9201",
