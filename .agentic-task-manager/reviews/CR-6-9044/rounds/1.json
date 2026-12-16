@@ -1,0 +1,27 @@
+{
+  "number": 1,
+  "kind": {
+    "kind": "range",
+    "base": "2cede9c16fe727632ad820c77bbbe3682ea8cf74",
+    "head": "af61e4423ee64922b95b658667d45118246e0a6d"
+  },
+  "files": [
+    {
+      "path": "AGENTS.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "Makefile.toml",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "docs/guides/rust.md",
+      "status": "modified",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T02:40:26Z"
+}

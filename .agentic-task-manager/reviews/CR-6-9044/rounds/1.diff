@@ -1,0 +1,115 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 1ce0fd6..01c5184 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -64,6 +64,13 @@ From the repository root:
+ - **Unit or integration.** A unit test tests its unit alone: what it integrates with (git, the clock, the file system
+   beyond a folder of its own, a process, the network) is replaced by a fake behind a trait that names something real.
+   A test through real git, a real SQLite file shared by processes, or timing is an integration test, in `tests/`.
++- **Coverage counts unit tests only:** a line only an integration test runs is uncovered. Unit coverage stays close
++  to 100%, well above 99% (SDB-16 enforces it).
++- **Time budgets:** all unit tests together run in about 1 s, and all integration tests and doctests together in
++  10 s at most, 5 s as the aim. `cargo make unit` and `cargo make integration` time each suite, leaving the build out,
++  and fail past `UNIT_BUDGET_MS` (1,500: cargo's own start counts) or `INTEGRATION_BUDGET_MS` (10,000); `cargo make
++  test` and `check` run both. Windows has its own budgets for now, 3,000 and 40,000: it starts a process several
++  times slower, and the git tests start many. A slow case gets smaller data or a mock, never a longer budget.
+ - **Every case, not a coverage number:** happy paths, each failure and refusal, each class of input (empty, one, many;
+   missing, malformed, too large; at and past each limit), each state, and where two meet. Tables of cases for one rule
+   over many inputs.
+diff --git a/Makefile.toml b/Makefile.toml
+index cc6da01..eb06ec6 100644
+--- a/Makefile.toml
++++ b/Makefile.toml
+@@ -23,10 +23,58 @@ description = "Run clippy on every target, warnings as errors"
+ command = "cargo"
+ args = ["clippy", "--all-targets", "--", "-D", "warnings"]
+ 
++# The tests, in two suites with a time budget each (AGENTS.md, Testing conventions): the unit tests (`--lib --bins`,
++# in src/) and the integration tests (tests/, and the doctests). Each is built first, untimed, then run and timed; a
++# suite past its budget fails the check. The budgets, in milliseconds, are UNIT_BUDGET_MS and INTEGRATION_BUDGET_MS.
+ [tasks.test]
+-description = "Run the tests"
++description = "Run the unit and the integration tests, each within its time budget"
++clear = true # cargo-make's own test task would run every test again
++dependencies = ["unit", "integration"]
++
++[tasks.build-tests]
++description = "Build every test, so the suites' times leave the build out"
+ command = "cargo"
+-args = ["test"]
++args = ["test", "--workspace", "--no-run"]
++
++[tasks.unit]
++description = "The unit tests (src/), within UNIT_BUDGET_MS"
++dependencies = ["build-tests"]
++script_runner = "@duckscript"
++script = '''
++start = current_time
++exec --fail-on-error cargo test --workspace --lib --bins --quiet
++end = current_time
++took = calc ${end} - ${start}
++echo "unit tests: ${took} ms of ${UNIT_BUDGET_MS}"
++if greater_than ${took} ${UNIT_BUDGET_MS}
++    trigger_error "the unit tests took ${took} ms, past their budget of ${UNIT_BUDGET_MS} ms"
++end
++'''
++
++# Windows starts a process several times slower than Linux: cargo's own start takes about 1.1 s there (0.3 on Linux),
++# and the git tests start many processes, about 32 s where Linux takes 2. Its budgets are these until SDB-20's review
++# decides otherwise
++[tasks.unit.windows]
++env = { UNIT_BUDGET_MS = "3000" }
++
++[tasks.integration.windows]
++env = { INTEGRATION_BUDGET_MS = "40000" }
++
++[tasks.integration]
++description = "The integration tests (tests/) and the doctests, within INTEGRATION_BUDGET_MS"
++dependencies = ["build-tests"]
++script_runner = "@duckscript"
++script = '''
++start = current_time
++exec --fail-on-error cargo test --workspace --test * --quiet
++exec --fail-on-error cargo test --workspace --doc --quiet
++end = current_time
++took = calc ${end} - ${start}
++echo "integration tests: ${took} ms of ${INTEGRATION_BUDGET_MS}"
++if greater_than ${took} ${INTEGRATION_BUDGET_MS}
++    trigger_error "the integration tests took ${took} ms, past their budget of ${INTEGRATION_BUDGET_MS} ms"
++end
++'''
+ 
+ [tasks.deny]
+ description = "Check dependencies' licenses, advisories, bans and sources (deny.toml)"
+@@ -36,6 +84,7 @@ args = ["deny", "check"]
+ 
+ [tasks.check]
+ description = "Every check CI runs"
++clear = true # cargo-make's own check task would add a `cargo check`
+ dependencies = ["fmt-check", "type-names", "lint", "test", "deny"]
+ 
+ [tasks.dev]
+@@ -47,6 +96,9 @@ dependencies = ["fmt", "type-names", "lint", "test", "deny"]
+ # fuzz/artifacts/<target>/, and `cargo +nightly fuzz run <target> <file>` replays it.
+ [env]
+ FUZZ_SECONDS = { value = "300", condition = { env_not_set = ["FUZZ_SECONDS"] } }
++# The suites' budgets (see the test task); the time includes cargo's own start, about 0.3 s
++UNIT_BUDGET_MS = { value = "1500", condition = { env_not_set = ["UNIT_BUDGET_MS"] } }
++INTEGRATION_BUDGET_MS = { value = "10000", condition = { env_not_set = ["INTEGRATION_BUDGET_MS"] } }
+ 
+ [tasks.fuzz-import-document]
+ description = "Fuzz the import of one document, seeded with the encoding fixtures"
+diff --git a/docs/guides/rust.md b/docs/guides/rust.md
+index 2195780..b3793b8 100644
+--- a/docs/guides/rust.md
++++ b/docs/guides/rust.md
+@@ -81,6 +81,9 @@ The rules in [AGENTS.md](../../AGENTS.md) (Naming and types), as they apply in R
+   reads well as a whole; when they hurt its readability, they move to `foo/tests.rs`, declared with
+   `#[cfg(test)] mod tests;`.
+ - **Integration tests** are in `tests/`, one file per area (`tests/sync.rs`, `tests/git_transport.rs`).
++- **Unit tests mock what their unit works with** (`mockall`, or a hand-written fake when simpler), and they alone
++  count for coverage. All of them run in about 1 s; the integration tests in 10 s at most (AGENTS.md, Testing
++  conventions, has the budgets and the tasks that time them).
+ - **About 400 lines is a guideline for when a file reads badly, not a threshold.**
+ - **Property tests** with `proptest` for the merge and anything algebraic.
+ - **No test asserts on time,** and none waits on a timer: a test checks what code does (the query plan, the objects

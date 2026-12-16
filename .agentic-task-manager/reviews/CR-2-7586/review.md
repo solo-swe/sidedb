@@ -2,12 +2,12 @@
 id = "01a27c59-d1df-7074-b3e1-9c97536a7586"
 number = 2
 title = "SDB-14: no timing assertions, deterministic checks instead"
-status = "open"
+status = "approved"
 tasks = ["SDB-14"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T00:56:30Z
-updated = 2026-12-16T02:30:56Z
+updated = 2026-12-16T02:32:26Z
 +++
 
 No test depends on how fast the machine is any more.
