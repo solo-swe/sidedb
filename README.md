@@ -64,6 +64,48 @@ The model, the merge, trimming and the encoding caveat are in the [crate's docs]
 The `sidedb` command (`cargo install sidedb-cli`) lists the databases among a clone's git refs (`sidedb listdbs`) and
 prints their items as JSON (`sidedb export --json`), writing nothing.
 
+## Syncing, and knowing what changed
+
+One call does both, for every application: `Store::changes` syncs whenever the policy says one is due, and returns
+as soon as something changed (a write here, one another process made to the same file, or one a sync pulled), or
+when its timeout passes. sidedb starts no threads: the application decides which thread waits.
+
+```rust
+use std::time::Duration;
+use sidedb::{GitTransport, Since, Store, SyncPolicy};
+
+let mut store = Store::open("items.sqlite", schema)?;
+// Every minute, 5 s after a write, backing off while offline: the defaults
+store.sync_through(GitTransport::new(".", "origin", "refs/sidedb/items")?, SyncPolicy::default())?;
+
+let mut since = Since::Now;
+loop {
+    let changes = store.changes(since, Duration::from_secs(30))?; // returns early when anything changes
+    if !changes.complete {
+        reload_everything(&store)?; // away longer than the change log keeps
+    }
+    for item in &changes.items {
+        redraw(item.id, store.get(item.id)?); // IDs, not contents: read what you show
+        for conflict in &item.concurrent_writes {
+            flag(conflict); // a field two replicas wrote differently
+        }
+    }
+    show_status(&changes.sync); // last sync, offline since, writes not pushed yet
+    since = Since::After(changes.cursor);
+}
+```
+
+- **A long-running application** (a server, an editor) runs this loop on a thread of its own, with a second `Store` on
+  the same file for its writes: the waiting one sees them.
+- **A short command** (a CLI) calls `store.changes(Since::Now, Duration::ZERO)` before it exits: it syncs if one is
+  due, pushing a write the command just made, and returns at once. A command that keeps the cursor (it reads and
+  writes as text) can say what changed since it last ran.
+- **A failed sync isn't an error:** offline or rejected shows in `changes.sync`, and the next call tries again, backing
+  off. `store.sync(&mut transport)` still syncs right now, for a "sync" button.
+
+The [design](docs/design.md#35-what-changed-and-when-to-sync) has the details: the cursor, the change log, the
+policy and its limits.
+
 ## Changing the schema
 
 Say version 1 of a task manager keeps a task's project as a field holding the project's ID, and version 2 makes it a

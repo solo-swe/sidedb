@@ -524,6 +524,7 @@ pub struct Changes {
 pub struct ItemChange {
     pub id: ItemId,
     pub kind: Kind,
+    pub schema_version: u32,                   // above the application's kind: read it, don't write it (§2.6)
     pub deleted: bool,
     pub sources: Vec<ChangeSource>,            // Write, Pull, Migration, Resolve: each once, latest first
     pub concurrent_writes: Vec<ConcurrentWrite>, // §3.3, from the merges since `since`
@@ -554,7 +555,7 @@ pub struct SyncStatus {
   `GitRepository::database_at` (§4.5).
 
 **The change log.** Two tables in the store file, written in the same transaction as the change they record:
-- `change_log(seq INTEGER PRIMARY KEY AUTOINCREMENT, item, kind, deleted, source, time)`: a row per item a write,
+- `change_log(seq INTEGER PRIMARY KEY AUTOINCREMENT, item, kind, version, deleted, source, time)`: a row per item a write,
   a merge, a migration or a resolve wrote, and a row per refusal (`source` refused, with its reason). `AUTOINCREMENT`,
   so a number is never used twice, also after rows are trimmed.
 - `change_conflicts(seq, field, ours, theirs, kept)`: the concurrent writes a merge found, against the merge's row.
@@ -587,6 +588,22 @@ SyncPolicy::default()                    // every 60 s; 5 s after a write; backo
   read): two processes finding it due at once make one sync, not two.
 - An invalid policy (an interval under 5 s, a write delay over the interval, a cap under it) is refused when it's
   attached, with `Error::InvalidPolicy`.
+
+**With migrations (§2.6)** (CR-16 c2):
+- **A migration is a change like any other:** the open's migration and a merge's write `change_log` rows with the
+  source `Migration`, so a waiting store, in this process or another on the file, learns of them as it learns of a
+  write. An application upgraded on one machine and still old on another sees the items it can no longer write come
+  through as changes.
+- **`ItemChange` carries the item's `schema_version`,** so an application can tell an item newer than it (one it may
+  read and not write) without reading it, and say "upgrade to edit this" before a person tries.
+- **The open migrates before the first call:** `changes` from `Since::Now` doesn't report the open's migration;
+  a cursor kept from before the upgrade does.
+- **A step failing in a sync** (proposed, for the user to decide): today it fails the merge, so the sync fails, and in a
+  loop every call fails the same way until the application is fixed. Proposed instead: the merge refuses that item, as
+  §5's "one bad item doesn't stop a sync" does for a bad document (`Refusal::Migration { step, error }`, in
+  `Changes::refused` and the `SyncReport`); the other items merge, and the item isn't pushed over. The open still fails
+  on a failing step: nothing there is from elsewhere, and going on would leave the file half migrated without a way
+  to report it.
 
 **Upgrading a store file:** the three tables come with store format 3; opening a format 2 file creates them, empty,
 and its first call is `complete: true` from `Since::Now`, as for a new file. A format 3 file is refused by an older
