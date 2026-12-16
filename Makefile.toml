@@ -23,8 +23,8 @@ description = "Run clippy on every target, warnings as errors"
 command = "cargo"
 args = ["clippy", "--all-targets", "--", "-D", "warnings"]
 
-# The tests, in two suites with a time budget each (AGENTS.md, Testing conventions): the unit tests (`--lib --bins`,
-# in src/) and the integration tests (tests/, and the doctests). Each is built first, untimed, then run and timed.
+# The tests, in two suites with a time budget each (AGENTS.md, Testing conventions): the unit tests (`--lib --bins
+# --examples`, in src/ and examples/) and the integration tests (tests/, and the doctests). Each is built first, untimed, then run and timed.
 # The time depends on the machine, so a suite past its budget is reported, never a failure: a check passes or fails
 # by what the tests assert alone. BUDGET_STRICT=1 makes it a failure, for a run by hand on a known machine. The
 # budgets, in milliseconds, are UNIT_BUDGET_MS and INTEGRATION_BUDGET_MS.
@@ -36,7 +36,7 @@ dependencies = ["unit", "integration"]
 [tasks.build-tests]
 description = "Build every test, so the suites' times leave the build out"
 command = "cargo"
-args = ["test", "--workspace", "--no-run"]
+args = ["test", "--workspace", "--lib", "--bins", "--tests", "--examples", "--no-run"]
 
 [tasks.unit]
 description = "The unit tests (src/), within UNIT_BUDGET_MS"
@@ -44,7 +44,7 @@ dependencies = ["build-tests"]
 script_runner = "@duckscript"
 script = '''
 start = current_time
-exec --fail-on-error cargo test --workspace --lib --bins --quiet
+exec --fail-on-error cargo test --workspace --lib --bins --examples --quiet
 end = current_time
 took = calc ${end} - ${start}
 echo "unit tests: ${took} ms of ${UNIT_BUDGET_MS}"
