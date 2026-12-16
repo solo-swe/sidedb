@@ -1792,7 +1792,7 @@
       "description": "Implement the first half of the migrations design ([§2.6](docs/design.md#26-schema-versions-and-migrations), approved in CR-12): the version itself.\n\n## Change\n- `KindSchema::version(n)` and `KindSchema::writable_from(m)` (at most the version; the version when not set), default 0.\n- `put` writes the version into each item it creates or migrates: the root map `schema`, key = the version, value = its `writable_from`. `Item::schema_version()` reads it; an item without one reads as 0.\n- Every commit's message starts with the line `sidedb:v<n>`; `Store::history` and the export split it from the application's message (`Commit::schema_version`).\n- `put` on an item whose floor (its highest key's value) is above the application's version refuses with `Error::NewerItem`; `get`, `query`, `search` and sync still serve it.\n- Import checks the `schema` map (design §5): a key that isn't a decimal `u32`, or a value that isn't a `u32` at most the key, is a refusal, like any malformed item.\n- The index keeps each item's version (a column of `item_index`); it isn't part of the index's signature.\n- Encoding: a fixture written by this version goes into `tests/encoding_fixtures.rs`, and the existing fixtures still read, as version 0 (§4.3).\n- The fuzz target for the import covers the new map and the message line; add seeds with them.\n\n## Tests\nUnit tests for every case: no version, each version below, equal, above; each floor (refused below it, written at and above); a malformed map (each wrong key and value type, negative, too large, value above its key); a message with and without the line; create and update both write them; the refusal's message.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [
         "01a27d53-0daf-72e2-9752-3dda39b48329"
       ],
@@ -1806,7 +1806,7 @@
         "fuzz/"
       ],
       "created_at": "2026-12-16T05:28:44Z",
-      "updated_at": "2026-12-16T07:38:05Z",
+      "updated_at": "2026-12-16T07:39:16Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1832,15 +1832,39 @@
         }
       ],
       "review_requested_at": "2026-12-16T07:38:05Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-16T07:38:05Z",
           "kind": "review",
           "text": "CR-13: Schema versions: the version in each item, and refusing writes to newer items",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-16T07:39:04Z",
+          "kind": "note",
+          "text": "Approved: in CR-13 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-16T07:39:16Z",
+          "kind": "outcome",
+          "text": "CR-13 approved: kind versions and floors, the schema map, stamped commits, NewerItem, the index column and the versioned fixture",
+          "by": "claude:dfa9ff76"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-16T07:38:05Z",
+          "to": "2026-12-16T07:39:04Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-16T07:39:16Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27d53-0daf-72e2-9752-3ddc02a22add",
@@ -1958,7 +1982,7 @@
       "description": "Implement the reading half of [§4.5](docs/design.md#45-going-back-in-time), asked for in CR-12 c9.\n\n## Change\n- `GitRepository::log(&db, limit) -> Vec<DataCommit>`: commit ID, time, author, message and the item IDs each commit changed, newest first, from one `git log … -z --raw --no-renames <commit> -- items`.\n- `GitRepository::database_at(&db, rev) -> GitDatabase`:\n  - `rev` is a commit ID or a tag name, resolved with `git rev-parse --verify --end-of-options <rev>^{commit}`;\n  - a tag is fetched by name on stdin from the remote source, or resolved in the clone offline, and checked with `git check-ref-format` as `refs/tags/<name>`;\n  - a commit ID must be in the database's history (`git merge-base --is-ancestor`);\n  - the tree must hold `store.json`.\n- `GitRepository::past_state(&db) -> PastState`: every item of the database at that point, each checked as a sync checks it (§5). SDB-33's `revert_to` consumes it.\n- The command (`crates/sidedb-cli`): `sidedb log [--db] [--limit N]` (default 100) and `sidedb export --at <commit or tag>`. Both write nothing.\n- Docs: §4.5 \"as built\", the CLI's README.\n\n## Tests\n- Unit tests with `ScriptedGit` for every case: the log (empty, one, many, the limit, a commit changing many items, a malformed line); `database_at` (a commit in the history, one outside it, a tag remote and offline, a tag without `store.json`, a malformed or option-like `rev`, an unknown one); `past_state` (a refused blob named).\n- CLI unit tests for the new arguments.\n- Integration on real git (`crates/sidedb-cli/tests/command.rs`): three syncs, then `log` and `export --at` the first commit and a tag.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27d53-0daf-72e2-9752-3dda39b48329"
       ],
@@ -1973,7 +1997,7 @@
         "docs/design.md"
       ],
       "created_at": "2026-12-16T06:18:29Z",
-      "updated_at": "2026-12-16T06:18:29Z",
+      "updated_at": "2026-12-16T07:38:12Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1984,7 +2008,13 @@
       ],
       "sprint": "0.1",
       "review": "async",
-      "number": 32
+      "number": 32,
+      "started_at": "2026-12-16T07:38:12Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27d80-978e-7390-96d2-7ccb8741ade6",
