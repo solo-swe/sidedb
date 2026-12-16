@@ -1,0 +1,342 @@
+{
+  "number": 1,
+  "kind": {
+    "kind": "range",
+    "base": "6501f7e99bc0878ad2343718fef10a20166b5616",
+    "head": "3f3031a0cc784981cce98e6833cc6f4574d86b5e"
+  },
+  "files": [
+    {
+      "path": ".gitattributes",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": ".github/workflows/ci.yml",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "AGENTS.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "Cargo.lock",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "Cargo.toml",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "Makefile.toml",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "deny.toml",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "fuzz/.gitignore",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "fuzz/Cargo.lock",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "fuzz/Cargo.toml",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "fuzz/deny.toml",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "fuzz/fuzz_targets/import_document.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "fuzz/fuzz_targets/pull.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "fuzz/src/lib.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "rules/rust/no-adjective-or-participle-types-rust.yml",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "sgconfig.yml",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "spikes/loro-item-store/.gitignore",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "spikes/loro-item-store/Cargo.lock",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "spikes/loro-item-store/Cargo.toml",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "spikes/loro-item-store/README.md",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "spikes/loro-item-store/src/main.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/change.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/derive.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/encoding.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/error.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/export.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/history.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/item.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/lib.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/main.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/query.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/schema.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/db.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/derive.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/derive/tests.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/index.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/index/tests.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/sync.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/sync/tests.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/tests.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/sync.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/sync/folder.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/value.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/common/mod.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/crash.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/encoding_fixtures.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/export_cli.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/fixtures/loro-1.21.1/concurrent.loro",
+      "status": "added",
+      "binary": true
+    },
+    {
+      "path": "tests/fixtures/loro-1.21.1/concurrent.txt",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/fixtures/loro-1.21.1/deleted.loro",
+      "status": "added",
+      "binary": true
+    },
+    {
+      "path": "tests/fixtures/loro-1.21.1/deleted.txt",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/fixtures/loro-1.21.1/every-field.loro",
+      "status": "added",
+      "binary": true
+    },
+    {
+      "path": "tests/fixtures/loro-1.21.1/every-field.txt",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/fixtures/loro-1.21.1/shallow.loro",
+      "status": "added",
+      "binary": true
+    },
+    {
+      "path": "tests/fixtures/loro-1.21.1/shallow.txt",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/fixtures/loro-1.21.1/store.sqlite",
+      "status": "added",
+      "binary": true
+    },
+    {
+      "path": "tests/fixtures/loro-1.21.1/store.txt",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/git_costs.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/git_transport.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/git_trim.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/index_speed.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/sync_folder.rs",
+      "status": "added",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T00:02:40Z"
+}

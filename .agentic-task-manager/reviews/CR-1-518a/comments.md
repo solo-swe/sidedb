@@ -1,0 +1,115 @@
+## (the review) · round 1 · t1
+- [ ] **claude:dfa9ff76** · 2026-12-16T00:04:11Z · c1
+  # Test report: sprint 0.1 (SDB-1 to SDB-11)
+
+  Run on 2026-12-16 at `3f3031a`, on Linux only (x86_64, Rust 1.99.0), with `cargo make check`: fmt, ast-grep naming rules, clippy pedantic as errors, every test, cargo deny.
+
+  ## Result
+
+  | Suite | Passed | Failed | Ignored | Time |
+  |---|---|---|---|---|
+  | Unit tests (`src/`) | 131 | 0 | 0 | 0.3 s |
+  | `tests/crash.rs`: a write killed midway | 1 | 0 | 1 (its helper process) | 30 s |
+  | `tests/encoding_fixtures.rs`: Loro 1.21.1 fixtures read back | 1 | 0 | 1 (the fixture writer, run by hand) | 0.05 s |
+  | `tests/export_cli.rs`: the `sidedb` binary | 3 | 0 | 0 | 0.01 s |
+  | `tests/git_transport.rs`: real git, a bare remote, two clones | 9 | 0 | 0 | 0.2 s |
+  | `tests/git_trim.rs`: trimming through git | 5 | 0 | 0 | 0.7 s |
+  | `tests/git_costs.rs`: the cost of a sync | 1 | 0 | 0 | 4 s |
+  | `tests/index_speed.rs`: 10,000 items | 1 | 0 | 0 | 6 s |
+  | `tests/sync_folder.rs`: two stores sharing a folder | 3 | 0 | 0 | 0.1 s |
+  | Doc tests | 3 | 0 | 0 | 0 s |
+  | **Total** | **158** | **0** | **2, by design** | 46 s with the build |
+
+  fmt, ast-grep, clippy and `cargo deny check` (advisories, bans, licenses, sources) pass. `cargo publish --dry-run` packages and builds 0.1.0.
+
+  ## What is tested, by area
+
+  - **Items and values** (SDB-2, 8 unit tests): ID ordering and parsing, malformed and wrong-item documents, every scalar type round-tripped through Loro.
+  - **The store** (SDB-3, 45 unit tests and `crash.rs`):
+    - every field type written and read;
+    - each refusal (unknown kind, field or relation, wrong type, link target kind, text out of range, missing link);
+    - a refused change writes nothing;
+    - deletion and restore;
+    - text positions by character, not byte;
+    - folding of pending updates;
+    - format migration from 1 to 2, a later format refused;
+    - the replica ID stable across opens;
+    - the merges of the spike: text, deletion, appends and increments, links;
+    - a process killed in the middle of a write leaves both the document and its index, or neither.
+  - **The index** (SDB-4, 19 unit tests and `index_speed.rs`):
+    - queries by kind, field and condition, null and numeric comparison, limits;
+    - links from both ends;
+    - FTS5 search, with a bad query being an error;
+    - the tombstone;
+    - rebuilt when missing or when the schema's indexed fields change;
+    - a query over 10,000 items under 1 ms (median of 51).
+  - **Sync** (SDB-5, 19 unit tests and `sync_folder.rs`):
+    - push and pull, a sync with nothing new storing nothing;
+    - the pull limit and the size limit, at and past them;
+    - corrupt and wrong-item blobs refused while the others merge;
+    - a transport that fails;
+    - concurrent writes found (and a same-value write, which isn't one);
+    - delete against edit;
+    - trimmed documents merged, adopted or refused as `TooFarBehind`.
+  - **The folder transport** (7 unit tests): compare-and-set, a stale lock taken, malformed version files, files not named after an item left alone.
+  - **The git transport** (SDB-10, 6 unit tests and `git_transport.rs`):
+    - two clones converge, offline edits included;
+    - a conflict, and the sync pushing again;
+    - a remote ref rewritten or deleted;
+    - stray files left alone;
+    - a later `store.json` format, and a data ref among branches or tags, refused;
+    - a later Loro: pulled from, never pushed to;
+    - a sync with nothing new writes nothing.
+  - **Derived data** (SDB-6, 16 unit tests): derivation on write and merge, neighbors and former link targets, events and their buckets, the hook resolving concurrent writes, two replicas and an index rebuild deriving the same.
+  - **Trimming** (SDB-7, `git_trim.rs` plus the merge tests above):
+    - the spike's *shallow snapshot, then sync*;
+    - a trim waiting for a replica that hasn't pushed;
+    - an old edit refused as too far behind;
+    - the 1 MiB size limit;
+    - the folder transport never trimming.
+  - **Encoding** (SDB-8):
+    - fixtures of every field type, a deletion, a concurrent merge, a shallow snapshot and a whole store file, read back as written;
+    - a store or ref written by a later Loro is read and never written.
+  - **Export and history** (SDB-11, 6 store tests, 4 history tests, 2 JSON tests, `export_cli.rs`):
+    - exact JSON for every field type, a link and a deleted item;
+    - string escaping;
+    - floats that aren't finite;
+    - commit messages, times, peers, merged and trimmed histories;
+    - the read-only open changing nothing in the file;
+    - the binary's usage errors and a missing file.
+
+  ## Fuzzing (SDB-9)
+
+  `cargo make fuzz`: 5 minutes a target, on a store already holding the fixtures. The memory limit is libFuzzer's 2 GiB.
+
+  | Target | Runs | Speed | Coverage | Findings |
+  |---|---|---|---|---|
+  | `import_document`: one document of any bytes, seeded with the fixtures | 21,603 | 71/s | 11,182 | none |
+  | `pull`: up to 16 documents under any ID and version, from fixtures with bytes changed | 32,616 | 108/s | 11,821 | none |
+
+  ## Measured costs (design §3.2, `git_costs.rs`)
+
+  - A push: 22 ms for 1 item, 27 ms for 20, 169 ms for 1,000.
+  - The tree diff: 12, 15 and 33 ms.
+  - A sync with nothing new: 5 to 7 ms.
+  - A pull of 1,000 items: 73 ms.
+
+  ## Problems found and fixed during the sprint
+
+  1. **A pull of 1,000 items took 845 ms**: the git transport read each blob's version with its own `git cat-file`. It now caches versions by blob ID and reads in batches: 73 ms.
+  2. **Temporary file names could collide** between two syncs in one process. A per-process counter was added.
+  3. **A sync with nothing new made a commit** the first time a replica recorded itself. It now records the remote's commit, or none on an empty remote, without an extra commit.
+  4. **The stray-files test planted nothing**, so it passed without testing. It now plants files with git plumbing commits.
+  5. **The fuzz target `pull` reached only 48-byte inputs**, so it barely built real documents. It now mutates fixtures, and its coverage rose.
+  6. **A test bug in export**: the expected JSON had the separating comma at the wrong end of the line; the export was right.
+  7. **A test bound on commit times** was tighter than Loro's one-second precision. It now allows two seconds either way.
+
+  ## Not tested, and risks
+
+  1. **macOS and Windows have never run.** Nothing is pushed, so CI has never run. The git transport's paths, file locking in the folder transport, and the crash test's process kill are the likeliest to differ on Windows.
+  2. **No property tests.** AGENTS.md asks for `proptest` on the merge (any order of the same changes converges). There are none; the merge is covered only by example tests. This needs `proptest` as a new dev-dependency, which you'd approve first. I recommend it before 1.0, and could do it before 0.1.
+  3. **The timing tests may flake on CI.** `index_speed` asserts a median query under 1 ms in a debug build, and `git_costs` asserts a quiet sync under 2 s. Both hold here; shared CI machines are slower and noisier.
+  4. **Fuzzing is short and slow.** About 54,000 runs in total, at 70 to 110 a second, because each input builds a store. It finds shallow crashes, not deep ones; longer runs by hand (up to 15 minutes) would help.
+  5. **The fixtures cover one Loro version (1.21.1).** The upgrade check only bites when loro is next upgraded.
+  6. **Real remotes aren't tested.** The git tests use local bare repositories: no network, no credentials, no hosting service rejecting a push.
+  7. **Concurrency between processes** is tested only by the crash test. Two processes writing one store file at once isn't.

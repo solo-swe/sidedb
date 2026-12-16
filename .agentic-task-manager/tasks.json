@@ -574,7 +574,7 @@
       "description": "S11 of [the plan](docs/design.md#72-the-tasks-s1-to-s11).\n\n## Change\n- `export --json` ([§4.4](docs/design.md#44-readable-without-loro)) and `history`.\n- The docs others need ([§6](docs/design.md#6-the-crate-in-public)): the model, the merge, trimming, the encoding caveat.\n- Version 0.1 on crates.io.\n\n## Done when\n0.1 is published, with the maintainer's approval.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "blocked",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a583c141f255",
         "01a27b0f-7c17-739b-9348-a5848241dff5",
@@ -587,7 +587,7 @@
         "README.md"
       ],
       "created_at": "2026-12-15T18:55:42Z",
-      "updated_at": "2026-12-15T23:50:59Z",
+      "updated_at": "2026-12-16T00:04:15Z",
       "created_by": "claude:04883633",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -603,7 +603,14 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "3f3031a0cc784981cce98e6833cc6f4574d86b5e",
+      "waiting_on": "user",
+      "questions": [
+        "Export, history, read-only open, the sidedb binary and the docs are committed (3f3031a), version 0.1.0, cargo publish --dry-run passes. Nothing is pushed, so CI has never run on macOS or Windows. Recommended: push main, wait for CI to pass on all three platforms, then cargo publish. Approve pushing, and then publishing 0.1.0 to crates.io?"
+      ],
+      "blocked_at": "2026-12-15T23:57:45Z",
+      "review": "async"
     }
   ]
 }
