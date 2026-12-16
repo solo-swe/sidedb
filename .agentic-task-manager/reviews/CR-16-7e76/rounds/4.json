@@ -1,0 +1,21 @@
+{
+  "number": 4,
+  "kind": {
+    "kind": "commits",
+    "base": "31e66d28fa9d9cd385c0994e50d154235c78e070",
+    "head": "cfa1c7c96d283d75a7b2f01297b01f1b800cc043",
+    "commits": [
+      "7beab08c1a0eca58219d34304229f148e3cb5105",
+      "cfa1c7c96d283d75a7b2f01297b01f1b800cc043"
+    ]
+  },
+  "files": [
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T08:34:35Z"
+}

@@ -7,7 +7,7 @@ tasks = ["SDB-34"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T08:17:25Z
-updated = 2026-12-16T08:31:58Z
+updated = 2026-12-16T08:34:35Z
 +++
 
 # SDB-34: design for `Store::changes`, one long-polling API
