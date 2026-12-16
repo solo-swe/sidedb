@@ -1849,7 +1849,7 @@
       "description": "`examples/tasks/README.md`: what the two examples show of sidedb (the schema, links, the hook, search, history, sync), then how to try them:\n1. `examples/tasks/seed.sh` for a demo database;\n2. the CLI's commands, with sample output;\n3. the web app: `cargo run --example tasks_web`, then the browser at `http://127.0.0.1:8080`;\n4. syncing two databases through a git ref (two clones of a bare repository) and through a folder, with a concurrent edit and what the sync reports.\n\nA line in the main `README.md` points to it. The user tries both apps from this README before the 0.1 release (SDB-19).",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27d37-f8bb-7372-9247-b95b17fc9201",
         "01a27d37-f8bb-7372-9247-b95d784aaf85"
@@ -1859,7 +1859,7 @@
         "README.md"
       ],
       "created_at": "2026-12-16T04:59:09Z",
-      "updated_at": "2026-12-16T04:59:09Z",
+      "updated_at": "2026-12-16T17:02:12Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1870,7 +1870,13 @@
       ],
       "sprint": "0.1",
       "review": "async",
-      "number": 26
+      "number": 26,
+      "started_at": "2026-12-16T17:02:12Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27d53-0daf-72e2-9752-3dda39b48329",

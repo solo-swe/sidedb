@@ -567,7 +567,12 @@ fn two_stores_sync_through_a_folder_and_report_what_both_changed() {
     lines(&mut a, &["sync", "--folder", &path]);
     let report = lines(&mut b, &["sync", "--folder", &path]);
     assert_eq!(report[0], "pulled 1, pushed 1");
-    assert!(report[1].starts_with(&format!("both changed title of {short}: ours String(\"From b\"), theirs String(\"From a\"), kept ")), "{report:?}");
+    assert!(
+        report[1].starts_with(&format!(
+            "both changed title of {short}: ours \"From b\", theirs \"From a\", kept"
+        )),
+        "{report:?}"
+    );
     std::fs::remove_dir_all(folder).unwrap();
 }
 
@@ -673,10 +678,39 @@ fn a_sync_report_names_what_was_refused_and_left_for_later() {
         report_lines(&report),
         [
             "pulled 0, pushed 0",
-            "refused aaaa0001: Corrupt",
+            "refused aaaa0001: its document is corrupt",
             "2 left for the next sync"
         ]
     );
+}
+
+#[test]
+fn a_value_in_a_report_reads_as_written() {
+    let cases = [
+        (Scalar::Null, "null"),
+        (Scalar::Bool(true), "true"),
+        (Scalar::Int(-3), "-3"),
+        (Scalar::Float(1.5), "1.5"),
+        (Scalar::from("Say \"hi\""), r#""Say \"hi\"""#),
+        (Scalar::List(vec![]), "[]"),
+        (
+            Scalar::List(vec![Scalar::from("a"), Scalar::Int(2)]),
+            r#"["a", 2]"#,
+        ),
+        (
+            Scalar::Map(
+                [
+                    ("k".to_owned(), Scalar::from("v")),
+                    ("n".to_owned(), Scalar::List(vec![Scalar::Null])),
+                ]
+                .into(),
+            ),
+            r#"{k: "v", n: [null]}"#,
+        ),
+    ];
+    for (value, text) in cases {
+        assert_eq!(shown(&value), text, "{value:?}");
+    }
 }
 
 #[test]
@@ -755,7 +789,7 @@ fn a_revert_report_says_what_changed_and_what_was_left() {
         [
             "back to v1: 2 changed, 1 removed (created since), 0 as they were, 0 brought in",
             "left aaaa0001: a newer version of tasks wrote it",
-            "refused aaaa0001: WrongItem",
+            "refused aaaa0001: its document holds another item",
             "sync to share it"
         ]
     );

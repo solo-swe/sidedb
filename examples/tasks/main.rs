@@ -420,7 +420,7 @@ fn revert_lines(report: &RevertReport, to: &str) -> Vec<String> {
     }
     for refused in &report.refused {
         lines.push(format!(
-            "refused {}: {:?}",
+            "refused {}: {}",
             model::short_id(refused.item),
             refused.reason
         ));
@@ -616,10 +616,8 @@ fn report_lines(report: &SyncReport) -> Vec<String> {
         report.pushed.len()
     )];
     for write in &report.concurrent_writes {
-        let show = |v: &Option<sidedb::Scalar>| {
-            v.as_ref()
-                .map_or_else(|| "(unset)".to_owned(), |s| format!("{s:?}"))
-        };
+        let show =
+            |v: &Option<sidedb::Scalar>| v.as_ref().map_or_else(|| "(unset)".to_owned(), shown);
         lines.push(format!(
             "both changed {} of {}: ours {}, theirs {}, kept {}",
             write.field,
@@ -631,7 +629,7 @@ fn report_lines(report: &SyncReport) -> Vec<String> {
     }
     for refused in &report.refused {
         lines.push(format!(
-            "refused {}: {:?}",
+            "refused {}: {}",
             model::short_id(refused.item),
             refused.reason
         ));
@@ -640,6 +638,24 @@ fn report_lines(report: &SyncReport) -> Vec<String> {
         lines.push(format!("{} left for the next sync", report.deferred.len()));
     }
     lines
+}
+
+/// A field's value as a person reads it: text in quotes, the rest as written.
+fn shown(value: &sidedb::Scalar) -> String {
+    use sidedb::Scalar;
+    let all = |values: &mut dyn Iterator<Item = String>| values.collect::<Vec<_>>().join(", ");
+    match value {
+        Scalar::Null => "null".to_owned(),
+        Scalar::Bool(b) => b.to_string(),
+        Scalar::Int(i) => i.to_string(),
+        Scalar::Float(f) => f.to_string(),
+        Scalar::String(s) => format!("{s:?}"),
+        Scalar::List(items) => format!("[{}]", all(&mut items.iter().map(shown))),
+        Scalar::Map(entries) => format!(
+            "{{{}}}",
+            all(&mut entries.iter().map(|(k, v)| format!("{k}: {}", shown(v))))
+        ),
+    }
 }
 
 #[cfg(test)]

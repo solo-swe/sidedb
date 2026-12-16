@@ -61,6 +61,8 @@ let report = store.sync(&mut GitTransport::new(".", "origin", "refs/sidedb/items
 ```
 
 The model, the merge, trimming and the encoding caveat are in the [crate's docs](https://docs.rs/sidedb).
+A whole application is in [`examples/tasks`](examples/tasks/README.md): a task manager as a CLI and as a web app on
+one database, with a demo database to try, and two replicas syncing through git.
 The `sidedb` command (`cargo install sidedb-cli`) lists the databases among a clone's git refs (`sidedb listdbs`) and
 prints their items as JSON (`sidedb export --json`), writing nothing.
 
@@ -175,6 +177,7 @@ run, and what is checked on data from a remote.
 ## Read more
 
 - [The design](docs/design.md): the data model, sync, storage, security, and the plan (S1 to S11).
+- [The task manager example](examples/tasks/README.md): how to try it, and what each part of sidedb does in it.
 - [The spike](https://github.com/solo-swe/agentic-task-manager/blob/main/docs/item-store-spike.md) that proved Loro
   carries it: merges, concurrent writes found, trimming, and 10,000 items written in under a quarter of a second.
 
