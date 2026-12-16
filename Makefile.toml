@@ -18,6 +18,18 @@ install_crate = { crate_name = "ast-grep", binary = "ast-grep", test_arg = "--ve
 command = "ast-grep"
 args = ["scan"]
 
+[tasks.module-files]
+description = "Check no module is a mod.rs: foo.rs next to a foo/ folder (docs/guides/rust.md)"
+script_runner = "@duckscript"
+script = '''
+found = exec --fail-on-error git ls-files -- */mod.rs mod.rs
+files = trim ${found.stdout}
+if not is_empty ${files}
+    echo "${files}"
+    trigger_error "a module in mod.rs: name it foo.rs next to its foo/ folder (in tests/, include it with #[path]), as docs/guides/rust.md says"
+end
+'''
+
 [tasks.lint]
 description = "Run clippy on every target, warnings as errors"
 command = "cargo"
@@ -117,11 +129,11 @@ args = ["deny", "check"]
 [tasks.check]
 description = "Every check CI runs"
 clear = true # cargo-make's own check task would add a `cargo check`
-dependencies = ["fmt-check", "type-names", "lint", "test", "coverage-gate", "deny"]
+dependencies = ["fmt-check", "type-names", "module-files", "lint", "test", "coverage-gate", "deny"]
 
 [tasks.dev]
 description = "Format, then every check"
-dependencies = ["fmt", "type-names", "lint", "test", "coverage-gate", "deny"]
+dependencies = ["fmt", "type-names", "module-files", "lint", "test", "coverage-gate", "deny"]
 
 # Fuzzing (S9, design §5): needs a nightly toolchain and cargo-fuzz, on Linux or macOS. Each target runs for
 # FUZZ_SECONDS, 5 minutes by default; a longer run by hand stays under 15 minutes. A finding is saved under
