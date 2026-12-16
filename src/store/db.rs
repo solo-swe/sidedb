@@ -4,6 +4,8 @@
 //! - `items`: an item's last folded snapshot, its kind and its current version vector;
 //! - `updates`: the updates written since that snapshot, in order: a write appends one instead of rewriting the
 //!   snapshot, and every `FOLD_AT` of them are folded into a new snapshot;
+//! - `meta`: what the store keeps about itself (its replica's ID, the Loro that last wrote it);
+//! - `remigrate`: items an older application wrote, for the newer one's steps to run on again (design §2.6);
 //! - the index's tables ([`index`](super::index)), derived from the documents and rebuilt from them at will.
 
 use loro::{ExportMode, LoroDoc, VersionVector};
@@ -14,8 +16,8 @@ use crate::encoding::{LORO_VERSION, is_newer_loro};
 use crate::{Error, Item, ItemId, Kind, KindSchema, ReplicaId, Result};
 
 /// The file's format, in SQLite's `user_version`; a later sidedb that changes it migrates from every earlier one.
-/// 2 added `meta`, with the replica's ID.
-pub(crate) const FORMAT: i64 = 2;
+/// 2 added `meta`, with the replica's ID; 3 added `remigrate`.
+pub(crate) const FORMAT: i64 = 3;
 
 /// How many pending updates an item may have before a write folds them into its snapshot.
 pub(crate) const FOLD_AT: i64 = 32;
@@ -38,6 +40,16 @@ const SCHEMA: &str = "
 /// Format 2's addition: what the store keeps about itself.
 const META: &str = "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;";
 
+/// Format 3's addition: items an application below their version wrote in this file, each with the lowest version
+/// that wrote it since, so a newer application runs its steps from there again (design §2.6). Kept apart from the
+/// index, which is rebuilt at will: no document says which of its writes are still to migrate.
+const REMIGRATE: &str = "
+    CREATE TABLE remigrate (
+        item TEXT PRIMARY KEY REFERENCES items (id),
+        from_version INTEGER NOT NULL
+    ) STRICT;
+";
+
 /// Opens the connection's database, creating the tables in an empty one.
 pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -52,8 +64,13 @@ pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
         0 => {
             tx.execute_batch(SCHEMA)?;
             tx.execute_batch(META)?;
+            tx.execute_batch(REMIGRATE)?;
         }
-        1 => tx.execute_batch(META)?,
+        1 => {
+            tx.execute_batch(META)?;
+            tx.execute_batch(REMIGRATE)?;
+        }
+        2 => tx.execute_batch(REMIGRATE)?,
         FORMAT => {}
         newer => {
             return Err(Error::NewerStoreFormat {
@@ -133,6 +150,56 @@ pub(crate) fn newer_loro(conn: &Connection) -> Result<Option<String>> {
             Ok(None)
         }
     }
+}
+
+/// Records that an application at `version`, below the item's, wrote it; the lowest such version is kept.
+pub(crate) fn mark_written_below(tx: &Transaction<'_>, id: ItemId, version: u32) -> Result<()> {
+    tx.execute(
+        "INSERT INTO remigrate (item, from_version) VALUES (?1, ?2)
+         ON CONFLICT (item) DO UPDATE SET from_version = min(from_version, excluded.from_version)",
+        params![id.to_string(), version],
+    )?;
+    Ok(())
+}
+
+/// Items of `kind` an application below `version` wrote, after `after`, in ID order, at most `limit`: each with the
+/// lowest version that wrote it.
+pub(crate) fn written_below(
+    conn: &Connection,
+    kind: &Kind,
+    version: u32,
+    after: Option<ItemId>,
+    limit: usize,
+) -> Result<Vec<(ItemId, u32)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.item, r.from_version FROM remigrate r JOIN items i ON i.id = r.item
+         WHERE i.kind = ?1 AND r.from_version < ?2 AND r.item > ?3 ORDER BY r.item LIMIT ?4",
+    )?;
+    let after = after.map(|id| id.to_string()).unwrap_or_default();
+    let rows = stmt.query_map(
+        params![
+            kind.as_str(),
+            version,
+            after,
+            i64::try_from(limit).unwrap_or(i64::MAX)
+        ],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)),
+    )?;
+    let mut marked = Vec::new();
+    for row in rows {
+        let (id, from) = row?;
+        // Only sidedb writes the table, with IDs it formatted; one that doesn't parse is skipped, as the index does
+        if let Ok(id) = id.parse() {
+            marked.push((id, from));
+        }
+    }
+    Ok(marked)
+}
+
+/// Forgets the item's mark: its steps ran again from the version it named.
+pub(crate) fn clear_written_below(tx: &Transaction<'_>, id: ItemId) -> Result<()> {
+    tx.execute("DELETE FROM remigrate WHERE item = ?1", [id.to_string()])?;
+    Ok(())
 }
 
 /// Replaces the item's stored document with `doc` whole, its pending updates folded in: how a trimmed document

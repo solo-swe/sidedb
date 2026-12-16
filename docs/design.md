@@ -378,13 +378,28 @@ As built (SDB-30):
   migration both reach the new shape; after the contract it reads the items and is refused writing them.
 - **Fuzzing:** the fuzz schema's task is at version 2, writable from 1, with a step (`status` follows a string
   `title`), so every fuzzed item below it, and every one bringing older commits, runs the step on hostile content.
-- **A gap it found** (for the user to decide): an older application writing an item on the *same file* as a newer
-  one (`writable_from` allows it) isn't migrated again: there is no merge, so no step sees the write. Nor does a later
-  merge: it looks only at the commits it brings, and that one is already in the document. The new field stays out
-  of step until someone writes the item again. Replicas elsewhere don't help either, unless one of them merges
-  the commit before its own copy has it. A way to close it: the
-  older writer marks the item's index row (`written_below = its version`), and the newer application's open, and its
-  `changes`, migrate marked items again from that version.
+- **A gap it found,** closed by SDB-37 (below): an older application writing an item on the *same file* as a newer
+  one (`writable_from` allows it) wasn't migrated again. There's no merge, so no step saw the write, and a later
+  merge looks only at the commits it brings.
+
+*As built (SDB-37):*
+- **The older writer marks the item:** a write by an application whose kind's version is below the item's records
+  the item in the store file's `remigrate` table, with the lowest such version since (store format 3). It's a table
+  of its own, not an index column: the index is rebuilt from the documents at will, and no document says which of its
+  writes are still to migrate. The mark is local: it's never synced, since a merge from elsewhere already migrates by
+  the commits' stamps.
+- **The newer application's open migrates marked items again:** after the items below the kind's version,
+  `migrate_all` pages through the marks of each kind below its version, 256 a transaction, and runs the steps from the
+  marked version, one commit per item that changed; then it clears the mark. An item above the application's version
+  keeps its mark, for the newer application it's meant for. A step failing fails the open as any migration's does,
+  and its batch, marks included, is rolled back.
+- **`Store::changes`** (SDB-35) runs the same pass, so a long-running application needn't open the file again.
+- **Tests:** unit tests for the mark (set, kept at the lowest version, not set by a writer at the item's version), the
+  re-migration (one commit, the step called once, nothing on the next open), a mark left for a newer application, a
+  step failing, more marks than a batch, a store opened to read, and a format 1 or 2 file upgraded. The property test
+  gained the shared-file action: the old application writes through replica 1's file and replica 1 opens it again,
+  its `assignee` following at once (without the mark, it fails on that one action). `tests/migration.rs` runs it as
+  two processes.
 
 ## 3. Sync
 
@@ -748,9 +763,10 @@ fn text(value: Option<&Value>) -> String { /* a scalar string, or empty */ }
 - **Writes** go through another `Store` on the same file, from the request or UI thread; the loop sees them like any
   change, with the source `Write`.
 
-**Upgrading a store file:** the three tables come with store format 3; opening a format 2 file creates them, empty,
-and its first call is `complete: true` from `Since::Now`, as for a new file. A format 3 file is refused by an older
-sidedb (`NewerStoreFormat`), as every format change is: an older one would write without logging.
+**Upgrading a store file:** the three tables come with store format 4 (3 added `remigrate`, SDB-37); opening a format
+2 or 3 file creates them, empty, and its first call is `complete: true` from `Since::Now`, as for a new file. A format
+4 file is refused by an older sidedb (`NewerStoreFormat`), as every format change is: an older one would write without
+logging.
 
 **What stays with the application:** which transport, its credentials, whether to sync at all (no `sync_through`:
 an offline mode), what to do with conflicts (the hook's `resolve`, §3.3, or the person), and which thread waits.

@@ -170,9 +170,10 @@ pub(crate) fn lowest_stamp(doc: &LoroDoc, before: Option<&VersionVector>) -> Opt
     lowest
 }
 
-/// Migrates every item below its kind's version (design §2.6), found through the index, [`BATCH`] items a
-/// transaction, each written with its index rows and derived again. A store already migrated reads one empty page per
-/// kind at a version.
+/// Migrates every item below its kind's version (design §2.6), found through the index, then every item an older
+/// application wrote in this file since its migration, from the version that wrote it; [`BATCH`] items a transaction,
+/// each written with its index rows and derived again. A store already migrated reads two empty pages per kind at a
+/// version.
 ///
 /// # Errors
 /// A step's error fails it: the batches before it stay migrated, its own is rolled back.
@@ -189,30 +190,67 @@ pub(crate) fn migrate_all(conn: &Connection, schema: &Schema, committer: Committ
                 break;
             };
             after = Some(*last);
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            let mut changed = BTreeSet::new();
-            for id in due {
-                // The index lists only items whose document is stored with it
-                let doc = db::load(&tx, id)?.ok_or(Error::ItemNotFound(id))?;
-                let loaded = doc.oplog_vv();
-                let from = Item::read(id, &doc)?.schema_version();
-                migrate(&tx, &doc, id, (schema, kind_schema), from, committer)?;
-                let item = Item::read(id, &doc)?;
-                changed.extend(db::write(
-                    &tx,
-                    &db::ItemRow {
-                        item: &item,
-                        doc: &doc,
-                        loaded: Some(&loaded),
-                        schema: Some(kind_schema),
-                    },
-                )?);
-                changed.insert(id);
-            }
-            derive::refresh(&tx, schema, &changed)?;
-            tx.commit()?;
+            // From each item's own version
+            let due = due.into_iter().map(|id| (id, None)).collect();
+            migrate_batch(conn, (schema, kind_schema), due, committer)?;
+        }
+        let mut after = None;
+        loop {
+            let marked = db::written_below(conn, kind, version, after, BATCH)?;
+            let Some((last, _)) = marked.last() else {
+                break;
+            };
+            after = Some(*last);
+            let due = marked
+                .into_iter()
+                .map(|(id, from)| (id, Some(from)))
+                .collect();
+            migrate_batch(conn, (schema, kind_schema), due, committer)?;
         }
     }
+    Ok(())
+}
+
+/// Migrates the items in one transaction, each from the version given or else its own, written with its index rows
+/// and derived again. A marked item at or below the kind's version has its mark cleared; one above it keeps the mark
+/// for a newer application still.
+fn migrate_batch(
+    conn: &Connection,
+    (schema, kind_schema): (&Schema, &KindSchema),
+    due: Vec<(ItemId, Option<u32>)>,
+    committer: Committer,
+) -> Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let mut changed = BTreeSet::new();
+    for (id, from) in due {
+        // The index and the marks list only items whose document is stored
+        let doc = db::load(&tx, id)?.ok_or(Error::ItemNotFound(id))?;
+        let loaded = doc.oplog_vv();
+        let own = Item::read(id, &doc)?.schema_version();
+        if from.is_some() {
+            if own > kind_schema.schema_version() {
+                continue;
+            }
+            db::clear_written_below(&tx, id)?;
+        }
+        let from = from.map_or(own, |from| from.min(own));
+        if !migrate(&tx, &doc, id, (schema, kind_schema), from, committer)? {
+            continue;
+        }
+        let item = Item::read(id, &doc)?;
+        changed.extend(db::write(
+            &tx,
+            &db::ItemRow {
+                item: &item,
+                doc: &doc,
+                loaded: Some(&loaded),
+                schema: Some(kind_schema),
+            },
+        )?);
+        changed.insert(id);
+    }
+    derive::refresh(&tx, schema, &changed)?;
+    tx.commit()?;
     Ok(())
 }
 

@@ -2183,9 +2183,9 @@
         "src/history.rs"
       ],
       "created_at": "2026-12-16T06:18:29Z",
-      "updated_at": "2026-12-16T09:01:59Z",
+      "updated_at": "2026-12-16T09:08:21Z",
       "created_by": "claude:dfa9ff76",
-      "updated_by": "claude:dfa9ff76",
+      "updated_by": "Hakan Serce",
       "sprint_history": [
         {
           "sprint": "0.1",
@@ -2209,15 +2209,22 @@
         }
       ],
       "review_requested_at": "2026-12-16T09:01:59Z",
-      "review_state": "waiting",
+      "review_state": "approved",
       "notes": [
         {
           "at": "2026-12-16T09:01:59Z",
           "kind": "review",
           "text": "CR-18: Going back in time: revert_to and revert_item",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-16T09:08:21Z",
+          "kind": "note",
+          "text": "Approved: in CR-18 (round 1)",
+          "by": "Hakan Serce"
         }
-      ]
+      ],
+      "reviewed_at": "2026-12-16T09:08:21Z"
     },
     {
       "id": "01a27ddc-804f-755b-a4f4-fb8dd7c0c999",
@@ -2376,7 +2383,7 @@
       "description": "The gap SDB-30 found ([§2.6](docs/design.md#26-schema-versions), *As built (SDB-30)*; CR-17 c1 asked for this task).\n\nAn older application writing an item in the **same file** as a newer one (allowed by `writable_from`) never gets the newer one's steps again. No merge happens, and a later merge only reads the commits it brings. So a field the steps keep in step (the expand pattern: `owner` copied into `assignee`) stays behind until someone writes the item again. A replica elsewhere that merges the commit fresh fixes it there, not here.\n\n## Change\n- **Mark the write:** a write by an application below the item's version marks the item in the index, with the lowest version that wrote it since its last migration (a `written_below` column; index format 4, rebuilt from the documents as any index change is).\n- **Migrate marked items again:** the newer application's open (`migrate_all`) and its `Store::changes` (SDB-35) run the steps from that version on each marked item, in one commit per item, then clear the mark. `migrate_all`'s keyset paging also takes marked items, not only those below the kind's version.\n- The mark is local to the file: it is never synced, and a merge from elsewhere already re-migrates by the commits' stamps.\n- Docs: §2.6 *as built*, replacing the gap's paragraph; the README's migration section if it mentions the gap.\n\n## Tests\n- Unit tests: an older app's write marks the item, and the next open at the newer version migrates it again, with one commit and the step called once; an item written by an app at its own version isn't marked; several older writes leave the lowest version; a step failing on re-migration fails as an open's migration does (its batch not written); a store opened read-only neither marks nor migrates; a format 3 index is rebuilt to format 4.\n- `tests/migration.rs`: `two_processes_at_two_versions_share_one_file` now expects `assignee` to follow the old process's `owner` once the newer process opens the file again (it now pins the gap).\n- `merge_props`: the two-version property gains a shared-file action (an old app writing through the new replica's file).",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27d53-0daf-72e2-9752-3ddddacfb95c"
       ],
@@ -2390,7 +2397,7 @@
         "docs/design.md"
       ],
       "created_at": "2026-12-16T09:01:01Z",
-      "updated_at": "2026-12-16T09:01:09Z",
+      "updated_at": "2026-12-16T09:02:03Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -2400,7 +2407,13 @@
         }
       ],
       "sprint": "0.1",
-      "number": 37
+      "number": 37,
+      "started_at": "2026-12-16T09:02:03Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     }
   ]
 }

@@ -181,12 +181,18 @@ fn two_processes_at_two_versions_share_one_file() {
         let store = Store::open(&path, schema).unwrap();
         let printed = run_version_1(&path, id);
         let item = store.get(id).unwrap().unwrap();
+        drop(store);
         if writable {
             assert!(printed.contains("written"), "{printed}");
             assert_eq!(item.field("owner"), Some(&Value::Scalar("cy".into())));
-            // Not migrated again: a write on the same file is no merge, so no step sees it, and a later merge only
-            // reads the commits it brings (design §2.6, SDB-30's gap, for the user to decide)
+            // A write on the same file is no merge: the open store's steps don't see it yet
             assert_eq!(item.field("assignee"), Some(&Value::Scalar("ada".into())));
+            // Version 2's next open runs them again from version 1, which wrote it (design §2.6, SDB-37)
+            let (schema, calls) = version_2(writable);
+            let store = Store::open(&path, schema).unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let item = store.get(id).unwrap().unwrap();
+            assert_eq!(item.field("assignee"), Some(&Value::Scalar("cy".into())));
         } else {
             assert!(
                 printed.contains(&format!(
@@ -196,7 +202,6 @@ fn two_processes_at_two_versions_share_one_file() {
             );
             assert_eq!(item.field("owner"), Some(&Value::Scalar("ada".into())));
         }
-        drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

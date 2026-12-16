@@ -68,7 +68,8 @@ impl Store {
     /// Opens the store at `path`, creating the file when there is none. The index is rebuilt from the documents when
     /// it's missing, or was built for a schema with other indexed or searched fields. Items below their kind's
     /// [`version`](KindSchema::version) are migrated through the hook's [`migrate`](crate::Hook::migrate) (design
-    /// §2.6), 256 a transaction; a store already migrated does no work.
+    /// §2.6), 256 a transaction, and so are items an older application wrote in this file since, from its version;
+    /// a store already migrated does no work.
     ///
     /// # Errors
     /// - [`Error::Sqlite`] when the file can't be opened or isn't a SQLite database;
@@ -447,6 +448,13 @@ fn put_in(
         });
     }
     check(tx, id, &kind, kind_schema, &doc, &change.ops)?;
+    // An older application writing a newer item, as its floor allows: a newer one runs its steps from this version
+    // again when it next opens the file, as a merge would for a write from elsewhere (design §2.6)
+    if let Some(item) = &current
+        && kind_schema.schema_version() < item.schema_version()
+    {
+        db::mark_written_below(tx, id, kind_schema.schema_version())?;
+    }
     let loaded = matches!(change.target, ChangeTarget::Update(_)).then(|| doc.oplog_vv());
 
     doc.set_peer_id(committer.peer)?;

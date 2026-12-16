@@ -425,18 +425,21 @@ fn versioned_edit() -> impl Strategy<Value = VersionedEdit> {
     ]
 }
 
-/// What one replica does next: edit the item (0 is the old replica), or merge another's document into its own
+/// What one replica does next: edit the item (0 is the old replica), merge another's document into its own, or (for
+/// replica 1) let the old application write `owner` in its file, then open it again
 #[derive(Debug, Clone)]
 enum Action {
     Edit(usize, VersionedEdit),
     Merge { into: usize, from: usize },
+    SharedFile(usize),
 }
 
 /// Actions in any order, and whether version 2 is writable from 1
 fn versions_case() -> impl Strategy<Value = (Vec<Action>, bool)> {
     let action = prop_oneof![
-        (0..3_usize, versioned_edit()).prop_map(|(n, edit)| Action::Edit(n, edit)),
-        (0..3_usize, 0..3_usize).prop_map(|(into, from)| Action::Merge { into, from }),
+        4 => (0..3_usize, versioned_edit()).prop_map(|(n, edit)| Action::Edit(n, edit)),
+        4 => (0..3_usize, 0..3_usize).prop_map(|(into, from)| Action::Merge { into, from }),
+        1 => (0..OWNERS.len()).prop_map(Action::SharedFile),
     ];
     (prop::collection::vec(action, 0..16), any::<bool>())
 }
@@ -459,6 +462,27 @@ fn apply_versioned(store: &mut Store, n: usize, id: ItemId, edit: &VersionedEdit
     }
 }
 
+/// The old application writes `owner` in the shared file; then version 2 opens it again, and its steps run on what the
+/// old one wrote, before any merge. The store opened again, or `None` when the write was refused.
+fn written_in_shared_file(
+    shared: &str,
+    id: ItemId,
+    owner: &str,
+    writable: bool,
+) -> Result<Option<Store>, TestCaseError> {
+    let mut old_app = Store::open(shared, old_schema()).unwrap();
+    match old_app.put(Change::update(id).set("owner", owner)) {
+        Ok(_) => {}
+        Err(crate::Error::NewerItem { .. }) if !writable => return Ok(None),
+        Err(e) => panic!("{e}"),
+    }
+    drop(old_app);
+    let reopened = Store::open(shared, new_schema(writable)).unwrap();
+    let item = reopened.get(id).unwrap().unwrap();
+    prop_assert_eq!(item.field("assignee"), Some(&Value::Scalar(owner.into())));
+    Ok(Some(reopened))
+}
+
 fn replicas_at_two_versions(actions: &[Action], writable: bool) -> Result<(), TestCaseError> {
     let mut old = Store::in_memory(old_schema()).unwrap();
     let id = old
@@ -468,17 +492,35 @@ fn replicas_at_two_versions(actions: &[Action], writable: bool) -> Result<(), Te
                 .set_text("description", "d"),
         )
         .unwrap();
+    // Replica 1's file is shared with the old application: SQLite's memory, shared by name within the process
+    let shared = format!(
+        "file:sidedb-props-{}?mode=memory&cache=shared",
+        ItemId::generate()
+    );
     let mut stores = vec![old];
-    for _ in 1..3 {
-        let mut store = Store::in_memory(new_schema(writable)).unwrap();
+    for n in 1..3 {
+        let mut store = if n == 1 {
+            Store::open(&shared, new_schema(writable)).unwrap()
+        } else {
+            Store::in_memory(new_schema(writable)).unwrap()
+        };
         store.merge(id, &stores[0].snapshot(id)).unwrap().unwrap();
         stores.push(store);
     }
-    // What each property expects: the old replica's last owner, and replica 1's last priority
+    // What each property expects: the old replica's last owner, and replica 1's last priority. Once the old
+    // application also wrote in replica 1's file, two old writers' owners race by Lamport time: only that `assignee`
+    // follows whichever won is expected then
     let mut owner = OWNERS[0];
+    let mut shared_writes = false;
     let mut priority = None;
     for action in actions {
         match action {
+            Action::SharedFile(o) => {
+                if let Some(reopened) = written_in_shared_file(&shared, id, OWNERS[*o], writable)? {
+                    stores[1] = reopened;
+                    shared_writes = true;
+                }
+            }
             Action::Edit(n, edit) => {
                 if !apply_versioned(&mut stores[*n], *n, id, edit) {
                     continue;
@@ -535,8 +577,12 @@ fn replicas_at_two_versions(actions: &[Action], writable: bool) -> Result<(), Te
         Some(Value::Scalar(scalar)) => Some(scalar.clone()),
         _ => None,
     };
-    prop_assert_eq!(scalar("owner"), Some(Scalar::from(owner)));
-    prop_assert_eq!(scalar("assignee"), Some(Scalar::from(owner)));
+    if shared_writes {
+        prop_assert_eq!(scalar("assignee"), scalar("owner"));
+    } else {
+        prop_assert_eq!(scalar("owner"), Some(Scalar::from(owner)));
+        prop_assert_eq!(scalar("assignee"), Some(Scalar::from(owner)));
+    }
     // Every field a new replica wrote is still there, whatever the old one did
     prop_assert_eq!(scalar("priority"), priority.map(Scalar::from));
     // The old application writes the migrated item only when version 2 is writable from 1

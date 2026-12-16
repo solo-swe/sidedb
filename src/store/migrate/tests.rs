@@ -691,6 +691,178 @@ fn equal_concurrent_writes_are_agreement_and_different_ones_are_reported() {
     assert_eq!(writes[0].theirs, Some("wontfix".into()));
 }
 
+// An older application writing in the same file (design §2.6, SDB-37): no merge sees its write, so the newer
+// application's next open runs the steps again from the version that wrote it
+
+/// Step 2: `assignee` follows `owner`, which it copies (expand: version 1 may still be writing `owner`)
+fn copy_owner(item: &Item, to: u32) -> Option<Change> {
+    let owner = scalar_of(item, "owner")?;
+    (to == 2 && scalar_of(item, "assignee").as_ref() != Some(&owner))
+        .then(|| Change::update(item.id()).set("assignee", owner))
+}
+
+/// Steps 2 and 3 called on every item: they write nothing, so only their calls count
+#[allow(clippy::unnecessary_wraps, reason = "a `Step`")]
+fn counted(_: &Item, _: u32) -> Option<Change> {
+    None
+}
+
+/// The task's owner, written by an application at `version`, writable from `floor`, with no steps
+fn write_owner(path: &Path, id: ItemId, version: u32, floor: Option<u32>, owner: &str) {
+    let (schema, _) = new(version, floor, no_step);
+    let mut store = Store::open(path, schema).unwrap();
+    store.put(Change::update(id).set("owner", owner)).unwrap();
+}
+
+fn marks(path: &Path) -> Vec<(String, i64)> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT item, from_version FROM remigrate ORDER BY item")
+        .unwrap();
+    statement
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn an_older_apps_write_in_the_same_file_is_migrated_again_at_the_next_open() {
+    let dir = tempdir();
+    let path = dir.join("items.sqlite");
+    let id = old_task(&path, "ada");
+    let (schema, count) = new(2, Some(1), copy_owner);
+    drop(Store::open(&path, schema).unwrap());
+    assert_eq!(calls(&count), 1);
+
+    write_owner(&path, id, 1, None, "bob");
+    assert_eq!(marks(&path), [(id.to_string(), 1)]);
+    // Opened to read: nothing migrated, the mark kept
+    drop(Store::open_read_only(&path).unwrap());
+    assert_eq!(marks(&path).len(), 1);
+
+    let (schema, count) = new(2, Some(1), copy_owner);
+    let store = Store::open(&path, schema).unwrap();
+    assert_eq!(calls(&count), 1);
+    assert_eq!(field(&store, id, "assignee"), Some("bob".into()));
+    assert_eq!(field(&store, id, "owner"), Some("bob".into()));
+    let last = commits(&store, id).pop().unwrap();
+    assert_eq!(last, (2, Some("migrate task to 2".to_owned())));
+    drop(store);
+    assert_eq!(marks(&path), []);
+
+    // Done: the next open calls nothing
+    let (schema, count) = new(2, Some(1), copy_owner);
+    drop(Store::open(&path, schema).unwrap());
+    assert_eq!(calls(&count), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_write_at_the_items_version_marks_nothing() {
+    let dir = tempdir();
+    let path = dir.join("items.sqlite");
+    let id = old_task(&path, "ada");
+    let (schema, _) = new(2, Some(1), copy_owner);
+    drop(Store::open(&path, schema).unwrap());
+    write_owner(&path, id, 2, Some(1), "bob");
+    assert_eq!(marks(&path), []);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_lowest_older_version_is_kept_and_the_steps_run_from_it() {
+    let dir = tempdir();
+    let path = dir.join("items.sqlite");
+    let id = old_task(&path, "ada");
+    let (schema, _) = new(3, Some(1), counted);
+    drop(Store::open(&path, schema).unwrap());
+    write_owner(&path, id, 2, Some(1), "bob");
+    assert_eq!(marks(&path), [(id.to_string(), 2)]);
+    write_owner(&path, id, 1, None, "cy");
+    write_owner(&path, id, 2, Some(1), "di");
+    assert_eq!(marks(&path), [(id.to_string(), 1)]);
+
+    let (schema, count) = new(3, Some(1), counted);
+    drop(Store::open(&path, schema).unwrap());
+    assert_eq!(calls(&count), 2, "steps 2 and 3");
+    assert_eq!(marks(&path), []);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_mark_is_left_for_the_newer_application_it_was_made_for() {
+    let dir = tempdir();
+    let path = dir.join("items.sqlite");
+    let id = old_task(&path, "ada");
+    let (schema, _) = new(3, Some(1), counted);
+    drop(Store::open(&path, schema).unwrap());
+    write_owner(&path, id, 1, None, "bob");
+
+    // Version 2 is below the item's 3: it neither migrates the item nor takes the mark
+    let (schema, count) = new(2, Some(1), counted);
+    drop(Store::open(&path, schema).unwrap());
+    assert_eq!(calls(&count), 0);
+    assert_eq!(marks(&path), [(id.to_string(), 1)]);
+
+    let (schema, count) = new(3, Some(1), counted);
+    drop(Store::open(&path, schema).unwrap());
+    assert_eq!(calls(&count), 2);
+    assert_eq!(marks(&path), []);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_step_failing_on_a_marked_item_fails_the_open_and_keeps_the_mark() {
+    let dir = tempdir();
+    let path = dir.join("items.sqlite");
+    let id = old_task(&path, "ada");
+    let (schema, _) = new(2, Some(1), copy_owner);
+    drop(Store::open(&path, schema).unwrap());
+    write_owner(&path, id, 1, None, "bob");
+
+    let (schema, _) = new(2, Some(1), unknown_field);
+    let err = Store::open(&path, schema).unwrap_err();
+    assert!(matches!(err, Error::MigrationStep { step: 2, .. }), "{err}");
+    assert_eq!(marks(&path), [(id.to_string(), 1)]);
+
+    let (schema, _) = new(2, Some(1), copy_owner);
+    let store = Store::open(&path, schema).unwrap();
+    assert_eq!(field(&store, id, "assignee"), Some("bob".into()));
+    drop(store);
+    assert_eq!(marks(&path), []);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn many_marked_items_are_migrated_a_batch_at_a_time() {
+    let dir = tempdir();
+    let path = dir.join("items.sqlite");
+    // Created at version 2 already, so no open has anything to migrate before the old application writes
+    let ids: Vec<ItemId> = {
+        let (schema, _) = new(2, Some(1), copy_owner);
+        let mut store = Store::open(&path, schema).unwrap();
+        let changes = (0..=super::BATCH).map(|_| Change::create("task"));
+        store.put_all(changes).unwrap()
+    };
+    {
+        let mut store = Store::open(&path, old()).unwrap();
+        let changes = ids.iter().map(|id| Change::update(*id).set("owner", "new"));
+        store.put_all(changes).unwrap();
+    }
+    assert_eq!(marks(&path).len(), super::BATCH + 1);
+
+    let (schema, count) = new(2, Some(1), copy_owner);
+    let store = Store::open(&path, schema).unwrap();
+    assert_eq!(calls(&count), super::BATCH + 1);
+    for id in &ids {
+        assert_eq!(field(&store, *id, "assignee"), Some("new".into()));
+    }
+    drop(store);
+    assert_eq!(marks(&path), []);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn the_lowest_stamp_is_read_from_the_commits_an_import_brought() {
     let doc = LoroDoc::new();

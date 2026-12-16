@@ -377,30 +377,46 @@ fn a_store_keeps_its_replica_across_opens_and_each_file_has_its_own() {
 }
 
 #[test]
-fn a_store_of_format_1_is_migrated() {
-    let dir = tempdir();
-    let path = dir.join("items.sqlite");
-    let id = {
-        let mut store = Store::open(&path, schema()).unwrap();
-        task(&mut store, "Sign-in page", "From format 1.")
-    };
-    // What format 1 was: no meta table
-    let conn = Connection::open(&path).unwrap();
-    conn.execute_batch("DROP TABLE meta; PRAGMA user_version = 1;")
-        .unwrap();
-    drop(conn);
-    let store = Store::open(&path, schema()).unwrap();
-    assert_eq!(field(&store, id, "description"), text("From format 1."));
-    let replica = store.replica();
-    drop(store);
-    let conn = Connection::open(&path).unwrap();
-    let format: i64 = conn
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .unwrap();
-    assert_eq!(format, db::FORMAT);
-    drop(conn);
-    assert_eq!(Store::open(&path, schema()).unwrap().replica(), replica);
-    std::fs::remove_dir_all(dir).unwrap();
+fn a_store_of_an_earlier_format_is_migrated() {
+    // What each format lacked: 1 had no meta table, 2 no remigrate table
+    let earlier = [
+        (
+            1,
+            "DROP TABLE remigrate; DROP TABLE meta; PRAGMA user_version = 1;",
+        ),
+        (2, "DROP TABLE remigrate; PRAGMA user_version = 2;"),
+    ];
+    for (format, undo) in earlier {
+        let dir = tempdir();
+        let path = dir.join("items.sqlite");
+        let id = {
+            let mut store = Store::open(&path, schema()).unwrap();
+            task(&mut store, "Sign-in page", "From an earlier format.")
+        };
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(undo).unwrap();
+        drop(conn);
+        let store = Store::open(&path, schema()).unwrap();
+        assert_eq!(
+            field(&store, id, "description"),
+            text("From an earlier format."),
+            "format {format}"
+        );
+        let replica = store.replica();
+        drop(store);
+        let conn = Connection::open(&path).unwrap();
+        let found: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(found, db::FORMAT, "format {format}");
+        let marks: i64 = conn
+            .query_row("SELECT count(*) FROM remigrate", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(marks, 0, "format {format}");
+        drop(conn);
+        assert_eq!(Store::open(&path, schema()).unwrap().replica(), replica);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 fn set_loro_marker(path: &std::path::Path, version: &str) {
