@@ -89,6 +89,8 @@ The application registers each kind:
 sidedb validates writes against the schema. An unknown field from a newer version is kept and carried through, never
 dropped, so an older application doesn't erase a newer one's data.
 
+Each kind has a **version**, and the application's hook migrates an item written at an earlier one (§2.6).
+
 ### 2.4 The index
 
 A local index per replica, never synced. It's rebuilt from the documents whenever it's missing or its version is
@@ -144,6 +146,150 @@ rules say: a value a rule picks, written as a normal change, or an entry for a p
   buckets) read them.
 - `resolve(concurrent_writes)` returns changes the sync writes before it pushes.
 - The hook's `version()` is part of the index's signature: new rules rebuild the index, deriving every item again.
+
+### 2.6 Schema versions and migrations
+
+An application changes its schema over time: it renames a field, changes how a value is written (a date as text, then
+as a number), splits a kind. Its data has to follow, on every replica, while replicas still running the older
+application go on editing and syncing. sidedb gives each kind a version, records which version each item and each
+commit was written at, and runs the application's migrations at the two moments an item can arrive in an older shape:
+when a store opens, and when a merge brings it. (Asked for in CR-11, SDB-22's review; designed in SDB-27.)
+
+**Why sidedb and not the application:** an application can migrate on its own, by checking each item's shape or a
+version field it writes. But it would scan every item on every open, since nothing records how far a replica got;
+scan again after every sync, since older replicas keep pushing old shapes; and an older application couldn't tell an
+item is newer than it understands, so it would edit it wrongly. Every application would also build the same loop
+again.
+
+#### The version
+
+- **Per kind:** `KindSchema::version(n)`, a `u32`, 0 when not set. Kinds change on their own (atm's tasks and reviews
+  aren't one schema), and a version per kind means a change to one kind migrates only its items.
+  - *The alternative, one `Schema::version`:* simpler to state, but every bump would visit every item of every kind,
+    and kinds an application shares with another (none yet) couldn't move on their own.
+- **An item's version is in its document,** in a root map `schema` beside `item`, `fields` and `links`: one key per
+  version the item was migrated to, its decimal number, with the value `true`. The item's version is the highest key.
+  An item without the map is at version 0.
+  - *Why a map of keys, not one number:* a number in the `item` map would be a last-writer-wins value, so two replicas
+    migrating concurrently to 2 and to 3 could leave it at 2 when the data is at 3. Keys only accumulate, so the merge
+    keeps the highest. A root map, not a map nested in `item`, because two peers creating the same nested map
+    concurrently each make their own, and the merge keeps one of them whole.
+- **Each commit records the version it was written at,** in its commit message: sidedb writes the message as
+  `sidedb:v<n>` on a line of its own, then the application's message, if any. `Store::history` and the export split
+  the two (`Commit::schema_version`, `Commit::message`). A message without that first line reads as version 0.
+  - *Why the message:* it's the only per-commit field Loro keeps that sidedb writes (the other is the time). A key in
+    the document can't carry it: Loro records no op when a map key is set to the value it already holds
+    (`skip_if_same` in its map insert), so an unchanged key says nothing about who wrote the commit.
+  - The version is the commit's kind's version in the writing application's schema.
+
+#### The migration
+
+```rust
+pub trait Hook {
+    // …version, derive, resolve, as in §2.5
+    /// Brings `item` to version `to`, from `to - 1`; `None` when it already has that shape.
+    fn migrate(&self, item: &Item, to: u32) -> Option<Change> { None }
+}
+```
+
+- **One step at a time:** for an item at version `v` in a kind at version `n`, sidedb calls `migrate(item, v + 1)`,
+  applies what it returns, reads the item again, and goes on to `n`. Then it writes the keys `v + 1` to `n` into the
+  item's `schema` map. All of it is one commit, with the message `sidedb:v<n>` and, after it, the last step's message
+  (or `migrate <kind> to <n>`).
+- **A step reads the item as it is, which may be a mix of shapes:** after a merge, an item can hold the new shape and
+  a write an older replica made concurrently to a retired field (below). A step moves what is still in the old shape
+  and leaves the rest, so running it on an item already migrated returns `None`. Steps are idempotent, like `derive`
+  is a function of its input (§2.5), and must not read the clock, chance or anything outside the item.
+- **What a step may write:** scalar fields (`set`, `unset`), links (`link`, `unlink`) and the tombstone (`delete`,
+  `restore`). A step's `set_text`, `push` or a counter's change is refused with `Error::MigrationWrite`, naming the
+  item, the kind and the step.
+  - *Why:* two replicas may migrate the same item before they sync, and the merge keeps both sides' writes. Two equal
+    scalar writes merge into the one value; two equal text insertions merge into the text twice, two pushes into two
+    entries, two increments into a double count.
+  - *Links:* a link a step adds gets an ID derived from the item, the relation, the target and the step's version
+    (a UUID v8 from their hash), not a random one, so the same link added by two replicas is one link.
+  - *Not chosen:* a peer ID derived from the item and its version, so two replicas' identical migrations would be the
+    same ops and merge into one, text included. Two replicas migrating the same item from different states would make
+    different ops under one peer ID, and a shared peer corrupts a document (§3.4).
+  - An application that must turn a scalar into text keeps reading the old scalar until a person's edit writes the
+    text: that write is a user's, made once.
+- **The kind, the ID and the version keys** aren't a step's to change: `Change` can't express the first two, and the
+  third is sidedb's. A step returns `Change::update(item.id())`; a `Change::create`, or a change to another item, is
+  refused with `Error::MigrationWrite` too: a step migrates its item, nothing else.
+- **Deleted items are migrated too,** so a restored item has the new shape.
+- **An invalid step** (an unknown field, a mismatched type, a write it may not make) fails the open or the sync with an
+  error naming the item and the step. Nothing of that item's migration is written, and nothing else is either.
+
+#### When it runs
+
+```mermaid
+sequenceDiagram
+  participant Old as Replica A (kind at version 1)
+  participant Ref as the remote
+  participant New as Replica B (kind at version 2)
+  Note over Old,New: both hold item X at version 1
+  New->>New: open: migrate(X, 2), one commit "sidedb:v2"
+  Old->>Old: edits X's old field, a commit "sidedb:v1"
+  New->>Ref: push X (version 2)
+  Old->>Ref: pull: merges X; X is at 2, newer than A knows; A can read X, not write it
+  Old->>Ref: push X with its edit (commit "sidedb:v1")
+  New->>Ref: pull: merges X; an imported commit is at v1, below X's 2
+  New->>New: migrate(X, 2) again: moves A's edit into the new shape
+  New->>Ref: push X
+```
+
+- **On open,** in `Store::open`: each item of a kind whose version is above the item's is migrated. The index keeps
+  each item's version (a column of `item_index`), so finding them is one query, and a store already migrated does no
+  work on later opens. Items are migrated in transactions of 256, each item with its index rows, so a crash leaves
+  every item either migrated or not, and the next open goes on.
+  - The index isn't rebuilt for a version bump: the version isn't in the index's signature. The items migrated are
+    derived again, like any item written.
+- **In a merge** (§3.1), in the merge's transaction, after the import and before the derive hook:
+  - an item below its kind's version is migrated from its version;
+  - an item at its kind's version is migrated again from the lowest version among the commits this import brought
+    (those in the remote's version and not in this replica's), if that is below the item's. That finds an older
+    replica's edit made concurrently with the migration, and the step moves it into the new shape; an edit already
+    migrated, or a commit at the item's version, calls nothing.
+  - The migration's commit is this replica's change, so the same sync pushes it.
+- **Never** in `Store::open_read_only`, in `GitRepository::export`, or by the `sidedb` command: reading never writes.
+
+#### Items newer than the application
+
+An item whose version is above its kind's version in the application's schema was written by a newer application.
+- It reads: `get`, `query`, `search`, `links_of`, `history` and the export serve it as it is; unknown fields are carried
+  as before (§2.3). The derive hook runs on it as on any item, and reads what it understands.
+- `put` refuses to change it with `Error::NewerItem { item, kind, item_version, schema_version }`, so an older
+  application can't write into a shape whose meaning it doesn't know. That's the whole change refused, like any
+  other refused change.
+- A sync merges it and pushes it on, never migrating it.
+- An item of a kind the schema doesn't have is neither migrated nor refused by version: `put` refuses its kind
+  already.
+
+#### What else it touches
+
+- **Concurrent writes (§3.3):** a field both sides set to the same value is no longer reported. Two replicas
+  migrating one item write the same values, and so do two people making the same correction; neither is a conflict
+  for the application to resolve.
+- **The encoding (§4.3):** a document's `schema` map and the commit message's first line are part of the format. Items
+  with neither still read, at version 0. The encoding fixtures gain items at a version, and an item migrated twice.
+- **The export (§4.4):** each item gets `schema_version`, and each commit in the history summary its
+  `schema_version` and the application's message without sidedb's line. The format stays `sidedb_export: 1`: the
+  fields are added, none changed.
+- **Untrusted input (§5):** a `schema` map's key that isn't a decimal `u32`, or whose value isn't `true`, is a
+  malformed item: refused on import like any other. A forged commit message can claim any version; the most it does
+  is skip the migration of the forger's own edits, and anyone who can push can do worse to the ref.
+
+#### Tests (SDB-28 to SDB-30)
+
+- **Unit,** with fakes: every case of reading the version and the message (none, each value, malformed); create and
+  update writing them; each step's outcome (none, one, several, `None`, invalid, a refused write); on open (nothing to
+  do, a batch, a crash between batches); in a merge (an older item, a newer item, an older replica's concurrent edit,
+  two replicas migrating one item); refusing writes to a newer item; equal concurrent writes not reported.
+- **Property tests:** replicas at mixed versions making random edits, migrating and syncing in any order converge,
+  and no edit an older replica made is lost once a newer replica has migrated it.
+- **Integration:** a store file written at version 1 opened at version 2; two processes at two versions on one file.
+- **Over git** (`cargo make compose-test`): three replicas, one staying at version 1, converge.
+- **Fuzzing:** the import's targets with seeds holding versions and stamped messages.
 
 ## 3. Sync
 
@@ -240,7 +386,8 @@ pull, for each imported item:
 
 The spike proved it (its report, *What held*): `export_json_updates_without_peer_compression(&theirs, &before)` gives
 one side's changes, swapping the two the other's, and each change's map ops name their container and key. A same-value
-write on both sides is no write (Loro records none).
+write on both sides is no write (Loro records none). Nor, from SDB-29, is a field both sides set to the same value
+concurrently: replicas migrating one item write that (§2.6).
 
 **The kept value is arbitrary:** Loro keeps the higher Lamport time, then the higher peer ID, and peers are random
 (§3.4). So the hook (§2.5) gets every concurrent write, and the application's rules decide, never the kept value. Text
@@ -345,6 +492,8 @@ Loro's docs state no promise that 1.x stays able to read what an earlier 1.x wro
   local store.
 - **The folder transport** records no version: an older sidedb that can't read a newer document refuses it as corrupt
   (§3.3) and reports it, so nothing is lost silently.
+- **The application's schema versions** (§2.6) are in the documents too: the `schema` map and the commit message's
+  first line. A document without them reads at version 0.
 
 ### 4.4 Readable without Loro
 
@@ -422,6 +571,11 @@ clone and finds its data through the refs, never a store file's path.
     - A run fails on a panic, a crash, an allocation past libFuzzer's limit (2 GiB), or a sync that returns an
       error: every bad document must be refused, never stop the sync.
     - A run is 5 minutes a target; longer runs are by hand, never over 15 minutes.
+- **Schema versions** (§2.6) come from the remote with the documents. A `schema` map whose key isn't a decimal `u32`,
+  or whose value isn't `true`, makes the item malformed, refused like any other. A commit message can claim any
+  version: a forged one at most skips the migration of the forger's own edits. Migrations are the application's code,
+  run on items from the remote: a step gets the item as data, and what it writes is checked against the schema like
+  any change.
 - **A document stored under another item's name** is refused: its `id` is read from the document alone before it's
   merged, since merged into ours it would be a concurrent write ours could win, unseen (found in S2).
 - **One bad item doesn't stop a sync:** it's refused and reported, the others merge, and it isn't pushed over, since
@@ -438,7 +592,9 @@ clone and finds its data through the refs, never a store file's path.
 - **Its API, in one breath:** `Store::open(path, schema)`, `get`, `put` (a change: fields, links, a message),
   `query`, `links_of`, `search`, `history`, `sync(transport)`, `export`. Plus the `Transport` trait and the hooks.
   As built (S11), also `Store::open_read_only`, `derived`, `events`, `event_counts` and `trim`; and (SDB-21)
-  `GitRepository` with `databases` and `export`, which read a git ref's database without a store (§4.4).
+  `GitRepository` with `databases` and `export`, which read a git ref's database without a store (§4.4). And
+  (SDB-28, SDB-29) `KindSchema::version`, `Hook::migrate`, `Item::schema_version`, `Commit::schema_version`, and the
+  errors `NewerItem` and `MigrationWrite` (§2.6).
 - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
 
 ## 7. Implementation, in order
