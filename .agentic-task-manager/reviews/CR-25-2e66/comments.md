@@ -1,7 +1,7 @@
 ## examples/tasks/README.md:24 · round 1 · t1
 > examples/tasks/seed.sh                 # tasks.sqlite: 3 projects and 25 tasks, due dates relative to today
 
-- [ ] **Hakan Serce** · 2026-12-16T19:15:47Z · c1
+- [x] **Hakan Serce** · 2026-12-16T19:15:47Z · c1
   if it is already there, how do I delete it? Or should I?
   - **claude:dfa9ff76** · 2026-12-16T19:16:13Z · c2
     You can, any time: the database is only for trying the examples. Stop the web app if it runs, then run: rm -f tasks.sqlite tasks.sqlite-wal tasks.sqlite-shm (SQLite keeps the two others beside the file while it is open, and leftovers would confuse the next database of that name). Fixed in 3 places in ba6a4b2: the README now says so under seed.sh, seed.sh prints that exact command when it refuses, and .gitignore ignores the three files in the root, so they no longer show in git status. The tasks.sqlite in your root is yours: I left it.
@@ -44,3 +44,50 @@
           - A unit test checks that the hash differs for "tasks", "Tasks", "tasks " and "", and that the name never shows in the path.
           - `tests/example_tasks.rs` now runs the CLI in a clone. It checks a clean working tree, the same tasks from a subfolder, and two clones syncing through a bare remote with `sync` and `--sync`.
           - By hand, I ran the README's alice and bob walkthrough. Its outputs in the README are from that run.
+
+## examples/tasks/README.md:26 · round 3 · t2
+> git init ../try-tasks
+
+- [x] **Hakan Serce** · 2026-12-16T19:46:02Z · c6
+  we shouldn't need to create a new repo for this. But to make this usable, we need to add two more commands to sidedb cli: 1- deletedb, 2- restoredb. add an adr, update design, and READMEs.
+  - **claude:dfa9ff76** · 2026-12-16T19:51:12Z · c7
+    Agreed in chat, and building it as part of CR-25:
+
+    - **Delete and restore are commits on the database's ref.** The ref is never removed or rewound, because sync already pushes back a ref that went missing or moved backwards.
+    - **`deletedb <ref>`** adds a deletion commit. At its next sync, each clone first commits its unsynced edits into the history, then empties its store.
+    - **`restoredb <ref>`** finds the latest deletion and adds a commit with the data from just before it. Every clone gets the data back at its next sync, so nothing is lost.
+    - **The database is named by its ref**, as `listdbs` prints it, and `listdbs` marks deleted databases.
+    - **Docs:** ADR-003, the design and the READMEs follow. The tasks README's Try it runs in this clone, with no new repository.
+  - **claude:dfa9ff76** · 2026-12-16T20:21:17Z · c8
+    Done in 6165e8e. This replaces what c7 described: no remote and no ref, in the commands or in the design.
+
+    ## What it does
+    - `sidedb listdbs` lists the clone's databases by the name their application opens them with (`tasks	28 items`); `--include-deleted` adds deleted ones (`tasks	deleted	28 items to restore`).
+    - `sidedb deletedb tasks` deletes it: a write to the database, which the application's next sync carries to every replica. Items are **set aside, never removed**: each replica first adds what it hadn't pushed, so nothing is lost. A database written to after its deletion keeps the new items.
+    - `sidedb restoredb tasks` undoes the latest deletion: every item comes back in every replica, with every change made to it.
+    - **No purge**: data that went into sidedb stays in the replicas, the remote and the git history; erasing it means rewriting that history everywhere, beyond sidedb. ADR-003, design §3.6, both READMEs and the crate docs say so.
+    - `export` and `log` keep `--remote` and `--offline`, now theirs alone.
+
+    ## How
+    The database keeps a record of itself: a document under the nil item ID, synced like an item, never shown to applications. Set-aside documents live in a table of their own (store format 5; earlier ones migrate), out of the index, synced and never trimmed.
+
+    ## The example
+    `examples/tasks/README.md` "Try it" now runs in sidedb's own clone: `seed.sh`, play, `sidedb deletedb tasks`, `sidedb restoredb tasks`. I ran it end to end in a scratch repo: 28 items (25 tasks and 3 projects) deleted, `list` empty, restored, the working tree clean.
+
+    ## Test report
+    - `cargo make dev`: fmt, ast-grep, clippy, deny pass. 357 unit tests pass; coverage 99.00% (5,929 lines, 59 missed: `?` error branches and kept invariants).
+    - **Unit timing: 1,538 ms, past the 1,500 ms budget** (a warning, not a failure; the last run before this change was 1,447 to 1,496). The merge proptests are most of it. Lowering their unit case count, or raising the budget, is your call.
+    - New unit tests:
+      - delete and restore round trip with the change log and search;
+      - an empty database, and items written after a deletion;
+      - restore undoing only the latest deletion;
+      - two replicas syncing, unpushed edits kept;
+      - a replica that never synced;
+      - a set-aside document refused as corrupt, or too far behind a trim;
+      - a set-aside item that turns up among the items, set aside again;
+      - revert leaving set-aside items alone;
+      - malformed record fields;
+      - listing, deleting and restoring by name, with the application's store open;
+      - the record left out of `GitRepository` listings, exports, `database_at` and `log`.
+    - Integration (real git): `listdbs`, `deletedb` and `restoredb` across two clones and a bare remote. Deleted in one clone, gone in the other after its sync, restored from the second, back in both. Error messages for unknown, already-deleted and not-deleted databases; the working tree stays clean.
+    - `cargo make compose-test`: 7 of 7 pass.

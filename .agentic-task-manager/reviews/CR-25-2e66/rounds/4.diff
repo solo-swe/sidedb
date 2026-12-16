@@ -1,0 +1,2917 @@
+diff --git a/README.md b/README.md
+index 8fae7ee..86e3f91 100644
+--- a/README.md
++++ b/README.md
+@@ -68,8 +68,11 @@ application or `sidedb export`.
+ The model, the merge, trimming and the encoding caveat are in the [crate's docs](https://docs.rs/sidedb).
+ A whole application is in [`examples/tasks`](examples/tasks/README.md): a task manager as a CLI and as a web app on
+ the same tasks, with demo tasks to try, and two clones syncing through git.
+-The `sidedb` command (`cargo install sidedb-cli`) lists the databases among a clone's git refs (`sidedb listdbs`) and
+-prints their items as JSON (`sidedb export --json`), writing nothing.
++The `sidedb` command (`cargo install sidedb-cli`) lists a clone's databases by name (`sidedb listdbs`), deletes and
++restores them (`sidedb deletedb tasks`, `sidedb restoredb tasks`: changes like any other, which sync carries
++everywhere; [ADR-003](docs/adr/ADR-003-deleting-and-restoring-a-database.md)), and prints the items a sync shared as
++JSON (`sidedb export --json`). A deletion sets items aside and never removes them, so it can be undone; nothing in
++sidedb purges data, which only rewriting the git history of every replica and remote could.
+ 
+ ## Syncing, and knowing what changed
+ 
+diff --git a/crates/sidedb-cli/README.md b/crates/sidedb-cli/README.md
+index c71fb20..85b1818 100644
+--- a/crates/sidedb-cli/README.md
++++ b/crates/sidedb-cli/README.md
+@@ -1,22 +1,41 @@
+ # sidedb-cli
+ 
+ The `sidedb` command, for databases written by the [sidedb](https://crates.io/crates/sidedb) library and synced over
+-git refs.
++git.
+ 
+ ```sh
+ cargo install sidedb-cli
+ cd my-clone
+-sidedb listdbs                                  # refs/app/items	42 items	format 1	Loro 1.21.1
+-sidedb export --json > items.json               # every item of the only database
+-sidedb export --json --db refs/app/items <ID>   # one item, or several IDs
++sidedb listdbs                                  # tasks	28 items
++sidedb deletedb tasks                           # deleted tasks: 28 items set aside; …
++sidedb listdbs --include-deleted                # tasks	deleted	28 items to restore
++sidedb restoredb tasks                          # restored tasks: 28 items back
++sidedb export --json > items.json               # every item a sync shared
+ sidedb log                                      # each sync's commit: ID, time, author, items, message
+ sidedb export --json --at v1.2 > then.json      # every item as it was at a tag, or at a commit `log` lists
+ ```
+ 
+-It runs in a git clone and finds its data through the refs, never a file's path:
++It runs in a git clone, and never takes a file's path. `-C <folder>` runs it in another folder, as git's `-C` does.
+ 
+-- **A database** is a ref whose tree holds sidedb's `store.json` at its root. The application names the ref.
+-- `sidedb listdbs` prints each database's ref, item count, format and the Loro version that wrote it.
++## The clone's databases
++
++A database is named by the name its application opens it with in the clone (`Store::open_in_repository`).
++
++- `sidedb listdbs` prints each database's name and item count. Deleted ones are listed only with
++  `--include-deleted`, with how many items a restore brings back.
++- `sidedb deletedb <name>` deletes a database. It is a change like any other: the application's next sync deletes it
++  in every replica. The items are set aside, never removed: each replica first adds what it hadn't synced, so nothing
++  anyone wrote is lost, and the database reads as empty. A database written to after its deletion holds the new items.
++- `sidedb restoredb <name>` undoes the database's latest deletion: its items come back, with every change made to them,
++  when the application next opens, syncs or looks for changes, and its next sync restores them in every replica.
++- **No purge:** data that went into sidedb can't be erased with sidedb's commands. It stays in the replicas, the remote
++  and the git history sync shares; erasing it means rewriting that history in every replica and remote.
++
++## What a sync shared
++
++`export` and `log` read the git refs a sync shares, never a clone's own copy:
++
++- **A database** there is a ref whose tree holds sidedb's `store.json` at its root. The application names the ref.
+ - `sidedb export --json [--db <ref>] [ID ...]` prints the items as JSON: their fields, links and a summary of their
+   history, deleted ones too, every item without IDs. The format is in [sidedb's docs](https://docs.rs/sidedb).
+   - Without `--db`, the only database is read. If there are none or several, it fails and says so.
+@@ -27,11 +46,10 @@ It runs in a git clone and finds its data through the refs, never a file's path:
+ - `sidedb log [--db <ref>] [--limit N]` lists the database's commits that changed items, newest first (100 by
+   default): a line per sync's push, with its commit ID, its time in UTC, its author, how many items it changed and its
+   message's first line. The remote wrote all of it, so control characters are printed escaped.
+-- **Where it reads:** by default, the remote as it is now (`--remote <name or URL>`, `origin` by default): one
++- **Where they read:** by default, the remote as it is now (`--remote <name or URL>`, `origin` by default): one
+   `git ls-remote` and one `git fetch`, which adds objects to the clone and writes no ref (`--at` a tag fetches the tag
+   the same way). `--offline` reads, without the network, the copies the clone's last sync left, and its own tags.
+-- **It writes nothing:** no push, no ref, no file. Every document is checked as a sync checks it. One that fails is
++- **They write nothing:** no push, no ref, no file. Every document is checked as a sync checks it. One that fails is
+   left out, named on stderr, and the command exits with 1.
+-- `-C <folder>` runs it in another folder, as git's `-C` does.
+ 
+ Apache-2.0.
+diff --git a/crates/sidedb-cli/src/main.rs b/crates/sidedb-cli/src/main.rs
+index 20ff140..b0b51dc 100644
+--- a/crates/sidedb-cli/src/main.rs
++++ b/crates/sidedb-cli/src/main.rs
+@@ -1,45 +1,79 @@
+-//! The `sidedb` command (design §4.4): reads the databases among a git repository's refs, without writing anything.
+-//! `sidedb listdbs` lists them; `sidedb export --json [--db <ref>] [--at <commit or tag>] [ID ...]` prints a database's
+-//! items as JSON, now or as they were (§4.5); `sidedb log [--db <ref>] [--limit N]` lists its ref's commits.
++//! The `sidedb` command (design §4.4, §3.6): a git repository's sidedb databases.
++//!
++//! - `sidedb listdbs [--include-deleted]` lists the clone's databases by name;
++//! - `sidedb deletedb <NAME>` deletes one, and `sidedb restoredb <NAME>` undoes its latest deletion: changes like any
++//!   other, which its application's next sync carries to every replica;
++//! - `sidedb export --json [--db <ref>] [--at <commit or tag>] [ID ...]` prints the items a sync shared, now or as they
++//!   were (§4.5), and `sidedb log [--db <ref>] [--limit N]` lists their commits: these read the refs, and write nothing.
+ 
+ use std::io::Write;
+ use std::path::PathBuf;
+ use std::process::ExitCode;
+ 
+ use anyhow::{Context, bail};
+-use clap::{Parser, Subcommand};
+-use sidedb::{GitDatabase, GitRepository, ItemId, RefSource};
++use clap::{Args, Parser, Subcommand};
++use sidedb::{DatabaseSummary, GitDatabase, GitRepository, ItemId, RefSource, Store};
+ 
+ #[derive(Debug, Parser)]
+ #[command(
+     name = "sidedb",
+     version,
+-    about = "Read the sidedb databases in a git repository's refs, without writing anything"
++    about = "A git repository's sidedb databases"
+ )]
+ struct Cli {
+     /// Run in this folder, as git's -C: any folder in the clone
+     #[arg(short = 'C', value_name = "FOLDER", default_value = ".", global = true)]
+     folder: PathBuf,
++    #[command(subcommand)]
++    command: Command,
++}
++
++/// Where `export` and `log` read the shared refs.
++#[derive(Debug, Args)]
++struct RefArgs {
+     /// The remote whose refs are read, by name or URL
+-    #[arg(long, value_name = "REMOTE", default_value = "origin", global = true)]
++    #[arg(long, value_name = "REMOTE", default_value = "origin")]
+     remote: String,
+     /// Read the clone's copy of the remote's refs as its last sync left them, without the network
+-    #[arg(long, global = true)]
++    #[arg(long)]
+     offline: bool,
+-    #[command(subcommand)]
+-    command: Command,
++}
++
++impl RefArgs {
++    fn source(&self) -> RefSource {
++        if self.offline {
++            RefSource::LastSync(self.remote.clone())
++        } else {
++            RefSource::Remote(self.remote.clone())
++        }
++    }
+ }
+ 
+ #[derive(Debug, Subcommand)]
+ enum Command {
+-    /// List the databases among the refs: each ref, its item count, its format and the Loro version that wrote it
+-    Listdbs,
+-    /// Print a database's items as JSON, deleted ones too: their fields, links and a summary of their history
++    /// List the clone's databases by name, each with its item count
++    Listdbs {
++        /// List deleted databases too, with how many items a restore brings back
++        #[arg(long)]
++        include_deleted: bool,
++    },
++    /// Delete a database: its items are set aside, kept in its history, and its next sync deletes it everywhere
++    Deletedb {
++        /// The database's name, as listdbs lists it
++        name: String,
++    },
++    /// Undo a database's latest deletion: its items come back, and its next sync restores it everywhere
++    Restoredb {
++        /// The database's name, as listdbs --include-deleted lists it
++        name: String,
++    },
++    /// Print the items a database's sync shared as JSON, deleted ones too: their fields, links and a summary of their
++    /// history
+     Export {
+         /// Print JSON, the format the crate's docs describe (the only format for now)
+         #[arg(long, required = true)]
+         json: bool,
+-        /// The database's ref (`listdbs` lists them); needed only when there are several
++        /// The ref the database syncs through; needed only when there are several
+         #[arg(long, value_name = "REF")]
+         db: Option<String>,
+         /// Print the items as they were at this commit of the ref's history (`log` lists them), or at this tag
+@@ -48,28 +82,26 @@ enum Command {
+         /// The items to print, by ID; every item without one
+         #[arg(value_name = "ID")]
+         ids: Vec<ItemId>,
++        #[command(flatten)]
++        refs: RefArgs,
+     },
+     /// List the commits of a database's ref that changed items, newest first: each one a sync's push
+     Log {
+-        /// The database's ref (`listdbs` lists them); needed only when there are several
++        /// The ref the database syncs through; needed only when there are several
+         #[arg(long, value_name = "REF")]
+         db: Option<String>,
+         /// The most commits to list
+         #[arg(long, value_name = "N", default_value_t = 100)]
+         limit: usize,
++        #[command(flatten)]
++        refs: RefArgs,
+     },
+ }
+ 
+ fn main() -> ExitCode {
+     let cli = Cli::parse();
+-    let source = if cli.offline {
+-        RefSource::LastSync(cli.remote)
+-    } else {
+-        RefSource::Remote(cli.remote)
+-    };
+-    let repository = GitRepository::new(cli.folder, source);
+     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+-    let result = run(&repository, cli.command, &mut out).and_then(|code| {
++    let result = run(cli.folder, cli.command, &mut out).and_then(|code| {
+         out.flush().context("writing to stdout")?;
+         Ok(code)
+     });
+@@ -82,36 +114,47 @@ fn main() -> ExitCode {
+     }
+ }
+ 
+-fn run(
+-    repository: &GitRepository,
+-    command: Command,
+-    out: &mut dyn Write,
+-) -> anyhow::Result<ExitCode> {
+-    let databases = repository
+-        .databases()
+-        .with_context(|| format!("reading {}", describe(repository.source())))?;
++fn run(folder: PathBuf, command: Command, out: &mut dyn Write) -> anyhow::Result<ExitCode> {
+     match command {
+-        Command::Listdbs => {
++        Command::Listdbs { include_deleted } => {
++            let databases = Store::databases_in_repository(&folder, include_deleted)
++                .context("listing the databases")?;
+             if databases.is_empty() {
+-                eprintln!("{}", none_found(repository.source()));
++                eprintln!("no database in this repository");
+             }
+             for database in &databases {
+-                let line = listing(
+-                    database.data_ref(),
+-                    database.items(),
+-                    database.format(),
+-                    database.loro(),
+-                );
+-                writeln!(out, "{line}").context("writing to stdout")?;
++                writeln!(out, "{}", listing(database)).context("writing to stdout")?;
+             }
+             Ok(ExitCode::SUCCESS)
+         }
++        Command::Deletedb { name } => {
++            let deleted = Store::delete_in_repository(&folder, &name)
++                .with_context(|| format!("deleting {name}"))?;
++            writeln!(
++                out,
++                "deleted {name}: {} set aside; `sidedb restoredb {name}` brings {} back",
++                items(deleted),
++                if deleted == 1 { "it" } else { "them" }
++            )
++            .context("writing to stdout")?;
++            Ok(ExitCode::SUCCESS)
++        }
++        Command::Restoredb { name } => {
++            let restored = Store::restore_in_repository(&folder, &name)
++                .with_context(|| format!("restoring {name}"))?;
++            writeln!(out, "restored {name}: {} back", items(restored))
++                .context("writing to stdout")?;
++            Ok(ExitCode::SUCCESS)
++        }
+         Command::Export {
+             json: _,
+             db,
+             at,
+             ids,
++            refs,
+         } => {
++            let repository = GitRepository::new(folder, refs.source());
++            let databases = shared(&repository)?;
+             let names: Vec<&str> = databases.iter().map(GitDatabase::data_ref).collect();
+             let mut database =
+                 databases[choose(&names, db.as_deref(), repository.source())?].clone();
+@@ -132,7 +175,9 @@ fn run(
+                 ExitCode::FAILURE
+             })
+         }
+-        Command::Log { db, limit } => {
++        Command::Log { db, limit, refs } => {
++            let repository = GitRepository::new(folder, refs.source());
++            let databases = shared(&repository)?;
+             let names: Vec<&str> = databases.iter().map(GitDatabase::data_ref).collect();
+             let database = &databases[choose(&names, db.as_deref(), repository.source())?];
+             let commits = repository
+@@ -154,6 +199,18 @@ fn run(
+     }
+ }
+ 
++/// The databases among the refs a sync shares: what `export` and `log` read.
++fn shared(repository: &GitRepository) -> anyhow::Result<Vec<GitDatabase>> {
++    repository
++        .databases()
++        .with_context(|| format!("reading {}", describe(repository.source())))
++}
++
++/// A count of items, as a person reads it.
++fn items(count: usize) -> String {
++    format!("{count} item{}", if count == 1 { "" } else { "s" })
++}
++
+ /// One line of `log`, separated by tabs: the commit's ID, its time in UTC, its author, how many items it changed and
+ /// its message's first line. What the remote wrote is printed with its control characters escaped, so a message can't
+ /// drive the terminal.
+@@ -248,14 +305,24 @@ fn none_found(source: &RefSource) -> String {
+     format!("no database among {}{hint}", describe(source))
+ }
+ 
+-/// One line of `listdbs`: the ref, its items, its format and its Loro, separated by tabs.
+-fn listing(data_ref: &str, items: usize, format: u64, loro: Option<&str>) -> String {
+-    format!(
+-        "{data_ref}\t{items} item{}\tformat {format}\tLoro {}",
+-        if items == 1 { "" } else { "s" },
+-        loro.unwrap_or("unknown")
++/// One line of `listdbs`, separated by tabs: the name and its items; for a deleted database, that it is, and how many
++/// items a restore brings back.
++fn listing(database: &DatabaseSummary) -> String {
++    line(
++        &database.name,
++        database.deleted,
++        database.items,
++        database.restorable,
+     )
+ }
+ 
++fn line(name: &str, deleted: bool, held: usize, restorable: usize) -> String {
++    if deleted {
++        format!("{name}\tdeleted\t{} to restore", items(restorable))
++    } else {
++        format!("{name}\t{}", items(held))
++    }
++}
++
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/sidedb-cli/src/tests.rs b/crates/sidedb-cli/src/tests.rs
+index 90327c7..25dfb11 100644
+--- a/crates/sidedb-cli/src/tests.rs
++++ b/crates/sidedb-cli/src/tests.rs
+@@ -64,34 +64,58 @@ fn db_naming_a_ref_that_holds_none_fails_listing_those_that_do() {
+ }
+ 
+ #[test]
+-fn a_listing_line_is_the_ref_items_format_and_loro() {
++fn a_listing_line_is_the_name_and_its_items_or_that_it_is_deleted() {
+     let cases = [
++        (("tasks", false, 0, 0), "tasks\t0 items"),
++        (("tasks", false, 1, 0), "tasks\t1 item"),
++        (("notes", false, 1200, 4), "notes\t1200 items"),
+         (
+-            ("refs/a/data", 0, 1, Some("1.21.1")),
+-            "refs/a/data\t0 items\tformat 1\tLoro 1.21.1",
+-        ),
+-        (
+-            ("refs/a/data", 1, 1, Some("1.21.1")),
+-            "refs/a/data\t1 item\tformat 1\tLoro 1.21.1",
+-        ),
+-        (
+-            ("refs/b", 1200, 2, None),
+-            "refs/b\t1200 items\tformat 2\tLoro unknown",
++            ("tasks", true, 0, 25),
++            "tasks\tdeleted\t25 items to restore",
+         ),
++        (("tasks", true, 0, 1), "tasks\tdeleted\t1 item to restore"),
+     ];
+-    for ((data_ref, items, format, loro), want) in cases {
+-        assert_eq!(listing(data_ref, items, format, loro), want);
++    for ((name, deleted, held, restorable), want) in cases {
++        assert_eq!(line(name, deleted, held, restorable), want);
+     }
++    assert_eq!(
++        (items(0), items(1), items(2)),
++        ("0 items".into(), "1 item".into(), "2 items".into())
++    );
+ }
+ 
+ #[test]
+-fn the_arguments_parse_with_their_defaults() {
++fn the_database_commands_take_a_name_and_listdbs_may_include_deleted_ones() {
+     let cli = Cli::try_parse_from(["sidedb", "listdbs"]).unwrap();
+-    assert_eq!(
+-        (cli.folder, cli.remote.as_str(), cli.offline),
+-        (PathBuf::from("."), "origin", false)
+-    );
+-    assert!(matches!(cli.command, Command::Listdbs));
++    assert_eq!(cli.folder, PathBuf::from("."));
++    assert!(matches!(
++        cli.command,
++        Command::Listdbs {
++            include_deleted: false
++        }
++    ));
++    let cli =
++        Cli::try_parse_from(["sidedb", "listdbs", "--include-deleted", "-C", "clone"]).unwrap();
++    assert_eq!(cli.folder, PathBuf::from("clone"));
++    assert!(matches!(
++        cli.command,
++        Command::Listdbs {
++            include_deleted: true
++        }
++    ));
++    let cli = Cli::try_parse_from(["sidedb", "deletedb", "tasks"]).unwrap();
++    assert!(matches!(cli.command, Command::Deletedb { name } if name == "tasks"));
++    let cli = Cli::try_parse_from(["sidedb", "restoredb", "tasks"]).unwrap();
++    assert!(matches!(cli.command, Command::Restoredb { name } if name == "tasks"));
++}
++
++#[test]
++fn the_arguments_parse_with_their_defaults() {
++    let cli = Cli::try_parse_from(["sidedb", "export", "--json"]).unwrap();
++    let Command::Export { refs, .. } = cli.command else {
++        panic!("not an export");
++    };
++    assert_eq!(refs.source(), RefSource::Remote("origin".into()));
+ 
+     let id: ItemId = "0190f0e0-1111-7000-8000-000000000001".parse().unwrap();
+     let other: ItemId = "0190f0e0-1111-7000-8000-000000000002".parse().unwrap();
+@@ -110,13 +134,18 @@ fn the_arguments_parse_with_their_defaults() {
+         "--offline",
+     ])
+     .unwrap();
+-    assert_eq!(
+-        (cli.folder, cli.remote.as_str(), cli.offline),
+-        (PathBuf::from("clone"), "upstream", true)
+-    );
+-    let Command::Export { json, db, at, ids } = cli.command else {
++    assert_eq!(cli.folder, PathBuf::from("clone"));
++    let Command::Export {
++        json,
++        db,
++        at,
++        ids,
++        refs,
++    } = cli.command
++    else {
+         panic!("not an export");
+     };
++    assert_eq!(refs.source(), RefSource::LastSync("upstream".into()));
+     assert!(json);
+     assert_eq!(db.as_deref(), Some("refs/app/data"));
+     assert_eq!(at, None);
+@@ -137,13 +166,13 @@ fn export_at_names_a_commit_or_a_tag() {
+ #[test]
+ fn log_lists_a_hundred_commits_unless_told_otherwise() {
+     let cli = Cli::try_parse_from(["sidedb", "log"]).unwrap();
+-    let Command::Log { db, limit } = cli.command else {
++    let Command::Log { db, limit, .. } = cli.command else {
+         panic!("not a log");
+     };
+     assert_eq!((db, limit), (None, 100));
+     let cli =
+         Cli::try_parse_from(["sidedb", "log", "--db", "refs/a/data", "--limit", "3"]).unwrap();
+-    let Command::Log { db, limit } = cli.command else {
++    let Command::Log { db, limit, .. } = cli.command else {
+         panic!("not a log");
+     };
+     assert_eq!((db.as_deref(), limit), (Some("refs/a/data"), 3));
+@@ -195,8 +224,15 @@ fn a_time_reads_as_its_utc_date_and_time() {
+ 
+ #[test]
+ fn wrong_arguments_are_refused() {
+-    let cases: [&[&str]; 11] = [
++    let cases: [&[&str]; 17] = [
+         &["sidedb"],
++        &["sidedb", "deletedb"],
++        &["sidedb", "restoredb"],
++        &["sidedb", "deletedb", "a", "b"],
++        // The shared refs are export's and log's: the database commands name a database, not a remote
++        &["sidedb", "listdbs", "--remote", "origin"],
++        &["sidedb", "deletedb", "tasks", "--offline"],
++        &["sidedb", "listdbs", "--include-deleted", "yes"],
+         &["sidedb", "export"],
+         &["sidedb", "export", "--yaml"],
+         &["sidedb", "export", "--json", "not-an-id"],
+diff --git a/crates/sidedb-cli/tests/command.rs b/crates/sidedb-cli/tests/command.rs
+index a6e13c2..3f74895 100644
+--- a/crates/sidedb-cli/tests/command.rs
++++ b/crates/sidedb-cli/tests/command.rs
+@@ -113,14 +113,11 @@ fn a_clone_that_never_synced_lists_and_exports_the_remotes_database_and_writes_n
+     let ids = scratch.database(DATA_REF, &["First", "Second"]);
+     let clone = scratch.clone_dir("reader");
+ 
++    // No application opened a database in this clone: listdbs lists none, the shared refs aside
+     let listed = sidedb(&clone, &["listdbs"]);
+     assert!(listed.status.success(), "{}", stderr(&listed));
+-    let line = stdout(&listed);
+-    assert!(
+-        line.starts_with("refs/app/data\t2 items\tformat 1\tLoro 1."),
+-        "{line}"
+-    );
+-    assert_eq!(line.lines().count(), 1);
++    assert_eq!(stdout(&listed), "");
++    assert_eq!(stderr(&listed), "no database in this repository\n");
+ 
+     // Every item, without --db: the only database
+     let all = sidedb(&clone, &["export", "--json"]);
+@@ -176,24 +173,22 @@ fn offline_the_clones_copy_from_its_last_sync_is_read() {
+     scratch.database(DATA_REF, &["First"]);
+     let clone = scratch.clone_dir("reader");
+     // Never synced: no copy
+-    let output = sidedb(&clone, &["--offline", "listdbs"]);
+-    assert!(output.status.success());
++    let output = sidedb(&clone, &["export", "--json", "--offline"]);
++    assert_eq!(output.status.code(), Some(1));
+     assert_eq!(stdout(&output), "");
+     assert_eq!(
+         stderr(&output),
+-        "no database among the clone's copy of origin's refs, as its last sync left them (without --offline, the remote is read)\n"
++        "Error: no database among the clone's copy of origin's refs, as its last sync left them (without --offline, the remote is read)\n"
+     );
+     // The writer's clone synced: its copy is read, under the remote's name for the ref
+     let writer = scratch.0.join("writer-refs-app-data");
+-    let output = sidedb(&writer, &["--offline", "listdbs"]);
+-    assert!(
+-        stdout(&output).starts_with("refs/app/data\t1 item\t"),
+-        "{}{}",
+-        stdout(&output),
+-        stderr(&output)
++    let output = sidedb(
++        &writer,
++        &["export", "--json", "--offline", "--db", DATA_REF],
+     );
+-    let output = sidedb(&writer, &["export", "--json", "--offline"]);
+-    assert_eq!(exported(&stdout(&output)).len(), 1);
++    assert_eq!(exported(&stdout(&output)).len(), 1, "{}", stderr(&output));
++    let output = sidedb(&writer, &["log", "--offline"]);
++    assert_eq!(stdout(&output).lines().count(), 1, "{}", stderr(&output));
+ }
+ 
+ #[test]
+@@ -229,13 +224,6 @@ fn several_databases_need_db_and_other_refs_are_no_databases() {
+     );
+     let clone = scratch.clone_dir("reader");
+ 
+-    let listed = stdout(&sidedb(&clone, &["listdbs"]));
+-    let refs: Vec<&str> = listed
+-        .lines()
+-        .map(|line| line.split('\t').next().unwrap())
+-        .collect();
+-    assert_eq!(refs, ["refs/app/data", "refs/other/data"], "{listed}");
+-
+     let output = sidedb(&clone, &["export", "--json"]);
+     assert_eq!(output.status.code(), Some(1));
+     assert_eq!(
+@@ -262,10 +250,6 @@ fn several_databases_need_db_and_other_refs_are_no_databases() {
+ fn a_remote_without_a_database_says_so() {
+     let scratch = Scratch::new("none");
+     let clone = scratch.clone_dir("reader");
+-    let listed = sidedb(&clone, &["listdbs"]);
+-    assert!(listed.status.success());
+-    assert_eq!(stdout(&listed), "");
+-    assert_eq!(stderr(&listed), "no database among the refs of origin\n");
+     let output = sidedb(&clone, &["export", "--json"]);
+     assert_eq!(output.status.code(), Some(1));
+     assert_eq!(
+@@ -286,24 +270,17 @@ fn another_folder_and_another_remote_are_named_by_argument() {
+         &[
+             "-C",
+             clone.to_str().unwrap(),
++            "export",
++            "--json",
+             "--remote",
+             "upstream",
+-            "listdbs",
+         ],
+     );
+-    assert!(
+-        stdout(&output).starts_with("refs/app/data\t1 item\t"),
+-        "{}",
+-        stderr(&output)
+-    );
++    assert_eq!(exported(&stdout(&output)).len(), 1, "{}", stderr(&output));
+     // A remote by URL works the same
+     let url = scratch.remote();
+-    let output = sidedb(&clone, &["--remote", url.to_str().unwrap(), "listdbs"]);
+-    assert!(
+-        stdout(&output).starts_with("refs/app/data\t1 item\t"),
+-        "{}",
+-        stderr(&output)
+-    );
++    let output = sidedb(&clone, &["log", "--remote", url.to_str().unwrap()]);
++    assert_eq!(stdout(&output).lines().count(), 1, "{}", stderr(&output));
+ }
+ 
+ /// The title each exported item has, in the export's order.
+@@ -446,7 +423,7 @@ fn export_at_reads_a_commit_or_a_tag_as_it_was() {
+     git(&writer, &["tag", "local-v1", first]);
+     let output = sidedb(
+         &writer,
+-        &["--offline", "export", "--json", "--at", "local-v1"],
++        &["export", "--json", "--at", "local-v1", "--offline"],
+     );
+     assert!(output.status.success(), "{}", stderr(&output));
+     assert_eq!(titles(&stdout(&output)), ["A1"]);
+@@ -533,20 +510,138 @@ fn a_folder_that_isnt_a_clone_or_a_remote_that_isnt_there_fails_with_gits_messag
+             scratch.0.join("gone.git").to_str().unwrap(),
+         ],
+     );
+-    let output = sidedb(&clone, &["listdbs"]);
++    let output = sidedb(&clone, &["export", "--json"]);
+     assert_eq!(output.status.code(), Some(1));
+     assert!(
+         stderr(&output).starts_with("Error: reading the refs of origin: git ls-remote: "),
+         "{}",
+         stderr(&output)
+     );
+-    let output = sidedb(&scratch.0, &["--offline", "listdbs"]);
++    let output = sidedb(&scratch.0, &["log", "--offline"]);
+     assert_eq!(output.status.code(), Some(1));
+     assert!(
+         stderr(&output).starts_with("Error: reading the clone's copy of origin's refs"),
+         "{}",
+         stderr(&output)
+     );
++    // The database commands need a clone too, and say so with git's message
++    for args in [
++        &["listdbs"][..],
++        &["deletedb", "tasks"],
++        &["restoredb", "tasks"],
++    ] {
++        let output = sidedb(&scratch.0, args);
++        assert_eq!(output.status.code(), Some(1), "{args:?}");
++        assert!(
++            stderr(&output).contains("not a git repository"),
++            "{args:?}: {}",
++            stderr(&output)
++        );
++    }
++}
++
++fn task_schema() -> Schema {
++    Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar))
++}
++
++/// The application in a clone: its `tasks` database, synced through origin.
++fn app(clone: &Path) -> Store {
++    Store::open_in_repository(clone, "tasks", task_schema()).unwrap()
++}
++
++fn sync_app(clone: &Path) -> Store {
++    let mut store = app(clone);
++    let mut transport = GitTransport::new(clone, "origin", DATA_REF)
++        .unwrap()
++        .with_author("sidedb test", "test@example.invalid");
++    store.sync(&mut transport).unwrap();
++    store
++}
++
++fn titles_in(store: &Store) -> Vec<String> {
++    let mut titles: Vec<String> = store
++        .query(&sidedb::Query::kind("task"))
++        .unwrap()
++        .into_iter()
++        .filter_map(|id| match store.get(id).unwrap()?.field("title") {
++            Some(sidedb::Value::Scalar(sidedb::Scalar::String(title))) => Some(title.clone()),
++            _ => None,
++        })
++        .collect();
++    titles.sort();
++    titles
++}
++
++#[test]
++fn a_database_is_listed_deleted_and_restored_by_name_and_sync_carries_both() {
++    let scratch = Scratch::new("deletedb");
++    let (a, b) = (scratch.clone_dir("a"), scratch.clone_dir("b"));
++    let mut store = app(&a);
++    for title in ["one", "two"] {
++        store
++            .put(Change::create("task").set("title", title))
++            .unwrap();
++    }
++    drop(store);
++    sync_app(&a);
++    sync_app(&b);
++
++    let listed = sidedb(&a, &["listdbs"]);
++    assert_eq!(stdout(&listed), "tasks\t2 items\n", "{}", stderr(&listed));
++
++    let deleted = sidedb(&a, &["deletedb", "tasks"]);
++    assert!(deleted.status.success(), "{}", stderr(&deleted));
++    assert_eq!(
++        stdout(&deleted),
++        "deleted tasks: 2 items set aside; `sidedb restoredb tasks` brings them back\n"
++    );
++    // Deleted: listed only when asked for
++    let listed = sidedb(&a, &["listdbs"]);
++    assert_eq!(stdout(&listed), "");
++    assert_eq!(stderr(&listed), "no database in this repository\n");
++    let listed = sidedb(&a, &["listdbs", "--include-deleted"]);
++    assert_eq!(stdout(&listed), "tasks\tdeleted\t2 items to restore\n");
++    let again = sidedb(&a, &["deletedb", "tasks"]);
++    assert_eq!(again.status.code(), Some(1));
++    assert_eq!(
++        stderr(&again),
++        "Error: deleting tasks: database tasks is deleted already: restore it, or write to it\n"
++    );
++    assert_eq!(titles_in(&app(&a)), Vec::<String>::new());
++
++    // The application's next sync deletes it in the other clone too
++    sync_app(&a);
++    assert_eq!(titles_in(&sync_app(&b)), Vec::<String>::new());
++    assert_eq!(
++        stdout(&sidedb(&b, &["listdbs", "--include-deleted"])),
++        "tasks\tdeleted\t2 items to restore\n"
++    );
++
++    // Restored from the other clone, and back in both after their syncs
++    let restored = sidedb(&b, &["restoredb", "tasks"]);
++    assert_eq!(
++        stdout(&restored),
++        "restored tasks: 2 items back\n",
++        "{}",
++        stderr(&restored)
++    );
++    assert_eq!(stdout(&sidedb(&b, &["listdbs"])), "tasks\t2 items\n");
++    assert_eq!(titles_in(&sync_app(&b)), ["one", "two"]);
++    assert_eq!(titles_in(&sync_app(&a)), ["one", "two"]);
++
++    let again = sidedb(&b, &["restoredb", "tasks"]);
++    assert_eq!(
++        stderr(&again),
++        "Error: restoring tasks: database tasks isn't deleted: there is nothing to restore\n"
++    );
++    let unknown = sidedb(&b, &["deletedb", "ghost"]);
++    assert_eq!(unknown.status.code(), Some(1));
++    assert_eq!(
++        stderr(&unknown),
++        "Error: deleting ghost: no database ghost in this repository\n"
++    );
++    // The working tree never saw any of it
++    assert_eq!(git(&a, &["status", "--porcelain", "--ignored"]), "");
+ }
+ 
+ #[test]
+@@ -564,7 +659,7 @@ fn wrong_arguments_print_the_usage() {
+         // clap's error, then the usage or a pointer to --help
+         let said = stderr(&output);
+         assert!(
+-            said.starts_with("error: ") || said.starts_with("Read the sidedb"),
++            said.starts_with("error: ") || said.starts_with("A git repository's"),
+             "{args:?}: {said}"
+         );
+         assert!(
+@@ -589,10 +684,11 @@ fn help_and_version_are_printed() {
+         assert!(help.contains(flag), "{flag}: {help}");
+     }
+     let main_help = stdout(&sidedb(Path::new("."), &["--help"]));
+-    assert!(
+-        main_help.contains("listdbs") && main_help.contains("log"),
+-        "{main_help}"
+-    );
++    for command in ["listdbs", "deletedb", "restoredb", "export", "log"] {
++        assert!(main_help.contains(command), "{command}: {main_help}");
++    }
++    let listdbs_help = stdout(&sidedb(Path::new("."), &["listdbs", "--help"]));
++    assert!(listdbs_help.contains("--include-deleted"), "{listdbs_help}");
+     let export_help = stdout(&sidedb(Path::new("."), &["export", "--help"]));
+     assert!(
+         export_help.contains("--at <COMMIT or TAG>"),
+diff --git a/docs/adr/ADR-002-sidedb-keeps-the-store.md b/docs/adr/ADR-002-sidedb-keeps-the-store.md
+index 467fc15..ad4f1cb 100644
+--- a/docs/adr/ADR-002-sidedb-keeps-the-store.md
++++ b/docs/adr/ADR-002-sidedb-keeps-the-store.md
+@@ -2,7 +2,8 @@
+ 
+ - **Status:** accepted, 2026-12-16 (Hakan, in CR-25). Replaces [ADR-001](ADR-001-the-model-sync-and-storage.md)'s
+   storage location: "under the application's folder (atm: `.git/atm/items.sqlite`)", and `Store::open(path)` on a
+-  file
++  file. Its consequence "starting again is a new clone" is changed by
++  [ADR-003](ADR-003-deleting-and-restoring-a-database.md): `sidedb deletedb` starts again
+ - **Design:** §4.1, §5, §6, §8 decision 5
+ 
+ ## Context
+diff --git a/docs/adr/ADR-003-deleting-and-restoring-a-database.md b/docs/adr/ADR-003-deleting-and-restoring-a-database.md
+new file mode 100644
+index 0000000..e5f2bbe
+--- /dev/null
++++ b/docs/adr/ADR-003-deleting-and-restoring-a-database.md
+@@ -0,0 +1,57 @@
++# ADR-003: Deleting and restoring a database are changes like any other
++
++- **Status:** accepted, 2026-12-16 (Hakan, in CR-25). Changes one consequence of
++  [ADR-002](ADR-002-sidedb-keeps-the-store.md): starting again is no longer a new clone, but `sidedb deletedb`
++- **Design:** §3.6, §4.1, §4.3, §4.4, §5, §6, §8 decision 6
++
++## Context
++
++Once sidedb keeps the store (ADR-002), a person has no file to remove to start again, and shouldn't need one: to
++them, sidedb is their database in their clone, and sync shares it. Starting again, or changing their mind, is
++something they do to their database.
++
++A database is shared. Its replicas sync when they choose, edit without being online, and push what they wrote since
++their last sync. Removing data in one replica would come back at the next sync from another, and a removal that did
++win would lose what others wrote and hadn't pushed yet.
++
++## Decision
++
++- **Two commands, by the database's name:** `sidedb deletedb <name>` and `sidedb restoredb <name>`. A database is
++  named by the name its application opens it with (`Store::open_in_repository(repo, "tasks", schema)`), which the
++  store records inside itself; its folder stays a hash. `sidedb listdbs` lists the clone's databases by name, and
++  `--include-deleted` lists deleted ones too.
++- **They are writes to the database, carried by sync like any other.** Neither names a remote or a ref: how sync
++  shares them is sidedb's own business.
++- **A database keeps a record of itself:** a document that syncs like an item, under the nil ID, that applications
++  never see. It holds each deletion (its time), each restore of one, and the items each deletion set aside.
++- **A deletion sets items aside; it never removes them.** It names every item the database holds where it is made.
++  Each replica that learns of it (at its next sync, or its next open, or its next look for changes) first adds every
++  item it holds to it, its unsynced changes included, then sets them all aside. Deletion wins over what was written
++  concurrently. A set-aside document is kept whole, synced, and merges the changes it gets; it is never indexed and
++  never trimmed.
++- **What's written after a replica learned of the deletion stays.** A database deleted and then written to holds the
++  new items, and can be deleted again.
++- **A restore undoes the latest deletion in force:** the items it set aside come back in every replica, with every
++  change anyone made to them, unless another deletion in force set them aside too. A deletion restored stays in the
++  record, so the history shows both.
++- **No purge.** Data that went into a sidedb database can't be erased with sidedb's commands: it stays in the
++  replicas, in the remote, and in the git history of the ref sync shares. Erasing it means rewriting the git history
++  of every replica and remote, which is beyond sidedb.
++- **`listdbs` now lists the clone's databases.** `export` and `log` still read the refs a sync shared, with
++  `--remote` and `--offline`, which are theirs alone now.
++
++## Consequences
++
++- Nothing anyone wrote is lost by a deletion, so a deletion can always be undone, from any replica.
++- A deleted database takes as much room as before, in every replica and in the remote. That is the price of
++  undoing, and of the next point.
++- A remote, or a person who can push to it, can delete a database for every replica (§5). They can also undo it, and
++  so can anyone else: the documents are all still there.
++- The record is a document every replica writes when it learns of a deletion, so a deletion makes a round of small
++  pushes.
++- An application sees a deletion as every item changed to deleted (`Store::changes`), and a restore as every item
++  back: it redraws as it does for any change.
++- The command line works on a store without its application's schema. A deletion takes the items out of the index
++  itself; a restore leaves the bringing back to the application's store, which does it when it next opens, syncs or
++  looks for changes. Until then `listdbs` counts the items as there.
++- The store's file is format 5 (a table of set-aside documents); earlier formats are migrated.
+diff --git a/docs/design.md b/docs/design.md
+index ec8ae6c..2414785 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -805,6 +805,54 @@ the failure's time and the transport's message, without a kind.
+ - **Tests:** the fake clock runs actions scheduled at a time (another store's write, the stop flag) when a sleep passes
+   it, so a test puts a write at 3.05 s into a wait and sees it at the 3.1 s look.
+ 
++### 3.6 Deleting and restoring a database
++
++([ADR-003](adr/ADR-003-deleting-and-restoring-a-database.md).) A person deletes a database, or restores it, as they
++write to it: in their clone, by its name (`sidedb deletedb tasks`, `sidedb restoredb tasks`), and sync shares it like
++any other change. Nothing is removed: a deletion sets the items aside, and a restore brings them back.
++
++**The record.** Every database may hold one document of its own, under the nil item ID, of kind `sidedb.database`: it
++syncs like an item, through any transport, and no application ever sees it (not in `get`, the index, the change log,
++an export or a sync report). Its fields:
++- `deletion:<D>`: a deletion `D` (a UUID v7), and when it was made;
++- `restore:<D>`: a restore of it, and when;
++- `deleted:<D>:<item>`: an item `D` set aside.
++
++A deletion is **in force** when it was made and not restored. The items set aside are those any deletion in force
++names. A field from a replica that doesn't read is left out.
++
++**Set aside, never removed.** A set-aside item's document moves from the items to a table of its own
++(`set_aside`, beside the record): out of the index, its rows and its derived data with it, logged as deleted. It still
++syncs: pulled into the set-aside copy and merged there, pushed when it has changes the remote lacks, never trimmed.
++
++**Applying a deletion.** A replica that finds a deletion in force it hasn't applied (it keeps the ones it has, in
++`meta`) adds every item it holds to it, in one commit to the record, then sets them all aside. It does so when it
++opens, at each pass of `changes`, and in a sync, where the record is pulled first (the nil ID sorts first) and applied
++before any item it names is merged. So:
++- **what a replica wrote and hadn't pushed** is set aside too, and pushed as set aside: deletion wins over concurrent
++  writes, and loses nothing;
++- **what a replica wrote after it applied the deletion** stays: a deleted database written to again holds the new
++  items, and is no longer listed as deleted.
++
++**Restoring.** A restore undoes the latest deletion in force (by its time, then its ID). Each replica brings back,
++into its items and its index, every set-aside item no deletion in force names any more: migrated if it's below its
++kind's version, derived again, and logged as changed. A deletion restored stays in the record.
++
++**Without the schema.** `sidedb` changes a store without its application's schema. A deletion takes the items out of
++the index itself, which needs no schema. A restore writes only the record: the application's store brings the items
++back when it next opens, syncs or passes in `changes`, whose wait wakes for the command's commit as for any other
++process's.
++
++**No purge.** Data written to a sidedb database stays in the replicas, in the remote and in the history of the ref
++sync shares. Erasing it means rewriting the git history of every replica and remote, which is beyond sidedb.
++
++**As built (CR-25):** the record and its rules in `store/deletion.rs`; the command's side, on a store's folder, in
++`store/databases.rs`; `Store::databases_in_repository`, `delete_in_repository` and `restore_in_repository` find the
++folder and call it. The store's file is format 5. Tests: the rules on stores in memory syncing through the memory
++transport (a replica with unpushed edits, one that never synced, one that writes after the deletion, a junk set-aside
++document); the command's side on real folders, with an application open on the store; and the command end to end on
++real git, two clones and a bare remote.
++
+ ## 4. Storage and keeping it small
+ 
+ ### 4.1 Local
+@@ -835,7 +883,9 @@ Where a replica keeps its documents between commands. **sidedb chooses the place
+ a write is one transaction that also updates the index, so the two can never disagree. Files per item (A, B) cost the
+ most on Windows. D makes every command pay for git processes, and applications like atm run many short commands.
+ 
+-- **The change log and the sync schedule** (§3.5) are tables in the same file, written in the same transactions.
++- **The change log and the sync schedule** (§3.5) are tables in the same file, written in the same transactions; so
++  are the set-aside documents of a deleted database (§3.6), and the name its application opens it by, which is how
++  `sidedb listdbs` finds it without a readable path.
+ - **With the git transport, the ref is the shared record:** the SQLite file holds what the last sync merged plus the
+   changes not yet pushed (S10 dropped the plan to commit each write to a local ref: two records to keep in step, for
+   nothing a sync needs). It isn't in the working tree, and is never committed.
+@@ -922,11 +972,15 @@ for debugging, and what an application's checks read against its schema.
+   - A write records its time from 0.1, to the second. Documents written before that have none.
+   - Loro may fold a peer's consecutive commits without a message into one.
+ 
+-**The command, on git refs (SDB-21):** `sidedb`, in its own crate (`crates/sidedb-cli`, clap and anyhow), runs in a
+-clone and finds its data through the refs, never a store file's path.
+-- **A database** is a ref whose tree holds `store.json` at its root (§3.2). sidedb doesn't fix the ref's name: the
+-  application picks it.
+-- `sidedb listdbs` prints each database: its ref, its item count, its format and the Loro version that wrote it.
++**The command (SDB-21; CR-25):** `sidedb`, in its own crate (`crates/sidedb-cli`, clap and anyhow), runs in a clone
++and never takes a store's path.
++- **The clone's databases, by name** (§3.6): `sidedb listdbs [--include-deleted]` prints each name the clone's
++  applications opened a store by, with its item count; a deleted one, only with `--include-deleted`, with how many
++  items a restore brings back. `sidedb deletedb <name>` and `sidedb restoredb <name>` delete and restore one.
++- **What a sync shared, on git refs:** `export` and `log` read the refs, with `--remote` and `--offline`, which are
++  theirs alone. There, a database is a ref whose tree holds `store.json` at its root (§3.2); sidedb doesn't fix the
++  ref's name: the application picks it. The database's own record (§3.6, the nil ID) is never exported, counted or
++  logged as an item. Before CR-25, `listdbs` listed these refs, with their format and Loro version.
+ - `sidedb export --json [--db <ref>] [ID ...]` prints a database's items, every one without IDs, in the format of
+   `Store::export`. `--db` names the database; without it the only one is read, and none or several fail, saying so.
+   An ID the database doesn't hold fails, naming it, before anything is printed.
+@@ -1162,6 +1216,10 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
+   the transport's copy may hold changes this replica lacks.
+ - **No item text in commit messages** or in the index's file names; and no application name in the store's path,
+   which is a hash of it (§4.1).
++- **A database's record** (§3.6) comes from the remote like any item, with a sync's checks. Anyone who can push can
++  delete a database for every replica: its items are set aside, never removed, and anyone can restore them; what a
++  replica hadn't pushed is pushed set aside first. A field that doesn't read is left out, and the record's size is a
++  document's, capped. A set-aside document gets a sync's checks too, and one that fails is refused and reported.
+ - **The store's folder** is in the clone's git folder, which only the clone's user writes: sidedb trusts it as it
+   trusts the clone itself. It is never committed or pushed, so nothing in it reaches another replica except through
+   a sync's checked documents.
+@@ -1182,7 +1240,9 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
+   errors `NewerItem` and `MigrationWrite` (§2.6). And (SDB-32, SDB-33) `GitRepository::log`, `database_at` and
+   `past_state`, `Store::revert_to` and `revert_item`, and `Commit::id` (§4.5). And (SDB-35, SDB-36)
+   `Store::watch`, `watching`, `sync_if_due`, `Update` and `Notice`, over `Store::changes`, `sync_through`,
+-  `SyncPolicy`, `Since`, `Cursor`, `Changes`, `ItemChange`, `ChangeSource` and `SyncStatus` (§3.5).
++  `SyncPolicy`, `Since`, `Cursor`, `Changes`, `ItemChange`, `ChangeSource` and `SyncStatus` (§3.5). And (CR-25)
++  `Store::databases_in_repository`, `delete_in_repository` and `restore_in_repository`, `DatabaseSummary`, and the
++  errors `DatabaseNotFound`, `DatabaseDeleted` and `DatabaseNotDeleted` (§3.6).
+ - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
+ 
+ ## 7. Implementation, in order
+@@ -1244,6 +1304,11 @@ flowchart LR
+    [ADR-002](adr/ADR-002-sidedb-keeps-the-store.md)): an application names a repository, never a file; the place is
+    a hash in the clone's git folder, and its contents are no API. Replaces "the application's folder" of §4.1
+    (`.git/atm/items.sqlite`) and `Store::open(path)` on a file.
++6. **Deleting and restoring a database are changes like any other** (§3.6; Hakan, in CR-25 on 2026-12-16;
++   [ADR-003](adr/ADR-003-deleting-and-restoring-a-database.md)): `sidedb deletedb` and `restoredb` by the database's
++   name, carried by sync; a deletion sets items aside and never removes them, so it can be undone, and nothing in
++   sidedb purges data. `sidedb listdbs` lists the clone's databases by name (`--include-deleted` the deleted ones);
++   `export` and `log` keep reading the shared refs.
+ 
+ What sidedb's first ADR ([ADR-001](adr/ADR-001-the-model-sync-and-storage.md)) records:
+ - sidedb's model (§2) and its sync (§3), with Loro as the merge.
+diff --git a/examples/tasks/README.md b/examples/tasks/README.md
+index 5c9eaa1..9ee5bd1 100644
+--- a/examples/tasks/README.md
++++ b/examples/tasks/README.md
+@@ -20,17 +20,43 @@ only names the repository.
+ 
+ ## Try it
+ 
+-From sidedb's root, in a repository of its own (any git repository will do):
++From sidedb's root, in sidedb's own clone (any git repository will do):
+ 
+ ```sh
+-git init ../try-tasks
+-examples/tasks/seed.sh ../try-tasks      # 3 projects and 25 tasks, due dates relative to today
+-t() { cargo run --quiet --example tasks -- -C ../try-tasks "$@"; }
++examples/tasks/seed.sh                   # 3 projects and 25 tasks, due dates relative to today
++t() { cargo run --quiet --example tasks -- "$@"; }
++sidedb() { cargo run --quiet -p sidedb-cli -- "$@"; }
+ ```
+ 
+-`seed.sh` refuses a repository that has tasks already. To start again, remove the repository and seed a new one: its
+-tasks go with it. A short ID (a task ID's last 8 characters) differs in every repository, so use the ones your own
+-`list` prints.
++Nothing reaches the clone's working tree, its commits or its remote: the tasks stay in this clone until you `sync`
++(skip `sync` here, or it pushes them to sidedb's `origin`; the two replicas below have a remote of their own). A short
++ID (a task ID's last 8 characters) differs in every repository, so use the ones your own `list` prints.
++
++To start again, delete the tasks and seed again; a deletion can be undone:
++
++```console
++$ sidedb listdbs
++tasks	28 items
++
++$ sidedb deletedb tasks
++deleted tasks: 28 items set aside; `sidedb restoredb tasks` brings them back
++
++$ t list --all
++no tasks
++
++$ sidedb listdbs --include-deleted
++tasks	deleted	28 items to restore
++
++$ sidedb restoredb tasks
++restored tasks: 28 items back
++```
++
++The 28 items are the 25 tasks and the 3 projects: to sidedb, both are items.
++
++A deleted database's items are set aside, never removed: they stay in its history and in what sync shares, so every
++replica gets the deletion at its next sync and nothing anyone wrote is lost. That also means `deletedb` doesn't purge:
++data that went into sidedb can't be erased with its commands, only by rewriting the git history of every replica and
++remote.
+ 
+ ### The command line
+ 
+@@ -92,7 +118,7 @@ a command is its own) and a counter. `log` lists the `completed` events the hook
+ ### The web app
+ 
+ ```sh
+-cargo run --example tasks_web -- -C ../try-tasks    # --port changes the port
++cargo run --example tasks_web                       # --port changes the port, -C another repository
+ ```
+ 
+ Then open <http://127.0.0.1:8080> in a browser. It listens on `127.0.0.1` only.
+diff --git a/examples/tasks/seed.sh b/examples/tasks/seed.sh
+index de06a5f..9d54fca 100755
+--- a/examples/tasks/seed.sh
++++ b/examples/tasks/seed.sh
+@@ -1,7 +1,8 @@
+ #!/bin/sh
+ # Adds tasks to try the task manager with, to a git repository: examples/tasks/seed.sh [repository], the one it runs
+-# in by default. Run it from sidedb's root. It refuses a repository that has tasks already. Due dates are relative to
+-# the day it runs.
++# in by default (sidedb's own clone will do). Run it from sidedb's root. It refuses a repository that has tasks
++# already: `sidedb deletedb tasks` deletes them first, and `sidedb restoredb tasks` brings them back. Due dates are
++# relative to the day it runs.
+ set -eu
+ 
+ repo=${1:-.}
+@@ -23,7 +24,8 @@ add() {
+ }
+ 
+ if [ "$(t list --all)" != "no tasks" ]; then
+-    echo "seed.sh: $repo has tasks already; give another repository" >&2
++    echo "seed.sh: $repo has tasks already; to start again, delete them first:" >&2
++    echo "  cargo run --quiet -p sidedb-cli -- -C $repo deletedb tasks" >&2
+     exit 1
+ fi
+ 
+@@ -74,3 +76,4 @@ echo "seed.sh: $repo has tasks to try. Try:"
+ echo "  cargo run --example tasks -- -C $repo list"
+ echo "  cargo run --example tasks -- -C $repo list --due today"
+ echo "  cargo run --example tasks -- -C $repo show $garage"
++echo "To start again: cargo run --quiet -p sidedb-cli -- -C $repo deletedb tasks, then seed again"
+diff --git a/src/error.rs b/src/error.rs
+index e85e280..44ea269 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -101,6 +101,15 @@ pub enum Error {
+     /// A [`SyncPolicy`](crate::SyncPolicy) [`Store::sync_through`](crate::Store::sync_through) refused, and why.
+     #[error("invalid sync policy: {0}")]
+     InvalidPolicy(String),
++    /// No database of that name in the repository: no application opened one by it there.
++    #[error("no database {0} in this repository")]
++    DatabaseNotFound(String),
++    /// A deletion of a database that is deleted already (design §3.6).
++    #[error("database {0} is deleted already: restore it, or write to it")]
++    DatabaseDeleted(String),
++    /// A restore of a database no deletion is in force for.
++    #[error("database {0} isn't deleted: there is nothing to restore")]
++    DatabaseNotDeleted(String),
+     /// Creating a store's folder, or writing the export, failed.
+     #[error("{0}")]
+     Io(#[from] std::io::Error),
+diff --git a/src/item.rs b/src/item.rs
+index bb67fc8..0f1e77f 100644
+--- a/src/item.rs
++++ b/src/item.rs
+@@ -32,6 +32,11 @@ pub(crate) const COUNTER_PREFIX: &str = "counter:";
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+ pub struct ItemId(Uuid);
+ 
++impl ItemId {
++    /// The database's own record (design §3.6): the nil UUID, which no item has.
++    pub(crate) const DATABASE: Self = Self(Uuid::nil());
++}
++
+ /// A link's own ID, a UUID v7, so links two replicas add concurrently never collide; a UUID v8 for a link a migration
+ /// adds, the same on every replica (design §2.6).
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+diff --git a/src/lib.rs b/src/lib.rs
+index 0d1becc..dc3d601 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -139,12 +139,21 @@
+ //! - Replicas syncing through a folder should run the same sidedb version: the folder records no version, and a
+ //!   document an older Loro can't read is refused as corrupt.
+ //!
++//! # Deleting a database
++//!
++//! [`Store::delete_in_repository`] deletes a database by its name, and [`Store::restore_in_repository`] undoes its
++//! latest deletion; [`Store::databases_in_repository`] lists a clone's databases. They are changes like any other:
++//! the next sync carries them to every replica. A deletion sets the items aside, never removing them: a replica first
++//! adds what it hadn't pushed, and a restore brings everything back with every change made to it. The application
++//! sees each item deleted, then changed again, through [`Store::changes`]. Nothing in sidedb purges data: it stays in
++//! the replicas and in the git history sync shares.
++//!
+ //! # Reading without Loro
+ //!
+ //! [`Store::export`] writes every item as JSON: its fields, links and a summary of its history. [`GitRepository`]
+ //! writes the same from a git ref, without a store: [`GitRepository::databases`] finds the refs that hold a database
+ //! (a `store.json` at their tree's root), and [`GitRepository::export`] reads one, checking each document as a sync
+-//! does. It writes nothing. The `sidedb` command (the `sidedb-cli` crate) runs them in a clone: `sidedb listdbs`, and
++//! does. It writes nothing. The `sidedb` command (the `sidedb-cli` crate) runs them in a clone:
+ //! `sidedb export --json [--db <ref>] [ID ...]`. The format:
+ //!
+ //! ```json
+@@ -187,7 +196,7 @@ pub use history::{Commit, CommitId, History, MalformedCommitId};
+ pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
+ pub use query::{Direction, Edge, Query};
+ pub use schema::{FieldType, Kind, KindSchema, Schema};
+-pub use store::{Notice, RevertReport, Store, Update, Watch};
++pub use store::{DatabaseSummary, Notice, RevertReport, Store, Update, Watch};
+ pub use sync::{
+     ConcurrentWrite, DataCommit, FolderTransport, GitDatabase, GitRepository, GitTransport,
+     PastState, RefSource, Refusal, RefusedItem, RemoteItem, ReplicaRecord, RevisionRefusal,
+diff --git a/src/store.rs b/src/store.rs
+index dae75cc..929ec22 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -2,7 +2,9 @@
+ //! one SQLite transaction with the index ([`db`], [`index`]).
+ 
+ mod changes;
++mod databases;
+ mod db;
++mod deletion;
+ mod derive;
+ mod index;
+ #[cfg(test)]
+@@ -14,6 +16,8 @@ mod revert;
+ mod sync;
+ mod watch;
+ 
++pub use databases::DatabaseSummary;
++pub(crate) use databases::{delete_in, restore_in, summaries_in};
+ pub use revert::RevertReport;
+ pub use watch::{Notice, Update, Watch};
+ 
+@@ -103,6 +107,37 @@ impl Store {
+         Self::open_database(database_in(folder), schema)
+     }
+ 
++    /// [`Store::open`], recording the name its application opens it by: how the `sidedb` command finds it (design
++    /// §3.6).
++    pub(crate) fn open_named(folder: &Path, name: &str, schema: Schema) -> Result<Self> {
++        let store = Self::open(folder, schema)?;
++        if store.read_only.is_none()
++            && db::meta(&store.conn, databases::NAME)?.as_deref() != Some(name)
++        {
++            db::set_meta(&store.conn, databases::NAME, name)?;
++        }
++        Ok(store)
++    }
++
++    /// Brings the store in line with its database's record (design §3.6): sets aside what a deletion in force names,
++    /// and brings back what a restore gave back, logged as `source`'s. Most calls find nothing to do, without the write
++    /// lock.
++    fn reconcile(&self, source: ChangeSource) -> Result<()> {
++        if self.read_only.is_some() || !deletion::due(&self.conn)? {
++            return Ok(());
++        }
++        let committer = self.committer();
++        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
++        let back = deletion::apply(&tx, committer, source)?;
++        deletion::bring_back(&tx, &self.schema, &back, source, committer.millis)?;
++        tx.commit()?;
++        if !back.is_empty() {
++            // What came back may be below its kind's version
++            migrate::migrate_all(&self.conn, &self.schema, committer)?;
++        }
++        Ok(())
++    }
++
+     /// [`Store::open`] of the database itself: a path, or one of SQLite's `file:` URIs.
+     pub(crate) fn open_database(database: impl AsRef<Path>, schema: Schema) -> Result<Self> {
+         Self::with_connection(Connection::open(database)?, schema)
+@@ -141,6 +176,7 @@ impl Store {
+         };
+         // Items below their kind's version, migrated in batches (design §2.6); never in a store it may not write
+         if store.read_only.is_none() {
++            store.reconcile(ChangeSource::Write)?;
+             migrate::migrate_all(&store.conn, &store.schema, store.committer())?;
+         }
+         Ok(store)
+@@ -171,11 +207,7 @@ impl Store {
+     /// - [`Error::Sqlite`] when the folder holds no store, or it can't be opened;
+     /// - [`Error::NewerStoreFormat`] or [`Error::OlderStoreFormat`] for a store in another format than this sidedb's.
+     pub fn open_read_only(folder: impl AsRef<Path>) -> Result<Self> {
+-        let conn = Connection::open_with_flags(
+-            database_in(folder.as_ref()),
+-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+-        )?;
+-        db::check_read_only(&conn)?;
++        let conn = db::open_read_only(&database_in(folder.as_ref()))?;
+         // A store opened read-only never syncs: an ID drawn here is only ever reported
+         let replica = db::kept_replica(&conn)?.unwrap_or_else(crate::ReplicaId::generate);
+         Ok(Self {
+diff --git a/src/store/changes.rs b/src/store/changes.rs
+index bc9d7b7..799c715 100644
+--- a/src/store/changes.rs
++++ b/src/store/changes.rs
+@@ -89,6 +89,8 @@ impl Store {
+         let failing = db::schedule(&self.conn)?.failures > 0;
+         loop {
+             if self.read_only.is_none() {
++                // A deletion or restore another process wrote (design §3.6), as any of its writes
++                self.reconcile(crate::changes::ChangeSource::Write)?;
+                 migrate::migrate_all(&self.conn, &self.schema, self.committer())?;
+                 self.sync_when_due(timeout.is_zero())?;
+             }
+diff --git a/src/store/databases.rs b/src/store/databases.rs
+new file mode 100644
+index 0000000..f8e2146
+--- /dev/null
++++ b/src/store/databases.rs
+@@ -0,0 +1,124 @@
++//! A clone's databases, by name (design §3.6): what the `sidedb` command lists, deletes and restores. These read and
++//! write a store without its application's schema, so they never touch its index beyond taking set-aside items out:
++//! the application's store does the rest when it next opens, syncs or looks for changes.
++
++use std::path::Path;
++
++use loro::LoroDoc;
++use rusqlite::{Connection, Transaction, TransactionBehavior};
++
++use super::deletion::{self, DeletionRecord};
++use super::{Committer, database_in, db};
++use crate::clock::{Clock, SystemClock};
++use crate::{Error, ItemId, Result};
++
++/// The name an application opened its store with, in `meta`.
++pub(crate) const NAME: &str = "name";
++
++/// A database of a clone, as `sidedb listdbs` lists it.
++#[derive(Debug, Clone, PartialEq, Eq)]
++#[non_exhaustive]
++pub struct DatabaseSummary {
++    /// The name its application opens it by ([`Store::open_in_repository`](crate::Store::open_in_repository)).
++    pub name: String,
++    /// How many items it holds; for a restored database, the items the application's store brings back when it next
++    /// opens.
++    pub items: usize,
++    /// Whether it is deleted: a deletion is in force, and it holds no items.
++    pub deleted: bool,
++    /// How many items a restore would bring back.
++    pub restorable: usize,
++}
++
++/// The databases in `folder`, the clone's folder of stores, by name: a store that records no name (opened with
++/// [`Store::open`](crate::Store::open)), or that isn't one this sidedb reads, isn't listed. A missing folder holds
++/// none.
++pub(crate) fn summaries_in(folder: &Path) -> Result<Vec<DatabaseSummary>> {
++    let Ok(entries) = std::fs::read_dir(folder) else {
++        return Ok(Vec::new());
++    };
++    let mut found = Vec::new();
++    for entry in entries {
++        let database = database_in(&entry?.path());
++        if !database.is_file() {
++            continue;
++        }
++        if let Ok(Some(summary)) = summary_of(&database) {
++            found.push(summary);
++        }
++    }
++    found.sort_by(|a, b| a.name.cmp(&b.name));
++    Ok(found)
++}
++
++fn summary_of(database: &Path) -> Result<Option<DatabaseSummary>> {
++    let conn = db::open_read_only(database)?;
++    let Some(name) = db::meta(&conn, NAME)? else {
++        return Ok(None);
++    };
++    let record = DeletionRecord::read(&conn)?;
++    let set_aside = record.set_aside();
++    let coming_back = db::set_aside_versions(&conn)?
++        .iter()
++        .filter(|(id, _)| *id != ItemId::DATABASE && !set_aside.contains(id))
++        .count();
++    let items = db::item_count(&conn)? + coming_back;
++    Ok(Some(DatabaseSummary {
++        name,
++        items,
++        deleted: record.deleted() && items == 0,
++        restorable: record.restorable(),
++    }))
++}
++
++/// The database `name` keeps in `folder`, opened to write, without its application's schema.
++fn open(folder: &Path, name: &str) -> Result<Connection> {
++    let database = database_in(folder);
++    if !database.is_file() {
++        return Err(Error::DatabaseNotFound(name.to_owned()));
++    }
++    let mut conn = Connection::open(database)?;
++    db::prepare(&mut conn)?;
++    Ok(conn)
++}
++
++/// A commit by a peer of its own, now.
++fn committer(clock: &dyn Clock) -> Committer {
++    let millis = clock.now_millis();
++    Committer {
++        peer: LoroDoc::new().peer_id(),
++        seconds: millis / 1000,
++        millis,
++    }
++}
++
++/// Deletes the database `name` keeps in `folder`; how many items it set aside.
++pub(crate) fn delete_in(folder: &Path, name: &str) -> Result<usize> {
++    delete_with(folder, name, &SystemClock)
++}
++
++pub(crate) fn delete_with(folder: &Path, name: &str, clock: &dyn Clock) -> Result<usize> {
++    let conn = open(folder, name)?;
++    let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
++    let deleted = deletion::delete(&tx, committer(clock))?
++        .ok_or_else(|| Error::DatabaseDeleted(name.to_owned()))?;
++    tx.commit()?;
++    Ok(deleted)
++}
++
++/// Restores the database `name` keeps in `folder`; how many items come back.
++pub(crate) fn restore_in(folder: &Path, name: &str) -> Result<usize> {
++    restore_with(folder, name, &SystemClock)
++}
++
++pub(crate) fn restore_with(folder: &Path, name: &str, clock: &dyn Clock) -> Result<usize> {
++    let conn = open(folder, name)?;
++    let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
++    let restored = deletion::restore(&tx, committer(clock))?
++        .ok_or_else(|| Error::DatabaseNotDeleted(name.to_owned()))?;
++    tx.commit()?;
++    Ok(restored)
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/src/store/databases/tests.rs b/src/store/databases/tests.rs
+new file mode 100644
+index 0000000..7bd1a0a
+--- /dev/null
++++ b/src/store/databases/tests.rs
+@@ -0,0 +1,129 @@
++use std::path::{Path, PathBuf};
++use std::time::Duration;
++
++use super::{DatabaseSummary, delete_with, restore_with, summaries_in};
++use crate::changes::Since;
++use crate::clock::SystemClock;
++use crate::{Change, Error, FieldType, KindSchema, Schema, Store};
++
++fn schema() -> Schema {
++    Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar))
++}
++
++fn tempdir() -> PathBuf {
++    let dir = std::env::temp_dir().join(format!(
++        "sidedb-databases-{}-{}",
++        std::process::id(),
++        crate::ItemId::generate()
++    ));
++    std::fs::create_dir_all(&dir).unwrap();
++    dir
++}
++
++/// A store named `name` in a folder of its own under `stores`, with `items` items.
++fn named(stores: &Path, folder: &str, name: &str, items: usize) -> (PathBuf, Store) {
++    let folder = stores.join(folder);
++    let mut store = Store::open_named(&folder, name, schema()).unwrap();
++    for n in 0..items {
++        store
++            .put(Change::create("task").set("title", format!("task {n}")))
++            .unwrap();
++    }
++    (folder, store)
++}
++
++fn summary(name: &str, items: usize, deleted: bool, restorable: usize) -> DatabaseSummary {
++    DatabaseSummary {
++        name: name.to_owned(),
++        items,
++        deleted,
++        restorable,
++    }
++}
++
++#[test]
++fn the_named_stores_are_listed_by_name_and_anything_else_is_left_out() {
++    let stores = tempdir();
++    assert_eq!(summaries_in(&stores.join("missing")).unwrap(), Vec::new());
++    named(&stores, "b", "notes", 0);
++    named(&stores, "a", "tasks", 2);
++    // A store without a name (Store::open), a folder without a store, one with junk, and a stray file
++    Store::open(stores.join("c"), schema()).unwrap();
++    std::fs::create_dir_all(stores.join("d")).unwrap();
++    std::fs::create_dir_all(stores.join("e")).unwrap();
++    std::fs::write(super::database_in(&stores.join("e")), b"not a database").unwrap();
++    std::fs::write(stores.join("versions-0123"), b"").unwrap();
++    assert_eq!(
++        summaries_in(&stores).unwrap(),
++        vec![summary("notes", 0, false, 0), summary("tasks", 2, false, 0)]
++    );
++    // A store keeps the name it was last opened by
++    named(&stores, "b", "renamed", 0);
++    assert_eq!(summaries_in(&stores).unwrap()[0].name, "renamed");
++}
++
++#[test]
++fn a_database_is_deleted_and_restored_by_name_and_its_application_sees_both() {
++    let stores = tempdir();
++    let (folder, mut app) = named(&stores, "a", "tasks", 3);
++    let since = app.changes(Since::Now, Duration::ZERO).unwrap().cursor;
++
++    assert_eq!(delete_with(&folder, "tasks", &SystemClock).unwrap(), 3);
++    assert_eq!(
++        summaries_in(&stores).unwrap(),
++        vec![summary("tasks", 0, true, 3)]
++    );
++    assert!(matches!(
++        delete_with(&folder, "tasks", &SystemClock),
++        Err(Error::DatabaseDeleted(name)) if name == "tasks"
++    ));
++    // The application open on it hears of it
++    let changes = app.changes(Since::After(since), Duration::ZERO).unwrap();
++    assert_eq!(changes.items.len(), 3);
++    assert!(changes.items.iter().all(|c| c.deleted));
++
++    assert_eq!(restore_with(&folder, "tasks", &SystemClock).unwrap(), 3);
++    // Listed with its items at once, though its application brings them back when it next looks
++    assert_eq!(
++        summaries_in(&stores).unwrap(),
++        vec![summary("tasks", 3, false, 0)]
++    );
++    let back = app
++        .changes(Since::After(changes.cursor), Duration::ZERO)
++        .unwrap();
++    assert_eq!(back.items.len(), 3);
++    assert!(back.items.iter().all(|c| !c.deleted));
++    assert!(matches!(
++        restore_with(&folder, "tasks", &SystemClock),
++        Err(Error::DatabaseNotDeleted(name)) if name == "tasks"
++    ));
++}
++
++#[test]
++fn a_database_no_application_opened_is_refused_by_name() {
++    let stores = tempdir();
++    let folder = stores.join("none");
++    assert!(matches!(
++        delete_with(&folder, "ghost", &SystemClock),
++        Err(Error::DatabaseNotFound(name)) if name == "ghost"
++    ));
++    assert!(matches!(
++        restore_with(&folder, "ghost", &SystemClock),
++        Err(Error::DatabaseNotFound(_))
++    ));
++    assert!(!folder.exists());
++}
++
++#[test]
++fn a_deleted_database_is_opened_empty_and_a_restore_comes_back_at_the_next_open() {
++    let stores = tempdir();
++    let (folder, app) = named(&stores, "a", "tasks", 2);
++    drop(app);
++    super::delete_in(&folder, "tasks").unwrap();
++    let app = Store::open_named(&folder, "tasks", schema()).unwrap();
++    assert_eq!(app.query(&crate::Query::kind("task")).unwrap().len(), 0);
++    drop(app);
++    super::restore_in(&folder, "tasks").unwrap();
++    let app = Store::open_named(&folder, "tasks", schema()).unwrap();
++    assert_eq!(app.query(&crate::Query::kind("task")).unwrap().len(), 2);
++}
+diff --git a/src/store/db.rs b/src/store/db.rs
+index f742425..c46c2e7 100644
+--- a/src/store/db.rs
++++ b/src/store/db.rs
+@@ -4,14 +4,18 @@
+ //! - `items`: an item's last folded snapshot, its kind and its current version vector;
+ //! - `updates`: the updates written since that snapshot, in order: a write appends one instead of rewriting the
+ //!   snapshot, and every `FOLD_AT` of them are folded into a new snapshot;
+-//! - `meta`: what the store keeps about itself (its replica's ID, the Loro that last wrote it);
++//! - `meta`: what the store keeps about itself (its replica's ID, the Loro that last wrote it, the name its application
++//!   opens it by, the deletions it applied);
+ //! - `remigrate`: items an older application wrote, for the newer one's steps to run on again (design §2.6);
+ //! - `change_log`, `change_conflicts` and `sync_state`: what changed, by whom, and the sync schedule every process on
+ //!   the file shares (design §3.5);
++//! - `set_aside`: the database's record, and the items a deletion in force set aside (design §3.6);
+ //! - the index's tables ([`index`](super::index)), derived from the documents and rebuilt from them at will.
+ 
++use std::path::Path;
++
+ use loro::{ExportMode, LoroDoc, VersionVector};
+-use rusqlite::{Connection, OptionalExtension, Transaction, params};
++use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+ 
+ use super::index;
+ use crate::changes::{ChangeSource, Schedule};
+@@ -21,8 +25,9 @@ use crate::{
+ };
+ 
+ /// The file's format, in SQLite's `user_version`; a later sidedb that changes it migrates from every earlier one.
+-/// 2 added `meta`, with the replica's ID; 3 added `remigrate`; 4 added the change log and the sync schedule.
+-pub(crate) const FORMAT: i64 = 4;
++/// 2 added `meta`, with the replica's ID; 3 added `remigrate`; 4 added the change log and the sync schedule; 5 added
++/// `set_aside`, for deleting a database (design §3.6).
++pub(crate) const FORMAT: i64 = 5;
+ 
+ /// The most rows the change log keeps: a write past it drops the oldest.
+ pub(crate) const LOG_ROWS: i64 = 10_000;
+@@ -97,6 +102,16 @@ const CHANGES: &str = "
+     INSERT INTO sync_state (id) VALUES (1);
+ ";
+ 
++/// Format 5's addition (design §3.6): documents that sync like items but that the application doesn't see: the
++/// database's own record, and the items a deletion in force set aside. Kept whole, never indexed.
++const SET_ASIDE: &str = "
++    CREATE TABLE set_aside (
++        id TEXT PRIMARY KEY,
++        version BLOB NOT NULL,
++        snapshot BLOB NOT NULL
++    ) STRICT;
++";
++
+ /// Opens the connection's database, creating the tables in an empty one.
+ pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
+     conn.busy_timeout(std::time::Duration::from_secs(5))?;
+@@ -108,9 +123,9 @@ pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
+     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+     let found: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+     match found {
+-        0..=3 => {
++        0..=4 => {
+             // Each format's additions, from the file's on
+-            let additions = [SCHEMA, META, REMIGRATE, CHANGES];
++            let additions = [SCHEMA, META, REMIGRATE, CHANGES, SET_ASIDE];
+             let from = usize::try_from(found).unwrap_or(0);
+             for sql in &additions[from..] {
+                 tx.execute_batch(sql)?;
+@@ -146,52 +161,39 @@ pub(crate) fn check_read_only(conn: &Connection) -> Result<()> {
+     }
+ }
+ 
++/// Opens the store's file to read it, checking it's of this sidedb's format.
++pub(crate) fn open_read_only(database: &Path) -> Result<Connection> {
++    let conn = Connection::open_with_flags(
++        database,
++        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
++    )?;
++    check_read_only(&conn)?;
++    Ok(conn)
++}
++
+ /// The store's replica ID as kept, without drawing one.
+ pub(crate) fn kept_replica(conn: &Connection) -> Result<Option<ReplicaId>> {
+-    let kept: Option<String> = conn
+-        .query_row("SELECT value FROM meta WHERE key = 'replica'", [], |r| {
+-            r.get(0)
+-        })
+-        .optional()?;
+-    Ok(kept.and_then(|kept| kept.parse().ok()))
++    Ok(meta(conn, "replica")?.and_then(|kept| kept.parse().ok()))
+ }
+ 
+ /// The store's replica ID, drawn the first time it's asked for and kept.
+ pub(crate) fn replica(conn: &Connection) -> Result<ReplicaId> {
+-    let kept: Option<String> = conn
+-        .query_row("SELECT value FROM meta WHERE key = 'replica'", [], |r| {
+-            r.get(0)
+-        })
+-        .optional()?;
+-    if let Some(id) = kept.and_then(|kept| kept.parse().ok()) {
++    if let Some(id) = kept_replica(conn)? {
+         return Ok(id);
+     }
+     let id = ReplicaId::generate();
+-    conn.execute(
+-        "INSERT INTO meta (key, value) VALUES ('replica', ?1)
+-         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+-        [id.to_string()],
+-    )?;
++    set_meta(conn, "replica", &id.to_string())?;
+     Ok(id)
+ }
+ 
+ /// The Loro version that last wrote the store (design §4.3): `None` when it's this sidedb's or earlier, now recorded
+ /// as this one's; the later version when it's later, and the store is to be read and never written.
+ pub(crate) fn newer_loro(conn: &Connection) -> Result<Option<String>> {
+-    let recorded: Option<String> = conn
+-        .query_row("SELECT value FROM meta WHERE key = 'loro'", [], |r| {
+-            r.get(0)
+-        })
+-        .optional()?;
+-    match recorded {
++    match meta(conn, "loro")? {
+         Some(found) if is_newer_loro(&found) => Ok(Some(found)),
+         Some(found) if found == LORO_VERSION => Ok(None),
+         _ => {
+-            conn.execute(
+-                "INSERT INTO meta (key, value) VALUES ('loro', ?1)
+-                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+-                [LORO_VERSION],
+-            )?;
++            set_meta(conn, "loro", LORO_VERSION)?;
+             Ok(None)
+         }
+     }
+@@ -288,7 +290,12 @@ pub(crate) fn load(conn: &Connection, id: ItemId) -> Result<Option<LoroDoc>> {
+ 
+ /// Every item's version, as its last write recorded it.
+ pub(crate) fn versions(conn: &Connection) -> Result<Vec<(ItemId, VersionVector)>> {
+-    let mut stmt = conn.prepare_cached("SELECT id, version FROM items ORDER BY id")?;
++    versions_in(conn, "SELECT id, version FROM items ORDER BY id")
++}
++
++/// The versions a query lists, in its order.
++fn versions_in(conn: &Connection, query: &str) -> Result<Vec<(ItemId, VersionVector)>> {
++    let mut stmt = conn.prepare_cached(query)?;
+     let rows = stmt.query_map([], |row| {
+         Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+     })?;
+@@ -302,6 +309,105 @@ pub(crate) fn versions(conn: &Connection) -> Result<Vec<(ItemId, VersionVector)>
+     Ok(versions)
+ }
+ 
++/// Every document a sync compares and pushes, with its version: the items, and what is set aside (design §3.6).
++pub(crate) fn synced_versions(conn: &Connection) -> Result<Vec<(ItemId, VersionVector)>> {
++    let mut versions = self::versions(conn)?;
++    versions.extend(set_aside_versions(conn)?);
++    versions.sort_by_key(|(id, _)| *id);
++    Ok(versions)
++}
++
++/// Every set-aside document's version, in ID order.
++pub(crate) fn set_aside_versions(conn: &Connection) -> Result<Vec<(ItemId, VersionVector)>> {
++    versions_in(conn, "SELECT id, version FROM set_aside ORDER BY id")
++}
++
++/// The set-aside document `id`, `None` when there's none.
++pub(crate) fn load_set_aside(conn: &Connection, id: ItemId) -> Result<Option<LoroDoc>> {
++    let Some(snapshot) = conn
++        .query_row(
++            "SELECT snapshot FROM set_aside WHERE id = ?1",
++            [id.to_string()],
++            |row| row.get::<_, Vec<u8>>(0),
++        )
++        .optional()?
++    else {
++        return Ok(None);
++    };
++    let doc = LoroDoc::new();
++    doc.set_change_merge_interval(-1);
++    doc.import(&snapshot)?;
++    Ok(Some(doc))
++}
++
++/// Keeps `doc` set aside as `id`, replacing what was.
++pub(crate) fn write_set_aside(tx: &Transaction<'_>, id: ItemId, doc: &LoroDoc) -> Result<()> {
++    tx.execute(
++        "INSERT INTO set_aside (id, version, snapshot) VALUES (?1, ?2, ?3)
++         ON CONFLICT (id) DO UPDATE SET version = excluded.version, snapshot = excluded.snapshot",
++        params![
++            id.to_string(),
++            doc.oplog_vv().encode(),
++            doc.export(ExportMode::snapshot())?
++        ],
++    )?;
++    Ok(())
++}
++
++pub(crate) fn remove_set_aside(tx: &Transaction<'_>, id: ItemId) -> Result<()> {
++    tx.execute("DELETE FROM set_aside WHERE id = ?1", [id.to_string()])?;
++    Ok(())
++}
++
++/// Takes the item out of the items, its index rows and its pending updates with it: what a deletion sets aside. Logs
++/// it as deleted, by `source`.
++pub(crate) fn remove_item(
++    tx: &Transaction<'_>,
++    item: &Item,
++    source: ChangeSource,
++    time: i64,
++) -> Result<()> {
++    let key = item.id().to_string();
++    index::remove(tx, item.id())?;
++    tx.execute("DELETE FROM remigrate WHERE item = ?1", [&key])?;
++    tx.execute("DELETE FROM updates WHERE item = ?1", [&key])?;
++    tx.execute("DELETE FROM items WHERE id = ?1", [&key])?;
++    let seq = tx
++        .prepare_cached(
++            "INSERT INTO change_log (item, kind, version, deleted, source, time) VALUES (?1, ?2, ?3, 1, ?4, ?5)",
++        )?
++        .insert(params![
++            key,
++            item.kind().as_str(),
++            item.schema_version(),
++            source.as_str(),
++            time
++        ])?;
++    trim_log(tx, seq)
++}
++
++/// A value the store keeps about itself in `meta`.
++pub(crate) fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
++    Ok(conn
++        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
++        .optional()?)
++}
++
++pub(crate) fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
++    conn.execute(
++        "INSERT INTO meta (key, value) VALUES (?1, ?2)
++         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
++        [key, value],
++    )?;
++    Ok(())
++}
++
++/// How many items the application sees.
++pub(crate) fn item_count(conn: &Connection) -> Result<usize> {
++    let count: i64 = one(conn, "SELECT count(*) FROM items", [], |r| r.get(0))?;
++    Ok(usize::try_from(count).unwrap_or(0))
++}
++
+ /// The item's kind from the index, `None` when there's no such item.
+ pub(crate) fn kind_of(conn: &Connection, id: ItemId) -> Result<Option<Kind>> {
+     Ok(conn
+diff --git a/src/store/deletion.rs b/src/store/deletion.rs
+new file mode 100644
+index 0000000..928b2d1
+--- /dev/null
++++ b/src/store/deletion.rs
+@@ -0,0 +1,319 @@
++//! Deleting a database, and restoring it (design §3.6): changes to the database's own record, a document that syncs
++//! like an item and that the application never sees.
++//!
++//! A deletion sets aside every item the database holds where it is made, and every item each replica holds when it
++//! first learns of the deletion, its changes no sync pushed yet included: the record names them all. A restore brings
++//! back what the latest deletion in force set aside. Nothing is removed: a set-aside document is kept whole, synced
++//! like any other, and merges the changes it gets.
++
++use std::collections::{BTreeMap, BTreeSet};
++
++use loro::{LoroDoc, LoroMap};
++use rusqlite::{Connection, Transaction};
++
++use super::{Committer, db, derive};
++use crate::changes::ChangeSource;
++use crate::item::{FIELDS, ITEM};
++use crate::{Item, ItemId, Refusal, Result, Scalar, Schema, Value};
++
++/// The record's kind.
++const RECORD_KIND: &str = "sidedb.database";
++/// The record's fields: `deletion:<deletion>` and `restore:<deletion>`, when each was made (milliseconds since the
++/// epoch); `deleted:<deletion>:<item>`, an item the deletion set aside. A deletion is named by a UUID v7.
++const DELETION: &str = "deletion:";
++const RESTORE: &str = "restore:";
++const DELETED: &str = "deleted:";
++/// The deletions this replica has set its items aside for, in `meta`, a line each.
++const APPLIED: &str = "applied_deletions";
++
++/// What the database's record says.
++#[derive(Debug, Default, Clone, PartialEq, Eq)]
++pub(crate) struct DeletionRecord {
++    deletions: BTreeMap<String, DeletionEntry>,
++}
++
++/// One deletion: when it was made, whether a restore undid it, and the items it set aside.
++#[derive(Debug, Default, Clone, PartialEq, Eq)]
++struct DeletionEntry {
++    made: Option<i64>,
++    restored: bool,
++    items: BTreeSet<ItemId>,
++}
++
++impl DeletionRecord {
++    /// The record as the store keeps it: empty when the database was never deleted.
++    pub(crate) fn read(conn: &Connection) -> Result<Self> {
++        Ok(db::load_set_aside(conn, ItemId::DATABASE)?
++            .map(|doc| Self::of(&doc))
++            .unwrap_or_default())
++    }
++
++    /// The record a document holds. It came from a replica, maybe another's: a field that doesn't read is left out.
++    fn of(doc: &LoroDoc) -> Self {
++        let mut record = Self::default();
++        let Ok(item) = Item::read(ItemId::DATABASE, doc) else {
++            return record;
++        };
++        for (name, value) in item.fields() {
++            let Value::Scalar(value) = value else {
++                continue;
++            };
++            if let Some(id) = name.strip_prefix(DELETION) {
++                if let Scalar::Int(time) = value {
++                    record.entry(id).made = Some(*time);
++                }
++            } else if let Some(id) = name.strip_prefix(RESTORE) {
++                if matches!(value, Scalar::Int(_)) {
++                    record.entry(id).restored = true;
++                }
++            } else if let Some((id, item)) = name
++                .strip_prefix(DELETED)
++                .and_then(|rest| rest.split_once(':'))
++                && let Ok(item) = item.parse()
++                && *value == Scalar::Bool(true)
++            {
++                record.entry(id).items.insert(item);
++            }
++        }
++        record
++    }
++
++    fn entry(&mut self, id: &str) -> &mut DeletionEntry {
++        self.deletions.entry(id.to_owned()).or_default()
++    }
++
++    /// The deletions in force: made, and not restored since.
++    fn in_force(&self) -> impl Iterator<Item = (&str, &DeletionEntry)> {
++        self.deletions
++            .iter()
++            .filter(|(_, entry)| entry.made.is_some() && !entry.restored)
++            .map(|(id, entry)| (id.as_str(), entry))
++    }
++
++    /// The items a deletion in force set aside.
++    pub(crate) fn set_aside(&self) -> BTreeSet<ItemId> {
++        self.in_force()
++            .flat_map(|(_, entry)| entry.items.iter().copied())
++            .collect()
++    }
++
++    /// The latest deletion in force, by when it was made, then by its name.
++    fn latest(&self) -> Option<&str> {
++        self.in_force()
++            .max_by_key(|(id, entry)| (entry.made, *id))
++            .map(|(id, _)| id)
++    }
++
++    /// Whether a deletion is in force.
++    pub(crate) fn deleted(&self) -> bool {
++        self.latest().is_some()
++    }
++
++    /// How many items the latest deletion in force set aside that no other in force did: what a restore brings back.
++    pub(crate) fn restorable(&self) -> usize {
++        let Some(latest) = self.latest() else {
++            return 0;
++        };
++        let others: BTreeSet<ItemId> = self
++            .in_force()
++            .filter(|(id, _)| *id != latest)
++            .flat_map(|(_, entry)| entry.items.iter().copied())
++            .collect();
++        self.deletions[latest]
++            .items
++            .iter()
++            .filter(|item| !others.contains(item))
++            .count()
++    }
++}
++
++/// Writes to the database's record, as one commit of the store's peer: the record is created the first time.
++fn write_record(
++    tx: &Transaction<'_>,
++    committer: Committer,
++    message: &str,
++    edit: impl FnOnce(&LoroMap) -> Result<()>,
++) -> Result<()> {
++    let doc = if let Some(doc) = db::load_set_aside(tx, ItemId::DATABASE)? {
++        doc.set_peer_id(committer.peer)?;
++        doc
++    } else {
++        let doc = LoroDoc::new();
++        doc.set_peer_id(committer.peer)?;
++        let meta = doc.get_map(ITEM);
++        meta.insert("id", ItemId::DATABASE.to_string())?;
++        meta.insert("kind", RECORD_KIND)?;
++        doc
++    };
++    edit(&doc.get_map(FIELDS))?;
++    doc.set_next_commit_message(message);
++    doc.set_record_timestamp(true);
++    doc.set_next_commit_timestamp(committer.seconds);
++    doc.commit();
++    db::write_set_aside(tx, ItemId::DATABASE, &doc)
++}
++
++/// Deletes the database: a new deletion in the record, then every item set aside. `None` when a deletion is in force
++/// and the database holds no items: it is deleted already. Returns how many items it set aside.
++pub(crate) fn delete(tx: &Transaction<'_>, committer: Committer) -> Result<Option<usize>> {
++    if DeletionRecord::read(tx)?.deleted() && db::item_count(tx)? == 0 {
++        return Ok(None);
++    }
++    let held = db::item_count(tx)?;
++    let deletion = ItemId::generate().to_string();
++    write_record(tx, committer, "delete the database", |fields| {
++        fields.insert(&format!("{DELETION}{deletion}"), committer.millis)?;
++        Ok(())
++    })?;
++    apply(tx, committer, ChangeSource::Write)?;
++    Ok(Some(held))
++}
++
++/// Restores the database: the latest deletion in force is undone, and what it set aside comes back, as far as no other
++/// deletion in force set it aside too. `None` when no deletion is in force. Returns how many items come back; the
++/// application's store brings them back (into its index) when it next opens, syncs or looks for changes.
++pub(crate) fn restore(tx: &Transaction<'_>, committer: Committer) -> Result<Option<usize>> {
++    let record = DeletionRecord::read(tx)?;
++    let Some(latest) = record.latest() else {
++        return Ok(None);
++    };
++    let restored = record.restorable();
++    write_record(tx, committer, "restore the database", |fields| {
++        fields.insert(&format!("{RESTORE}{latest}"), committer.millis)?;
++        Ok(())
++    })?;
++    Ok(Some(restored))
++}
++
++/// The deletions this replica has set its items aside for.
++fn applied(conn: &Connection) -> Result<BTreeSet<String>> {
++    Ok(db::meta(conn, APPLIED)?
++        .unwrap_or_default()
++        .lines()
++        .map(str::to_owned)
++        .collect())
++}
++
++/// Whether the store is out of line with its record: a deletion in force it hasn't applied, an item a deletion in
++/// force set aside, or a set-aside item none does. Read without the write lock: most passes find nothing to do.
++pub(crate) fn due(conn: &Connection) -> Result<bool> {
++    let record = DeletionRecord::read(conn)?;
++    let applied = applied(conn)?;
++    if record.in_force().any(|(id, _)| !applied.contains(id)) {
++        return Ok(true);
++    }
++    let set_aside = record.set_aside();
++    if db::versions(conn)?
++        .iter()
++        .any(|(id, _)| set_aside.contains(id))
++    {
++        return Ok(true);
++    }
++    Ok(db::set_aside_versions(conn)?
++        .iter()
++        .any(|(id, _)| *id != ItemId::DATABASE && !set_aside.contains(id)))
++}
++
++/// Brings the store in line with its record, as far as it can without the application's schema: for each deletion in
++/// force it hasn't applied, the record names every item it holds; every item a deletion in force names is set aside,
++/// logged as deleted by `source`. Returns the set-aside items no deletion in force names: restored, for the
++/// application's store to bring back.
++pub(crate) fn apply(
++    tx: &Transaction<'_>,
++    committer: Committer,
++    source: ChangeSource,
++) -> Result<Vec<ItemId>> {
++    let mut record = DeletionRecord::read(tx)?;
++    let mut applied = applied(tx)?;
++    let new: Vec<String> = record
++        .in_force()
++        .map(|(id, _)| id.to_owned())
++        .filter(|id| !applied.contains(id))
++        .collect();
++    if !new.is_empty() {
++        let held: Vec<ItemId> = db::versions(tx)?.into_iter().map(|(id, _)| id).collect();
++        if !held.is_empty() {
++            write_record(tx, committer, "set aside for a deletion", |fields| {
++                for deletion in &new {
++                    for item in &held {
++                        fields.insert(&format!("{DELETED}{deletion}:{item}"), true)?;
++                    }
++                }
++                Ok(())
++            })?;
++            record = DeletionRecord::read(tx)?;
++        }
++        applied.extend(new);
++        let lines: Vec<&str> = applied.iter().map(String::as_str).collect();
++        db::set_meta(tx, APPLIED, &lines.join("\n"))?;
++    }
++    let set_aside = record.set_aside();
++    for (id, _) in db::versions(tx)? {
++        if set_aside.contains(&id)
++            && let Some(doc) = db::load(tx, id)?
++        {
++            let item = Item::read(id, &doc)?;
++            db::write_set_aside(tx, id, &doc)?;
++            db::remove_item(tx, &item, source, committer.millis)?;
++        }
++    }
++    Ok(db::set_aside_versions(tx)?
++        .into_iter()
++        .map(|(id, _)| id)
++        .filter(|id| *id != ItemId::DATABASE && !set_aside.contains(id))
++        .collect())
++}
++
++/// Brings set-aside items back among the items, into the index, logged as `source`'s; then derives again what they and
++/// the items they link to derive.
++pub(crate) fn bring_back(
++    tx: &Transaction<'_>,
++    schema: &Schema,
++    ids: &[ItemId],
++    source: ChangeSource,
++    time: i64,
++) -> Result<()> {
++    let mut changed = BTreeSet::new();
++    for id in ids {
++        if let Some(doc) = db::load_set_aside(tx, *id)? {
++            let item = Item::read(*id, &doc)?;
++            let row = db::ItemRow {
++                item: &item,
++                doc: &doc,
++                loaded: None,
++                schema: schema.get(item.kind()),
++                source,
++                time,
++            };
++            changed.extend(db::write(tx, &row)?);
++            db::remove_set_aside(tx, *id)?;
++            changed.insert(*id);
++        }
++    }
++    derive::refresh(tx, schema, &changed)
++}
++
++/// Merges another replica's document of a set-aside item, or of the database's record, into the one set aside here,
++/// or takes it as new: checked first (design §5), never indexed. `Ok(Err(_))` when it's refused, with nothing written.
++pub(crate) fn merge_set_aside(
++    tx: &Transaction<'_>,
++    id: ItemId,
++    bytes: &[u8],
++) -> Result<Result<(), Refusal>> {
++    if let Err(refusal) = crate::sync::checked_document(id, bytes) {
++        return Ok(Err(refusal));
++    }
++    let doc = db::load_set_aside(tx, id)?.unwrap_or_default();
++    match doc.import(bytes) {
++        Ok(status) if status.pending.is_none() => {}
++        Ok(_) | Err(loro::LoroError::ImportUpdatesThatDependsOnOutdatedVersion) => {
++            return Ok(Err(Refusal::TooFarBehind));
++        }
++        Err(_) => return Ok(Err(Refusal::Corrupt)),
++    }
++    db::write_set_aside(tx, id, &doc)?;
++    Ok(Ok(()))
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/src/store/deletion/tests.rs b/src/store/deletion/tests.rs
+new file mode 100644
+index 0000000..0f7488e
+--- /dev/null
++++ b/src/store/deletion/tests.rs
+@@ -0,0 +1,412 @@
++use std::collections::BTreeSet;
++
++use loro::LoroDoc;
++use rusqlite::{Transaction, TransactionBehavior};
++
++use super::{DeletionRecord, RECORD_KIND};
++use crate::changes::{ChangeSource, Since};
++use crate::item::{FIELDS, ITEM};
++use crate::store::memory_transport_tests::SharedTransport;
++use crate::store::{Store, db};
++use crate::{Change, FieldType, ItemId, KindSchema, Query, Refusal, Schema};
++
++fn schema() -> Schema {
++    Schema::new().kind(
++        "task",
++        KindSchema::new()
++            .field("title", FieldType::Scalar)
++            .index("title")
++            .search("title"),
++    )
++}
++
++fn store() -> Store {
++    Store::in_memory(schema()).unwrap()
++}
++
++fn add(store: &mut Store, title: &str) -> ItemId {
++    store
++        .put(Change::create("task").set("title", title))
++        .unwrap()
++}
++
++fn retitle(store: &mut Store, id: ItemId, title: &str) {
++    store.put(Change::update(id).set("title", title)).unwrap();
++}
++
++fn title(store: &Store, id: ItemId) -> Option<String> {
++    let item = store.get(id).unwrap()?;
++    match item.field("title") {
++        Some(crate::Value::Scalar(crate::Scalar::String(title))) => Some(title.clone()),
++        _ => None,
++    }
++}
++
++/// The items the application sees, by the index.
++fn visible(store: &Store) -> BTreeSet<ItemId> {
++    store
++        .query(&Query::kind("task"))
++        .unwrap()
++        .into_iter()
++        .collect()
++}
++
++/// What `sidedb deletedb` does to the store's file, through the store's own connection.
++fn delete(store: &Store) -> Option<usize> {
++    let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
++    let deleted = super::delete(&tx, store.committer()).unwrap();
++    tx.commit().unwrap();
++    deleted
++}
++
++/// What `sidedb restoredb` does: the record only; the store brings the items back when it reconciles.
++fn restore(store: &Store) -> Option<usize> {
++    let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
++    let restored = super::restore(&tx, store.committer()).unwrap();
++    tx.commit().unwrap();
++    restored
++}
++
++fn record(store: &Store) -> DeletionRecord {
++    DeletionRecord::read(&store.conn).unwrap()
++}
++
++fn set_aside_count(store: &Store) -> usize {
++    db::set_aside_versions(&store.conn)
++        .unwrap()
++        .iter()
++        .filter(|(id, _)| *id != ItemId::DATABASE)
++        .count()
++}
++
++#[test]
++fn a_deletion_sets_every_item_aside_and_a_restore_brings_them_back() {
++    let mut store = store();
++    let (a, b) = (add(&mut store, "a"), add(&mut store, "b"));
++    let since = store
++        .changes(Since::Now, std::time::Duration::ZERO)
++        .unwrap()
++        .cursor;
++
++    assert_eq!(delete(&store), Some(2));
++    assert_eq!(store.get(a).unwrap(), None);
++    assert_eq!(visible(&store), BTreeSet::new());
++    assert_eq!(store.search("a").unwrap(), Vec::new());
++    assert_eq!(set_aside_count(&store), 2);
++    assert!(record(&store).deleted());
++    assert_eq!(record(&store).restorable(), 2);
++    // An application waiting on changes sees both go, as deleted
++    let changes = store
++        .changes(Since::After(since), std::time::Duration::ZERO)
++        .unwrap();
++    let gone: Vec<(ItemId, bool, Vec<ChangeSource>)> = changes
++        .items
++        .iter()
++        .map(|c| (c.id, c.deleted, c.sources.clone()))
++        .collect();
++    assert_eq!(
++        gone,
++        vec![
++            (a, true, vec![ChangeSource::Write]),
++            (b, true, vec![ChangeSource::Write])
++        ]
++    );
++    // Deleted already: nothing to delete
++    assert_eq!(delete(&store), None);
++
++    assert_eq!(restore(&store), Some(2));
++    // The record says so at once; the items come back when the store next looks
++    assert!(!record(&store).deleted());
++    let back = store
++        .changes(Since::After(changes.cursor), std::time::Duration::ZERO)
++        .unwrap();
++    assert_eq!(back.items.len(), 2);
++    assert!(back.items.iter().all(|c| !c.deleted));
++    assert_eq!(visible(&store), BTreeSet::from([a, b]));
++    assert_eq!(title(&store, a).as_deref(), Some("a"));
++    assert_eq!(store.search("a").unwrap(), vec![a]);
++    assert_eq!(set_aside_count(&store), 0);
++    // Nothing deleted: nothing to restore
++    assert_eq!(restore(&store), None);
++}
++
++#[test]
++fn an_empty_database_can_be_deleted_and_restored_and_items_written_after_a_deletion_stay() {
++    let mut store = store();
++    assert_eq!(delete(&store), Some(0));
++    assert!(record(&store).deleted());
++    let later = add(&mut store, "after");
++    store.reconcile(ChangeSource::Write).unwrap();
++    assert_eq!(visible(&store), BTreeSet::from([later]));
++    // A database written to since its deletion isn't deleted: it can be deleted again
++    assert_eq!(delete(&store), Some(1));
++    assert_eq!(visible(&store), BTreeSet::new());
++}
++
++#[test]
++fn a_restore_undoes_only_the_latest_deletion_in_force() {
++    let mut store = store();
++    let first = add(&mut store, "first");
++    delete(&store);
++    let second = add(&mut store, "second");
++    delete(&store);
++    assert_eq!(record(&store).restorable(), 1);
++
++    assert_eq!(restore(&store), Some(1));
++    store.reconcile(ChangeSource::Write).unwrap();
++    assert_eq!(visible(&store), BTreeSet::from([second]));
++    // The first deletion is in force still, and a second restore undoes it
++    assert!(record(&store).deleted());
++    assert_eq!(restore(&store), Some(1));
++    store.reconcile(ChangeSource::Write).unwrap();
++    assert_eq!(visible(&store), BTreeSet::from([first, second]));
++}
++
++/// Two replicas syncing through one remote.
++fn pair() -> (Store, Store, SharedTransport) {
++    (store(), store(), SharedTransport::default())
++}
++
++fn sync(store: &mut Store, remote: &SharedTransport) -> crate::SyncReport {
++    store.sync(&mut remote.clone()).unwrap()
++}
++
++#[test]
++fn a_deletion_reaches_every_replica_and_keeps_what_each_had_not_pushed() {
++    let (mut a, mut b, remote) = pair();
++    let shared = add(&mut a, "shared");
++    sync(&mut a, &remote);
++    sync(&mut b, &remote);
++    // B edits and creates without syncing; A deletes and syncs
++    retitle(&mut b, shared, "edited on b");
++    let unpushed = add(&mut b, "only on b");
++    delete(&a);
++    let report = sync(&mut a, &remote);
++    assert!(!report.pushed.contains(&ItemId::DATABASE));
++
++    let report = sync(&mut b, &remote);
++    assert_eq!(visible(&b), BTreeSet::new());
++    assert_eq!(b.get(unpushed).unwrap(), None);
++    // B's changes went out, set aside: nothing it held is lost
++    assert!(report.pushed.contains(&unpushed) && report.pushed.contains(&shared));
++    assert!(!report.pulled.contains(&ItemId::DATABASE));
++
++    // A learns of B's items as set aside too, never as items
++    sync(&mut a, &remote);
++    assert_eq!(visible(&a), BTreeSet::new());
++    assert_eq!(set_aside_count(&a), 2);
++
++    // A restore anywhere brings back all of it, B's edit and item included
++    assert_eq!(restore(&a), Some(2));
++    sync(&mut a, &remote);
++    sync(&mut b, &remote);
++    for store in [&a, &b] {
++        assert_eq!(visible(store), BTreeSet::from([shared, unpushed]));
++        assert_eq!(title(store, shared).as_deref(), Some("edited on b"));
++    }
++}
++
++#[test]
++fn a_replica_that_learns_of_a_deletion_keeps_items_written_after_it_elsewhere() {
++    let (mut a, mut b, remote) = pair();
++    add(&mut a, "old");
++    sync(&mut a, &remote);
++    delete(&a);
++    sync(&mut a, &remote);
++    // Written by a replica that knew of the deletion: not set aside by it
++    let new = add(&mut a, "new");
++    sync(&mut a, &remote);
++
++    sync(&mut b, &remote);
++    assert_eq!(visible(&b), BTreeSet::from([new]));
++    assert_eq!(set_aside_count(&b), 1);
++}
++
++#[test]
++fn a_replica_that_never_synced_sets_aside_what_it_wrote_before_learning_of_a_deletion() {
++    let (mut a, mut c, remote) = pair();
++    add(&mut a, "a's");
++    sync(&mut a, &remote);
++    delete(&a);
++    sync(&mut a, &remote);
++    let unaware = add(&mut c, "c's, unaware");
++
++    sync(&mut c, &remote);
++    assert_eq!(visible(&c), BTreeSet::new());
++    sync(&mut a, &remote);
++    assert_eq!(a.get(unaware).unwrap(), None);
++    assert_eq!(record(&a).restorable(), 2);
++}
++
++#[test]
++fn a_set_aside_document_that_fails_its_checks_is_refused_and_the_rest_syncs() {
++    let (mut a, mut b, remote) = pair();
++    let item = add(&mut a, "item");
++    sync(&mut a, &remote);
++    sync(&mut b, &remote);
++    delete(&a);
++    sync(&mut a, &remote);
++    sync(&mut b, &remote);
++    // A hostile replica replaces the set-aside item with junk
++    remote.with(|t| t.plant(item, b"not a document".to_vec()));
++    let report = sync(&mut b, &remote);
++    assert_eq!(report.refused.len(), 1);
++    assert_eq!(report.refused[0].reason, Refusal::Corrupt);
++    assert_eq!(set_aside_count(&b), 1);
++}
++
++fn merge_set_aside(store: &Store, id: ItemId, bytes: &[u8]) -> Result<(), Refusal> {
++    let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
++    let merged = super::merge_set_aside(&tx, id, bytes).unwrap();
++    tx.commit().unwrap();
++    merged
++}
++
++#[test]
++fn a_set_aside_document_that_reads_but_doesnt_merge_is_refused_and_nothing_changes() {
++    let mut a = store();
++    let item = add(&mut a, "first");
++    // Another replica's copy, edited concurrently from the first version
++    let behind = db::load(&a.conn, item).unwrap().unwrap();
++    behind.set_peer_id(42).unwrap();
++    behind.get_map(FIELDS).insert("title", "other").unwrap();
++    behind.commit();
++    retitle(&mut a, item, "second");
++    let later = db::load(&a.conn, item).unwrap().unwrap();
++
++    // Set aside here from a copy trimmed at its latest version: the edit that builds on what was trimmed can't merge
++    let b = store();
++    let trimmed = later
++        .export(loro::ExportMode::shallow_snapshot(&later.oplog_frontiers()))
++        .unwrap();
++    assert_eq!(merge_set_aside(&b, item, &trimmed), Ok(()));
++    let snapshot = behind.export(loro::ExportMode::snapshot()).unwrap();
++    assert_eq!(
++        merge_set_aside(&b, item, &snapshot),
++        Err(Refusal::TooFarBehind)
++    );
++    // A header that reads with a body that doesn't
++    let c = store();
++    let mut corrupt = snapshot;
++    let last = corrupt.len() - 1;
++    corrupt[last] ^= 0xff;
++    assert_eq!(merge_set_aside(&c, item, &corrupt), Err(Refusal::Corrupt));
++    assert_eq!(set_aside_count(&c), 0);
++}
++
++#[test]
++fn an_item_a_deletion_in_force_names_is_set_aside_again_wherever_it_turns_up() {
++    let mut store = store();
++    let item = add(&mut store, "item");
++    delete(&store);
++    // Back among the items with the record unchanged, as no step of sidedb's leaves it
++    let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
++    super::bring_back(&tx, &store.schema, &[item], ChangeSource::Write, 0).unwrap();
++    tx.commit().unwrap();
++    assert!(super::due(&store.conn).unwrap());
++    store.reconcile(ChangeSource::Write).unwrap();
++    assert_eq!(visible(&store), BTreeSet::new());
++    assert_eq!(set_aside_count(&store), 1);
++    assert!(!super::due(&store.conn).unwrap());
++}
++
++#[test]
++fn a_revert_leaves_set_aside_items_as_they_are() {
++    let mut store = store();
++    let kept = add(&mut store, "kept");
++    let past = crate::PastState::of("abc", Vec::new(), Vec::new());
++    delete(&store);
++    let report = store.revert_to(&past, None).unwrap();
++    assert!(
++        report.changed.is_empty() && report.deleted.is_empty() && report.imported.is_empty(),
++        "{report:?}"
++    );
++    assert_eq!(set_aside_count(&store), 1);
++    assert_eq!(restore(&store), Some(1));
++    store.reconcile(ChangeSource::Write).unwrap();
++    assert_eq!(visible(&store), BTreeSet::from([kept]));
++}
++
++/// A record written by hand, as another replica could: `fields` set in its fields map.
++fn record_of(fields: &[(&str, loro::LoroValue)]) -> DeletionRecord {
++    let doc = LoroDoc::new();
++    let meta = doc.get_map(ITEM);
++    meta.insert("id", ItemId::DATABASE.to_string()).unwrap();
++    meta.insert("kind", RECORD_KIND).unwrap();
++    let map = doc.get_map(FIELDS);
++    for (name, value) in fields {
++        map.insert(name, value.clone()).unwrap();
++    }
++    doc.commit();
++    DeletionRecord::of(&doc)
++}
++
++#[test]
++fn a_record_reads_what_it_can_and_leaves_the_rest_out() {
++    let item = ItemId::generate();
++    let good = record_of(&[
++        ("deletion:d1", 5.into()),
++        (&format!("deleted:d1:{item}"), true.into()),
++    ]);
++    assert!(good.deleted());
++    assert_eq!(good.set_aside(), BTreeSet::from([item]));
++
++    let cases: Vec<Vec<(String, loro::LoroValue)>> = vec![
++        // A deletion's time that isn't a number: no deletion
++        vec![("deletion:d1".into(), "soon".into())],
++        // Restored, however the restore's time reads
++        vec![
++            ("deletion:d1".into(), 5.into()),
++            ("restore:d1".into(), 6.into()),
++        ],
++        // An item that isn't one, or isn't set aside
++        vec![
++            ("deletion:d1".into(), 5.into()),
++            ("deleted:d1:not-an-id".into(), true.into()),
++            (format!("deleted:d1:{item}"), false.into()),
++            ("deleted:no-colon".into(), true.into()),
++            ("other".into(), 1.into()),
++        ],
++    ];
++    let expected = [(false, 0), (false, 0), (true, 0)];
++    for (fields, (deleted, set_aside)) in cases.iter().zip(expected) {
++        let fields: Vec<(&str, loro::LoroValue)> = fields
++            .iter()
++            .map(|(k, v)| (k.as_str(), v.clone()))
++            .collect();
++        let record = record_of(&fields);
++        assert_eq!(record.deleted(), deleted, "{fields:?}");
++        assert_eq!(record.set_aside().len(), set_aside, "{fields:?}");
++    }
++    // A restore's time that isn't a number restores nothing
++    let unread = record_of(&[("deletion:d1", 5.into()), ("restore:d1", "now".into())]);
++    assert!(unread.deleted());
++    // A deletion that is text, not a time: no deletion
++    let doc = LoroDoc::new();
++    let meta = doc.get_map(ITEM);
++    meta.insert("id", ItemId::DATABASE.to_string()).unwrap();
++    meta.insert("kind", RECORD_KIND).unwrap();
++    doc.get_map(FIELDS)
++        .insert_container("deletion:d1", loro::LoroText::new())
++        .unwrap()
++        .insert(0, "5")
++        .unwrap();
++    doc.commit();
++    assert_eq!(DeletionRecord::of(&doc), DeletionRecord::default());
++    // A document that isn't the record reads as none
++    let doc = LoroDoc::new();
++    doc.get_map(ITEM).insert("id", "wrong").unwrap();
++    doc.commit();
++    assert_eq!(DeletionRecord::of(&doc), DeletionRecord::default());
++}
++
++#[test]
++fn the_latest_deletion_is_the_last_made_and_by_name_when_made_together() {
++    let record = record_of(&[
++        ("deletion:a", 5.into()),
++        ("deletion:b", 5.into()),
++        ("deletion:c", 4.into()),
++    ]);
++    assert_eq!(record.latest(), Some("b"));
++    assert_eq!(record_of(&[]).restorable(), 0);
++}
+diff --git a/src/store/index.rs b/src/store/index.rs
+index 5e7ff05..962f01b 100644
+--- a/src/store/index.rs
++++ b/src/store/index.rs
+@@ -192,6 +192,20 @@ pub(crate) fn write(
+     Ok(former_targets)
+ }
+ 
++/// Removes every row of the item, its derived fields and events included: for an item set aside (design §3.6).
++pub(crate) fn remove(tx: &Transaction<'_>, id: ItemId) -> Result<()> {
++    let key = id.to_string();
++    tx.execute(
++        "DELETE FROM search WHERE rowid IN (SELECT row FROM search_rows WHERE item = ?1)",
++        [&key],
++    )?;
++    for table in ["search_rows", "link_index", "field_index", "events"] {
++        tx.execute(&format!("DELETE FROM {table} WHERE item = ?1"), [&key])?;
++    }
++    tx.execute("DELETE FROM item_index WHERE id = ?1", [&key])?;
++    Ok(())
++}
++
+ /// Replaces the item's derived fields and events with `derived`'s: only the fields its kind declares.
+ pub(crate) fn write_derived(
+     tx: &Transaction<'_>,
+diff --git a/src/store/revert.rs b/src/store/revert.rs
+index 0120677..4c5cb90 100644
+--- a/src/store/revert.rs
++++ b/src/store/revert.rs
+@@ -51,7 +51,15 @@ pub(super) fn targets<'a>(
+     past: &'a PastState,
+     ids: Option<&[ItemId]>,
+ ) -> Result<Vec<Target<'a>>> {
+-    let refused: BTreeSet<ItemId> = past.refused().iter().map(|r| r.item).collect();
++    // A set-aside document, the database's record among them, is left as it is: a deletion's, undone by a restore
++    // (design §3.6)
++    let refused: BTreeSet<ItemId> = past
++        .refused()
++        .iter()
++        .map(|r| r.item)
++        .chain([ItemId::DATABASE])
++        .chain(db::set_aside_versions(tx)?.into_iter().map(|(id, _)| id))
++        .collect();
+     let find = |id: ItemId| {
+         past.items
+             .binary_search_by_key(&id, |(item, ..)| *item)
+diff --git a/src/store/sync.rs b/src/store/sync.rs
+index ea51d01..d6499ea 100644
+--- a/src/store/sync.rs
++++ b/src/store/sync.rs
+@@ -7,6 +7,7 @@ use loro::{
+ };
+ use rusqlite::{Transaction, TransactionBehavior};
+ 
++use super::deletion::{self, DeletionRecord};
+ use super::{Committer, Store, db, derive, migrate, put_in_all};
+ use crate::changes::ChangeSource;
+ use crate::item::FIELDS;
+@@ -109,9 +110,50 @@ impl Store {
+         report.pulled.dedup();
+         report.trimmed.sort();
+         report.trimmed.dedup();
++        // The database's record is sidedb's own, never an item the application reads
++        for ids in [&mut report.pulled, &mut report.pushed, &mut report.deferred] {
++            ids.retain(|id| *id != ItemId::DATABASE);
++        }
+         Ok(report)
+     }
+ 
++    /// Merges a pulled set-aside document, or the database's record, into its set-aside copy; after the record, applies
++    /// what it now says (design §3.6).
++    fn pull_set_aside(&mut self, id: ItemId, bytes: &[u8], report: &mut SyncReport) -> Result<()> {
++        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
++        match deletion::merge_set_aside(&tx, id, bytes)? {
++            Ok(()) => {
++                tx.commit()?;
++                report.pulled.push(id);
++            }
++            Err(reason) => report.refused.push(RefusedItem { item: id, reason }),
++        }
++        if id == ItemId::DATABASE {
++            self.reconcile(ChangeSource::Pull)?;
++        }
++        Ok(())
++    }
++
++    /// The application's answer to the concurrent writes, written as this store's own changes and pushed with them.
++    fn resolve(&mut self, writes: &[ConcurrentWrite]) -> Result<()> {
++        if let Some(hook) = self.schema.derive_hook()
++            && !writes.is_empty()
++        {
++            let resolutions = hook.resolve(writes);
++            if !resolutions.is_empty() {
++                let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
++                put_in_all(
++                    &tx,
++                    &self.schema,
++                    (self.committer(), ChangeSource::Resolve),
++                    resolutions,
++                )?;
++                tx.commit()?;
++            }
++        }
++        Ok(())
++    }
++
+     /// One pull and push; with whether it merged every item the transport listed.
+     fn sync_once(
+         &mut self,
+@@ -119,13 +161,16 @@ impl Store {
+         limits: SyncLimits,
+         forget_before: i64,
+     ) -> Result<(SyncReport, bool)> {
++        // In line with the database's record first: a deletion or restore another process wrote (design §3.6)
++        self.reconcile(ChangeSource::Pull)?;
+         let mut report = SyncReport::default();
+         let remote: HashMap<ItemId, Version> = transport
+             .list()?
+             .into_iter()
+             .map(|item| (item.id, item.version))
+             .collect();
+-        let local: HashMap<ItemId, VersionVector> = db::versions(&self.conn)?.into_iter().collect();
++        let local: HashMap<ItemId, VersionVector> =
++            db::synced_versions(&self.conn)?.into_iter().collect();
+ 
+         let mut pull: Vec<_> = remote
+             .iter()
+@@ -136,7 +181,10 @@ impl Store {
+             })
+             .map(|(id, _)| *id)
+             .collect();
++        // In ID order, which puts the database's record (the nil ID) first: what it says applies before any item it
++        // names is merged
+         pull.sort();
++        let mut set_aside = DeletionRecord::read(&self.conn)?.set_aside();
+         let mut fetched = 0_usize;
+         for id in pull {
+             let bytes = transport.fetch(id)?;
+@@ -155,6 +203,13 @@ impl Store {
+                 continue;
+             }
+             fetched += bytes.len();
++            if id == ItemId::DATABASE || set_aside.contains(&id) {
++                self.pull_set_aside(id, &bytes, &mut report)?;
++                if id == ItemId::DATABASE {
++                    set_aside = DeletionRecord::read(&self.conn)?.set_aside();
++                }
++                continue;
++            }
+             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+             match merge_document(&tx, &self.schema, id, &bytes, self.committer())? {
+                 Ok(writes) => {
+@@ -167,26 +222,10 @@ impl Store {
+         }
+ 
+         self.log_refusals(&report.refused)?;
+-
+-        // The application's answer to the concurrent writes, written as this store's own changes and pushed below
+-        if let Some(hook) = self.schema.derive_hook()
+-            && !report.concurrent_writes.is_empty()
+-        {
+-            let resolutions = hook.resolve(&report.concurrent_writes);
+-            if !resolutions.is_empty() {
+-                let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+-                put_in_all(
+-                    &tx,
+-                    &self.schema,
+-                    (self.committer(), ChangeSource::Resolve),
+-                    resolutions,
+-                )?;
+-                tx.commit()?;
+-            }
+-        }
++        self.resolve(&report.concurrent_writes)?;
+         let merged_all = report.refused.is_empty() && report.deferred.is_empty();
+ 
+-        for (id, ours) in db::versions(&self.conn)? {
++        for (id, ours) in db::synced_versions(&self.conn)? {
+             let theirs = remote.get(&id);
+             let requested = self.trim_requests.contains(&id);
+             match theirs {
+@@ -195,11 +234,16 @@ impl Store {
+                 Some(theirs) if !ours.includes_vv(&theirs.0) => continue,
+                 _ => {}
+             }
+-            let Some(mut doc) = db::load(&self.conn, id)? else {
+-                continue;
++            // A set-aside document is pushed whole, never trimmed: it's kept for a restore
++            let (mut doc, trimmable) = match db::load(&self.conn, id)? {
++                Some(doc) => (doc, true),
++                None => match db::load_set_aside(&self.conn, id)? {
++                    Some(doc) => (doc, false),
++                    None => continue,
++                },
+             };
+             let mut snapshot = doc.export(ExportMode::snapshot())?;
+-            if requested || snapshot.len() > limits.history_bytes {
++            if trimmable && (requested || snapshot.len() > limits.history_bytes) {
+                 if let Some(trimmed) = trimmed_document(transport, &doc, id, forget_before)? {
+                     let tx =
+                         Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+diff --git a/src/store/tests.rs b/src/store/tests.rs
+index 95a174c..c2b4798 100644
+--- a/src/store/tests.rs
++++ b/src/store/tests.rs
+@@ -378,10 +378,15 @@ fn a_store_keeps_its_replica_across_opens_and_each_file_has_its_own() {
+ 
+ #[test]
+ fn a_store_of_an_earlier_format_is_migrated() {
+-    // What each format lacked: 1 had no meta table, 2 no remigrate table, 3 no change log or sync schedule
+-    const CHANGES: &str =
+-        "DROP TABLE change_conflicts; DROP TABLE change_log; DROP TABLE sync_state;";
++    // What each format lacked: 1 had no meta table, 2 no remigrate table, 3 no change log or sync schedule, 4 no
++    // set-aside documents
++    const CHANGES: &str = "DROP TABLE set_aside; DROP TABLE change_conflicts; DROP TABLE change_log; \
++                           DROP TABLE sync_state;";
+     let earlier = [
++        (
++            4,
++            "DROP TABLE set_aside; PRAGMA user_version = 4;".to_owned(),
++        ),
+         (
+             1,
+             format!("{CHANGES} DROP TABLE remigrate; DROP TABLE meta; PRAGMA user_version = 1;"),
+@@ -419,7 +424,7 @@ fn a_store_of_an_earlier_format_is_migrated() {
+             .query_row("SELECT count(*) FROM remigrate", [], |r| r.get(0))
+             .unwrap();
+         assert_eq!(marks, 0, "format {format}");
+-        // The log starts empty, and the schedule with no sync yet
++        // A log made by the migration starts empty, one of format 4 keeps its write; no sync yet either way
+         let (logged, attempt): (i64, Option<i64>) = conn
+             .query_row(
+                 "SELECT (SELECT count(*) FROM change_log), last_attempt FROM sync_state",
+@@ -427,7 +432,8 @@ fn a_store_of_an_earlier_format_is_migrated() {
+                 |r| Ok((r.get(0)?, r.get(1)?)),
+             )
+             .unwrap();
+-        assert_eq!((logged, attempt), (0, None), "format {format}");
++        let kept = i64::from(format == 4);
++        assert_eq!((logged, attempt), (kept, None), "format {format}");
+         drop(conn);
+         assert_eq!(Store::open(&path, schema()).unwrap().replica(), replica);
+         std::fs::remove_dir_all(dir).unwrap();
+diff --git a/src/sync/git.rs b/src/sync/git.rs
+index e8258e4..6092021 100644
+--- a/src/sync/git.rs
++++ b/src/sync/git.rs
+@@ -685,16 +685,19 @@ impl GitTransport {
+ /// folder (shared by its worktrees), never committed and never in the working tree, under a hash of the name, so that
+ /// nothing there names what it holds (design §4.1).
+ fn store_folder(git: &dyn Git, name: &str) -> Result<PathBuf, TransportError> {
++    let hash = fnv1a(format!("sidedb store\0{name}").as_bytes());
++    Ok(stores_folder(git)?.join(format!("{hash:016x}")))
++}
++
++/// The folder of the clone's stores, each in a folder of its own.
++fn stores_folder(git: &dyn Git) -> Result<PathBuf, TransportError> {
+     let git_dir = text(&checked(
+         git,
+         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+         None,
+         &[],
+     )?);
+-    let hash = fnv1a(format!("sidedb store\0{name}").as_bytes());
+-    Ok(PathBuf::from(git_dir)
+-        .join("sidedb")
+-        .join(format!("{hash:016x}")))
++    Ok(PathBuf::from(git_dir).join("sidedb"))
+ }
+ 
+ /// Runs git; a failure is [`TransportError::Git`] with its stderr.
+diff --git a/src/sync/git/command_line.rs b/src/sync/git/command_line.rs
+index 1c710c2..c5da421 100644
+--- a/src/sync/git/command_line.rs
++++ b/src/sync/git/command_line.rs
+@@ -101,7 +101,51 @@ impl crate::Store {
+         schema: crate::Schema,
+     ) -> crate::Result<Self> {
+         let folder = super::store_folder(&GitCommandLine { repo: repo.into() }, name)?;
+-        Self::open(folder, schema)
++        Self::open_named(&folder, name, schema)
++    }
++
++    /// The databases applications opened with [`Store::open_in_repository`] in the clone at `repo`, by name: deleted
++    /// ones only with `include_deleted` (design §3.6).
++    ///
++    /// [`Store::open_in_repository`]: crate::Store::open_in_repository
++    ///
++    /// # Errors
++    /// [`Error::Transport`](crate::Error::Transport) when `repo` isn't in a git clone or git can't run;
++    /// [`Error::Io`](crate::Error::Io) when the clone's stores can't be listed.
++    pub fn databases_in_repository(
++        repo: impl Into<PathBuf>,
++        include_deleted: bool,
++    ) -> crate::Result<Vec<crate::DatabaseSummary>> {
++        let folder = super::stores_folder(&GitCommandLine { repo: repo.into() })?;
++        let mut found = crate::store::summaries_in(&folder)?;
++        found.retain(|summary| include_deleted || !summary.deleted);
++        Ok(found)
++    }
++
++    /// Deletes the database `name` of the clone at `repo` (design §3.6): every item is set aside, kept in its history
++    /// and in what sync shares, and the database reads as empty. Its application's next sync carries the deletion to
++    /// every replica. Returns how many items it set aside.
++    ///
++    /// # Errors
++    /// [`Error::DatabaseNotFound`](crate::Error::DatabaseNotFound) for a name no application opened there;
++    /// [`Error::DatabaseDeleted`](crate::Error::DatabaseDeleted) for a database deleted already; otherwise as
++    /// [`Store::open_in_repository`](crate::Store::open_in_repository).
++    pub fn delete_in_repository(repo: impl Into<PathBuf>, name: &str) -> crate::Result<usize> {
++        let folder = super::store_folder(&GitCommandLine { repo: repo.into() }, name)?;
++        crate::store::delete_in(&folder, name)
++    }
++
++    /// Restores the database `name` of the clone at `repo`: its latest deletion is undone, and its items come back
++    /// when its application next opens it, syncs or looks for changes. Its next sync carries the restore to every
++    /// replica. Returns how many items come back.
++    ///
++    /// # Errors
++    /// [`Error::DatabaseNotFound`](crate::Error::DatabaseNotFound) for a name no application opened there;
++    /// [`Error::DatabaseNotDeleted`](crate::Error::DatabaseNotDeleted) for a database no deletion is in force for;
++    /// otherwise as [`Store::open_in_repository`](crate::Store::open_in_repository).
++    pub fn restore_in_repository(repo: impl Into<PathBuf>, name: &str) -> crate::Result<usize> {
++        let folder = super::store_folder(&GitCommandLine { repo: repo.into() }, name)?;
++        crate::store::restore_in(&folder, name)
+     }
+ }
+ 
+diff --git a/src/sync/git/repository.rs b/src/sync/git/repository.rs
+index 3bc3dd8..2be118b 100644
+--- a/src/sync/git/repository.rs
++++ b/src/sync/git/repository.rs
+@@ -174,8 +174,9 @@ impl GitRepository {
+         let mut found = Vec::new();
+         for (data_ref, commit) in refs {
+             let tree = self.git(&["ls-tree", "-r", "-z", &commit, "--", "items", "store.json"])?;
+-            let listing = TreeListing::parse(&tree.stdout);
++            let mut listing = TreeListing::parse(&tree.stdout);
+             if let Some(store_json) = listing.store_json {
++                listing.items.retain(|(id, _)| *id != ItemId::DATABASE);
+                 found.push((data_ref, commit, store_json, listing.items));
+             }
+         }
+@@ -411,6 +412,8 @@ impl GitRepository {
+         let tree = self.git(&["ls-tree", "-r", "-z", &commit, "--", "items", "store.json"])?;
+         let mut listing = TreeListing::parse(&tree.stdout);
+         let store_json = listing.store_json.ok_or(refuse(RevisionRefusal::NoStore))?;
++        // The database's own record is sidedb's, never an item (design §3.6)
++        listing.items.retain(|(id, _)| *id != ItemId::DATABASE);
+         let bytes = cat_blobs(&*self.git, &[&store_json])?
+             .pop()
+             .map(|(_, bytes)| bytes)
+@@ -538,7 +541,9 @@ fn parse_log(stdout: &[u8]) -> Result<Vec<DataCommit>, TransportError> {
+         let mut items = BTreeSet::new();
+         while rest.first() == Some(&b':') {
+             log_field(&mut rest, "raw entry")?;
+-            if let Some(item) = item_of_path(&log_field(&mut rest, "path")?) {
++            if let Some(item) = item_of_path(&log_field(&mut rest, "path")?)
++                && item != ItemId::DATABASE
++            {
+                 items.insert(item);
+             }
+         }
+diff --git a/src/sync/git/repository/tests.rs b/src/sync/git/repository/tests.rs
+index 91fd702..0b5df3d 100644
+--- a/src/sync/git/repository/tests.rs
++++ b/src/sync/git/repository/tests.rs
+@@ -642,6 +642,55 @@ fn a_log_lists_each_commit_newest_first_with_the_items_it_changed() {
+     );
+ }
+ 
++#[test]
++fn the_databases_own_record_is_never_listed_counted_exported_or_logged() {
++    // The record (design §3.6) is a document under the nil ID, synced beside the items
++    let git = ScriptedGit::default();
++    let stored = items(2);
++    let mut with_record = stored.clone();
++    with_record.push((ItemId::DATABASE, b"the record".to_vec()));
++    let database = one_database(&git, &with_record);
++    assert_eq!(database.items(), 2);
++    git.expect(&["cat-file", "--batch"], Answer::Objects);
++    let (result, json) = export(&git, &database, &[]);
++    assert_eq!(result.unwrap(), []);
++    let mut want: Vec<ItemId> = stored.iter().map(|(id, _)| *id).collect();
++    want.sort();
++    assert_eq!(exported(&json), want);
++    // Named, it is no item the database holds
++    let (result, json) = export(&git, &database, &[ItemId::DATABASE]);
++    assert!(result.is_err());
++    assert_eq!(json, "");
++
++    // At a past commit too
++    expect_commit_of(&git, C2, prints(&format!("{C2}\n")));
++    expect_is_ancestor(&git, C2, C1, prints(""));
++    expect_tree(&git, C2, &with_record[1..], STORE_JSON);
++    git.expect(&["cat-file", "--batch"], Answer::Objects);
++    let then = remote(&git).database_at(&database, C2).unwrap();
++    assert_eq!(then.items(), 1);
++
++    // And a commit that changed only the record changed no item
++    let (a, _) = stored[0];
++    let mut out = logged(
++        C2,
++        1_800_000_001,
++        "deleted",
++        &[path(ItemId::DATABASE), path(a)],
++    );
++    out.extend(logged(
++        C1,
++        1_800_000_000,
++        "record only",
++        &[path(ItemId::DATABASE)],
++    ));
++    expect_log(&git, C1, 100, Answer::Prints(out));
++    let commits = remote(&git).log(&database, 100).unwrap();
++    let items: Vec<Vec<ItemId>> = commits.iter().map(|c| c.items.clone()).collect();
++    assert_eq!(items, [vec![a], vec![]]);
++    git.assert_done();
++}
++
+ #[test]
+ fn a_log_of_no_commits_is_empty_and_the_limit_goes_to_git() {
+     for limit in [0, 1, 100] {

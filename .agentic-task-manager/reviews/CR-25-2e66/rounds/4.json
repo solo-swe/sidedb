@@ -1,0 +1,156 @@
+{
+  "number": 4,
+  "kind": {
+    "kind": "commits",
+    "base": "d571549ea5043c18dbbbf2c215227dd80f8d57df",
+    "head": "6165e8e0744d8a49ddf08313fbe326e4e4618674",
+    "commits": [
+      "30e693f44ea52f6810366209a0bf5daa11854f2a",
+      "6165e8e0744d8a49ddf08313fbe326e4e4618674"
+    ]
+  },
+  "files": [
+    {
+      "path": "README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/src/main.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/src/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/tests/command.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "docs/adr/ADR-002-sidedb-keeps-the-store.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "docs/adr/ADR-003-deleting-and-restoring-a-database.md",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/seed.sh",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/error.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/item.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/lib.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/changes.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/databases.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/databases/tests.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/db.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/deletion.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/deletion/tests.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/index.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/revert.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/sync.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git/command_line.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git/repository.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git/repository/tests.rs",
+      "status": "modified",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T20:21:18Z"
+}
