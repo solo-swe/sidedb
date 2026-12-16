@@ -149,6 +149,14 @@ rules say: a value a rule picks, written as a normal change, or an entry for a p
 
 ### 2.6 Schema versions and migrations
 
+> **To be replaced ([ADR-004](adr/ADR-004-the-schema-lives-in-the-database.md), CR-25):** the schema becomes data
+> in the database: a chain of versions in a document of its own, synced with the items, set with `sidedb setschema`
+> or `Store::set_schema`. Each version names its parent and a declarative lens from it (`add`, `drop`, `rename`,
+> `convert`; Jazz v2's and Cambria's model), not additive-only. sidedb translates an item between versions when it's
+> read, never rewriting it, so replicas on any two published versions read each other. Fields keep the key they were
+> created with, so a rename touches only the schema. `Hook::migrate`, `KindSchema::version`, `writable_from` and the
+> `remigrate` table go. What follows is the design as built (SDB-27 to SDB-30) until ADR-004 is built.
+
 An application changes its schema over time: it renames a field, changes how a value is written (a date as text, then
 as a number), splits a kind. Its data has to follow, on every replica, while replicas still running the older
 application go on editing and syncing. sidedb gives each kind a version, records which version each item and each
@@ -1220,6 +1228,10 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   delete a database for every replica: its items are set aside, never removed, and anyone can restore them; what a
   replica hadn't pushed is pushed set aside first. A field that doesn't read is left out, and the record's size is a
   document's, capped. A set-aside document gets a sync's checks too, and one that fails is refused and reported.
+- **The schema, once in the database** (ADR-004), comes from the remote too: anyone who can push can set a version
+  for every replica. Its document gets a sync's checks and a size cap; a version whose lens doesn't lead from its
+  parent, or uses an operation sidedb doesn't know, is refused, and reads go on under the last good one. A version
+  never rewrites data, so a bad one is undone by another. Field names and defaults in it are data, as item text is.
 - **The store's folder** is in the clone's git folder, which only the clone's user writes: sidedb trusts it as it
   trusts the clone itself. It is never committed or pushed, so nothing in it reaches another replica except through
   a sync's checked documents.
@@ -1309,6 +1321,11 @@ flowchart LR
    name, carried by sync; a deletion sets items aside and never removes them, so it can be undone, and nothing in
    sidedb purges data. `sidedb listdbs` lists the clone's databases by name (`--include-deleted` the deleted ones);
    `export` and `log` keep reading the shared refs.
+7. **The schema lives in the database, and sidedb migrates by lenses** (§2.6; Hakan, in CR-25 on 2026-12-16;
+   [ADR-004](adr/ADR-004-the-schema-lives-in-the-database.md)): the schema is a synced chain of versions, set with
+   `setschema`; each change is a declarative, bidirectional lens (add, drop, rename, convert), not additive-only;
+   items are translated on read, never rewritten, so sidedb works without an application. Replaces §2.6's migrations
+   by application code.
 
 What sidedb's first ADR ([ADR-001](adr/ADR-001-the-model-sync-and-storage.md)) records:
 - sidedb's model (§2) and its sync (§3), with Loro as the merge.
