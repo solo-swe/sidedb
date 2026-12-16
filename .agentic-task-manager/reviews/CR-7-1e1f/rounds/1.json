@@ -1,0 +1,57 @@
+{
+  "number": 1,
+  "kind": {
+    "kind": "range",
+    "base": "e9a7da2469c0bebc65027885df22a00aa411d319",
+    "head": "2cf7d7bd2d76c516560e79bc1b227186049fb57e"
+  },
+  "files": [
+    {
+      "path": "src/clock.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/lib.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/sync.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/sync/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/folder.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git/transport_tests.rs",
+      "status": "added",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T02:54:45Z"
+}
