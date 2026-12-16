@@ -186,3 +186,34 @@
     `.lens(...)` gets exactly the version `setschema` added, so the two agree. A new unit test checks that.
 
     The README now has this under the Rust snippet, with the real output (e029530, round 8).
+
+## (the review) · round 8 · t4
+- [ ] **Hakan Serce** · 2026-12-16T22:47:49Z · c14
+  Design cannot be user facing documentation. Write a SideDBSchemaGuide document describing how to define one, how to change with all possible options, recommendations and examples, and then refer to that instead of the design doc.
+  - **claude:dfa9ff76** · 2026-12-16T22:51:27Z · c15
+    Done in c04d5de: [`docs/SideDBSchemaGuide.md`](docs/SideDBSchemaGuide.md). It covers:
+    - the model in one page, and how to choose a field's type;
+    - defining the first version, in Rust and as a `setschema` file;
+    - changing the schema, in code or with `setschema` (the same lens gives the same version);
+    - every operation: a table with the Rust and the JSON form, then what each one does and when it is refused;
+    - converting a field (wrap/head, tables, why text and counters can't be converted);
+    - the schema file's forms (`kinds`, `lens`, `parent`, a `kinds` check);
+    - what each reader sees;
+    - the errors, with what to do about each;
+    - recommendations;
+    - four worked examples.
+
+    **Kept honest by tests:** three unit tests read the guide itself.
+    - Every JSON block must parse, and every lens in it must apply.
+    - Each row of the operations table must read as its Rust column builds it.
+    - The first version's JSON must equal the Rust example's.
+
+    **Now pointing at the guide instead of the design or ADR-004:**
+    - the README's schema section and *Read more*;
+    - the CLI README;
+    - the tasks README;
+    - the crate docs for `Schema`, `Lens`, `SchemaChange`, and the crate overview.
+
+    **Also dropped from the README:** the advice to `git tag … refs/sidedb/db/tasks` before a change, which put a ref in front of users. The guide suggests `sidedb export --json > before.json` instead.
+
+    **Not changed:** one more user-facing link to the design remains, in the README's sync section (`docs/design.md#35-…`, the cursor and the change log). Say if you want a sync guide too.

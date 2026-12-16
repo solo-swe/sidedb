@@ -1,0 +1,61 @@
+{
+  "number": 9,
+  "kind": {
+    "kind": "commits",
+    "base": "e029530ff721aef0a4710133caf948ba12f08d12",
+    "head": "c04d5de5a1286d03fbf204df5dba59ca6e3b6b71",
+    "commits": [
+      "92b8f6d23c1ea1a84e714c0cd3861095d92e6e46",
+      "c04d5de5a1286d03fbf204df5dba59ca6e3b6b71"
+    ]
+  },
+  "files": [
+    {
+      "path": "README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "crates/sidedb-cli/README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "docs/SideDBSchemaGuide.md",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/lib.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/schema.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/schema/chain.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/schema/lens.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/schema/tests.rs",
+      "status": "modified",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T22:51:27Z"
+}
