@@ -1,0 +1,72 @@
+{
+  "number": 1,
+  "kind": {
+    "kind": "range",
+    "base": "8bddf0ae65e3edf62a7b07cdbae275ec2c5c8a52",
+    "head": "f55855bc3892508c700a9657602ed4f1c5be3954"
+  },
+  "files": [
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/derive.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/error.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/item.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/schema.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/index.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/index/plan_tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/migrate.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/migrate/tests.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/sync.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/tests.rs",
+      "status": "modified",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T08:15:26Z"
+}
