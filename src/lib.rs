@@ -55,6 +55,33 @@
 //! - Each store writes as a new random Loro peer each time it opens. Two writers sharing a peer would corrupt a
 //!   document.
 //!
+//! # What changed, and when to sync
+//!
+//! [`Store::changes`] says which items changed after a [`Cursor`] (or [`Since::Now`]), and syncs first when the
+//! store's [`SyncPolicy`] says one is due, through the transport [`Store::sync_through`] attached. Every write, merge,
+//! migration and resolve goes in a change log in the store file, so a store learns of another process's writes too.
+//! A short command calls [`Store::sync_if_due`] before it exits: its own write is pushed at once.
+//!
+//! ```
+//! use std::time::Duration;
+//! use sidedb::{Change, FieldType, KindSchema, Schema, Since, Store};
+//!
+//! let schema = Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar));
+//! let mut store = Store::in_memory(schema)?;
+//! let first = store.changes(Since::Now, Duration::ZERO)?;
+//! let id = store.put(Change::create("task").set("title", "Sign-in page"))?;
+//! let changes = store.changes(Since::After(first.cursor), Duration::ZERO)?;
+//! assert_eq!(changes.items[0].id, id);
+//! assert!(changes.sync.pending_writes); // no transport attached: nothing pushes it
+//! # Ok::<(), sidedb::Error>(())
+//! ```
+//!
+//! - The schedule is kept in the store file, so every process on it shares one: due every minute, 5 s after a write
+//!   (at once for a zero timeout), backing off up to 15 minutes while the remote fails.
+//! - A failed sync doesn't fail the call: [`SyncStatus::last_failure`] says what the transport said.
+//! - A cursor from another file, or older than the log's last 10,000 rows, gives `complete: false`: read everything
+//!   again.
+//!
 //! # Trimming
 //!
 //! There's no archive: an item's history is trimmed instead (design §4.2).
@@ -101,6 +128,7 @@
 //!   `schema_version` was in 0.1, isn't.
 
 mod change;
+mod changes;
 mod clock;
 mod derive;
 mod encoding;
@@ -115,6 +143,10 @@ mod sync;
 mod value;
 
 pub use change::Change;
+pub use changes::{
+    ChangeSource, Changes, Cursor, ItemChange, MalformedCursor, Since, SyncFailure, SyncPolicy,
+    SyncStatus,
+};
 pub use derive::{DerivedData, Event, EventQuery, Hook, Neighbor};
 pub use error::{Error, Result};
 pub use history::{Commit, CommitId, History, MalformedCommitId};

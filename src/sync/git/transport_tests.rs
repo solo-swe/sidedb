@@ -523,6 +523,8 @@ fn a_finish_commits_the_stores_on_the_listed_commit_and_pushes_without_force() {
     let mut t = t
         .with_author("Ada", "ada@example.com")
         .with_message("atm sync");
+    // The remote's commit, as listed, then as pushed
+    assert_eq!(t.last_commit().as_deref(), Some(C1));
     let id = ItemId::generate();
     let doc = document(1, 2);
     t.store(id, &doc, &version_of_blob(&doc), None).unwrap();
@@ -531,6 +533,7 @@ fn a_finish_commits_the_stores_on_the_listed_commit_and_pushes_without_force() {
     git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
     assert_eq!(t.finish(&record(replica, true)).unwrap(), NO_REPLICA);
     git.assert_done();
+    assert_eq!(t.last_commit().as_deref(), Some(C2));
 
     // The tree: this sidedb's store.json, the record of replicas with this sync, and the item
     let entries = input_text(&git.last("update-index"));

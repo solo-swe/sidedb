@@ -45,9 +45,10 @@ pub trait Hook: fmt::Debug + Send + Sync {
     ///
     /// A step writes only its item (`Change::update(item.id())`): scalar fields, links and the tombstone. Two replicas
     /// may migrate the same item before they sync, and those writes merge into one, where text, list entries and counter
-    /// changes would be written twice. Anything else fails the open or the sync with
+    /// changes would be written twice. Anything else fails the open with
     /// [`Error::MigrationWrite`](crate::Error::MigrationWrite); a change the schema refuses, with
-    /// [`Error::MigrationStep`](crate::Error::MigrationStep).
+    /// [`Error::MigrationStep`](crate::Error::MigrationStep). In a sync, either refuses only that item
+    /// ([`Refusal::Migration`](crate::Refusal::Migration)), and the other items sync on.
     fn migrate(&self, item: &Item, to: u32) -> Option<Change> {
         let _ = (item, to);
         None

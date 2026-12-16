@@ -66,6 +66,8 @@ pub struct GitTransport {
     versions_changed: bool,
     /// The tree as the last `list` saw it: the tracking commit, and each item's blob and version.
     listed_commit: Option<String>,
+    /// The remote's commit as this transport last knew it: listed, or pushed.
+    remote_commit: Option<String>,
     listed: BTreeMap<ItemId, (String, Version)>,
     /// Blobs read while listing, kept for the `fetch` that follows.
     read: HashMap<String, Vec<u8>>,
@@ -129,6 +131,7 @@ impl GitTransport {
             versions: HashMap::new(),
             versions_changed: false,
             listed_commit: None,
+            remote_commit: None,
             listed: BTreeMap::new(),
             read: HashMap::new(),
             pending: Vec::new(),
@@ -272,6 +275,7 @@ impl Transport for GitTransport {
             }
             _ => {}
         }
+        self.remote_commit.clone_from(&remote);
         self.listed_commit = remote;
         self.listed.clear();
         let Some(commit) = self.listed_commit.clone() else {
@@ -422,6 +426,10 @@ impl Transport for GitTransport {
             Err(_) if record_only => Ok(Vec::new()),
             Err(e) => Err(e),
         }
+    }
+
+    fn last_commit(&self) -> Option<String> {
+        self.remote_commit.clone()
     }
 
     fn trim_floor(
@@ -668,6 +676,7 @@ impl GitTransport {
             .clone()
             .unwrap_or_else(|| ZERO_OID.to_owned());
         let _ = self.git(&["update-ref", &self.tracking_ref, &commit, &old]);
+        self.remote_commit = Some(commit);
         Ok(())
     }
 }

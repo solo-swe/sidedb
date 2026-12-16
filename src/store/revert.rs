@@ -154,7 +154,13 @@ pub(super) fn revert(
             ops,
             message: Some(message.to_owned()),
         };
-        put_in(tx, schema, committer, change, &mut touched)?;
+        put_in(
+            tx,
+            schema,
+            (committer, crate::ChangeSource::Write),
+            change,
+            &mut touched,
+        )?;
         if created_since {
             report.deleted.push(id);
         } else {

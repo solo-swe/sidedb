@@ -265,4 +265,24 @@ fn syncs(a: &Session, b: &Session, shared: &Path, Tasks { rent, .. }: &Tasks) {
     let listing = a.run(&["list"]);
     assert!(!listing.contains("Pay rent"), "{listing}");
     assert!(listing.contains(&new), "{listing}");
+
+    // With a remote configured, a command that writes pushes it before it exits
+    let folder = ["--sync-folder", shared.to_str().unwrap()];
+    let pushed = a.add(&[&["Water the plants"], folder.as_slice()].concat());
+    let pulled = b.run(&["sync", "--folder", shared.to_str().unwrap()]);
+    assert!(pulled.starts_with("pulled 1,"), "{pulled}");
+    assert!(b.run(&["list"]).contains(&pushed));
+    // A remote it can't reach: the change is kept, and the command still succeeds
+    let not_a_folder = shared.with_file_name("not-a-folder");
+    std::fs::write(&not_a_folder, "a file").unwrap();
+    let output = a.output(&[
+        "add",
+        "Offline",
+        "--sync-folder",
+        not_a_folder.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(said.starts_with("not synced (1 in a row): "), "{said}");
+    assert!(a.run(&["find", "Offline"]).contains("Offline"));
 }

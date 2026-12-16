@@ -63,6 +63,11 @@ macro_rules! uuid_id {
             pub(crate) fn generate() -> Self {
                 Self(Uuid::now_v7())
             }
+
+            #[allow(dead_code, reason = "not every ID needs its bits")]
+            pub(crate) fn as_u128(self) -> u128 {
+                self.0.as_u128()
+            }
         }
 
         impl fmt::Display for $name {

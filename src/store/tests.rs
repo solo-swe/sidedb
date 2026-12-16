@@ -378,13 +378,19 @@ fn a_store_keeps_its_replica_across_opens_and_each_file_has_its_own() {
 
 #[test]
 fn a_store_of_an_earlier_format_is_migrated() {
-    // What each format lacked: 1 had no meta table, 2 no remigrate table
+    // What each format lacked: 1 had no meta table, 2 no remigrate table, 3 no change log or sync schedule
+    const CHANGES: &str =
+        "DROP TABLE change_conflicts; DROP TABLE change_log; DROP TABLE sync_state;";
     let earlier = [
         (
             1,
-            "DROP TABLE remigrate; DROP TABLE meta; PRAGMA user_version = 1;",
+            format!("{CHANGES} DROP TABLE remigrate; DROP TABLE meta; PRAGMA user_version = 1;"),
         ),
-        (2, "DROP TABLE remigrate; PRAGMA user_version = 2;"),
+        (
+            2,
+            format!("{CHANGES} DROP TABLE remigrate; PRAGMA user_version = 2;"),
+        ),
+        (3, format!("{CHANGES} PRAGMA user_version = 3;")),
     ];
     for (format, undo) in earlier {
         let dir = tempdir();
@@ -394,7 +400,7 @@ fn a_store_of_an_earlier_format_is_migrated() {
             task(&mut store, "Sign-in page", "From an earlier format.")
         };
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(undo).unwrap();
+        conn.execute_batch(&undo).unwrap();
         drop(conn);
         let store = Store::open(&path, schema()).unwrap();
         assert_eq!(
@@ -413,6 +419,15 @@ fn a_store_of_an_earlier_format_is_migrated() {
             .query_row("SELECT count(*) FROM remigrate", [], |r| r.get(0))
             .unwrap();
         assert_eq!(marks, 0, "format {format}");
+        // The log starts empty, and the schedule with no sync yet
+        let (logged, attempt): (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM change_log), last_attempt FROM sync_state",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((logged, attempt), (0, None), "format {format}");
         drop(conn);
         assert_eq!(Store::open(&path, schema()).unwrap().replica(), replica);
         std::fs::remove_dir_all(dir).unwrap();

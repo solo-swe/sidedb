@@ -15,7 +15,7 @@ use clap::{Args, Parser, Subcommand};
 use model::{Date, Due, Edit, NewTask, Project, Task, TaskFilter, TaskUpdate};
 use sidedb::{
     CommitId, FolderTransport, GitRepository, GitTransport, ItemId, RefSource, RevertReport, Store,
-    SyncReport,
+    SyncPolicy, SyncReport,
 };
 
 #[derive(Debug, Parser)]
@@ -29,6 +29,17 @@ struct Cli {
         global = true
     )]
     db: PathBuf,
+    /// Sync through this clone's `origin` and `refs/tasks/data` whenever a sync is due, after each command
+    #[arg(
+        long,
+        value_name = "CLONE",
+        global = true,
+        conflicts_with = "sync_folder"
+    )]
+    sync_git: Option<PathBuf>,
+    /// Sync through this shared folder whenever a sync is due, after each command
+    #[arg(long, value_name = "FOLDER", global = true)]
+    sync_folder: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -181,10 +192,44 @@ struct RevertArgs {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let mut store = model::open(&cli.db)?;
+    let syncs_itself = matches!(cli.command, Command::Sync(_));
     for line in run(&mut store, cli.command)? {
         println!("{line}");
     }
+    if !syncs_itself && let Some(failure) = sync_if_due(&mut store, cli.sync_git, cli.sync_folder)?
+    {
+        eprintln!("{failure}");
+    }
     Ok(())
+}
+
+/// With a remote configured, syncs when the store's schedule says one is due: a write pushed at once, else every
+/// minute, backing off while the remote fails. A line about the failure, when the last sync failed.
+fn sync_if_due(
+    store: &mut Store,
+    git: Option<PathBuf>,
+    folder: Option<PathBuf>,
+) -> anyhow::Result<Option<String>> {
+    match (git, folder) {
+        (Some(clone), _) => store.sync_through(
+            GitTransport::new(clone, "origin", "refs/tasks/data")?.with_message("tasks: sync"),
+            SyncPolicy::default(),
+        )?,
+        (None, Some(folder)) => {
+            store.sync_through(FolderTransport::new(folder), SyncPolicy::default())?;
+        }
+        (None, None) => return Ok(None),
+    }
+    let status = store.sync_if_due()?;
+    Ok(status
+        .last_failure
+        .filter(|_| status.failures > 0)
+        .map(|failure| {
+            format!(
+                "not synced ({} in a row): {}; changes are kept here",
+                status.failures, failure.message
+            )
+        }))
 }
 
 fn now_millis() -> i64 {

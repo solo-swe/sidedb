@@ -6,18 +6,29 @@
 //!   snapshot, and every `FOLD_AT` of them are folded into a new snapshot;
 //! - `meta`: what the store keeps about itself (its replica's ID, the Loro that last wrote it);
 //! - `remigrate`: items an older application wrote, for the newer one's steps to run on again (design §2.6);
+//! - `change_log`, `change_conflicts` and `sync_state`: what changed, by whom, and the sync schedule every process on
+//!   the file shares (design §3.5);
 //! - the index's tables ([`index`](super::index)), derived from the documents and rebuilt from them at will.
 
 use loro::{ExportMode, LoroDoc, VersionVector};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::index;
+use crate::changes::{ChangeSource, Schedule};
 use crate::encoding::{LORO_VERSION, is_newer_loro};
-use crate::{Error, Item, ItemId, Kind, KindSchema, ReplicaId, Result};
+use crate::{
+    ConcurrentWrite, Error, Item, ItemId, Kind, KindSchema, Refusal, ReplicaId, Result, Scalar,
+};
 
 /// The file's format, in SQLite's `user_version`; a later sidedb that changes it migrates from every earlier one.
-/// 2 added `meta`, with the replica's ID; 3 added `remigrate`.
-pub(crate) const FORMAT: i64 = 3;
+/// 2 added `meta`, with the replica's ID; 3 added `remigrate`; 4 added the change log and the sync schedule.
+pub(crate) const FORMAT: i64 = 4;
+
+/// The most rows the change log keeps: a write past it drops the oldest.
+pub(crate) const LOG_ROWS: i64 = 10_000;
+
+/// The source a refusal's log row has.
+const REFUSED: &str = "refused";
 
 /// How many pending updates an item may have before a write folds them into its snapshot.
 pub(crate) const FOLD_AT: i64 = 32;
@@ -50,6 +61,42 @@ const REMIGRATE: &str = "
     ) STRICT;
 ";
 
+/// Format 4's addition (design §3.5): a row per item a write, a merge, a migration or a resolve wrote, and per item a
+/// sync refused (its `reason`); the concurrent writes a merge found, against its row; and the sync schedule, one row.
+/// `AUTOINCREMENT`, so a number is never used twice, also after rows are dropped.
+const CHANGES: &str = "
+    CREATE TABLE change_log (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        item TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        deleted INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        reason TEXT,
+        time INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE change_conflicts (
+        seq INTEGER NOT NULL REFERENCES change_log (seq) ON DELETE CASCADE,
+        field TEXT NOT NULL,
+        ours BLOB,
+        theirs BLOB,
+        kept BLOB
+    ) STRICT;
+    CREATE INDEX change_conflicts_seq ON change_conflicts (seq);
+    CREATE TABLE sync_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        last_attempt INTEGER,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_success INTEGER,
+        failures INTEGER NOT NULL DEFAULT 0,
+        failure_time INTEGER,
+        failure_message TEXT,
+        pushed_through INTEGER NOT NULL DEFAULT 0,
+        last_commit TEXT
+    ) STRICT;
+    INSERT INTO sync_state (id) VALUES (1);
+";
+
 /// Opens the connection's database, creating the tables in an empty one.
 pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -61,16 +108,14 @@ pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let found: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     match found {
-        0 => {
-            tx.execute_batch(SCHEMA)?;
-            tx.execute_batch(META)?;
-            tx.execute_batch(REMIGRATE)?;
+        0..=3 => {
+            // Each format's additions, from the file's on
+            let additions = [SCHEMA, META, REMIGRATE, CHANGES];
+            let from = usize::try_from(found).unwrap_or(0);
+            for sql in &additions[from..] {
+                tx.execute_batch(sql)?;
+            }
         }
-        1 => {
-            tx.execute_batch(META)?;
-            tx.execute_batch(REMIGRATE)?;
-        }
-        2 => tx.execute_batch(REMIGRATE)?,
         FORMAT => {}
         newer => {
             return Err(Error::NewerStoreFormat {
@@ -277,11 +322,17 @@ pub(crate) struct ItemRow<'a> {
     pub loaded: Option<&'a VersionVector>,
     /// The item's kind's schema; `None` for a kind the application doesn't know.
     pub schema: Option<&'a KindSchema>,
+    /// Where the write came from, for its change log row.
+    pub source: ChangeSource,
+    /// When it was written, in milliseconds since the epoch, by the store's clock.
+    pub time: i64,
 }
 
-/// Writes the item's document and its index rows: the changes since it was loaded as one pending update, or a new
-/// snapshot when the item is new or has `FOLD_AT` pending updates. Returns the items it linked to before the write.
+/// Writes the item's document, its index rows and its change log row: the changes since it was loaded as one pending
+/// update, or a new snapshot when the item is new or has `FOLD_AT` pending updates. Returns the items it linked to
+/// before the write.
 pub(crate) fn write(tx: &Transaction<'_>, row: &ItemRow<'_>) -> Result<Vec<ItemId>> {
+    log_change(tx, row.item, row.source, row.time)?;
     let key = row.item.id().to_string();
     let version = row.doc.oplog_vv().encode();
     let pending: i64 = tx.query_row(
@@ -312,6 +363,293 @@ pub(crate) fn write(tx: &Transaction<'_>, row: &ItemRow<'_>) -> Result<Vec<ItemI
         }
     }
     index::write(tx, row.item, row.schema)
+}
+
+/// Adds a change log row for the item as it now is, dropping the oldest past [`LOG_ROWS`]; its sequence number.
+pub(crate) fn log_change(
+    tx: &Transaction<'_>,
+    item: &Item,
+    source: ChangeSource,
+    time: i64,
+) -> Result<i64> {
+    // Cached: every write runs it
+    let seq = tx
+        .prepare_cached(
+            "INSERT INTO change_log (item, kind, version, deleted, source, time) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?
+        .insert(params![
+            item.id().to_string(),
+            item.kind().as_str(),
+            item.schema_version(),
+            item.is_deleted(),
+            source.as_str(),
+            time
+        ])?;
+    trim_log(tx, seq)?;
+    Ok(seq)
+}
+
+/// Adds a row for an item a sync refused, with why; `kind` is the store's own copy's, or empty for an item it lacks.
+pub(crate) fn log_refusal(
+    tx: &Transaction<'_>,
+    id: ItemId,
+    kind: Option<&Kind>,
+    reason: &Refusal,
+    time: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO change_log (item, kind, version, deleted, source, reason, time) VALUES (?1, ?2, 0, 0, ?3, ?4, ?5)",
+        params![
+            id.to_string(),
+            kind.map_or("", Kind::as_str),
+            REFUSED,
+            reason.encode(),
+            time
+        ],
+    )?;
+    trim_log(tx, tx.last_insert_rowid())
+}
+
+fn trim_log(tx: &Transaction<'_>, newest: i64) -> Result<()> {
+    tx.prepare_cached("DELETE FROM change_log WHERE seq <= ?1")?
+        .execute([newest - LOG_ROWS])?;
+    Ok(())
+}
+
+/// Records the concurrent writes a merge found, against the item's latest log row: the merge's own.
+pub(crate) fn log_conflicts(
+    tx: &Transaction<'_>,
+    id: ItemId,
+    writes: &[ConcurrentWrite],
+) -> Result<()> {
+    if writes.is_empty() {
+        return Ok(());
+    }
+    let seq: i64 = one(
+        tx,
+        "SELECT max(seq) FROM change_log WHERE item = ?1",
+        [id.to_string()],
+        |r| r.get(0),
+    )?;
+    let encode = |value: &Option<Scalar>| value.as_ref().map(Scalar::encode);
+    for write in writes {
+        tx.execute(
+            "INSERT INTO change_conflicts (seq, field, ours, theirs, kept) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                seq,
+                write.field,
+                encode(&write.ours),
+                encode(&write.theirs),
+                encode(&write.kept)
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// The newest sequence number in the log, 0 when it's empty; and the oldest kept, `None` when it's empty.
+pub(crate) fn log_bounds(conn: &Connection) -> Result<(i64, Option<i64>)> {
+    one(
+        conn,
+        "SELECT coalesce(max(seq), 0), min(seq) FROM change_log",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+}
+
+/// The one row a query returns.
+fn one<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<T> {
+    Ok(conn.query_row(sql, params, read)?)
+}
+
+/// Runs a statement that returns no rows.
+fn run(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<()> {
+    conn.execute(sql, params)?;
+    Ok(())
+}
+
+/// A change log row.
+#[derive(Debug)]
+pub(crate) struct LogRow {
+    pub seq: i64,
+    pub item: ItemId,
+    pub kind: Kind,
+    pub version: u32,
+    pub deleted: bool,
+    /// What changed it; `Err` with the refusal for a row of an item a sync refused.
+    pub source: std::result::Result<ChangeSource, Refusal>,
+}
+
+/// The log's rows after `after`, oldest first. A row sidedb can't read back (an item ID that doesn't parse, a source
+/// or a reason it doesn't know) is left out.
+pub(crate) fn log_after(conn: &Connection, after: i64) -> Result<Vec<LogRow>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT seq, item, kind, version, deleted, source, reason FROM change_log WHERE seq > ?1 ORDER BY seq",
+    )?;
+    let rows = stmt.query_map([after], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, u32>(3)?,
+            r.get::<_, bool>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, Option<String>>(6)?,
+        ))
+    })?;
+    let mut found = Vec::new();
+    for row in rows {
+        let (seq, item, kind, version, deleted, source, reason) = row?;
+        let source = if source == REFUSED {
+            reason.as_deref().and_then(Refusal::decode).map(Err)
+        } else {
+            ChangeSource::parse(&source).map(Ok)
+        };
+        if let (Ok(item), Some(source)) = (item.parse(), source) {
+            found.push(LogRow {
+                seq,
+                item,
+                kind: Kind::new(kind),
+                version,
+                deleted,
+                source,
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// The concurrent writes recorded against rows after `after`: each with its row's sequence number.
+pub(crate) fn conflicts_after(
+    conn: &Connection,
+    after: i64,
+) -> Result<Vec<(i64, ConcurrentWrite)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT c.seq, l.item, c.field, c.ours, c.theirs, c.kept FROM change_conflicts c
+         JOIN change_log l ON l.seq = c.seq WHERE c.seq > ?1 ORDER BY c.rowid",
+    )?;
+    let rows = stmt.query_map([after], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<Vec<u8>>>(3)?,
+            r.get::<_, Option<Vec<u8>>>(4)?,
+            r.get::<_, Option<Vec<u8>>>(5)?,
+        ))
+    })?;
+    let decode = |bytes: Option<Vec<u8>>| bytes.and_then(|b| Scalar::decode(&b));
+    let mut found = Vec::new();
+    for row in rows {
+        let (seq, item, field, ours, theirs, kept) = row?;
+        if let Ok(item) = item.parse() {
+            found.push((
+                seq,
+                ConcurrentWrite {
+                    item,
+                    field,
+                    ours: decode(ours),
+                    theirs: decode(theirs),
+                    kept: decode(kept),
+                },
+            ));
+        }
+    }
+    Ok(found)
+}
+
+/// Sources of a store's own commits, which a sync pushes.
+const LOCAL_SOURCES: &str = "('write', 'migration', 'resolve')";
+
+/// The sync schedule as the file keeps it, with the oldest write no sync has pushed.
+pub(crate) fn schedule(conn: &Connection) -> Result<Schedule> {
+    let (last_attempt, attempts, failures, pushed_through): (Option<i64>, u32, u32, i64) = one(
+        conn,
+        "SELECT last_attempt, attempts, failures, pushed_through FROM sync_state",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let pending_since = one(
+        conn,
+        &format!("SELECT min(time) FROM change_log WHERE seq > ?1 AND source IN {LOCAL_SOURCES}"),
+        [pushed_through],
+        |r| r.get(0),
+    )?;
+    Ok(Schedule {
+        last_attempt,
+        attempts,
+        failures,
+        pending_since,
+    })
+}
+
+/// What the file says of its last syncs: (last success, last failure's time and message, failures in a row, last
+/// commit).
+pub(crate) type SyncRecord = (Option<i64>, Option<(i64, String)>, u32, Option<String>);
+
+pub(crate) fn sync_record(conn: &Connection) -> Result<SyncRecord> {
+    one(
+        conn,
+        "SELECT last_success, failure_time, failure_message, failures, last_commit FROM sync_state",
+        [],
+        |r| {
+            let failure = match (r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?) {
+                (Some(time), Some(message)) => Some((time, message)),
+                _ => None,
+            };
+            Ok((r.get(0)?, failure, r.get(3)?, r.get(4)?))
+        },
+    )
+}
+
+/// Records that a sync starts now.
+pub(crate) fn record_attempt(conn: &Connection, now: i64) -> Result<()> {
+    run(
+        conn,
+        "UPDATE sync_state SET last_attempt = ?1, attempts = attempts + 1",
+        [now],
+    )
+}
+
+/// Records a sync that succeeded: the store's own writes through `pushed_through` are pushed.
+pub(crate) fn record_success(
+    conn: &Connection,
+    now: i64,
+    pushed_through: Option<i64>,
+    last_commit: Option<&str>,
+) -> Result<()> {
+    run(
+        conn,
+        "UPDATE sync_state SET last_success = ?1, failures = 0,
+         pushed_through = max(pushed_through, coalesce(?2, pushed_through)),
+         last_commit = coalesce(?3, last_commit)",
+        params![now, pushed_through, last_commit],
+    )
+}
+
+/// Records a sync the transport failed.
+pub(crate) fn record_failure(conn: &Connection, now: i64, message: &str) -> Result<()> {
+    run(
+        conn,
+        "UPDATE sync_state SET failures = failures + 1, failure_time = ?1, failure_message = ?2",
+        params![now, message],
+    )
+}
+
+/// The first `write` row in `(start, end]`, a write some store on the file made while a sync ran: the sync may not
+/// have pushed it.
+pub(crate) fn first_write_between(conn: &Connection, start: i64, end: i64) -> Result<Option<i64>> {
+    one(
+        conn,
+        "SELECT min(seq) FROM change_log WHERE seq > ?1 AND seq <= ?2 AND source = 'write'",
+        [start, end],
+        |r| r.get(0),
+    )
 }
 
 #[cfg(test)]

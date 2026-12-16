@@ -1,9 +1,12 @@
 //! The store: items read and written through their documents, every write checked against the schema and written in
 //! one SQLite transaction with the index ([`db`], [`index`]).
 
+mod changes;
 mod db;
 mod derive;
 mod index;
+#[cfg(test)]
+mod memory_transport_tests;
 #[cfg(test)]
 mod merge_props;
 mod migrate;
@@ -20,6 +23,7 @@ use loro::{LoroDoc, LoroValue, UpdateOptions};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::change::{ChangeTarget, FieldOp};
+use crate::changes::ChangeSource;
 use crate::clock::{Clock, SystemClock};
 use crate::item::{
     self, COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, Link, SCHEMA, TEXT_PREFIX,
@@ -47,13 +51,17 @@ pub struct Store {
     read_only: Option<ReadOnlyCause>,
     /// The time of its commits, and of its syncs' records.
     clock: Arc<dyn Clock>,
+    /// The transport and policy it syncs through, once [`Store::sync_through`] attached them.
+    remote: Option<changes::SyncTarget>,
 }
 
-/// Who writes a commit, and when: the store's peer, and the time in seconds Loro keeps.
+/// Who writes a commit, and when: the store's peer, the time in seconds Loro keeps, and in milliseconds for the change
+/// log.
 #[derive(Debug, Clone, Copy)]
 struct Committer {
     peer: u64,
     seconds: i64,
+    millis: i64,
 }
 
 #[derive(Debug)]
@@ -109,6 +117,7 @@ impl Store {
             trim_requests: BTreeSet::new(),
             read_only: newer_loro.map(ReadOnlyCause::NewerLoro),
             clock: Arc::new(SystemClock),
+            remote: None,
         };
         // Items below their kind's version, migrated in batches (design §2.6); never in a store it may not write
         if store.read_only.is_none() {
@@ -125,9 +134,11 @@ impl Store {
     }
 
     fn committer(&self) -> Committer {
+        let millis = self.clock.now_millis();
         Committer {
             peer: self.peer,
-            seconds: self.clock.now_millis() / 1000,
+            seconds: millis / 1000,
+            millis,
         }
     }
 
@@ -154,6 +165,7 @@ impl Store {
             trim_requests: BTreeSet::new(),
             read_only: Some(ReadOnlyCause::Opened),
             clock: Arc::new(SystemClock),
+            remote: None,
         })
     }
 
@@ -253,7 +265,12 @@ impl Store {
         // Immediate: the items are read and written under the write lock, so another process's write to one can't
         // land in between and be folded away
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let ids = put_in_all(&tx, &self.schema, self.committer(), changes)?;
+        let ids = put_in_all(
+            &tx,
+            &self.schema,
+            (self.committer(), ChangeSource::Write),
+            changes,
+        )?;
         tx.commit()?;
         Ok(ids)
     }
@@ -405,13 +422,13 @@ impl Store {
 fn put_in_all(
     tx: &Transaction<'_>,
     schema: &Schema,
-    committer: Committer,
+    by: (Committer, ChangeSource),
     changes: impl IntoIterator<Item = Change>,
 ) -> Result<Vec<ItemId>> {
     let mut touched = BTreeSet::new();
     let mut ids = Vec::new();
     for change in changes {
-        ids.push(put_in(tx, schema, committer, change, &mut touched)?);
+        ids.push(put_in(tx, schema, by, change, &mut touched)?);
     }
     derive::refresh(tx, schema, &touched)?;
     Ok(ids)
@@ -421,7 +438,7 @@ fn put_in_all(
 fn put_in(
     tx: &Transaction<'_>,
     schema: &Schema,
-    committer: Committer,
+    (committer, source): (Committer, ChangeSource),
     change: Change,
     changed: &mut BTreeSet<ItemId>,
 ) -> Result<ItemId> {
@@ -488,6 +505,8 @@ fn put_in(
             doc: &doc,
             loaded: loaded.as_ref(),
             schema: Some(kind_schema),
+            source,
+            time: committer.millis,
         },
     )?;
     changed.insert(id);

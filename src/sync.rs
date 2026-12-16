@@ -6,6 +6,8 @@
 
 mod folder;
 mod git;
+#[cfg(test)]
+mod tests;
 
 use std::fmt;
 use std::time::Duration;
@@ -104,6 +106,12 @@ pub trait Transport {
     fn finish(&mut self, record: &ReplicaRecord) -> Result<Vec<ReplicaId>, TransportError> {
         let _ = record;
         Ok(Vec::new())
+    }
+
+    /// The remote's commit after the last sync, for a transport that has commits: what
+    /// [`SyncStatus::last_commit`](crate::SyncStatus::last_commit) shows. `None` by default.
+    fn last_commit(&self) -> Option<String> {
+        None
     }
 
     /// The version of the item that every replica it has recorded since `forget_before` holds, as of their last
@@ -264,4 +272,60 @@ pub enum Refusal {
     /// from the transport's record or never recorded, made changes before the trim. Neither copy is changed and
     /// nothing is lost: this store keeps its own, and doesn't push it over the transport's.
     TooFarBehind,
+    /// The application's migration step (design §2.6) failed on the item: a bug in the application, not in the data.
+    /// The item stays as it was here, and isn't pushed over the transport's; the other items sync on.
+    Migration { step: u32, error: String },
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge { bytes, limit } => {
+                write!(
+                    f,
+                    "its document is {bytes} bytes, over the limit of {limit}"
+                )
+            }
+            Self::Corrupt => f.write_str("its document is corrupt"),
+            Self::WrongItem => f.write_str("its document holds another item"),
+            Self::TooFarBehind => {
+                f.write_str("one side's history was trimmed past the other's changes")
+            }
+            Self::Migration { step, error } => {
+                write!(f, "the migration to version {step} failed: {error}")
+            }
+        }
+    }
+}
+
+impl Refusal {
+    /// The refusal as text, as the change log keeps it.
+    pub(crate) fn encode(&self) -> String {
+        match self {
+            Self::TooLarge { bytes, limit } => format!("too_large:{bytes}:{limit}"),
+            Self::Corrupt => "corrupt".to_owned(),
+            Self::WrongItem => "wrong_item".to_owned(),
+            Self::TooFarBehind => "too_far_behind".to_owned(),
+            Self::Migration { step, error } => format!("migration:{step}:{error}"),
+        }
+    }
+
+    /// The refusal [`Refusal::encode`] wrote; `None` for text it didn't write.
+    pub(crate) fn decode(text: &str) -> Option<Self> {
+        let mut parts = text.splitn(3, ':');
+        Some(match (parts.next()?, parts.next(), parts.next()) {
+            ("too_large", Some(bytes), Some(limit)) => Self::TooLarge {
+                bytes: bytes.parse().ok()?,
+                limit: limit.parse().ok()?,
+            },
+            ("corrupt", None, None) => Self::Corrupt,
+            ("wrong_item", None, None) => Self::WrongItem,
+            ("too_far_behind", None, None) => Self::TooFarBehind,
+            ("migration", Some(step), Some(error)) => Self::Migration {
+                step: step.parse().ok()?,
+                error: error.to_owned(),
+            },
+            _ => return None,
+        })
+    }
 }

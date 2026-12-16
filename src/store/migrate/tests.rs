@@ -405,14 +405,21 @@ fn a_step_may_write_only_scalars_links_and_the_tombstone_of_its_own_item() {
     for (step, write) in refused {
         let (schema, _) = new(2, None, step);
         let mut store = memory(schema);
-        let error = store.merge(id, &old_store.snapshot(id)).unwrap_err();
-        assert!(
-            matches!(&error, Error::MigrationWrite { item, step: 2, write: w, .. } if *item == id && *w == write),
-            "{error:?}"
+        // In a merge the item is refused, and the sync goes on (design §3.5)
+        let refusal = store
+            .merge(id, &old_store.snapshot(id))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            refusal,
+            crate::Refusal::Migration {
+                step: 2,
+                error: format!("a step may not write {write}")
+            }
         );
         assert_eq!(
-            error.to_string(),
-            format!("migrating item {id}, a task, to version 2: a step may not write {write}")
+            refusal.to_string(),
+            format!("the migration to version 2 failed: a step may not write {write}")
         );
         assert!(store.get(id).unwrap().is_none(), "nothing written");
     }
@@ -561,14 +568,14 @@ fn a_merge_leaves_an_item_at_or_above_its_kinds_version_alone() {
 }
 
 #[test]
-fn a_migration_failing_in_a_merge_fails_it_and_writes_nothing() {
+fn a_migration_failing_in_a_merge_refuses_the_item_and_writes_nothing() {
     let mut old_store = memory(old());
     let id = old_store.put(Change::create("task")).unwrap();
     let (schema, _) = new(2, None, unknown_field);
     let mut store = memory(schema);
     assert!(matches!(
         store.merge(id, &old_store.snapshot(id)),
-        Err(Error::MigrationStep { item, step: 2, .. }) if item == id
+        Ok(Err(crate::Refusal::Migration { step: 2, error })) if error.contains("has no field")
     ));
     assert!(store.get(id).unwrap().is_none());
     assert_eq!(

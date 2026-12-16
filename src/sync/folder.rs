@@ -226,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_keeps_no_record_of_replicas_and_names_no_trim_floor() {
+    fn a_folder_keeps_no_record_of_replicas_and_names_no_trim_floor_nor_commit() {
         let mut transport = FolderTransport::new(folder());
         let record = crate::ReplicaRecord {
             replica: crate::ReplicaId::generate(),
@@ -236,6 +236,7 @@ mod tests {
         };
         assert_eq!(transport.finish(&record).unwrap(), []);
         assert_eq!(transport.trim_floor(ItemId::generate(), 0).unwrap(), None);
+        assert_eq!(transport.last_commit(), None);
     }
 
     #[test]

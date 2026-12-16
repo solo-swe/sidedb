@@ -1,0 +1,300 @@
+//! What changed in a store, and when it syncs (design §3.5): [`Store::changes`](crate::Store::changes) returns the
+//! items changed since a [`Cursor`], and syncs when its [`SyncPolicy`] says one is due.
+
+use std::fmt;
+use std::str::FromStr;
+use std::time::Duration;
+
+use crate::{ConcurrentWrite, ItemId, Kind, RefusedItem, ReplicaId};
+
+/// Where [`Store::changes`](crate::Store::changes) starts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Since {
+    /// Nothing from before the call: what its own sync brought, and what changes during it.
+    Now,
+    /// Everything after the cursor a call returned.
+    After(Cursor),
+}
+
+/// A place in a store file's change log: opaque, and good only in the file it came from. It reads and writes as text
+/// (`Display`, `FromStr`), for a command that keeps it between runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Cursor {
+    pub(crate) replica: ReplicaId,
+    pub(crate) seq: i64,
+}
+
+impl fmt::Display for Cursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.replica, self.seq)
+    }
+}
+
+/// Text that isn't a [`Cursor`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("not a cursor: expected the text a Changes::cursor wrote")]
+pub struct MalformedCursor;
+
+impl FromStr for Cursor {
+    type Err = MalformedCursor;
+
+    fn from_str(text: &str) -> Result<Self, MalformedCursor> {
+        let (replica, seq) = text.split_once('.').ok_or(MalformedCursor)?;
+        let digits = !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit());
+        Ok(Self {
+            replica: replica.parse().map_err(|_| MalformedCursor)?,
+            seq: digits
+                .then(|| seq.parse().ok())
+                .flatten()
+                .ok_or(MalformedCursor)?,
+        })
+    }
+}
+
+/// What a call to [`Store::changes`](crate::Store::changes) returns.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Changes {
+    /// Where the next call starts from, as `Since::After(cursor)`; the one passed in when nothing changed.
+    pub cursor: Cursor,
+    /// Each item that changed, once, in the order of its latest change.
+    pub items: Vec<ItemChange>,
+    /// What a sync refused since `since`, and why.
+    pub refused: Vec<RefusedItem>,
+    /// `false` when `since` is older than the log keeps, or from another file: changes may be missing, so read
+    /// everything again.
+    pub complete: bool,
+    pub sync: SyncStatus,
+}
+
+impl Changes {
+    /// Whether there's nothing to redraw: no item changed and nothing was refused.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.refused.is_empty()
+    }
+}
+
+/// An item that changed: its ID, not its contents, which [`Store::get`](crate::Store::get) reads.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ItemChange {
+    pub id: ItemId,
+    pub kind: Kind,
+    /// Its kind's version: above the application's, it's read and may not be writable (design §2.6).
+    pub schema_version: u32,
+    pub deleted: bool,
+    /// Where its changes came from, each once, latest first.
+    pub sources: Vec<ChangeSource>,
+    /// What the merges since `since` found both sides wrote (design §3.3).
+    pub concurrent_writes: Vec<ConcurrentWrite>,
+}
+
+/// Where a change came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ChangeSource {
+    /// A write through a store on this file: [`Store::put`](crate::Store::put), a revert.
+    Write,
+    /// A merge of another replica's changes, from a sync.
+    Pull,
+    /// A migration to the kind's version (design §2.6), on an open or in a merge.
+    Migration,
+    /// The hook's answer to concurrent writes ([`Hook::resolve`](crate::Hook::resolve)).
+    Resolve,
+}
+
+impl ChangeSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Write => "write",
+            Self::Pull => "pull",
+            Self::Migration => "migration",
+            Self::Resolve => "resolve",
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "write" => Self::Write,
+            "pull" => Self::Pull,
+            "migration" => Self::Migration,
+            "resolve" => Self::Resolve,
+            _ => return None,
+        })
+    }
+}
+
+/// How syncing goes, as of a call: for a status line ("synced 2 min ago", "offline, retrying at 10:15").
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct SyncStatus {
+    /// When the last sync succeeded, in milliseconds since the epoch.
+    pub last_success: Option<i64>,
+    pub last_failure: Option<SyncFailure>,
+    /// Syncs failed in a row: the backoff follows it.
+    pub failures: u32,
+    /// When the next sync is due, in milliseconds since the epoch; `None` without a transport.
+    pub next_due: Option<i64>,
+    /// This file has writes no sync has pushed.
+    pub pending_writes: bool,
+    /// The remote's commit after the last sync, with a transport that has commits.
+    pub last_commit: Option<String>,
+}
+
+/// A sync that failed: when, and what the transport said (offline, a rejected push, a remote refusing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SyncFailure {
+    /// In milliseconds since the epoch.
+    pub time: i64,
+    pub message: String,
+}
+
+/// When a store attached with [`Store::sync_through`](crate::Store::sync_through) syncs.
+///
+/// Due when no sync has run; when the interval has passed since the last attempt; or when a write is pending and its
+/// delay has passed. After failures in a row the interval doubles per failure, up to the cap, and a pending write
+/// waits for it too. Each interval is lengthened by up to 10%, by a fraction derived from the replica's ID and the
+/// attempt's number, so replicas that started together spread out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncPolicy {
+    every: Duration,
+    after_write: Duration,
+    backoff_cap: Duration,
+}
+
+impl Default for SyncPolicy {
+    /// Every 60 s; 5 s after a write; backing off up to 15 min.
+    fn default() -> Self {
+        Self {
+            every: Duration::from_secs(60),
+            after_write: Duration::from_secs(5),
+            backoff_cap: Duration::from_mins(15),
+        }
+    }
+}
+
+impl SyncPolicy {
+    /// The shortest interval allowed.
+    pub const MIN_INTERVAL: Duration = Duration::from_secs(5);
+
+    /// The interval between syncs: at least [`SyncPolicy::MIN_INTERVAL`].
+    #[must_use]
+    pub fn every(mut self, interval: Duration) -> Self {
+        self.every = interval;
+        self
+    }
+
+    /// How long after a write it syncs, in a store that stays open: at most the interval.
+    #[must_use]
+    pub fn after_write(mut self, delay: Duration) -> Self {
+        self.after_write = delay;
+        self
+    }
+
+    /// The longest interval backing off reaches: at least the interval.
+    #[must_use]
+    pub fn backoff_cap(mut self, cap: Duration) -> Self {
+        self.backoff_cap = cap;
+        self
+    }
+
+    /// Why the policy is invalid, if it is.
+    pub(crate) fn invalid(&self) -> Option<String> {
+        if self.every < Self::MIN_INTERVAL {
+            Some(format!(
+                "an interval of {:?} is under the {:?} allowed",
+                self.every,
+                Self::MIN_INTERVAL
+            ))
+        } else if self.after_write > self.every {
+            Some(format!(
+                "a delay after a write of {:?} is over the interval, {:?}",
+                self.after_write, self.every
+            ))
+        } else if self.backoff_cap < self.every {
+            Some(format!(
+                "a backoff cap of {:?} is under the interval, {:?}",
+                self.backoff_cap, self.every
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// What the schedule is computed from, as the store file keeps it; times in milliseconds since the epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Schedule {
+    pub last_attempt: Option<i64>,
+    /// Every attempt so far: the jitter's input with the replica's ID.
+    pub attempts: u32,
+    pub failures: u32,
+    /// The oldest write no sync has pushed.
+    pub pending_since: Option<i64>,
+}
+
+fn millis(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// A fraction in `[0, 0.1)` derived from the replica and the attempt (splitmix64): the same for both, always.
+pub(crate) fn jitter(replica: ReplicaId, attempt: u32) -> f64 {
+    let bits = replica.as_u128();
+    #[allow(clippy::cast_possible_truncation, reason = "both halves are mixed in")]
+    let mut x = (bits as u64)
+        ^ ((bits >> 64) as u64)
+        ^ u64::from(attempt).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    // The top 53 bits, as a fraction in [0, 1)
+    #[allow(clippy::cast_precision_loss, reason = "53 bits fit a double exactly")]
+    let fraction = (x >> 11) as f64 / (1_u64 << 53) as f64;
+    fraction * 0.1
+}
+
+/// When the next sync is due, in milliseconds since the epoch. `immediate` is a call with a zero timeout: its pending
+/// write is due at once, still after any backoff.
+pub(crate) fn next_due(
+    policy: &SyncPolicy,
+    schedule: &Schedule,
+    replica: ReplicaId,
+    immediate: bool,
+) -> i64 {
+    let Some(last) = schedule.last_attempt else {
+        return i64::MIN;
+    };
+    let every = millis(policy.every);
+    let interval = if schedule.failures == 0 {
+        every
+    } else {
+        // Doubled per failure, up to the cap
+        let doubled = every.saturating_mul(1_i64 << schedule.failures.min(32));
+        doubled.min(millis(policy.backoff_cap))
+    };
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "a tenth of an interval"
+    )]
+    let lengthened =
+        interval.saturating_add((interval as f64 * jitter(replica, schedule.attempts)) as i64);
+    let regular = last.saturating_add(lengthened);
+    let Some(pending) = schedule.pending_since else {
+        return regular;
+    };
+    let mut write_due = if immediate {
+        pending
+    } else {
+        pending.saturating_add(millis(policy.after_write))
+    };
+    if schedule.failures > 0 {
+        write_due = write_due.max(regular);
+    }
+    write_due.min(regular)
+}
+
+#[cfg(test)]
+mod tests;

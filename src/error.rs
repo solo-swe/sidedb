@@ -98,6 +98,9 @@ pub enum Error {
         "the store's file is in format {found}, earlier than this sidedb's {current}: open it with Store::open once to upgrade it"
     )]
     OlderStoreFormat { found: i64, current: i64 },
+    /// A [`SyncPolicy`](crate::SyncPolicy) [`Store::sync_through`](crate::Store::sync_through) refused, and why.
+    #[error("invalid sync policy: {0}")]
+    InvalidPolicy(String),
     /// Writing the export failed.
     #[error("writing the export: {0}")]
     Io(#[from] std::io::Error),

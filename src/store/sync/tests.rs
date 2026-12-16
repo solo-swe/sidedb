@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,102 +6,11 @@ use loro::LoroDoc;
 
 use super::PUSH_ATTEMPTS;
 use crate::clock::FakeClock;
-use crate::sync::RemoteItem;
+use crate::store::memory_transport_tests::MemoryTransport;
 use crate::{
-    Change, Error, FieldType, ItemId, KindSchema, Refusal, RefusedItem, ReplicaId, ReplicaRecord,
-    Scalar, Schema, Store, SyncLimits, Transport, TransportError, Value, Version,
+    Change, Error, FieldType, ItemId, KindSchema, Refusal, RefusedItem, ReplicaId, Scalar, Schema,
+    Store, SyncLimits, TransportError, Value, Version,
 };
-
-/// A transport in memory, counting what it's asked for
-#[derive(Default)]
-struct MemoryTransport {
-    items: BTreeMap<ItemId, (Vec<u8>, Version)>,
-    fetches: usize,
-    stores: usize,
-    /// Items another replica "stores" between this one's list and store
-    conflict_on: Option<ItemId>,
-    failing: bool,
-    staged: Vec<(ItemId, Vec<u8>, Version)>,
-    /// Every record a sync finished with
-    records: Vec<ReplicaRecord>,
-    /// What `finish` answers, in turn; then that it dropped no replica
-    finishes: VecDeque<Result<Vec<ReplicaId>, TransportError>>,
-    /// The version every recorded replica holds, by item: how far an item may be trimmed
-    floors: BTreeMap<ItemId, Version>,
-    /// A store fails as a disk or a network can
-    store_fails: bool,
-}
-
-impl Transport for MemoryTransport {
-    fn list(&mut self) -> Result<Vec<RemoteItem>, TransportError> {
-        if self.failing {
-            return Err(std::io::Error::other("offline").into());
-        }
-        Ok(self
-            .items
-            .iter()
-            .map(|(id, (_, version))| RemoteItem {
-                id: *id,
-                version: version.clone(),
-            })
-            .collect())
-    }
-
-    fn fetch(&mut self, id: ItemId) -> Result<Vec<u8>, TransportError> {
-        self.fetches += 1;
-        Ok(self.items[&id].0.clone())
-    }
-
-    fn store(
-        &mut self,
-        id: ItemId,
-        document: &[u8],
-        version: &Version,
-        expected: Option<&Version>,
-    ) -> Result<(), TransportError> {
-        if self.store_fails {
-            return Err(std::io::Error::other("disk full").into());
-        }
-        if self.conflict_on == Some(id) || self.items.get(&id).map(|(_, v)| v) != expected {
-            return Err(TransportError::Conflict);
-        }
-        self.stores += 1;
-        self.staged.push((id, document.to_vec(), version.clone()));
-        Ok(())
-    }
-
-    /// The stores since the list land only when the finish does, as a git push's
-    fn finish(&mut self, record: &ReplicaRecord) -> Result<Vec<ReplicaId>, TransportError> {
-        self.records.push(record.clone());
-        let staged = std::mem::take(&mut self.staged);
-        let answer = self.finishes.pop_front().unwrap_or(Ok(Vec::new()));
-        if answer.is_ok() {
-            for (id, document, version) in staged {
-                self.items.insert(id, (document, version));
-            }
-        }
-        answer
-    }
-
-    fn trim_floor(
-        &mut self,
-        id: ItemId,
-        _forget_before: i64,
-    ) -> Result<Option<Version>, TransportError> {
-        Ok(self.floors.get(&id).cloned())
-    }
-}
-
-impl MemoryTransport {
-    /// Puts raw bytes in the item's place, as a hostile or broken replica could, with a version that claims news
-    fn plant(&mut self, id: ItemId, bytes: Vec<u8>) {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(0x5ad).unwrap();
-        doc.get_map("x").insert("y", 1).unwrap();
-        doc.commit();
-        self.items.insert(id, (bytes, Version(doc.oplog_vv())));
-    }
-}
 
 fn schema() -> Schema {
     Schema::new().kind(

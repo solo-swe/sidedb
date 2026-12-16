@@ -8,12 +8,13 @@ use loro::{
 use rusqlite::{Transaction, TransactionBehavior};
 
 use super::{Committer, Store, db, derive, migrate, put_in_all};
+use crate::changes::ChangeSource;
 use crate::item::FIELDS;
 use crate::sync::{
     ConcurrentWrite, Refusal, RefusedItem, ReplicaRecord, SyncLimits, SyncReport, Transport,
     TransportError, Version,
 };
-use crate::{Item, ItemId, Result, Scalar, Schema, Value};
+use crate::{Error, Item, ItemId, Result, Scalar, Schema, Value};
 
 /// How many times a sync pulls and pushes again when another replica's push beats its own.
 const PUSH_ATTEMPTS: u32 = 3;
@@ -46,6 +47,32 @@ impl Store {
     ) -> Result<SyncReport> {
         // A merge writes to the store as much as a put does
         self.writable()?;
+        // It counts as the schedule's attempt (design §3.5), and its outcome goes in the file
+        db::record_attempt(&self.conn, self.clock.now_millis())?;
+        self.recorded_sync(transport, limits)
+    }
+
+    /// Puts what a sync refused in the change log, so a store waiting on the file hears of it too (design §3.5).
+    fn log_refusals(&self, refused: &[RefusedItem]) -> Result<()> {
+        if refused.is_empty() {
+            return Ok(());
+        }
+        let time = self.clock.now_millis();
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        for refused in refused {
+            let kind = db::kind_of(&tx, refused.item)?;
+            db::log_refusal(&tx, refused.item, kind.as_ref(), &refused.reason, time)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The sync itself, its outcome left to the caller to record.
+    pub(super) fn unrecorded_sync(
+        &mut self,
+        transport: &mut dyn Transport,
+        limits: SyncLimits,
+    ) -> Result<SyncReport> {
         let mut report = SyncReport::default();
         let now = self.clock.now_millis();
         let ttl = i64::try_from(limits.replica_ttl.as_millis()).unwrap_or(i64::MAX);
@@ -139,6 +166,8 @@ impl Store {
             }
         }
 
+        self.log_refusals(&report.refused)?;
+
         // The application's answer to the concurrent writes, written as this store's own changes and pushed below
         if let Some(hook) = self.schema.derive_hook()
             && !report.concurrent_writes.is_empty()
@@ -146,7 +175,12 @@ impl Store {
             let resolutions = hook.resolve(&report.concurrent_writes);
             if !resolutions.is_empty() {
                 let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-                put_in_all(&tx, &self.schema, self.committer(), resolutions)?;
+                put_in_all(
+                    &tx,
+                    &self.schema,
+                    (self.committer(), ChangeSource::Resolve),
+                    resolutions,
+                )?;
                 tx.commit()?;
             }
         }
@@ -271,12 +305,30 @@ pub(crate) fn merge_document(
     }
     let pulled = Item::read(id, &doc)?;
     let version = pulled.schema_version();
+    let mut migrated = false;
     if let Some(kind_schema) = schema.get(pulled.kind())
         && version <= kind_schema.schema_version()
     {
         let from = migrate::lowest_stamp(&doc, before.as_ref())
             .map_or(version, |lowest| lowest.min(version));
-        migrate::migrate(tx, &doc, id, (schema, kind_schema), from, committer)?;
+        // A step failing is the application's bug: that item is refused, and the sync goes on (design §3.5). The steps
+        // ran on the document in memory, so nothing of it is written
+        migrated = match migrate::migrate(tx, &doc, id, (schema, kind_schema), from, committer) {
+            Ok(migrated) => migrated,
+            Err(Error::MigrationStep { step, cause, .. }) => {
+                return Ok(Err(Refusal::Migration {
+                    step,
+                    error: cause.to_string(),
+                }));
+            }
+            Err(Error::MigrationWrite { step, write, .. }) => {
+                return Ok(Err(Refusal::Migration {
+                    step,
+                    error: format!("a step may not write {write}"),
+                }));
+            }
+            Err(e) => return Err(e),
+        };
     }
     let item = Item::read(id, &doc)?;
     let writes = match &before {
@@ -292,8 +344,14 @@ pub(crate) fn merge_document(
             doc: &doc,
             loaded,
             schema: schema.get(item.kind()),
+            source: ChangeSource::Pull,
+            time: committer.millis,
         },
     )?;
+    db::log_conflicts(tx, id, &writes)?;
+    if migrated {
+        db::log_change(tx, &item, ChangeSource::Migration, committer.millis)?;
+    }
     let mut changed: BTreeSet<ItemId> = former_targets.into_iter().collect();
     changed.insert(id);
     derive::refresh(tx, schema, &changed)?;

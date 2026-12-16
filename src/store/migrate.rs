@@ -13,7 +13,12 @@ use crate::item::{self, SCHEMA};
 use crate::{Change, Error, Item, ItemId, KindSchema, LinkId, Result, Schema};
 
 /// How many items an open migrates in one transaction: a crash leaves each batch whole or not begun.
+#[cfg(not(test))]
 pub(crate) const BATCH: usize = 256;
+/// Smaller in the unit tests, which cross a batch's edge: what they check doesn't depend on its size, and 257 items
+/// written several times over are among the suite's slowest cases.
+#[cfg(test)]
+pub(crate) const BATCH: usize = 16;
 
 /// Brings the item in `doc` to its kind's version, `kind_schema`'s: runs the steps after `from` (the item's version,
 /// or lower to run again the steps an older writer's edit missed), then records the versions it reached. One commit by
@@ -245,6 +250,8 @@ fn migrate_batch(
                 doc: &doc,
                 loaded: Some(&loaded),
                 schema: Some(kind_schema),
+                source: crate::ChangeSource::Migration,
+                time: committer.millis,
             },
         )?);
         changed.insert(id);

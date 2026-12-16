@@ -1,0 +1,53 @@
+# tasks: a task manager on sidedb
+
+A command-line task manager, to show what an application brings to sidedb: its kinds (`task`, `project`), its rules
+(a hook that derives a task's open subtasks, and a `completed` event that `log` lists) and its sync. Each task is a sidedb item, indexed in the SQLite file
+`--db` names (`tasks.sqlite` by default).
+
+## Try it
+
+From the repository's root:
+
+```sh
+examples/tasks/seed.sh            # 3 projects and 25 tasks, due dates relative to today
+cargo run --example tasks -- list
+cargo run --example tasks -- list --due today
+cargo run --example tasks -- find 'report OR invoice'
+cargo run --example tasks -- add 'Call the plumber' -p Home -P 1 --due +2 -l errand
+cargo run --example tasks -- show <id>
+cargo run --example tasks -- complete <id>
+cargo run --example tasks -- log
+```
+
+`cargo run --example tasks -- help` lists every command: `add`, `list`, `find`, `show`, `update`, `complete`,
+`reopen`, `remove`, `restore`, `projects`, `project-add`, `labels`, `history`, `undo`, `revert`, `log` and `sync`.
+A task is named by the short ID `list` prints (its ID's last 8 characters), more of its end, or its whole ID.
+
+## Two replicas
+
+Two files are two replicas: each edits on its own, and `sync` merges them through a folder they share, or a git ref.
+
+```sh
+t() { cargo run --quiet --example tasks -- "$@"; }
+t --db a.sqlite add 'Pay rent'
+t --db a.sqlite sync --folder shared
+t --db b.sqlite sync --folder shared        # b has the task
+t --db b.sqlite complete <id>
+t --db a.sqlite update <id> --title 'Pay the rent'
+t --db b.sqlite sync --folder shared
+t --db a.sqlite sync --folder shared        # both edits, merged
+```
+
+Through git, `sync --git <clone>` keeps the tasks in the clone's remote at `refs/tasks/data` (`--remote` and `--ref`
+change them), away from the branches.
+
+### Syncing on its own
+
+With `--sync-folder <folder>` or `--sync-git <clone>`, any command syncs before it exits when a sync is due: a change it
+made is pushed at once, and otherwise it syncs once a minute. When the remote fails, the change stays in the file, the
+command still succeeds, and it says so on stderr; it then tries again less often, up to every 15 minutes, until a sync
+works. Every process on the file shares that schedule, which is kept in the file: `sidedb`'s `Store::sync_if_due`.
+
+```sh
+t --db a.sqlite --sync-folder shared add 'Water the plants'    # pushed
+```

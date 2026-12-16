@@ -605,9 +605,10 @@ pub struct SyncStatus {
   `GitRepository::database_at` (§4.5).
 
 **The change log.** Two tables in the store file, written in the same transaction as the change they record:
-- `change_log(seq INTEGER PRIMARY KEY AUTOINCREMENT, item, kind, version, deleted, source, time)`: a row per item a write,
-  a merge, a migration or a resolve wrote, and a row per refusal (`source` refused, with its reason). `AUTOINCREMENT`,
-  so a number is never used twice, also after rows are trimmed.
+- `change_log(seq INTEGER PRIMARY KEY AUTOINCREMENT, item, kind, version, deleted, source, reason, time)`: a row per
+  item a write, a merge, a migration or a resolve wrote, and a row per refusal (`source` refused, `reason` the
+  refusal). `AUTOINCREMENT`, so a number is never used twice, also after rows are trimmed. A merge that migrated what
+  it pulled writes two rows: the pull, then the migration.
 - `change_conflicts(seq, field, ours, theirs, kept)`: the concurrent writes a merge found, against the merge's row.
 - Written where the documents are (`db::write` gets the source): nothing writes an item without its row.
 - **Bounded:** past 10,000 rows, a write drops the oldest. A cursor older than the oldest row kept may have missed
@@ -632,10 +633,14 @@ SyncPolicy::default()                    // every 60 s; 5 s after a write; backo
   and a pending write waits for it too: an offline command doesn't try at every run.
 - **Jitter** spreads replicas that started together: each wait is lengthened by up to 10%, by a fraction derived from
   the replica ID and the attempt number, not drawn at random, so tests know it and no RNG is needed.
-- **Its state is in the store file,** in a one-row table `sync_state` (last attempt, last success, last failure and its
-  kind, failures in a row, the oldest pending write's time, the last commit), so every process on the file shares one
-  schedule. A sync starts only after a process takes it in an immediate transaction (the last attempt still the one it
-  read): two processes finding it due at once make one sync, not two.
+- **Its state is in the store file,** in a one-row table `sync_state` (last attempt, attempts, last success, last
+  failure's time and message, failures in a row, the last log row pushed, the last commit), so every process on the
+  file shares one schedule. A sync starts only after a process takes it in an immediate transaction (the schedule read
+  and the attempt recorded in one): two processes finding it due at once make one sync, not two.
+- **Pending writes come from the log:** the oldest row of this file's own (a write, a migration, a resolve) after the
+  last one a sync pushed. A sync that succeeds with nothing deferred has pushed every row before it started; a write
+  another process made while it ran may not be in it, so it records the row before that write's.
+- **`Store::sync` counts too:** a sync by hand records its attempt and its outcome as a scheduled one does.
 - An invalid policy (an interval under 5 s, a write delay over the interval, a cap under it) is refused when it's
   attached, with `Error::InvalidPolicy`.
 
@@ -648,12 +653,11 @@ SyncPolicy::default()                    // every 60 s; 5 s after a write; backo
   read and not write) without reading it, and say "upgrade to edit this" before a person tries.
 - **The open migrates before the first call:** `changes` from `Since::Now` doesn't report the open's migration;
   a cursor kept from before the upgrade does.
-- **A step failing in a sync** (proposed, for the user to decide): today it fails the merge, so the sync fails, and in a
-  loop every call fails the same way until the application is fixed. Proposed instead: the merge refuses that item, as
-  §5's "one bad item doesn't stop a sync" does for a bad document (`Refusal::Migration { step, error }`, in
-  `Changes::refused` and the `SyncReport`); the other items merge, and the item isn't pushed over. The open still fails
-  on a failing step: nothing there is from elsewhere, and going on would leave the file half migrated without a way
-  to report it.
+- **A step failing in a sync** (CR-16, built in SDB-35) refuses that item, as §5's "one bad item doesn't stop a sync"
+  does for a bad document (`Refusal::Migration { step, error }`, in `Changes::refused` and the `SyncReport`); the other
+  items merge, and the item isn't pushed over. Before, it failed the sync, and in a loop every call failed the same way
+  until the application was fixed. The open still fails on a failing step: nothing there is from elsewhere, and going
+  on would leave the file half migrated without a way to report it.
 
 **The easy way: `Store::watch`** (CR-16 c9). The loop below is what most applications need, and too much to ask each
 to write without a mistake, so sidedb writes it once. `watch` runs it on the caller's thread and hands a closure one
@@ -758,13 +762,12 @@ fn text(value: Option<&Value>) -> String { /* a scalar string, or empty */ }
   knows, or newer.
 - **Newer items** are the one new case: readable, maybe not writable. `writable_from` decides, read from the item; the
   banner uses `schema_version` from the change, without reading anything.
-- **A failing step** comes as a refusal (if the proposal under *With migrations* is taken), not as the loop's end: the
-  other items keep syncing.
+- **A failing step** comes as a refusal, not as the loop's end: the other items keep syncing.
 - **Writes** go through another `Store` on the same file, from the request or UI thread; the loop sees them like any
   change, with the source `Write`.
 
 **Upgrading a store file:** the three tables come with store format 4 (3 added `remigrate`, SDB-37); opening a format
-2 or 3 file creates them, empty, and its first call is `complete: true` from `Since::Now`, as for a new file. A format
+1 to 3 file creates them, empty, and its first call is `complete: true` from `Since::Now`, as for a new file. A format
 4 file is refused by an older sidedb (`NewerStoreFormat`), as every format change is: an older one would write without
 logging.
 
@@ -780,6 +783,12 @@ the timeout. An integration test: two stores on one file in two threads, one wai
 transport, waiting on what `changes` returns, never on time.
 
 **Untrusted input (§5):** nothing new is read from a remote; the log records what the merge already checked.
+
+**Built in SDB-35:** the log, the cursor, `changes`, `sync_through`, `sync_if_due`, the policy and its schedule, a
+failing step's refusal, and `Transport::last_commit` (the git transport's; `None` for the folder's). `changes` doesn't
+wait yet: with a timeout above zero it returns at once, the only difference being that a pending write waits for its
+delay. The wait, `watch` and `watching`, `Update` and `Notice` are SDB-36's. `SyncFailure` is the failure's time and
+the transport's message, without a kind.
 
 ## 4. Storage and keeping it small
 
