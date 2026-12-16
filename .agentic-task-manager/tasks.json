@@ -879,7 +879,7 @@
       "labels": [
         "release"
       ],
-      "description": "Publish sidedb 0.1.0, split out of SDB-11 (whose work, export, history and the docs, is done).\n\n## Steps\n1. Check that no commit to be pushed mentions Claude or an AI session (`git log origin/main..HEAD -i --grep=claude`); stop if one does.\n2. Push `main`, with the user's approval.\n3. Wait for CI to pass on Linux, macOS and Windows.\n4. `cargo publish --dry-run`, then `cargo publish`, with the user's approval.\n\n## Done when\n0.1.0 is on crates.io, with the maintainer's approval. Publishing can't be undone (a version can only be yanked).",
+      "description": "Publish sidedb 0.1.0 and sidedb-cli 0.1.0, split out of SDB-11 (whose work, export, history and the docs, is done).\n\n## Steps\n1. Check that no commit to be pushed mentions Claude or an AI session (`git log origin/main..HEAD -i --grep=claude`); stop if one does.\n2. Push `main`, with the user's approval.\n3. Wait for CI to pass on Linux, macOS and Windows.\n4. With the user's approval: `cargo publish --dry-run -p sidedb`, then `cargo publish -p sidedb`; then the same for `sidedb-cli`, which depends on the published `sidedb`.\n\n## Done when\nBoth crates are on crates.io, with the maintainer's approval. Publishing can't be undone (a version can only be yanked).\n",
       "requirements": [],
       "use_cases": [],
       "status": "todo",
@@ -894,10 +894,11 @@
         "01a27c42-3574-7555-8048-91b0b13eadc1"
       ],
       "files": [
-        "Cargo.toml"
+        "Cargo.toml",
+        "crates/sidedb-cli/Cargo.toml"
       ],
       "created_at": "2026-12-16T00:32:17Z",
-      "updated_at": "2026-12-16T00:32:17Z",
+      "updated_at": "2026-12-16T00:37:58Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [

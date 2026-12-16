@@ -1,0 +1,25 @@
+[package]
+name = "sidedb-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The sidedb command: a store's items as JSON, read without changing the store"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["crdt", "loro", "local-first", "cli"]
+categories = ["command-line-utilities", "database"]
+
+[[bin]]
+name = "sidedb"
+path = "src/main.rs"
+
+[dependencies]
+# Errors in applications (docs/guides/rust.md, Errors)
+anyhow = "1"
+# Argument parsing for CLIs (docs/guides/rust.md, Crates and modules): derive only, the default features otherwise
+clap = { version = "4.6", features = ["derive"] }
+sidedb = { version = "0.1.0", path = "../.." }
+
+[lints]
+workspace = true

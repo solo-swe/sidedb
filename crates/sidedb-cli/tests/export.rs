@@ -1,4 +1,4 @@
-//! `sidedb export --json` (S11, design §4.4): the binary, run as a user runs it.
+//! `sidedb export --json` (design §4.4): the binary, run as a user runs it.
 
 use std::process::Command;
 
@@ -50,9 +50,11 @@ fn a_store_is_exported_as_json_on_stdout() {
 
 #[test]
 fn wrong_arguments_print_the_usage() {
-    let cases: [&[&str]; 4] = [
+    let cases: [&[&str]; 6] = [
         &[],
         &["export"],
+        &["export", "items.sqlite"],
+        &["export", "--json"],
         &["export", "--yaml", "items.sqlite"],
         &["import", "--json", "items.sqlite"],
     ];
@@ -60,11 +62,29 @@ fn wrong_arguments_print_the_usage() {
         let output = sidedb(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("usage: sidedb export --json"),
-            "{args:?}"
+            String::from_utf8_lossy(&output.stderr).contains("Usage: sidedb"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(output.stdout.len(), 0, "{args:?}");
     }
+}
+
+#[test]
+fn help_and_version_are_printed() {
+    let help = sidedb(&["export", "--help"]);
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(
+        help.contains("--json") && help.contains("<STORE>"),
+        "{help}"
+    );
+    let version = sidedb(&["--version"]);
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8(version.stdout).unwrap(),
+        format!("sidedb {}\n", env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]
@@ -73,7 +93,12 @@ fn a_file_it_cant_read_fails_and_isnt_created() {
     let missing = dir.join("missing.sqlite");
     let output = sidedb(&["export", "--json", missing.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).starts_with("sidedb: "));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with(&format!("Error: opening {}", missing.display())),
+        "{stderr}"
+    );
+    assert_eq!(output.stdout.len(), 0);
     assert!(!missing.exists());
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -20,6 +20,9 @@ Written in American English, names, errors and comments alike: `labeled`, `cance
 
 - **One crate** until a second earns its place (a CLI, a separate transport with heavy dependencies), then a workspace
   under `crates/`.
+- **CLIs use `clap`** with its derive API, in their own crate (`crates/sidedb-cli`), so the library's users never
+  build it. Arguments are a `Parser` struct with a doc comment per argument (clap's `--help` shows them); clap's usage
+  errors exit with code 2, the command's own failures with 1 (an `anyhow` error returned from `main`: see Errors).
 - **Module files:** `foo.rs` next to a `foo/` directory, never `foo/mod.rs`.
 - **Visibility:** `pub` only for the crate's API (the design's §6); `pub(crate)` for the rest. The public API is kept
   small: what isn't public can change in any release.
@@ -45,8 +48,11 @@ The rules in [AGENTS.md](../../AGENTS.md) (Naming and types), as they apply in R
 
 ## Errors
 
-- Typed error enums with `thiserror`, one per area, with variants callers can act on (a refused blob, a replica too
-  far behind, a conflict on push). No `anyhow` in the library.
+- **Libraries use `thiserror`:** typed error enums, one per area, with variants callers can act on (a refused blob, a
+  replica too far behind, a conflict on push). No `anyhow` in a library.
+- **Applications use `anyhow`** (the CLI): `anyhow::Result`, with `.context(…)` saying what was being done (the file,
+  the step), and `main` returning it. Never a raw error printed by hand, and never a library error type extended for
+  an application's needs.
 - **No `unwrap`** outside tests. **`expect`** only for a proven invariant, with a message saying why it can't fail.
 - Errors are safe to print and log: no item text, no file contents.
 

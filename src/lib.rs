@@ -78,8 +78,8 @@
 //! # Reading without Loro
 //!
 //! [`Store::export`] writes every item as JSON: its fields, links and a summary of its history. The same comes out of
-//! the binary, `sidedb export --json <store file>`, which opens the file with [`Store::open_read_only`] and changes
-//! nothing in it. The format:
+//! the `sidedb export --json <store file>` command (the `sidedb-cli` crate), which opens the file with
+//! [`Store::open_read_only`] and changes nothing in it. The format:
 //!
 //! ```json
 //! {"sidedb_export":1,"items":[

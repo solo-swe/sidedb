@@ -1,11 +1,30 @@
-[package]
-name = "sidedb"
+# The library at the root; the command-line tool in its own crate, so the library's users never build clap
+[workspace]
+members = ["crates/sidedb-cli"]
+default-members = [".", "crates/sidedb-cli"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
-description = "A local-first item store: each item a Loro CRDT document, indexed in SQLite with full-text search, synced over git refs"
 license = "Apache-2.0"
 repository = "https://github.com/solo-swe/sidedb"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+
+[package]
+name = "sidedb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "A local-first item store: each item a Loro CRDT document, indexed in SQLite with full-text search, synced over git refs"
+license.workspace = true
+repository.workspace = true
 readme = "README.md"
 keywords = ["crdt", "loro", "git", "local-first", "sync"]
 categories = ["database"]
@@ -24,9 +43,5 @@ uuid = { version = "1", default-features = false, features = ["v7", "std"] }
 [profile.dev.package.libsqlite3-sys]
 opt-level = 3
 
-[lints.rust]
-unsafe_code = "forbid"
-
-[lints.clippy]
-all = { level = "deny", priority = -1 }
-pedantic = { level = "deny", priority = -1 }
+[lints]
+workspace = true

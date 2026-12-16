@@ -345,7 +345,8 @@ for debugging, and what an application's checks read against its schema.
 **As built (S11):**
 - `Store::export(out)` writes the JSON, item by item in creation order, deleted ones included. The format is in the
   crate's docs and is numbered (`sidedb_export: 1`).
-- The binary `sidedb export --json <file>` opens the file with `Store::open_read_only`. That needs no schema, never
+- The command `sidedb export --json <file>`, in its own crate (`crates/sidedb-cli`, with clap), opens the file with
+  `Store::open_read_only`. That needs no schema, never
   rebuilds the index and changes nothing in the file. Writes and syncs are refused with `Error::ReadOnly`.
 - `Store::history(id)` lists the item's commits from Loro's change metadata: peer, Lamport time, time, message,
   operation count, and whether the document was trimmed.
