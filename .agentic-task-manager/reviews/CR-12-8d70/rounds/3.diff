@@ -1,0 +1,164 @@
+diff --git a/README.md b/README.md
+index 453277f..95aa1bf 100644
+--- a/README.md
++++ b/README.md
+@@ -13,7 +13,7 @@ then push, pull and merge through a git ref or a shared folder.
+ An application that keeps its data next to a repository (tasks, reviews, notes) wants it to:
+ - **travel with the repository** without being in its working tree, its branches, its pull requests or its CI;
+ - **work offline,** on every machine, and merge when machines meet, with two people's concurrent edits both kept;
+-- **keep every item's history,** by whom and when;
++- **keep every item's history,** by whom and when, and go back to any earlier state;
+ - **stay fast as it grows,** without archiving finished items;
+ - **survive the application changing:** the people sharing the data upgrade on their own schedules, so for days or
+   weeks an old version and a new one edit the same items. Neither may erase what the other wrote, and the data has
+@@ -36,6 +36,10 @@ An application that keeps its data next to a repository (tasks, reviews, notes)
+   application's own rules, after every change and merge.
+ - **Sync goes through a transport:** a **git ref** outside `refs/heads/`, so a repository's data travels with it and
+   no branch rule or CI run applies, or a folder, for tests and replicas sharing a disk.
++- **Every push is a commit holding the whole database,** so the ref's history is the database's: `sidedb log` lists
++  it, `sidedb export --at <commit or tag>` reads any point, and `Store::revert_to` sets the data back to one with a
++  forward change that syncs like any edit (moving the ref back wouldn't: every replica would merge its newer changes
++  over it).
+ 
+ ## Use
+ 
+@@ -110,7 +114,8 @@ What happens, machine by machine:
+   from the task, the relation, the target and the version), so the merge holds one, and no conflict is reported.
+ 
+ **Version 3, the contract step, weeks later,** once nobody runs version 1: `version(3)`, without `writable_from`,
+-and a step that unsets `project`. From then on, a version 1 replica still reads every task but is refused
++and a step that unsets `project`. Tag the data ref first (`git tag tasks-before-v3 refs/tasks/data`): the tag is a
++backup you can read (`sidedb export --at tasks-before-v3`) and set the data back to (`Store::revert_to`). From then on, a version 1 replica still reads every task but is refused
+ (`Error::NewerItem`) when it writes one, and says to upgrade, so it can't write a field whose meaning has gone.
+ 
+ The rules a step keeps:
+diff --git a/docs/design.md b/docs/design.md
+index ec6d490..52f81ae 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -297,7 +297,8 @@ as a field; version 2 adds a link `in_project`, keeps the field in step, and is
+   `writable_from` 2 or lower.
+ - *Two applications on one store file* (a command and a server, one upgraded): the upgraded one migrates the file on
+   open; the other reads the migrated items, and writes them as the floor allows.
+-- *A bad step:* never rolled back; the next version's step repairs, from the item's history where it still has it.
++- *A bad step:* never rolled back; the next version's step repairs, from the item's history where it still has it, or
++  from a tag on the data ref made before the step (§4.5: tag before a contract step; `revert_to` it).
+   *A downgrade:* the items stay at their version, read, and written as the floor allows.
+ - An item of a kind the schema doesn't have is neither migrated nor refused by version: `put` refuses its kind
+   already.
+@@ -574,6 +575,94 @@ clone and finds its data through the refs, never a store file's path.
+   hosts keep for reviews and builds (GitHub's `refs/pull/`; GitLab's `refs/merge-requests/`, `refs/keep-around/`,
+   `refs/pipelines/`, `refs/environments/`; Gerrit's `refs/changes/`). Each is read with one `git ls-tree`.
+ 
++### 4.5 Going back in time
++
++Asked for in CR-12 (SDB-27's review): read the database as it was at a past point, and set it back to that point.
++
++**What's there already.** Every push adds a commit to the data ref, whose parent is the commit it fetched (§3.2), so
++the ref's history is the database's, one commit per push, by the author the application named. Each commit's tree is
++the whole database then: a full snapshot per item, readable alone. Trimming (§4.2) only makes newer blobs smaller, so
++the old commits keep their old blobs: git's history is a backup Loro's trimming never touches. A git tag on a commit
++names a point and keeps it alive (a forced rewrite of the remote ref would otherwise leave it to the server's gc).
++- *Granularity:* a push, not a write. Unpushed edits aren't in git. Within one item, Loro's own history has every
++  write back to the last trim (`Store::history`); setting one item back to a point in its own history uses the same
++  revert as below, with the past state from `LoroDoc::fork_at`, and is left for later.
++
++#### Reading a past state
++
++- `GitRepository::log(&db, limit) -> Vec<DataCommit>`: the ref's commits, newest first: the commit ID, its time, its
++  author, its message (the application's `with_message`, never item text) and the IDs of the items it changed. One
++  `git log --format=… -z --raw --no-renames <commit> -- items` call; `limit` caps it (100 by default in the command).
++- `GitRepository::database_at(&db, rev) -> GitDatabase`: the same database at `rev`, a commit ID or a tag name.
++  - The tag is resolved on the source the repository reads (§4.4's table): from the remote, fetched as
++    `refs/tags/<name>` by name on stdin, with no destination ref; offline, from the clone.
++  - A commit ID must be in the database's history (`git merge-base --is-ancestor`), so `--at` can't read another
++    ref's data by mistake. A tag may point anywhere, since naming one is choosing it, but its tree must hold
++    `store.json`, like any database.
++  - The `GitDatabase` it returns works with `export` as it is: an export at a point is `export(&database_at(…))`.
++- The command: `sidedb log [--db <ref>] [--limit N]`, and `sidedb export --at <commit or tag>`. Both write nothing,
++  like the rest of the command.
++
++#### Setting the database back
++
++Moving the ref back (`git push --force` of an old commit) doesn't work: every replica still holds the newer changes,
++and its next sync merges them over the old state and pushes them back (§5: Loro never loses a change it has seen).
++Going back is a **forward change**: one that makes each item what it was.
++
++```rust
++impl Store {
++    /// Writes, for each item in `ids` (all when `None`), the changes that make it what it was in `past`.
++    pub fn revert_to(&mut self, past: &PastState, ids: Option<&[ItemId]>) -> Result<RevertReport>;
++}
++impl GitRepository {
++    /// Every item of the database at that point, each checked as a sync checks it (§5).
++    pub fn past_state(&self, db: &GitDatabase) -> Result<PastState>;
++}
++```
++
++For each item, sidedb compares the past item `P` (read from its blob, never imported into the store's document) with
++the current one `C`, and writes the difference as one commit, `revert to <commit>`:
++- **Scalars:** set to `P`'s value, or unset if `P` lacks it.
++- **Text:** `LoroText::update` with `P`'s text, a diff that deletes and inserts only what changed, so a concurrent edit
++  elsewhere in the text survives the merge.
++- **Lists:** the entries `C` has and `P` lacks are deleted; `P`'s entries `C` lacks are inserted where they were, by a
++  diff of the two sequences of values (a deleted Loro entry can't come back, only an equal one). `Change` gains the
++  list delete this needs, for `revert_to` alone.
++- **Counters:** incremented by `P − C`, so concurrent increments still count.
++- **Links:** `C`'s links `P` lacks are removed; `P`'s links `C` lacks are added back under their own link IDs.
++- **The tombstone:** as in `P`. An item created after `P` gets one, so the revert can itself be undone: `restore`, or
++  a `revert_to` the commit the revert pushed.
++- **The schema version:** never set back: versions only accumulate (§2.6). If `P` is at a lower version than the kind,
++  sidedb runs the migration's steps from `P`'s version on the reverted item, in the same commit, so the result is `P`
++  in today's shape. A step's idempotence (§2.6) makes this safe.
++- **Fields the schema doesn't know** (a newer application's) are left as they are, and counted in the report: the
++  application can't write them.
++- **An item above the application's floor** (§2.6) is left alone and listed in the report (`NewerItem`).
++- **An item in `P` that the store lacks** (it never synced it) is imported as it was in `P`; nothing is set back.
++
++All of it is one transaction: the documents, the index, and the derive hook on every item changed. The application's
++next sync pushes the revert like any edit. A replica that edited concurrently merges as with any edit, and a scalar
++both sides wrote is a concurrent write, reported (§3.3).
++
++`RevertReport`: the items changed, those deleted (created since), those unchanged, those left alone as newer, and those
++whose unknown fields were kept.
++
++**Not in the command:** `sidedb` writes nothing (§4.4), and a revert needs the application's schema and hook. The
++application offers it (the task manager example: `tasks revert --git <clone> --to <commit or tag>`).
++
++**Before a contract step** (§2.6), tag the data ref: the tag is a readable backup, and `revert_to` it undoes a bad step
++in data, which the next version's step can then redo correctly.
++
++**Untrusted input:** the past blobs come from git like any other and get the same checks (§5): size, header, the item
++they claim to be. A `rev` from the user reaches git after `--end-of-options`, resolved with
++`git rev-parse --verify --end-of-options <rev>^{commit}`; a tag name is checked with `git check-ref-format` as
++`refs/tags/<name>`.
++
++**Tests** (SDB-32, SDB-33): unit tests with the scripted git for `log`, `database_at` (a commit in the history, one
++outside it, a tag, a tag without `store.json`, a malformed `rev`) and `past_state`; `revert_to` for each value type,
++each case above, and a revert undone; integration on real git: a revert synced to a second replica that edited
++concurrently, both converging, and `sidedb log` and `export --at` on a real clone.
++
+ ## 5. Security
+ 
+ - **A new place data comes from:** the remote's ref, written by anyone with push rights, without a pull request anyone
+@@ -616,6 +705,10 @@ clone and finds its data through the refs, never a store file's path.
+   an older application write an item, or stop one, which anyone who can push can do to the item's fields anyway. Migrations are the application's code,
+   run on items from the remote: a step gets the item as data, and what it writes is checked against the schema like
+   any change.
++- **Past states** (§4.5): `log`, `database_at` and `past_state` read old commits of the ref, and a tag the user names.
++  The blobs get the same checks as a sync's; a `rev` reaches git after `--end-of-options`, and a tag name is checked
++  as a ref name. A commit ID must be in the database's history. `revert_to` writes forward changes only: it never
++  moves or forces a ref.
+ - **A document stored under another item's name** is refused: its `id` is read from the document alone before it's
+   merged, since merged into ours it would be a concurrent write ours could win, unseen (found in S2).
+ - **One bad item doesn't stop a sync:** it's refused and reported, the others merge, and it isn't pushed over, since
+@@ -634,7 +727,8 @@ clone and finds its data through the refs, never a store file's path.
+   As built (S11), also `Store::open_read_only`, `derived`, `events`, `event_counts` and `trim`; and (SDB-21)
+   `GitRepository` with `databases` and `export`, which read a git ref's database without a store (§4.4). And
+   (SDB-28, SDB-29) `KindSchema::version` and `writable_from`, `Hook::migrate`, `Item::schema_version`, `Commit::schema_version`, and the
+-  errors `NewerItem` and `MigrationWrite` (§2.6).
++  errors `NewerItem` and `MigrationWrite` (§2.6). And (SDB-32, SDB-33) `GitRepository::log`, `database_at` and
++  `past_state`, and `Store::revert_to` (§4.5).
+ - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
+ 
+ ## 7. Implementation, in order

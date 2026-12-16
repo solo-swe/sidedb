@@ -175,3 +175,38 @@
     - One line in §2.6 now: "Before a contract step, tag the data ref; the tag is a readable backup."
 
     Should I add the two backlog tasks and the line? Or do you want reading at a point in time in 0.1? It's the smaller of the two.
+    - **Hakan Serce** · 2026-12-16T06:16:44Z · c9
+      these should be part of SDB-27 design and implementation tasks for this sprint. Both of them.
+      - **claude:dfa9ff76** · 2026-12-16T06:18:48Z · c10
+        Done: round 3 (commit 4d0245d) adds [§4.5 Going back in time](docs/design.md#45-going-back-in-time), and two tasks in the 0.1 sprint. The release depends on both.
+
+        **The design, in short**
+        - **Reading:**
+          - `GitRepository::log`: the ref's commits, with time, author, message and the items each changed.
+          - `GitRepository::database_at(db, commit or tag)`: a commit must be in the database's history; a tag may point anywhere but must hold a database.
+          - An export at a point is the existing `export` on that `GitDatabase`.
+          - Command: `sidedb log` and `sidedb export --at <commit or tag>`. Both write nothing.
+        - **Setting back:** `Store::revert_to(past_state, ids)`. It writes a forward change, one commit per item, never a moved ref: a forced ref would be merged over by every replica holding newer changes. For each item it compares the past item with the current one:
+          - scalars are set or unset;
+          - text goes through `LoroText::update`, a diff, so a concurrent edit elsewhere in the text survives;
+          - list entries are diffed by value, since a deleted entry can't come back, only an equal one;
+          - counters change by the difference;
+          - links are removed or added back under their own IDs;
+          - an item created since gets a tombstone.
+        - **Migrations:** versions are never set back. If the past item is at an older version, the migration's steps run on the reverted item in the same commit, so the result is the past state in today's shape.
+        - **What it leaves alone:** fields the schema doesn't know (counted in the report), and items above the floor (listed).
+        - **A revert can be undone** with another `revert_to`, to the commit the revert pushed.
+        - **Where it lives:** in the library, not in the `sidedb` command, which never writes. The task manager example gets `tasks revert --to <commit or tag>`.
+        - **Before a contract step, tag the data ref.** This is in §2.6's bad-step scenario and in the README's example.
+        - **Security:** past blobs get the sync's checks; `rev` goes after `--end-of-options`; tag names are checked as refs. All of this is in §5.
+
+        **README:** "Why" now includes going back to an earlier state. "How" has a bullet on the ref's history as the database's history. The "Changing the schema" example tags the ref before version 3.
+
+        **Tasks**
+        - **SDB-32** Reading a database at a commit or a tag, and its log. It runs after this design.
+        - **SDB-33** `Store::revert_to`. It runs after SDB-32 and SDB-29, since it reuses the migration steps. Its tests:
+          - unit tests per value type and case;
+          - on real git, a revert synced against a replica that edited concurrently;
+          - a property test: a revert to any point converges.
+
+        One choice to check: **per-item undo from Loro's own history** (one item, back to any single write, not just to a push) would reuse the same revert with `LoroDoc::fork_at`. I've left it for later, as §4.5 says. Tell me if you want it in too.
