@@ -221,7 +221,21 @@ model::schema().lens(Lens::new().rename_field("task", "due", "deadline"))
 
 sidedb never rewrites a task for a new version: each build reads every task at its own version, through the lenses,
 and writes it at that version, so an older build and a newer one share the tasks and go on writing them.
-`sidedb setschema` adds a version to a database with no application at all.
+
+The same change from the command line, with no application at all: the lens goes in a JSON file, and `sidedb
+setschema` adds it to the database by its name, `tasks`.
+
+```sh
+echo '{"lens": [{"op": "rename_field", "kind": "task", "from": "due", "to": "deadline"}]}' > deadline.json
+sidedb setschema tasks deadline.json  # set the schema of tasks: version 15cc4074…, shared by its next sync
+sidedb export --json                  # … "fields":{"deadline":"2026-12-31", … "title":"Pay rent"} …
+t list                                # [ ] 218a8129  p4  2026-12-31  Pay rent
+```
+
+`sidedb` reads at the database's latest version, so it shows `deadline`. This build of `t` still reads and writes
+`due`: its schema is version 1, and an application changes its own version only in its code, with the `.lens(...)`
+above. A build with that lens opens the same database at the version `setschema` added (it is the same lens, so the
+same version), and sees `deadline` too.
 
 A rule a lens can't say is the application's to apply when it reads. Earlier builds of the example kept labels as
 typed; this one keeps them in lower case, so `@Bills` and `@bills` are one label, and it reads a task's labels that

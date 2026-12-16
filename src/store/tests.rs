@@ -1440,6 +1440,9 @@ fn a_schema_change_adds_a_version_after_its_parent() {
     assert_eq!(chain(&store).heads(), std::slice::from_ref(&id));
     // This store stays at its own version
     assert_eq!(store.schema_version(), Some(&first));
+    // An application whose code has the same lens is at the same version, and adds nothing
+    let built = Store::in_memory(first_version().lens(lens.clone())).unwrap();
+    assert_eq!(built.schema_version(), Some(&id));
     // The same change again is the same version: nothing new
     assert_eq!(
         store
