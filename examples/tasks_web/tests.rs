@@ -1,0 +1,611 @@
+//! The web app's JSON, its checks and its API on a store in memory (`cargo test --example tasks_web`). The built
+//! server, called over HTTP, is in `tests/example_tasks_web.rs`.
+
+use sidedb::Store;
+
+use crate::api::{self, Response};
+use crate::json::Json;
+use crate::model::{self, Date};
+
+const NOW: i64 = 1_765_000_000_000;
+
+fn store() -> Store {
+    Store::in_memory(model::schema()).unwrap()
+}
+
+/// Calls the API, and returns the status and the body parsed
+fn call(store: &mut Store, method: &str, url: &str, body: &str) -> (u16, Json) {
+    let response = api::handle(store, method, url, body.as_bytes(), NOW);
+    let parsed = Json::parse(&response.body)
+        .unwrap_or_else(|e| panic!("{method} {url}: {e}: {}", response.body));
+    (response.status, parsed)
+}
+
+fn ok(store: &mut Store, method: &str, url: &str, body: &str) -> Json {
+    let (status, json) = call(store, method, url, body);
+    assert!(
+        status == 200 || status == 201,
+        "{method} {url} {body}: {status} {json}"
+    );
+    json
+}
+
+/// The error a refused call answers, with its status
+fn refused(store: &mut Store, method: &str, url: &str, body: &str) -> (u16, String) {
+    let (status, json) = call(store, method, url, body);
+    assert!(status >= 400, "{method} {url} {body}: {status} {json}");
+    let message = json.get("error").and_then(Json::as_str).unwrap();
+    (status, message.to_owned())
+}
+
+fn field<'a>(json: &'a Json, key: &str) -> &'a str {
+    json.get(key)
+        .and_then(Json::as_str)
+        .unwrap_or_else(|| panic!("no {key} in {json}"))
+}
+
+fn titles(json: &Json) -> Vec<String> {
+    let Some(Json::Array(tasks)) = json.get("tasks") else {
+        panic!("no tasks in {json}")
+    };
+    tasks.iter().map(|t| field(t, "title").to_owned()).collect()
+}
+
+#[test]
+fn json_reads_what_it_writes_and_refuses_what_isnt_json() {
+    for text in [
+        "null",
+        "true",
+        "false",
+        "0",
+        "-12",
+        "3.5",
+        "1e3",
+        "-2.5E-3",
+        "\"\"",
+        "\"a \\\"quoted\\\" word\"",
+        "[]",
+        "[1,[2,[]],{}]",
+        "{\"a\":1,\"b\":[\"x\",null],\"c\":{\"d\":false}}",
+    ] {
+        let value = Json::parse(text).unwrap();
+        assert_eq!(Json::parse(&value.to_string()).unwrap(), value, "{text}");
+    }
+    assert_eq!(
+        Json::parse(" { \"a\" : [ 1 , 2 ] } ").unwrap().to_string(),
+        "{\"a\":[1,2]}"
+    );
+    assert_eq!(
+        Json::parse(r#""\n\t\r\b\f\/\\ \u00e9 \ud83d\ude00""#).unwrap(),
+        Json::from("\n\t\r\u{8}\u{c}/\\ é 😀")
+    );
+    // Written so that it's safe inside a page's script, and a control character is escaped
+    assert_eq!(
+        Json::from("</script>&\u{1}\u{2028}").to_string(),
+        r#""\u003c/script\u003e\u0026\u0001\u2028""#
+    );
+    assert_eq!(Json::Number(f64::NAN).to_string(), "null");
+    assert_eq!(Json::from(Some(3_i64)).to_string(), "3");
+    assert_eq!(Json::from(None::<String>).to_string(), "null");
+    // The last of a repeated key
+    assert_eq!(
+        Json::parse("{\"a\":1,\"a\":2}").unwrap().get("a"),
+        Some(&Json::Number(2.0))
+    );
+    assert_eq!(Json::Null.get("a"), None);
+    for (text, whole) in [
+        ("2", Some(2)),
+        ("-7", Some(-7)),
+        ("2.5", None),
+        ("1e300", None),
+        ("\"2\"", None),
+    ] {
+        assert_eq!(Json::parse(text).unwrap().as_i64(), whole, "{text}");
+    }
+    let deep = format!("{}{}", "[".repeat(33), "]".repeat(33));
+    let at_limit = format!("{}{}", "[".repeat(32), "]".repeat(32));
+    assert!(Json::parse(&at_limit).is_ok());
+    for wrong in [
+        "",
+        " ",
+        "nul",
+        "tru",
+        "01x",
+        "-",
+        "1.",
+        "1e",
+        ".5",
+        "+1",
+        "1e999",
+        "\"open",
+        "\"a\u{1}b\"",
+        "\"\\x\"",
+        "\"\\u12\"",
+        "\"\\ud83d\"",
+        "\"\\ud83d\\u0041\"",
+        "\"\\udc00\"",
+        "\"\\",
+        "[1,]",
+        "[1 2]",
+        "{\"a\"}",
+        "{\"a\":1,}",
+        "{a:1}",
+        "{\"a\":1 \"b\":2}",
+        "[",
+        "{",
+        "1 2",
+        "@",
+        &deep,
+    ] {
+        assert!(Json::parse(wrong).is_err(), "{wrong:?}");
+    }
+}
+
+#[test]
+fn a_request_another_site_could_send_is_refused() {
+    let json = Some("application/json; charset=utf-8");
+    for (method, host, content_type, allowed) in [
+        ("GET", Some("127.0.0.1:8080"), None, true),
+        ("GET", Some("localhost:8080"), None, true),
+        ("GET", Some("LOCALHOST:8080"), None, true),
+        ("POST", Some("127.0.0.1:8080"), json, true),
+        (
+            "PATCH",
+            Some("127.0.0.1:8080"),
+            Some("Application/JSON"),
+            true,
+        ),
+        ("GET", None, None, false),
+        ("GET", Some("evil.example:8080"), None, false),
+        ("GET", Some("127.0.0.1:9090"), None, false),
+        ("GET", Some("127.0.0.1"), None, false),
+        ("POST", Some("127.0.0.1:8080"), None, false),
+        ("POST", Some("127.0.0.1:8080"), Some("text/plain"), false),
+        (
+            "DELETE",
+            Some("127.0.0.1:8080"),
+            Some("application/x-www-form-urlencoded"),
+            false,
+        ),
+        (
+            "POST",
+            Some("127.0.0.1:8080"),
+            Some("application/jsonx"),
+            false,
+        ),
+    ] {
+        let checked = api::check_origin(method, host, content_type, 8080);
+        assert_eq!(
+            checked.is_ok(),
+            allowed,
+            "{method} {host:?} {content_type:?}"
+        );
+        if let Err(refusal) = checked {
+            assert!(
+                refusal.status == 403 || refusal.status == 415,
+                "{refusal:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_body_is_read_up_to_its_limit() {
+    for (len, read) in [
+        (0, true),
+        (10, true),
+        (api::MAX_BODY, true),
+        (api::MAX_BODY + 1, false),
+    ] {
+        let body = vec![b'x'; len];
+        assert_eq!(
+            api::read_body(body.as_slice()).unwrap().is_some(),
+            read,
+            "{len}"
+        );
+    }
+}
+
+#[test]
+fn tasks_are_added_listed_by_view_and_found() {
+    let mut store = store();
+    let home = ok(
+        &mut store,
+        "POST",
+        "/api/projects",
+        r##"{"name": "Home", "color": "#db4035"}"##,
+    );
+    let home_id = field(&home, "id").to_owned();
+    let today = Date::today();
+    let add = |store: &mut Store, body: String| ok(store, "POST", "/api/tasks", &body);
+    let rent = add(
+        &mut store,
+        format!(
+            r#"{{"title": "Pay rent", "project": "{home_id}", "priority": 1, "due": "{}", "labels": ["bills"]}}"#,
+            today.plus_days(3)
+        ),
+    );
+    add(
+        &mut store,
+        format!(
+            r#"{{"title": "Late bill", "due": "{}"}}"#,
+            today.plus_days(-1)
+        ),
+    );
+    add(
+        &mut store,
+        r#"{"title": "Read", "description": "the design, slowly"}"#.to_owned(),
+    );
+    let sub = add(
+        &mut store,
+        format!(
+            r#"{{"title": "Find the lease", "parent": "{}"}}"#,
+            field(&rent, "id")
+        ),
+    );
+
+    assert_eq!(field(&rent, "title"), "Pay rent");
+    assert_eq!(rent.get("priority"), Some(&Json::Number(1.0)));
+    assert_eq!(rent.get("labels"), Some(&Json::from(vec!["bills"])));
+    assert_eq!(field(&rent, "project"), home_id);
+    assert_eq!(field(&rent, "short").len(), 8);
+    assert_eq!(field(&sub, "parent"), field(&rent, "id"));
+
+    let list = |store: &mut Store, query: &str| {
+        titles(&ok(store, "GET", &format!("/api/tasks{query}"), ""))
+    };
+    // By due date, none last; then priority; then creation
+    assert_eq!(
+        list(&mut store, ""),
+        ["Late bill", "Pay rent", "Read", "Find the lease"]
+    );
+    assert_eq!(list(&mut store, "?view=all"), list(&mut store, ""));
+    assert_eq!(
+        list(&mut store, "?view=inbox"),
+        ["Late bill", "Read", "Find the lease"]
+    );
+    assert_eq!(list(&mut store, "?view=today"), ["Late bill"]);
+    assert_eq!(list(&mut store, "?view=upcoming"), ["Pay rent"]);
+    assert_eq!(
+        list(&mut store, &format!("?project={home_id}")),
+        ["Pay rent"]
+    );
+    assert_eq!(list(&mut store, "?label=bills"), ["Pay rent"]);
+    assert_eq!(list(&mut store, "?label="), list(&mut store, ""));
+    assert_eq!(list(&mut store, "?q=slowly"), ["Read"]);
+    assert_eq!(list(&mut store, "?q=the+design"), ["Read"]);
+    assert_eq!(list(&mut store, "?q=%22the%20design%22"), ["Read"]);
+    assert_eq!(list(&mut store, "?q=read&view=today"), Vec::<String>::new());
+    assert_eq!(list(&mut store, "?q=+"), list(&mut store, ""));
+
+    // A task in full: its subtasks, and how many are open
+    let shown = ok(
+        &mut store,
+        "GET",
+        &format!("/api/tasks/{}", field(&rent, "id")),
+        "",
+    );
+    assert_eq!(shown.get("open_subtasks"), Some(&Json::Number(1.0)));
+    let Some(Json::Array(subtasks)) = shown.get("subtasks") else {
+        panic!("{shown}")
+    };
+    assert_eq!(field(&subtasks[0], "title"), "Find the lease");
+
+    // Projects and labels, with their open tasks
+    let projects = ok(&mut store, "GET", "/api/projects", "");
+    assert_eq!(projects.get("inbox"), Some(&Json::Number(3.0)));
+    let Some(Json::Array(projects)) = projects.get("projects") else {
+        panic!()
+    };
+    assert_eq!(field(&projects[0], "name"), "Home");
+    assert_eq!(field(&projects[0], "color"), "#db4035");
+    assert_eq!(projects[0].get("open"), Some(&Json::Number(1.0)));
+    assert_eq!(
+        ok(&mut store, "GET", "/api/labels", "").to_string(),
+        r#"{"labels":[{"name":"bills","open":1}]}"#
+    );
+    let gray = ok(&mut store, "POST", "/api/projects", r#"{"name": "Work"}"#);
+    assert_eq!(field(&gray, "color"), "#808080");
+}
+
+#[test]
+fn a_task_is_updated_completed_reopened_removed_and_restored() {
+    let mut store = store();
+    let work = ok(&mut store, "POST", "/api/projects", r#"{"name": "Work"}"#);
+    let task = ok(
+        &mut store,
+        "POST",
+        "/api/tasks",
+        r#"{"title": "Draft", "due": "2030-01-02", "labels": ["a", "b"], "priority": 3}"#,
+    );
+    let url = format!("/api/tasks/{}", field(&task, "id"));
+
+    let updated = ok(
+        &mut store,
+        "PATCH",
+        &url,
+        &format!(
+            r#"{{"title": "Final", "description": "more", "project": "{}", "labels": ["b", "c"], "priority": 2}}"#,
+            field(&work, "id")
+        ),
+    );
+    assert_eq!(field(&updated, "title"), "Final");
+    assert_eq!(field(&updated, "description"), "more");
+    assert_eq!(field(&updated, "project"), field(&work, "id"));
+    assert_eq!(updated.get("labels"), Some(&Json::from(vec!["b", "c"])));
+    assert_eq!(updated.get("priority"), Some(&Json::Number(2.0)));
+    // What a patch leaves out stays
+    assert_eq!(field(&updated, "due"), "2030-01-02");
+    // null clears what may be empty
+    let cleared = ok(
+        &mut store,
+        "PATCH",
+        &url,
+        r#"{"due": null, "project": null, "labels": []}"#,
+    );
+    assert_eq!(cleared.get("due"), Some(&Json::Null));
+    assert_eq!(cleared.get("project"), Some(&Json::Null));
+    assert_eq!(cleared.get("labels"), Some(&Json::Array(vec![])));
+    assert_eq!(field(&cleared, "title"), "Final");
+
+    let done = ok(&mut store, "POST", &format!("{url}/complete"), "");
+    assert_eq!(done.get("done"), Some(&Json::Bool(true)));
+    assert_eq!(done.get("completed_at"), Some(&Json::from(NOW)));
+    assert_eq!(
+        titles(&ok(&mut store, "GET", "/api/tasks", "")),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        titles(&ok(&mut store, "GET", "/api/tasks?done=true", "")),
+        ["Final"]
+    );
+    let open = ok(&mut store, "POST", &format!("{url}/reopen"), "");
+    assert_eq!(open.get("done"), Some(&Json::Bool(false)));
+    assert_eq!(open.get("completed_at"), Some(&Json::Null));
+
+    let removed = ok(&mut store, "DELETE", &url, "");
+    assert_eq!(removed.get("removed"), Some(&Json::Bool(true)));
+    assert_eq!(
+        titles(&ok(&mut store, "GET", "/api/tasks", "")),
+        Vec::<String>::new()
+    );
+    let restored = ok(&mut store, "POST", &format!("{url}/restore"), "");
+    assert_eq!(restored.get("removed"), Some(&Json::Bool(false)));
+    assert_eq!(titles(&ok(&mut store, "GET", "/api/tasks", "")), ["Final"]);
+}
+
+#[test]
+fn what_isnt_allowed_is_refused_with_its_status_and_why() {
+    let mut store = store();
+    let task = ok(&mut store, "POST", "/api/tasks", r#"{"title": "One"}"#);
+    let id = field(&task, "id").to_owned();
+    let url = format!("/api/tasks/{id}");
+    let project = ok(&mut store, "POST", "/api/projects", r#"{"name": "Home"}"#);
+    let unknown = "01a27d37-f8bb-7372-9247-b95c19dc4be9";
+
+    for (method, url, body, status, says) in [
+        // Paths and methods
+        ("GET", "/nowhere", "", 404, "no such path"),
+        ("GET", "/api/tasks/x/y/z", "", 404, "no such path"),
+        ("PUT", "/api/tasks", "", 405, "PUT isn't allowed"),
+        ("POST", "/", "", 405, "isn't allowed"),
+        ("GET", &format!("{url}/complete"), "", 405, "isn't allowed"),
+        // IDs
+        ("GET", "/api/tasks/abc", "", 400, "is no task ID"),
+        ("GET", &format!("/api/tasks/{unknown}"), "", 404, "no task"),
+        (
+            "GET",
+            &format!("/api/tasks/{}", field(&project, "id")),
+            "",
+            404,
+            "no task",
+        ),
+        (
+            "POST",
+            &format!("/api/tasks/{unknown}/complete"),
+            "",
+            404,
+            "no task",
+        ),
+        ("GET", "/api/tasks?project=abc", "", 400, "is no project ID"),
+        (
+            "GET",
+            &format!("/api/tasks?project={unknown}"),
+            "",
+            400,
+            "no project",
+        ),
+        ("GET", "/api/tasks?view=week", "", 400, "no view"),
+        ("GET", "/api/tasks?sort=due", "", 400, "unknown parameter"),
+        ("GET", "/api/tasks?q=%22open", "", 400, "searching"),
+        // Bodies
+        ("POST", "/api/tasks", "", 400, "malformed JSON"),
+        ("POST", "/api/tasks", "[1]", 400, "must be a JSON object"),
+        (
+            "POST",
+            "/api/tasks",
+            "{\"title\": \"x\"",
+            400,
+            "malformed JSON",
+        ),
+        (
+            "POST",
+            "/api/tasks",
+            r#"{"titel": "x"}"#,
+            400,
+            "unknown field \"titel\"",
+        ),
+        ("POST", "/api/tasks", r#"{}"#, 400, "needs a title"),
+        (
+            "POST",
+            "/api/tasks",
+            r#"{"title": "  "}"#,
+            400,
+            "needs a title",
+        ),
+        (
+            "POST",
+            "/api/tasks",
+            r#"{"title": 3}"#,
+            400,
+            "title must be a string",
+        ),
+        (
+            "POST",
+            "/api/tasks",
+            r#"{"title": "x", "priority": 5}"#,
+            400,
+            "priority",
+        ),
+        (
+            "POST",
+            "/api/tasks",
+            r#"{"title": "x", "priority": 1.5}"#,
+            400,
+            "whole number",
+        ),
+        (
+            "POST",
+            "/api/tasks",
+            r#"{"title": "x", "priority": "1"}"#,
+            400,
+            "whole number",
+        ),
+        (
+            "POST",
+            "/api/tasks",
+            r#"{"title": "x", "due": "2026-02-30"}"#,
+            400,
+            "no day of the calendar",
+        ),
+        (
+            "POST",
+            "/api/tasks",
+            r#"{"title": "x", "due": 3}"#,
+            400,
+            "due must be a string",
+        ),
+        (
+            "POST",
+            "/api/tasks",
+            r#"{"title": "x", "labels": "a"}"#,
+            400,
+            "list of strings",
+        ),
+        (
+            "POST",
+            "/api/tasks",
+            r#"{"title": "x", "labels": [1]}"#,
+            400,
+            "list of strings",
+        ),
+        (
+            "POST",
+            "/api/tasks",
+            &format!(r#"{{"title": "x", "project": "{unknown}"}}"#),
+            400,
+            "no project",
+        ),
+        (
+            "POST",
+            "/api/tasks",
+            &format!(r#"{{"title": "x", "parent": "{unknown}"}}"#),
+            400,
+            "no task",
+        ),
+        ("PATCH", &url, r#"{"done": true}"#, 400, "unknown field"),
+        ("PATCH", &url, r#"{"title": ""}"#, 400, "needs a title"),
+        ("PATCH", &url, r#"{"due": 1}"#, 400, "string or null"),
+        (
+            "PATCH",
+            &url,
+            r#"{"project": "abc"}"#,
+            400,
+            "is no project ID",
+        ),
+        (
+            "POST",
+            "/api/projects",
+            r##"{"color": "#ffffff"}"##,
+            400,
+            "needs a name",
+        ),
+        (
+            "POST",
+            "/api/projects",
+            r#"{"name": "home"}"#,
+            400,
+            "already",
+        ),
+        (
+            "POST",
+            "/api/projects",
+            r#"{"name": "X", "color": "red"}"#,
+            400,
+            "is no color",
+        ),
+        (
+            "POST",
+            "/api/projects",
+            r##"{"name": "X", "color": "#12345"}"##,
+            400,
+            "is no color",
+        ),
+        (
+            "POST",
+            "/api/projects",
+            r##"{"name": "X", "color": "#1234567"}"##,
+            400,
+            "is no color",
+        ),
+        (
+            "POST",
+            "/api/projects",
+            r##"{"name": "X", "color": "#12345g"}"##,
+            400,
+            "is no color",
+        ),
+    ] {
+        let (got, message) = refused(&mut store, method, url, body);
+        assert_eq!(got, status, "{method} {url} {body}: {message}");
+        assert!(
+            message.contains(says),
+            "{method} {url} {body}: {message:?} lacks {says:?}"
+        );
+    }
+    // A body that isn't UTF-8
+    let response = api::handle(&mut store, "POST", "/api/tasks", &[0xff, 0xfe], NOW);
+    assert_eq!(response.status, 400);
+    assert!(response.body.contains("UTF-8"), "{}", response.body);
+    // Nothing refused was written
+    assert_eq!(titles(&ok(&mut store, "GET", "/api/tasks", "")), ["One"]);
+}
+
+#[test]
+fn the_page_is_html_and_errors_are_json() {
+    let mut store = store();
+    let page = api::handle(&mut store, "GET", "/", b"", NOW);
+    assert_eq!(
+        (page.status, page.content_type),
+        (200, "text/html; charset=utf-8")
+    );
+    assert!(page.body.starts_with("<!DOCTYPE html>"));
+    assert_eq!(
+        Response::error(404, "x"),
+        Response {
+            status: 404,
+            content_type: "application/json",
+            body: r#"{"error":"x"}"#.to_owned()
+        }
+    );
+    // A query string that doesn't decode to UTF-8 is left out; a lone % stays as it is
+    assert_eq!(
+        titles(&ok(&mut store, "GET", "/api/tasks?q=%ff", "")),
+        Vec::<String>::new()
+    );
+    let (status, message) = refused(&mut store, "GET", "/api/tasks?view=%zz", "");
+    assert_eq!(status, 400);
+    assert!(message.contains("\"%zz\""), "{message}");
+    let (_, message) = refused(&mut store, "GET", "/api/tasks?view=a%", "");
+    assert!(message.contains("\"a%\""), "{message}");
+}

@@ -67,7 +67,6 @@ fn titles(listing: &str) -> Vec<String> {
         .collect()
 }
 
-
 fn session(bin: &Path, dir: &Path, name: &str) -> Session {
     Session {
         bin: bin.to_path_buf(),
