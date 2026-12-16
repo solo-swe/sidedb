@@ -18,6 +18,7 @@ pub(crate) use chain::{KindDecl, SchemaChain, VersionEntry};
 pub use chain::{MalformedVersionId, SchemaChange, VersionId};
 pub use lens::{Lens, Mapping};
 
+use crate::expression::{self, Expression, KindRules};
 use crate::{Error, Hook, Item, ItemId, Result, Scalar, Value};
 
 /// The application's name for what an item is (atm: `task`, `review`): set when the item is created, never changed.
@@ -144,8 +145,74 @@ pub struct KindSchema {
     pub(crate) indexed: BTreeSet<String>,
     pub(crate) searched: BTreeSet<String>,
     pub(crate) derived: BTreeSet<String>,
+    /// The derived fields sidedb computes itself, by name: each one's CEL expression. Each is in `derived` too.
+    pub(crate) expressions: BTreeMap<String, String>,
+    /// The events sidedb derives itself, by the event's kind.
+    pub(crate) events: BTreeMap<String, EventRule>,
     /// The name its items record, which a rename keeps; `None` until a version resolves it.
     pub(crate) key: Option<Kind>,
+}
+
+/// An event sidedb derives for an item (ADR-005): when `when`, a CEL expression, is true, an event at `time`, an
+/// integer expression, with `what` and `actor` when they give strings. The [schema guide] says what an expression
+/// reads.
+///
+/// [schema guide]: https://github.com/solo-swe/sidedb/blob/main/docs/SideDBSchemaGuide.md#derived-fields-and-events
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventRule {
+    pub(crate) when: String,
+    pub(crate) time: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) what: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) actor: Option<String>,
+}
+
+impl EventRule {
+    #[must_use]
+    pub fn new(when: impl Into<String>, time: impl Into<String>) -> Self {
+        Self {
+            when: when.into(),
+            time: time.into(),
+            what: None,
+            actor: None,
+        }
+    }
+
+    /// What happened, as the event's text.
+    #[must_use]
+    pub fn what(mut self, what: impl Into<String>) -> Self {
+        self.what = Some(what.into());
+        self
+    }
+
+    /// Who did it.
+    #[must_use]
+    pub fn actor(mut self, actor: impl Into<String>) -> Self {
+        self.actor = Some(actor.into());
+        self
+    }
+
+    /// Its expressions, by the part each is.
+    pub(crate) fn sources(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("when", Some(&self.when)),
+            ("time", Some(&self.time)),
+            ("what", self.what.as_ref()),
+            ("actor", self.actor.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(part, source)| Some((part, source?.as_str())))
+    }
+
+    /// Why one of its expressions is refused, by its part.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        for (part, source) in self.sources() {
+            Expression::check(source).map_err(|reason| format!("{part}: {reason}"))?;
+        }
+        Ok(())
+    }
 }
 
 impl KindSchema {
@@ -191,6 +258,36 @@ impl KindSchema {
     pub fn derived(mut self, field: impl Into<String>) -> Self {
         self.derived.insert(field.into());
         self
+    }
+
+    /// A field sidedb derives itself, from `expression` in CEL (ADR-005), wherever the database is opened: as
+    /// [`KindSchema::derived`], with no [`Hook`]. The [schema guide] says what an expression reads.
+    ///
+    /// [schema guide]: https://github.com/solo-swe/sidedb/blob/main/docs/SideDBSchemaGuide.md#derived-fields-and-events
+    #[must_use]
+    pub fn derived_as(mut self, field: impl Into<String>, expression: impl Into<String>) -> Self {
+        let field = field.into();
+        self.derived.insert(field.clone());
+        self.expressions.insert(field, expression.into());
+        self
+    }
+
+    /// An event sidedb derives for the kind's items, named `kind`, by `rule`.
+    #[must_use]
+    pub fn event(mut self, kind: impl Into<String>, rule: EventRule) -> Self {
+        self.events.insert(kind.into(), rule);
+        self
+    }
+
+    /// Why one of its expressions is refused: the field's or event's name, and the reason.
+    pub(crate) fn check_expressions(&self) -> Result<(), (String, String)> {
+        for (field, source) in &self.expressions {
+            Expression::check(source).map_err(|reason| (field.clone(), reason))?;
+        }
+        for (name, rule) in &self.events {
+            rule.check().map_err(|reason| (name.clone(), reason))?;
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -292,8 +389,10 @@ pub struct Schema {
     version: Option<VersionId>,
     /// The versions it declares, first to last.
     entries: Vec<(VersionId, VersionEntry)>,
-    /// Why a lens was refused, when one was.
-    refused: Option<(String, usize, String)>,
+    /// Why a lens or an expression was refused, when one was.
+    refused: Option<SchemaRefusal>,
+    /// The expressions at [`Schema::version`], compiled, by kind name: kinds with none are left out.
+    rules: BTreeMap<Kind, KindRules>,
     /// Each kind's name by the name its items record.
     by_key: BTreeMap<Kind, Kind>,
     /// What a dropped field reads as for an older version, by the kind's and the field's physical names.
@@ -361,16 +460,37 @@ impl Schema {
         self.stored
     }
 
-    /// The versions it declares, first to last, or why one of its lenses is refused.
+    /// The versions it declares, first to last, or why one of its lenses or expressions is refused.
     pub(crate) fn entries(&self) -> Result<&[(VersionId, VersionEntry)]> {
         match &self.refused {
-            Some((version, op, reason)) => Err(Error::LensRefused {
+            Some(SchemaRefusal::Lens {
+                version,
+                op,
+                reason,
+            }) => Err(Error::LensRefused {
                 version: version.clone(),
                 op: *op,
                 reason: reason.clone(),
             }),
+            Some(SchemaRefusal::Expression { kind, name, reason }) => {
+                Err(Error::ExpressionRefused {
+                    kind: kind.clone(),
+                    name: name.clone(),
+                    reason: reason.clone(),
+                })
+            }
             None => Ok(&self.entries),
         }
+    }
+
+    /// Whether a store derives anything for its items: with a hook, or with expressions.
+    pub(crate) fn derives(&self) -> bool {
+        self.hook.is_some() || !self.rules.is_empty()
+    }
+
+    /// The expressions of the kind called `kind` here, compiled.
+    pub(crate) fn rules(&self, kind: &Kind) -> Option<&KindRules> {
+        self.rules.get(kind)
     }
 
     /// Resolves the declared kinds and lenses into the versions they make, and the kinds at the last. Run after a kind
@@ -391,18 +511,40 @@ impl Schema {
         let mut id = first.id();
         let mut kinds = chain::first_kinds(first.kinds.as_ref().expect("just set"));
         self.entries.push((id.clone(), first));
+        // Where an application sets its schema, as `setschema` is for the command: its expressions are checked here
+        if let Some((kind, (name, reason))) = self
+            .declared
+            .iter()
+            .find_map(|(kind, schema)| Some((kind, schema.check_expressions().err()?)))
+        {
+            self.refused = Some(SchemaRefusal::Expression {
+                kind: kind.as_str().to_owned(),
+                name,
+                reason,
+            });
+        }
         for lens in &self.lenses {
+            if self.refused.is_some() {
+                break;
+            }
             let entry = VersionEntry {
                 parent: Some(id.clone()),
                 kinds: None,
                 lens: Some(lens.clone()),
             };
             let next_id = entry.id();
-            match lens.apply(&kinds, next_id.as_str()) {
+            match lens
+                .check_expressions()
+                .and_then(|()| lens.apply(&kinds, next_id.as_str()))
+            {
                 Ok(next) => kinds = next,
                 Err((op, reason)) => {
                     // At the last version that applied: the open refuses it all the same
-                    self.refused = Some((next_id.to_string(), op, reason));
+                    self.refused = Some(SchemaRefusal::Lens {
+                        version: next_id.to_string(),
+                        op,
+                        reason,
+                    });
                     break;
                 }
             }
@@ -424,6 +566,11 @@ impl Schema {
         self.by_key = kinds
             .iter()
             .map(|(name, schema)| (schema.physical(name), name.clone()))
+            .collect();
+        self.rules = kinds
+            .iter()
+            .map(|(name, schema)| (name.clone(), KindRules::compile(schema)))
+            .filter(|(_, rules)| !rules.is_empty())
             .collect();
         self.kinds = kinds;
         self.version = id;
@@ -519,8 +666,26 @@ impl Schema {
                 hook.version()
             );
         }
+        if !self.rules.is_empty() {
+            let _ = write!(signature, "\nexpressions {}", expression::ENGINE);
+        }
         signature
     }
+}
+
+/// Why an application's schema is refused, kept until a store opens with it.
+#[derive(Debug, Clone)]
+enum SchemaRefusal {
+    Lens {
+        version: String,
+        op: usize,
+        reason: String,
+    },
+    Expression {
+        kind: String,
+        name: String,
+        reason: String,
+    },
 }
 
 #[cfg(test)]

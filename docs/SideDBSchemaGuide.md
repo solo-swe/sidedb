@@ -9,6 +9,7 @@ version. For the reasons behind the model, see
 - [Changing the schema](#changing-the-schema)
 - [Every operation](#every-operation)
 - [Converting a field](#converting-a-field)
+- [Derived fields and events](#derived-fields-and-events)
 - [The schema file](#the-schema-file)
 - [What each reader sees](#what-each-reader-sees)
 - [Errors](#errors)
@@ -21,7 +22,8 @@ version. For the reasons behind the model, see
   - fields, each of one of four types;
   - link relations to other items;
   - the fields the index answers queries and searches on;
-  - the fields the application's hook derives.
+  - derived fields and events, which sidedb computes from the items by expressions the schema holds (or an
+    application's hook computes).
 - **The schema lives in the database** and syncs with it, like the items. Every clone of the database has the same
   schema.
 - **The schema is a chain of versions.**
@@ -78,8 +80,13 @@ fn schema() -> Schema {
 let mut store = Store::open_in_repository(".", "tasks", schema())?;
 ```
 
-- **`.derived("field")`** names a field the application's hook computes (`Schema::hook`). It is kept in the index,
-  where `Store::query` filters on it, and read with `Store::derived`. A change can't write it.
+- **`.derived_as("field", "expression")`** is a field sidedb derives from the item and its neighbors, by an expression
+  in CEL, wherever the database is opened; **`.event("kind", EventRule::new(when, time))`** is an event it derives.
+  See [Derived fields and events](#derived-fields-and-events).
+- **`.derived("field")`** names a field the application's hook computes (`Schema::hook`), for a rule an expression
+  can't say. Only that application derives it.
+- A derived field is kept in the index, where `Store::query` filters on it, and read with `Store::derived`. A change
+  can't write it.
 - **Opening the store** adds nothing yet. The application's first write, or its first sync, adds the version to the
   database. That sync then shares it with every clone.
 
@@ -102,8 +109,8 @@ same kinds in JSON:
 sidedb setschema tasks first.json
 ```
 
-A kind's JSON may have `fields`, `links`, `index`, `search` and `derived`. Every one is optional, and any other key is
-refused.
+A kind's JSON may have `fields`, `links`, `index`, `search`, `derive` (derived fields by their expressions), `events`
+and `derived` (fields the hook computes). Every one is optional, and any other key is refused.
 
 ## Changing the schema
 
@@ -171,8 +178,11 @@ earlier operation of the same lens left it.
 | Stop indexing it | `unindex("task", "due")` | `{"op": "unindex", "kind": "task", "field": "due"}` |
 | Search a field | `search("task", "notes")` | `{"op": "search", "kind": "task", "field": "notes"}` |
 | Stop searching it | `unsearch("task", "notes")` | `{"op": "unsearch", "kind": "task", "field": "notes"}` |
-| Derive a field | `derive("task", "overdue")` | `{"op": "derive", "kind": "task", "field": "overdue"}` |
+| Derive a field by an expression | `derive_as("task", "late", "item.fields.status == 'late'")` | `{"op": "derive", "kind": "task", "field": "late", "expression": "item.fields.status == 'late'"}` |
+| Derive a field by the hook | `derive("task", "overdue")` | `{"op": "derive", "kind": "task", "field": "overdue"}` |
 | Stop deriving it | `underive("task", "overdue")` | `{"op": "underive", "kind": "task", "field": "overdue"}` |
+| Derive an event | `add_event("task", "estimated", EventRule::new("has(item.fields.estimate)", "0").what("item.fields.title"))` | `{"op": "add_event", "kind": "task", "event": "estimated", "when": "has(item.fields.estimate)", "time": "0", "what": "item.fields.title"}` |
+| Stop deriving it | `drop_event("task", "estimated")` | `{"op": "drop_event", "kind": "task", "event": "estimated"}` |
 
 What each one does, and when it is refused:
 
@@ -201,9 +211,17 @@ What each one does, and when it is refused:
   - Refused when there is no such relation.
 - **`index`, `search`, `derive`** and their reverses change only what the index keeps. No translation is involved. A
   store that opens at the new version rebuilds its index.
-  - `index` and `search` are refused for a field the kind doesn't have; `derive` names a field the hook computes, so it
-    needs none.
+  - `index` and `search` are refused for a field the kind doesn't have; `derive` names a derived field, which isn't one
+    of the kind's fields.
   - Refused when the field is already so, or (for a reverse) isn't.
+  - `derive` with an `expression` is refused when the expression is (see
+    [Derived fields and events](#derived-fields-and-events)). To change an expression, `underive` the field and
+    `derive` it again in the same lens.
+- **`add_event`** derives an event: `when`, `time`, and optionally `what` and `actor`, each an expression.
+  - Refused when the kind has an event of that name, or one of its expressions is refused. To change one, `drop_event`
+    it and add it again in the same lens.
+- **`drop_event`:** sidedb no longer derives the event, and the events of it already derived leave the index.
+  - Refused when the kind has no such event.
 
 **A name used before gets new storage.** Dropping a field or a kind and adding it back under the same name gives a
 new, empty field or kind: the old data doesn't come back. The new one is kept apart, under the name and the version
@@ -251,6 +269,100 @@ scalar:
 - The newer build then adds `"dee"`. The older build reads `"cy"`, the list's first entry.
 
 A field may be converted more than once, and every version on the way still reads it.
+
+## Derived fields and events
+
+A derived field is a value sidedb computes from an item and the items linked to it: how many of a task's subtasks
+are open, whether it is overdue. An event is a fact a timeline is built from: a task completed, at the time it was.
+Both are kept in the index, never in the items, and computed again whenever the item or an item linked to it
+changes. For the reasons, see [ADR-005](adr/ADR-005-derived-fields-as-expressions-in-the-schema.md).
+
+The schema holds them as expressions in [CEL](https://cel.dev), so sidedb computes them itself, wherever the database
+is opened: in every application, and in the `sidedb` command.
+
+```rust
+use sidedb::{EventRule, FieldType, KindSchema, Schema};
+
+let open_subtasks = "size(neighbors.filter(n, n.edge.rel == 'subtask_of' && n.edge.to == item.id \
+    && !n.item.deleted && !(has(n.item.fields.done) && n.item.fields.done)))";
+let schema = Schema::new().kind(
+    "task",
+    KindSchema::new()
+        .field("title", FieldType::Scalar)
+        .field("done", FieldType::Scalar)
+        .field("completed_at", FieldType::Scalar)
+        .link("subtask_of", ["task"])
+        .derived_as("open_subtasks", open_subtasks)
+        .event(
+            "completed",
+            EventRule::new("!item.deleted && has(item.fields.done) && item.fields.done && has(item.fields.completed_at)",
+                           "item.fields.completed_at")
+                .what("item.fields.title"),
+        ),
+);
+```
+
+```json
+{"kinds": {"task": {
+  "fields": {"title": "scalar", "done": "scalar", "completed_at": "scalar"},
+  "links": {"subtask_of": ["task"]},
+  "derive": {"open_subtasks": "size(neighbors.filter(n, n.edge.rel == 'subtask_of' && n.edge.to == item.id && !n.item.deleted && !(has(n.item.fields.done) && n.item.fields.done)))"},
+  "events": {"completed": {
+    "when": "!item.deleted && has(item.fields.done) && item.fields.done && has(item.fields.completed_at)",
+    "time": "item.fields.completed_at",
+    "what": "item.fields.title"}}
+}}}
+```
+
+To add one to a schema that has a version already, use a lens:
+
+```json
+{"lens": [{"op": "derive", "kind": "task", "field": "unowned", "expression": "!has(item.fields.owner)"},
+          {"op": "add_event", "kind": "task", "event": "estimated", "when": "has(item.fields.estimate)",
+           "time": "0", "actor": "has(item.fields.owner) ? item.fields.owner : 'nobody'"}]}
+```
+
+**What an expression reads:**
+
+| Name | What it is |
+|---|---|
+| `item.id` | the item's ID, a string |
+| `item.kind` | its kind's name, a string |
+| `item.deleted` | whether it carries the tombstone |
+| `item.fields.<name>` | a field, by its name at the version being read: a scalar as itself, a text as a string, a list as a list, a counter as a double |
+| `neighbors` | the items one link away, either way: a list of `{edge, item}` |
+| `n.edge.rel`, `n.edge.from`, `n.edge.to` | the link's relation and the IDs it goes from and to: `from` is the item being derived for a link it makes, `to` for one made to it |
+| `n.item` | the neighbor, read as `item` is |
+
+**The language** is CEL with its standard functions: comparisons and logic, `a ? b : c`, arithmetic, `size()`,
+`has()` for a field that may be missing, the list macros `filter`, `map`, `exists`, `exists_one` and `all`, string
+`contains`, `startsWith`, `endsWith` and `+`, and the conversions `int()`, `double()`, `string()`. There is no clock,
+no randomness, no regular expressions and no reading past one link: every replica derives the same from the same
+items.
+
+**What a derived field holds:** the result, when it's a boolean, a number or a string. A null, a list, a map or an
+error (a field read without `has()` that the item doesn't have, a division by zero) gives the field no value for that
+item. A boolean reads back as 0 or 1, as the index keeps it.
+
+**An event** is derived when `when` gives `true` and `time` an integer (milliseconds since the epoch, by convention):
+its kind is the event's name, `what` its text, `actor` who did it, each when they give a string.
+
+**What is checked, and where.** `sidedb setschema`, `Store::set_schema` and an application's own schema check every
+expression they set, and refuse the version, saying which expression and why:
+- it doesn't compile;
+- it reads a name that is neither `item`, `neighbors` nor CEL's (`now()`, a misspelt `itme`);
+- it's over 4,096 bytes, or its brackets nest more than 8 deep, or its operators chain more than 32 deep.
+
+Every evaluation is also held to 100,000 steps of `filter`, `map`, `exists` and `all` together. Past that, the field
+has no value for that item.
+
+**Things to know:**
+- **A rename doesn't rewrite an expression.** An expression names fields as its version has them. When a lens renames a
+  field an expression reads, `underive` and `derive` the field again in the same lens, with the new name.
+- **A map's keys come in no fixed order.** `item.fields.exists(k, ...)` and `size(...)` are fine; a list built from a
+  map's keys with `map` may be in another order on another machine. Don't let a result depend on it.
+- **An application's hook** (`Schema::hook`) still works, for a rule CEL can't say. A field with an expression is
+  sidedb's: the hook's value for it is ignored. Only applications with the hook derive the hook's fields.
 
 ## The schema file
 
@@ -307,6 +419,7 @@ Any other key is refused, and so is a file that is neither form.
 | Error | When | What to do |
 |---|---|---|
 | `LensRefused { version, op, reason }` | an application's lens doesn't apply to the version before it (`op` is the operation's position, from 0); or `setschema`'s lens doesn't | fix the operation named |
+| `ExpressionRefused { kind, name, reason }` | an expression of a first version's kinds is refused (a lens's is a `LensRefused`) | fix the expression named |
 | `SchemaNotInChain` | an application's first version isn't the database's first version | start from the database's first version, and change it with lenses |
 | `SchemaMismatch` | a lens given with `kinds` leads elsewhere | fix the lens or the kinds |
 | `SchemaChangeRefused` | the first version for a database that has one; or a lens for one that has none | a lens, or the kinds first |
@@ -325,6 +438,8 @@ Any other key is refused, and so is a file that is neither form.
   it. Without one, an item without the field has none.
 - **Give a dropped scalar a backwards default when older builds need a value.** Items created after the drop never
   have the field, and older builds read the default for them.
+- **Derive with expressions rather than a hook.** sidedb then derives the same wherever the database is opened, the
+  `sidedb` command included, and a schema change carries the rule with it. Keep a hook for what CEL can't say.
 - **Choose a field's type for how it merges.** It is hard to change later: text and counters can't be converted.
 - **Keep every lens in the application's code**, in order, from the first version. Never edit a lens that has shipped:
   that is another version, and the old one stays in the database.

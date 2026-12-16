@@ -84,7 +84,9 @@ application's rule, kept by its derived-data hook (§2.5) when a merge brings a 
 The application registers each kind:
 - its fields, each with a type (§2.1) and whether it's indexed or searched;
 - its link relations, and what a link may point to;
-- its rules: validation before a write, and the derived-data hook (§2.5).
+- its derived fields and events, as expressions sidedb evaluates (§2.5, ADR-005);
+- its rules: validation before a write, and the application's derived-data hook (§2.5), for what an expression can't
+  say.
 
 sidedb validates writes against the schema. An unknown field from a newer version is kept and carried through, never
 dropped, so an older application doesn't erase a newer one's data.
@@ -147,6 +149,21 @@ rules say: a value a rule picks, written as a normal change, or an entry for a p
   buckets) read them.
 - `resolve(concurrent_writes)` returns changes the sync writes before it pushes.
 - The hook's `version()` is part of the index's signature: new rules rebuild the index, deriving every item again.
+
+**Expressions in the schema (SDB-38, [ADR-005](adr/ADR-005-derived-fields-as-expressions-in-the-schema.md)):**
+- A kind's derived fields and events may be [CEL](https://cel.dev) expressions the schema holds
+  (`KindSchema::derived_as`, `KindSchema::event` with an `EventRule`; in a lens, `derive` with an `expression`,
+  `add_event`, `drop_event`). sidedb evaluates them itself, at the same points the hook runs, for the same items, so
+  every program that opens the database derives them, the `sidedb` command included.
+- An expression reads `item` (`id`, `kind`, `deleted`, `fields` by the version's names: a text as a string, a list as
+  a list, a counter as a double) and `neighbors` (`edge {rel, from, to}` and `item`). A field holds the result when
+  it's a boolean, a number or a string; an event is derived when `when` is true and `time` an integer.
+- Expressions and the hook combine: an expression's field takes the place of the hook's for that name; events are
+  both's.
+- `sidedb setschema`, `Store::set_schema` and an application's schema check every expression they set (§5). Every
+  store compiles them with the same limits, once per version, and holds each evaluation to an iteration budget.
+- The index's signature names the engine (`cel 0.16.1`) when the schema has expressions.
+- The schema guide (`docs/SideDBSchemaGuide.md#derived-fields-and-events`) is the user's reference.
 
 ### 2.6 Schema versions
 
@@ -1029,7 +1046,8 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
     - `import_document` takes one document of any bytes, seeded with the encoding fixtures.
     - `pull` takes up to 16 documents, each listed under any ID and version, sometimes with small limits.
     - `schema_record` (CR-25) takes a database record holding the fuzzer's schema changes (made as any replica may)
-      and forged versions (any name, any JSON, a real version's JSON changed or under another name), pulls it into a
+      and forged versions (any name, any JSON, a real version's JSON changed or under another name, or a lens
+      deriving a field and an event by any expressions under its true name: SDB-38), pulls it into a
       store on a file, and opens that again at the database's schema and the application's: both must open, every
       item must read, and a write may only be refused as `NewerSchema`.
     - The store already holds the fixtures, so a document claiming one of their IDs merges into real history.
@@ -1064,10 +1082,23 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   - *What isn't checked:* the hash is FNV-1a, not a cryptographic one: a name says which JSON a version is, against
     mistakes, not against a forger, who could make another JSON with the same name. Since anyone who can push can
     add a version anyway, that forger gains only a version that looks like another.
+- **The schema's expressions** (SDB-38, ADR-005, §2.5) are code from whoever set the schema, and every replica runs
+  them on its items. They are CEL: no I/O, no clock, no loops but bounded macros, and nothing beyond the item and its
+  neighbors. `sidedb setschema`, `Store::set_schema` and an application's schema check each one where it's set: it
+  must compile, read only `item`, `neighbors` and CEL's own names, and keep within the limits. Versions read from a
+  remote aren't checked again (the user's decision: whoever writes past `setschema` takes the consequences). What
+  holds anyway, since every store compiles an expression to evaluate it, with the same limits: at most 4,096 bytes;
+  brackets nested at most 8 deep, counted outside strings and comments before cel's parser runs (it overflowed a debug
+  build's 2 MiB stack at 12); the parser at most 32 deep; each evaluation at most 100,000 steps of the list macros;
+  values given to it nested at most 16 deep. An expression that doesn't compile derives nothing; one that errors or
+  runs out of steps gives no value. A long-running expression can still slow every write by up to its budget, as an
+  application's own hook could. The fuzz target `schema_record` forges versions holding any expression under their
+  true name, past `setschema`.
 - **The store's folder** is in the clone's git folder, which only the clone's user writes: sidedb trusts it as it
   trusts the clone itself. It is never committed or pushed, so nothing in it reaches another replica except through
   a sync's checked documents.
-- **Its dependencies:** `loro` and `rusqlite` (bundled SQLite), through `cargo deny`.
+- **Its dependencies:** `loro`, `rusqlite` (bundled SQLite) and `cel` (ADR-005, pinned, its optional features off),
+  through `cargo deny`.
 - **CI:** the ref triggers nothing.
 
 ## 6. The crate in public
@@ -1089,7 +1120,9 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   `SyncPolicy`, `Since`, `Cursor`, `Changes`, `ItemChange`, `ChangeSource` and `SyncStatus` (§3.5). And (CR-25)
   `Store::databases_in_repository`, `delete_in_repository` and `restore_in_repository`, `DatabaseSummary`, and the
   errors `DatabaseNotFound`, `DatabaseDeleted` and `DatabaseNotDeleted` (§3.6); `GitTransport::for_database`,
-  `GitRepository::last_sync_of` and `GitRepository::database`, by the database's name (§3.2).
+  `GitRepository::last_sync_of` and `GitRepository::database`, by the database's name (§3.2). And (SDB-38,
+  ADR-005) `KindSchema::derived_as` and `event`, `EventRule`, `Lens::derive_as`, `add_event` and `drop_event`, and
+  the error `ExpressionRefused` (§2.5).
 - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
 
 ## 7. Implementation, in order
@@ -1161,6 +1194,10 @@ flowchart LR
    `setschema`; each change is a declarative, bidirectional lens (add, drop, rename, convert), not additive-only;
    items are translated on read, never rewritten, so sidedb works without an application. Replaces §2.6's migrations
    by application code.
+8. **Derived fields and events are expressions in the schema** (§2.5; Hakan, in SDB-38 on 2026-12-16;
+   [ADR-005](adr/ADR-005-derived-fields-as-expressions-in-the-schema.md)): CEL, through the pinned `cel` crate,
+   checked where a schema is set and evaluated by sidedb in every store, so any program derives what the schema says.
+   The application's hook stays for what CEL can't say, and for resolving concurrent writes.
 
 What sidedb's first ADR ([ADR-001](adr/ADR-001-the-model-sync-and-storage.md)) records:
 - sidedb's model (§2) and its sync (§3), with Loro as the merge.

@@ -1,5 +1,5 @@
-//! Running the schema's hook (design §2.5): after a write or a merge, in its transaction, for each item it changed and
-//! the items one link away from them, before or after it.
+//! Deriving (design §2.5): the schema's expressions, and the application's hook, run after a write or a merge, in its
+//! transaction, for each item it changed and the items one link away from them, before or after it.
 
 use std::collections::BTreeSet;
 
@@ -9,16 +9,16 @@ use super::{db, index};
 use crate::query::Direction;
 use crate::{Item, ItemId, Neighbor, Result, Schema};
 
-/// Derives again the items `changed` names and their neighbors, and writes what the hook gives into the index. Nothing
-/// without a hook.
+/// Derives again the items `changed` names and their neighbors, and writes what the hook and the expressions give into
+/// the index: an expression's field takes the place of the hook's. Nothing without either.
 pub(crate) fn refresh(
     tx: &Transaction<'_>,
     schema: &Schema,
     changed: &BTreeSet<ItemId>,
 ) -> Result<()> {
-    let Some(hook) = schema.derive_hook() else {
+    if !schema.derives() {
         return Ok(());
-    };
+    }
     let mut targets = changed.clone();
     for id in changed {
         for direction in [Direction::Outgoing, Direction::Incoming] {
@@ -33,7 +33,13 @@ pub(crate) fn refresh(
             continue;
         };
         let neighbors = neighbors(tx, schema, id)?;
-        let derived = hook.derive(&item, &neighbors);
+        let mut derived = schema
+            .derive_hook()
+            .map(|hook| hook.derive(&item, &neighbors))
+            .unwrap_or_default();
+        if let Some(rules) = schema.rules(item.kind()) {
+            rules.apply(&item, &neighbors, &mut derived);
+        }
         index::write_derived(tx, id, schema.get(item.kind()), &derived)?;
     }
     Ok(())

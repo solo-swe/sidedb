@@ -115,6 +115,14 @@ pub(crate) fn set(
                 "the database has a schema: change it with a lens".into(),
             ));
         }
+        for (kind, decl) in change.kinds.iter().flatten() {
+            decl.check_expressions()
+                .map_err(|(name, reason)| Error::ExpressionRefused {
+                    kind: kind.clone(),
+                    name,
+                    reason,
+                })?;
+        }
         let entry = VersionEntry {
             parent: None,
             kinds: change.kinds.clone(),
@@ -147,7 +155,8 @@ pub(crate) fn set(
         .kinds_at(&parent)
         .expect("every version the chain keeps has its kinds");
     let to = lens
-        .apply(from, id.as_str())
+        .check_expressions()
+        .and_then(|()| lens.apply(from, id.as_str()))
         .map_err(|(op, reason)| Error::LensRefused {
             version: id.to_string(),
             op,

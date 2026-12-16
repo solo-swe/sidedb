@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Conversion, FieldSpec, KindSchema, VersionKinds};
+use super::{Conversion, EventRule, FieldSpec, KindSchema, VersionKinds};
+use crate::expression::Expression;
 use crate::{FieldType, Kind, Scalar, Value};
 
 /// The change from one schema version to the next: operations applied in order. Built with its methods, or read from
@@ -107,10 +108,27 @@ pub(crate) enum LensOp {
     Derive {
         kind: String,
         field: String,
+        /// CEL (ADR-005): sidedb derives the field itself. Without it, the application's hook does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expression: Option<String>,
     },
     Underive {
         kind: String,
         field: String,
+    },
+    AddEvent {
+        kind: String,
+        event: String,
+        when: String,
+        time: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        what: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<String>,
+    },
+    DropEvent {
+        kind: String,
+        event: String,
     },
 }
 
@@ -264,15 +282,76 @@ impl Lens {
         self.with(LensOp::Derive {
             kind: kind.into(),
             field: field.into(),
+            expression: None,
         })
     }
 
+    /// As [`KindSchema::derived_as`]: to change a derived field's expression, `underive` it first in the same lens.
+    #[must_use]
+    pub fn derive_as(self, kind: &str, field: &str, expression: &str) -> Self {
+        self.with(LensOp::Derive {
+            kind: kind.into(),
+            field: field.into(),
+            expression: Some(expression.into()),
+        })
+    }
+
+    /// The field is no longer derived, by the hook or by its expression; what the index kept of it goes.
     #[must_use]
     pub fn underive(self, kind: &str, field: &str) -> Self {
         self.with(LensOp::Underive {
             kind: kind.into(),
             field: field.into(),
         })
+    }
+
+    /// As [`KindSchema::event`]: to change an event's rule, drop it first in the same lens.
+    #[must_use]
+    pub fn add_event(self, kind: &str, event: &str, rule: EventRule) -> Self {
+        self.with(LensOp::AddEvent {
+            kind: kind.into(),
+            event: event.into(),
+            when: rule.when,
+            time: rule.time,
+            what: rule.what,
+            actor: rule.actor,
+        })
+    }
+
+    /// sidedb no longer derives the event; the events of it it derived go from the index.
+    #[must_use]
+    pub fn drop_event(self, kind: &str, event: &str) -> Self {
+        self.with(LensOp::DropEvent {
+            kind: kind.into(),
+            event: event.into(),
+        })
+    }
+
+    /// The first of its expressions refused (ADR-005), by its operation's position, and why: checked where a schema is
+    /// set, by `setschema` or an application, never when a database's versions are read.
+    pub(crate) fn check_expressions(&self) -> Result<(), (usize, String)> {
+        for (at, op) in self.0.iter().enumerate() {
+            match op {
+                LensOp::Derive {
+                    field,
+                    expression: Some(source),
+                    ..
+                } => Expression::check(source)
+                    .map_err(|reason| (at, format!("{field}: {reason}")))?,
+                LensOp::AddEvent {
+                    event,
+                    when,
+                    time,
+                    what,
+                    actor,
+                    ..
+                } => event_rule(when, time, what.as_ref(), actor.as_ref())
+                    .check()
+                    .map_err(|reason| (at, format!("{event}: {reason}")))?,
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// The kinds after this lens, from `parent`'s; `version` names the version it makes, for a new physical key that
@@ -400,22 +479,7 @@ impl VersionKinds {
                 field,
                 backwards_default,
             } => self.drop_field(kind, field, backwards_default.as_ref())?,
-            LensOp::RenameField { kind, from, to } => {
-                let schema = self.kind_mut(kind)?;
-                if schema.fields.contains_key(to) {
-                    return Err(format!("kind {kind} has a field {to}"));
-                }
-                let spec = schema
-                    .fields
-                    .remove(from)
-                    .ok_or_else(|| format!("kind {kind} has no field {from}"))?;
-                schema.fields.insert(to.clone(), spec);
-                for set in [&mut schema.indexed, &mut schema.searched] {
-                    if set.remove(from) {
-                        set.insert(to.clone());
-                    }
-                }
-            }
+            LensOp::RenameField { kind, from, to } => self.rename_field(kind, from, to)?,
             LensOp::ConvertField {
                 kind,
                 field,
@@ -438,24 +502,95 @@ impl VersionKinds {
                     return Err(format!("kind {kind} has no link relation {rel}"));
                 }
             }
-            LensOp::Index { kind, field }
-            | LensOp::Search { kind, field }
-            | LensOp::Derive { kind, field } => {
+            LensOp::Index { kind, field } | LensOp::Search { kind, field } => {
                 let schema = self.kind_mut(kind)?;
-                if !matches!(op, LensOp::Derive { .. }) && !schema.fields.contains_key(field) {
+                if !schema.fields.contains_key(field) {
                     return Err(format!("kind {kind} has no field {field}"));
                 }
                 if !set_of(schema, op).insert(field.clone()) {
                     return Err(format!("{field} is so already"));
                 }
             }
-            LensOp::Unindex { kind, field }
-            | LensOp::Unsearch { kind, field }
-            | LensOp::Underive { kind, field } => {
+            LensOp::Unindex { kind, field } | LensOp::Unsearch { kind, field } => {
                 let schema = self.kind_mut(kind)?;
                 if !set_of(schema, op).remove(field) {
                     return Err(format!("{field} isn't so"));
                 }
+            }
+            LensOp::Derive {
+                kind,
+                field,
+                expression,
+            } => self.derive(kind, field, expression.as_ref())?,
+            LensOp::Underive { kind, field } => {
+                let schema = self.kind_mut(kind)?;
+                if !schema.derived.remove(field) {
+                    return Err(format!("{field} isn't so"));
+                }
+                schema.expressions.remove(field);
+            }
+            LensOp::AddEvent {
+                kind,
+                event,
+                when,
+                time,
+                what,
+                actor,
+            } => self.add_event(
+                kind,
+                event,
+                event_rule(when, time, what.as_ref(), actor.as_ref()),
+            )?,
+            LensOp::DropEvent { kind, event } => {
+                if self.kind_mut(kind)?.events.remove(event).is_none() {
+                    return Err(format!("kind {kind} has no event {event}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A derived field: by its expression, or by the hook without one.
+    fn derive(
+        &mut self,
+        kind: &str,
+        field: &str,
+        expression: Option<&String>,
+    ) -> Result<(), String> {
+        let schema = self.kind_mut(kind)?;
+        if !schema.derived.insert(field.to_owned()) {
+            return Err(format!("{field} is so already"));
+        }
+        if let Some(expression) = expression {
+            schema
+                .expressions
+                .insert(field.to_owned(), expression.clone());
+        }
+        Ok(())
+    }
+
+    fn add_event(&mut self, kind: &str, event: &str, rule: EventRule) -> Result<(), String> {
+        let schema = self.kind_mut(kind)?;
+        if schema.events.contains_key(event) {
+            return Err(format!("kind {kind} has an event {event}"));
+        }
+        schema.events.insert(event.to_owned(), rule);
+        Ok(())
+    }
+
+    fn rename_field(&mut self, kind: &str, from: &str, to: &str) -> Result<(), String> {
+        let schema = self.kind_mut(kind)?;
+        if schema.fields.contains_key(to) {
+            return Err(format!("kind {kind} has a field {to}"));
+        }
+        let spec = schema
+            .fields
+            .remove(from)
+            .ok_or_else(|| format!("kind {kind} has no field {from}"))?;
+        schema.fields.insert(to.to_owned(), spec);
+        for set in [&mut schema.indexed, &mut schema.searched] {
+            if set.remove(from) {
+                set.insert(to.to_owned());
             }
         }
         Ok(())
@@ -570,12 +705,20 @@ impl VersionKinds {
     }
 }
 
-/// The set of field names an index, search or derive operation changes.
+/// The set of field names an index or search operation changes.
 fn set_of<'a>(schema: &'a mut KindSchema, op: &LensOp) -> &'a mut BTreeSet<String> {
     match op {
         LensOp::Index { .. } | LensOp::Unindex { .. } => &mut schema.indexed,
-        LensOp::Search { .. } | LensOp::Unsearch { .. } => &mut schema.searched,
-        _ => &mut schema.derived,
+        _ => &mut schema.searched,
+    }
+}
+
+fn event_rule(when: &str, time: &str, what: Option<&String>, actor: Option<&String>) -> EventRule {
+    EventRule {
+        when: when.to_owned(),
+        time: time.to_owned(),
+        what: what.cloned(),
+        actor: actor.cloned(),
     }
 }
 

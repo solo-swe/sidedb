@@ -33,8 +33,9 @@ An application that keeps its data next to a repository (tasks, reviews, notes) 
   writes at its own version, and every item is translated as it is read, never rewritten, so an old version and a new
   one share the items and both go on writing them ([below](#changing-the-schema)).
 - **A local SQLite index** (with FTS5 search) answers lists, filters, link lookups and full-text search without
-  loading every item, so 50,000 settled items cost what their index rows cost. Derived data comes from the
-  application's own rules, after every change and merge.
+  loading every item, so 50,000 settled items cost what their index rows cost. Derived fields and events (a task's
+  open subtasks, its completion) are expressions in the schema, which sidedb computes after every change and merge,
+  in any program that opens the database ([the schema guide](docs/SideDBSchemaGuide.md#derived-fields-and-events)).
 - **Sync goes through a transport:** a **git ref** outside `refs/heads/`, so a repository's data travels with it and
   no branch rule or CI run applies, or a folder, for tests and replicas sharing a disk.
 - **Every push is a commit holding the whole database,** so the ref's history is the database's: `sidedb log` lists

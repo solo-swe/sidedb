@@ -45,9 +45,10 @@
 //!   [The schema guide](https://github.com/solo-swe/sidedb/blob/main/docs/SideDBSchemaGuide.md) has every operation,
 //!   what each reader sees, recommendations and examples.
 //! - **A [`Change`]** is one commit: its fields, links and an optional message, kept in the item's [`History`].
-//! - **Derived data**: a [`Hook`] the application sets on the schema computes fields and [`Event`]s from an item and
-//!   its linked neighbors, after every write and merge. They're stored in the index, never in the document, so every
-//!   replica derives the same.
+//! - **Derived data**: fields and [`Event`]s computed from an item and its linked neighbors, after every write and
+//!   merge, by CEL expressions the schema holds ([`KindSchema::derived_as`], [`KindSchema::event`]), which sidedb
+//!   evaluates wherever the database is opened; or by a [`Hook`] the application sets, for what an expression can't
+//!   say. They're stored in the index, never in the document, so every replica derives the same.
 //!
 //! # The merge
 //!
@@ -185,6 +186,7 @@ mod derive;
 mod encoding;
 mod error;
 mod export;
+mod expression;
 mod history;
 mod item;
 mod query;
@@ -204,7 +206,8 @@ pub use history::{Commit, CommitId, History, MalformedCommitId};
 pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
 pub use query::{Direction, Edge, Query};
 pub use schema::{
-    FieldType, Kind, KindSchema, Lens, MalformedVersionId, Mapping, Schema, SchemaChange, VersionId,
+    EventRule, FieldType, Kind, KindSchema, Lens, MalformedVersionId, Mapping, Schema,
+    SchemaChange, VersionId,
 };
 pub use store::{DatabaseSummary, Notice, RevertReport, Store, Update, Watch};
 pub use sync::{

@@ -25,6 +25,8 @@ allow = [
 exceptions = [
   { crate = "imbl", allow = ["MPL-2.0"] },
   { crate = "imbl-sized-chunks", allow = ["MPL-2.0"] },
+  # cel's parser (ADR-005), permissive: allowed for it alone
+  { crate = "antlr4rust", allow = ["BSD-3-Clause"] },
 ]
 
 [bans]

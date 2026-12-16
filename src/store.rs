@@ -123,7 +123,8 @@ impl Store {
     /// - [`Error::Io`] when the folder can't be created;
     /// - [`Error::Sqlite`] when the store can't be opened or what the folder holds isn't one;
     /// - [`Error::NewerStoreFormat`] when a later sidedb wrote it in a format this one doesn't know;
-    /// - [`Error::LensRefused`] for a lens of the schema's that doesn't apply;
+    /// - [`Error::LensRefused`] for a lens of the schema's that doesn't apply, or holds an expression that is refused;
+    /// - [`Error::ExpressionRefused`] for an expression of the schema's first version that is refused (ADR-005);
     /// - [`Error::SchemaNotInChain`] for a schema whose first version isn't the database's: a schema changes by a lens.
     pub fn open(folder: impl AsRef<Path>, schema: Schema) -> Result<Self> {
         let folder = folder.as_ref();
@@ -295,7 +296,9 @@ impl Store {
     /// carries to every replica. Stores open at it from then on with [`Schema::stored`]; this one stays at its own.
     ///
     /// # Errors
-    /// - [`Error::LensRefused`] for a lens that doesn't apply to its parent;
+    /// - [`Error::LensRefused`] for a lens that doesn't apply to its parent, or holds an expression that is refused;
+    /// - [`Error::ExpressionRefused`] for a first schema's expression that is refused (ADR-005): where a person sets
+    ///   one is where it's checked;
     /// - [`Error::SchemaMismatch`] when it doesn't lead to the kinds the change gives;
     /// - [`Error::UnknownSchemaVersion`], [`Error::SeveralSchemaHeads`] or [`Error::SchemaChangeRefused`] for a parent
     ///   that isn't there, or that a change without one can't choose;

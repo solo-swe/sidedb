@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use sidedb::{Change, FieldType, GitTransport, ItemId, KindSchema, Schema, Store};
+use sidedb::{Change, EventRule, FieldType, GitTransport, ItemId, KindSchema, Lens, Schema, Store};
 
 const NAME: &str = "tasks";
 const DATA_REF: &str = "refs/sidedb/db/tasks";
@@ -568,6 +568,74 @@ fn setschema_adds_a_version_that_sync_shares_and_each_application_reads_at_its_o
         stderr(&malformed)
     );
     assert_eq!(git(&a, &["status", "--porcelain", "--ignored"]), "");
+}
+
+#[test]
+fn setschema_adds_derived_fields_that_every_store_derives_and_refuses_a_bad_expression() {
+    let scratch = Scratch::new("derive");
+    let (a, b) = (scratch.clone_dir("a"), scratch.clone_dir("b"));
+    let ids = add(&a, NAME, &["one", "three"]);
+    let file = scratch.0.join("derive.json");
+    let lens = r#"{"lens": [
+        {"op": "derive", "kind": "task", "field": "length", "expression": "size(item.fields.title)"},
+        {"op": "add_event", "kind": "task", "event": "named", "when": "true", "time": "size(item.fields.title)", "what": "item.fields.title"}
+    ]}"#;
+    std::fs::write(&file, lens).unwrap();
+
+    // A bad expression is refused, saying which and why, and nothing is written
+    std::fs::write(
+        scratch.0.join("bad.json"),
+        r#"{"lens": [{"op": "derive", "kind": "task", "field": "length", "expression": "size(item.fields.title"}]}"#,
+    )
+    .unwrap();
+    let bad = sidedb(
+        &a,
+        &[
+            "setschema",
+            NAME,
+            scratch.0.join("bad.json").to_str().unwrap(),
+        ],
+    );
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(
+        stderr(&bad).contains("the lens's operation 0 is refused: length: "),
+        "{}",
+        stderr(&bad)
+    );
+
+    let set = sidedb(&a, &["setschema", NAME, file.to_str().unwrap()]);
+    assert!(set.status.success(), "{}", stderr(&set));
+    sync(&a, NAME, "sync");
+    sync(&b, NAME, "sync");
+    // In the other clone, a store at the database's head derives with no code of the application's
+    let stored = Store::open_in_repository(&b, NAME, Schema::stored()).unwrap();
+    let lengths: Vec<_> = ids
+        .iter()
+        .map(|id| stored.derived(*id).unwrap()["length"].clone())
+        .collect();
+    assert_eq!(lengths, [3_i64.into(), 5_i64.into()]);
+    let events = stored.events(&sidedb::EventQuery::new()).unwrap();
+    // And an application whose code has the same lens is at the same version, and derives the same
+    let same = Lens::new()
+        .derive_as("task", "length", "size(item.fields.title)")
+        .add_event(
+            "task",
+            "named",
+            EventRule::new("true", "size(item.fields.title)").what("item.fields.title"),
+        );
+    let with_lens = Store::open_in_repository(&b, NAME, task_schema().lens(same)).unwrap();
+    assert_eq!(with_lens.schema_version(), stored.schema_version());
+    for id in &ids {
+        assert_eq!(
+            with_lens.derived(*id).unwrap(),
+            stored.derived(*id).unwrap()
+        );
+    }
+    assert_eq!(
+        with_lens.events(&sidedb::EventQuery::new()).unwrap(),
+        events
+    );
+    assert_eq!(events.len(), 2);
 }
 
 #[test]

@@ -1,8 +1,9 @@
 //! The schema versions a remote's database record brings (ADR-004, design §5). A replica at the fuzz schema adds the
 //! fuzzer's schema changes as any replica can (`Store::set_schema`), then pushes its record; the fuzzer adds forged
-//! versions to it (any name, any JSON, a real version's JSON with bytes changed, or a real version's JSON under another
-//! name). A store on a file pulls it; then the file is opened again, at the database's own schema and at the
-//! application's. Each open must succeed and every item must read; a write may be refused, never fail otherwise.
+//! versions to it (any name, any JSON, a real version's JSON with bytes changed, a real version's JSON under another
+//! name, or a lens with any expressions under its true name, which every store compiles and evaluates: ADR-005). A store
+//! on a file pulls it; then the file is opened again, at the database's own schema and at the application's. Each open
+//! must succeed and every item must read; a write may be refused, never fail otherwise.
 #![no_main]
 
 use std::path::PathBuf;
@@ -44,6 +45,30 @@ enum ForgedJson {
     Any(String),
     /// A real version's, with bytes changed
     Real { n: u8, edits: Vec<(u16, u8)> },
+    /// A lens after a real version deriving a field and an event by any expressions (ADR-005), under its true name:
+    /// what `setschema` refuses, written past it, which every store reads and evaluates
+    Expressions {
+        parent: u8,
+        field: String,
+        when: String,
+        time: String,
+    },
+}
+
+/// A version's name, as sidedb makes it: two FNV-1a hashes of its JSON, with different seeds.
+fn version_name(json: &str) -> String {
+    let hash = |seed: &[u8]| {
+        seed.iter()
+            .chain(json.as_bytes())
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+            })
+    };
+    format!("{:016x}{:016x}", hash(b""), hash(b"sidedb schema\0"))
+}
+
+fn quoted(text: &str) -> String {
+    serde_json::to_string(text).expect("a string is JSON")
 }
 
 /// The versions a record holds: by name, the JSON
@@ -122,20 +147,39 @@ fuzz_target!(|record: Record| {
     doc.set_peer_id(7).expect("a peer");
     let fields = doc.get_map("fields");
     for forged in record.forged.into_iter().take(8) {
-        let json = match forged.json {
-            ForgedJson::Any(json) => json,
+        let (json, true_name) = match forged.json {
+            ForgedJson::Any(json) => (json, None),
             ForgedJson::Real { n, edits } => {
                 let mut bytes = pick(&real, n).1.clone().into_bytes();
                 for (at, value) in edits {
                     let at = usize::from(at) % bytes.len();
                     bytes[at] = value;
                 }
-                String::from_utf8_lossy(&bytes).into_owned()
+                (String::from_utf8_lossy(&bytes).into_owned(), None)
+            }
+            ForgedJson::Expressions {
+                parent,
+                field,
+                when,
+                time,
+            } => {
+                // As sidedb writes a version: its keys in order, its strings escaped as serde_json does
+                let json = format!(
+                    r#"{{"parent":"{}","lens":[{{"op":"derive","kind":"task","field":"x","expression":{}}},{{"op":"add_event","kind":"task","event":"e","when":{},"time":{}}}]}}"#,
+                    pick(&real, parent).0,
+                    quoted(&field),
+                    quoted(&when),
+                    quoted(&time),
+                );
+                let name = version_name(&json);
+                (json, Some(name))
             }
         };
-        let name = forged
-            .real_name
-            .map_or(forged.name, |n| pick(&real, n).0.clone());
+        let name = true_name.unwrap_or_else(|| {
+            forged
+                .real_name
+                .map_or(forged.name, |n| pick(&real, n).0.clone())
+        });
         let _ = fields.insert(&format!("schema:{name}"), json);
     }
     doc.commit();

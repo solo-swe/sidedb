@@ -7,7 +7,7 @@ They show what an application brings to sidedb and what sidedb does with it:
 |---|---|
 | **Kinds and fields** (a schema) | `task` and `project`, in `model.rs`'s `schema()`: scalar fields, a text field (a task's description), the fields the index keeps for queries (`project`, `priority`, `due`, `done`) |
 | **Links** | a subtask links to its parent with `subtask_of`; a task names its project by ID |
-| **A hook** | `Rules` derives each task's open subtasks and a `completed` event; both live in the index, so every replica derives the same |
+| **Derived data** | the schema derives each task's open subtasks and a `completed` event, by expressions sidedb evaluates (`OPEN_SUBTASKS` and `COMPLETED` in `model.rs`); both live in the index, so every replica derives the same, with no code of the application's |
 | **Search** | `find` runs a full-text query (SQLite FTS5) over titles and descriptions |
 | **History** | every change is a commit: `history` lists a task's, `undo` and `revert` go back |
 | **Sync** | two clones merge through a ref of their remote (or a shared folder), and report what both sides changed |
@@ -109,7 +109,7 @@ $ t undo 6c2da252
 ```
 
 `list --due today` includes what is overdue. A commit in `history` is named by the writer that made it (each run of
-a command is its own) and a counter. `log` lists the `completed` events the hook derived.
+a command is its own) and a counter. `log` lists the `completed` events the schema derived.
 
 `t help` lists every command: `add`, `list`, `find`, `show`, `update`, `complete`,
 `reopen`, `remove`, `restore`, `projects`, `project-add`, `labels`, `history`, `undo`, `revert`, `log` and `sync`;
@@ -213,8 +213,21 @@ t -C alice --sync add 'Water the plants'    # pushed
 ## Changing the schema
 
 The schema lives in the database ([the schema guide](../../docs/SideDBSchemaGuide.md)): `schema()`
-in `model.rs` is its first version, and a later build adds a version with a lens, a list of changes such as
-`rename_field("task", "due", "deadline")` or `add_field("task", "estimate", FieldType::Scalar, None)`:
+in `model.rs` declares its first version and a lens for each version since, and a later build adds a version with
+another lens, a list of changes such as `rename_field("task", "due", "deadline")` or
+`add_field("task", "estimate", FieldType::Scalar, None)`.
+
+Version 2 is one already. Version 1 left the derived data to a hook in the example's code, so only the example could
+derive it; version 2's lens puts it in the schema, as expressions, so every program that opens the tasks derives it:
+
+```rust
+Lens::new()
+    .underive(TASK, "open_subtasks")
+    .derive_as(TASK, "open_subtasks", OPEN_SUBTASKS)
+    .add_event(TASK, "completed", EventRule::new(COMPLETED, "item.fields.completed_at").what("item.fields.title"))
+```
+
+A later build adds its lens the same way:
 
 ```rust
 model::schema().lens(Lens::new().rename_field("task", "due", "deadline"))
@@ -228,13 +241,13 @@ setschema` adds it to the database by its name, `tasks`.
 
 ```sh
 echo '{"lens": [{"op": "rename_field", "kind": "task", "from": "due", "to": "deadline"}]}' > deadline.json
-sidedb setschema tasks deadline.json  # set the schema of tasks: version 15cc4074…, shared by its next sync
+sidedb setschema tasks deadline.json  # set the schema of tasks: version f56d861f…, shared by its next sync
 sidedb export --json                  # … "fields":{"deadline":"2026-12-31", … "title":"Pay rent"} …
 t list                                # [ ] 218a8129  p4  2026-12-31  Pay rent
 ```
 
 `sidedb` reads at the database's latest version, so it shows `deadline`. This build of `t` still reads and writes
-`due`: its schema is version 1, and an application changes its own version only in its code, with the `.lens(...)`
+`due`: its schema is version 2, and an application changes its own version only in its code, with the `.lens(...)`
 above. A build with that lens opens the same database at the version `setschema` added (it is the same lens, so the
 same version), and sees `deadline` too.
 
@@ -245,7 +258,7 @@ in `tests.rs` walks through it.
 
 ## The code
 
-- `examples/tasks/model.rs`: the schema, the hook, and every read and write both apps make
+- `examples/tasks/model.rs`: the schema, its derived data's expressions, and every read and write both apps make
 - `examples/tasks/main.rs`: the CLI (clap); `tests.rs` runs its commands on a store in memory
 - `examples/tasks_web/`: the server (`main.rs`, tiny_http), its JSON API (`api.rs`), the quick-add parser
   (`quick.rs`) and the page (`page.html`, one file, loading nothing from elsewhere); [its README](../tasks_web/README.md)

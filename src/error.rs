@@ -40,6 +40,15 @@ pub enum Error {
         op: usize,
         reason: String,
     },
+    /// An expression of a kind's (ADR-005), for its derived field or event `name`, that `sidedb setschema` or an
+    /// application's schema refuses, as `reason` says: it doesn't compile, it's past a limit, or it reads a name that
+    /// is neither `item`, `neighbors` nor CEL's.
+    #[error("kind {kind}, {name}: the expression is refused: {reason}")]
+    ExpressionRefused {
+        kind: String,
+        name: String,
+        reason: String,
+    },
     /// A schema file, or a version a remote holds, that isn't one: JSON that doesn't parse as a schema change, or too
     /// large.
     #[error("not a schema: {0}")]

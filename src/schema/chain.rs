@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use super::{FieldSpec, KindSchema, Lens, VersionKinds};
+use super::{EventRule, FieldSpec, KindSchema, Lens, VersionKinds};
 use crate::{Error, FieldType, Kind, Result};
 
 /// The most bytes one version's JSON may have, in a database's record or a schema file: data from a remote is capped
@@ -94,8 +94,15 @@ pub(crate) struct KindDecl {
     index: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     search: BTreeSet<String>,
+    /// The fields the application's hook derives.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     derived: BTreeSet<String>,
+    /// The fields sidedb derives itself, each by its CEL expression (ADR-005).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    derive: BTreeMap<String, String>,
+    /// The events sidedb derives itself, by the event's kind.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    events: BTreeMap<String, EventRule>,
 }
 
 impl KindDecl {
@@ -118,8 +125,23 @@ impl KindDecl {
                 .collect(),
             index: schema.indexed.clone(),
             search: schema.searched.clone(),
-            derived: schema.derived.clone(),
+            derived: schema
+                .derived
+                .iter()
+                .filter(|field| !schema.expressions.contains_key(*field))
+                .cloned()
+                .collect(),
+            derive: schema.expressions.clone(),
+            events: schema.events.clone(),
         }
+    }
+
+    /// Why one of its expressions is refused: the field's or event's name, and the reason.
+    pub(crate) fn check_expressions(&self) -> Result<(), (String, String)> {
+        let mut schema = KindSchema::new();
+        schema.expressions.clone_from(&self.derive);
+        schema.events.clone_from(&self.events);
+        schema.check_expressions()
     }
 }
 
@@ -154,6 +176,9 @@ pub(crate) fn first_kinds(declared: &BTreeMap<String, KindDecl>) -> VersionKinds
         schema.indexed.clone_from(&decl.index);
         schema.searched.clone_from(&decl.search);
         schema.derived.clone_from(&decl.derived);
+        schema.derived.extend(decl.derive.keys().cloned());
+        schema.expressions.clone_from(&decl.derive);
+        schema.events.clone_from(&decl.events);
         kinds.used_kinds.insert(name.clone());
         kinds
             .used_keys

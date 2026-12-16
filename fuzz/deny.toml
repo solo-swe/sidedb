@@ -17,6 +17,8 @@ exceptions = [
   { crate = "imbl-sized-chunks", allow = ["MPL-2.0"] },
   # LLVM's libFuzzer, which libfuzzer-sys bundles
   { crate = "libfuzzer-sys", allow = ["NCSA"] },
+  # cel's parser (ADR-005), as in the crate's own deny.toml
+  { crate = "antlr4rust", allow = ["BSD-3-Clause"] },
 ]
 
 [bans]

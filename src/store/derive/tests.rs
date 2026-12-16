@@ -3,8 +3,9 @@ use std::num::NonZeroU64;
 
 use crate::query::Direction;
 use crate::{
-    Change, ConcurrentWrite, DerivedData, Error, Event, EventQuery, FieldType, FolderTransport,
-    Hook, Item, ItemId, KindSchema, Neighbor, Query, Scalar, Schema, Store, Value,
+    Change, ConcurrentWrite, DerivedData, Error, Event, EventQuery, EventRule, FieldType,
+    FolderTransport, Hook, Item, ItemId, KindSchema, Lens, Neighbor, Query, Scalar, Schema,
+    SchemaChange, Store, Value,
 };
 
 /// A test kind's rules: a task is ready when every task it depends on is done; it counts the tasks depending on it;
@@ -505,6 +506,319 @@ fn an_item_of_a_kind_the_schema_lacks_has_no_derived_fields() {
     let mut store = Store::in_memory(every_type_schema()).unwrap();
     store.merge(note, &other.snapshot(note)).unwrap().unwrap();
     assert_eq!(derived(&store, note), BTreeMap::new());
+}
+
+/// The tasks example's rules as the schema's expressions (ADR-005): open subtasks, and a `completed` event.
+const OPEN_SUBTASKS: &str = "size(neighbors.filter(n, n.edge.rel == 'subtask_of' && n.edge.to == item.id \
+    && !n.item.deleted && !(has(n.item.fields.done) && n.item.fields.done)))";
+
+fn completed() -> EventRule {
+    EventRule::new(
+        "!item.deleted && has(item.fields.done) && item.fields.done && has(item.fields.completed_at)",
+        "item.fields.completed_at",
+    )
+    .what("item.fields.title")
+}
+
+fn expression_kind() -> KindSchema {
+    KindSchema::new()
+        .field("title", FieldType::Scalar)
+        .field("done", FieldType::Scalar)
+        .field("completed_at", FieldType::Scalar)
+        .link("subtask_of", ["task"])
+        .derived_as("open_subtasks", OPEN_SUBTASKS)
+        .event("completed", completed())
+}
+
+fn expression_schema() -> Schema {
+    Schema::new().kind("task", expression_kind())
+}
+
+fn subtask(store: &mut Store, parent: ItemId) -> ItemId {
+    store
+        .put(
+            Change::create("task")
+                .set("title", "sub")
+                .set("done", false)
+                .link("subtask_of", parent),
+        )
+        .unwrap()
+}
+
+fn open_subtasks(store: &Store, id: ItemId) -> Option<Scalar> {
+    derived(store, id).remove("open_subtasks")
+}
+
+#[test]
+fn the_schemas_expressions_derive_without_a_hook_after_writes_to_the_item_and_its_neighbors() {
+    let mut store = Store::in_memory(expression_schema()).unwrap();
+    let parent = store
+        .put(Change::create("task").set("title", "Trip"))
+        .unwrap();
+    assert_eq!(open_subtasks(&store, parent), Some(Scalar::Int(0)));
+    let (a, b) = (subtask(&mut store, parent), subtask(&mut store, parent));
+    assert_eq!(open_subtasks(&store, parent), Some(Scalar::Int(2)));
+    // A subtask's own write derives its parent, one link away, again
+    store.put(Change::update(a).set("done", true)).unwrap();
+    assert_eq!(open_subtasks(&store, parent), Some(Scalar::Int(1)));
+    store.put(Change::update(b).delete()).unwrap();
+    assert_eq!(open_subtasks(&store, parent), Some(Scalar::Int(0)));
+    assert_eq!(
+        store
+            .query(&Query::kind("task").eq("open_subtasks", 0))
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // An event when its condition holds, at the time the item gives
+    assert_eq!(store.events(&EventQuery::new()).unwrap(), []);
+    store
+        .put(
+            Change::update(parent)
+                .set("done", true)
+                .set("completed_at", 1_797_460_644_000_i64),
+        )
+        .unwrap();
+    assert_eq!(
+        store.events(&EventQuery::new().kind("completed")).unwrap(),
+        [(
+            parent,
+            Event::new(1_797_460_644_000, "completed").what("Trip")
+        )]
+    );
+    store.put(Change::update(parent).delete()).unwrap();
+    assert_eq!(store.events(&EventQuery::new()).unwrap(), []);
+}
+
+#[test]
+fn an_expressions_field_takes_the_place_of_the_hooks_and_the_hooks_others_stay() {
+    // The hook derives ready, waiting_on and dependents; the schema says how ready is derived
+    let schema = Schema::new()
+        .kind(
+            "task",
+            kind()
+                .derived_as("ready", "item.fields.status == 'todo'")
+                .event("seen", EventRule::new("true", "5").what("'by the schema'")),
+        )
+        .hook(Rules { version: "1" });
+    let mut store = Store::in_memory(schema).unwrap();
+    let id = task(&mut store, "doing");
+    transitions(&mut store, id, &["1000 todo ann"]);
+    let fields = derived(&store, id);
+    assert_eq!(fields["ready"], Scalar::Int(0));
+    assert_eq!(fields["waiting_on"], Scalar::Int(0));
+    let kinds: Vec<String> = store
+        .events(&EventQuery::new())
+        .unwrap()
+        .into_iter()
+        .map(|(_, e)| e.kind)
+        .collect();
+    assert_eq!(kinds, ["seen", "todo"]);
+}
+
+#[test]
+fn a_lens_changes_an_expression_and_drops_an_event_and_the_index_follows() {
+    let path_dir = tempdir();
+    let path = path_dir.join("store");
+    let parent = {
+        let mut store = Store::open(&path, expression_schema()).unwrap();
+        let parent = store
+            .put(
+                Change::create("task")
+                    .set("title", "Trip")
+                    .set("done", true)
+                    .set("completed_at", 10_i64),
+            )
+            .unwrap();
+        subtask(&mut store, parent);
+        assert_eq!(open_subtasks(&store, parent), Some(Scalar::Int(1)));
+        assert_eq!(store.events(&EventQuery::new()).unwrap().len(), 1);
+        parent
+    };
+    let changed = expression_schema().lens(
+        Lens::new()
+            .underive("task", "open_subtasks")
+            .derive_as("task", "open_subtasks", "size(neighbors) * 10")
+            .drop_event("task", "completed")
+            .add_event(
+                "task",
+                "touched",
+                EventRule::new("true", "1").actor("item.fields.title"),
+            ),
+    );
+    let mut store = Store::open(&path, changed).unwrap();
+    assert_eq!(open_subtasks(&store, parent), Some(Scalar::Int(10)));
+    // Its first write publishes its version: the database's head from then on
+    store
+        .put(Change::update(parent).set("title", "Trip"))
+        .unwrap();
+    let events = store.events(&EventQuery::new()).unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(
+        events
+            .iter()
+            .any(|(id, e)| *id == parent && *e == Event::new(1, "touched").actor("Trip"))
+    );
+    drop(store);
+    // A store at the database's head, as the sidedb command opens one, derives the same
+    let stored = Store::open(&path, Schema::stored()).unwrap();
+    assert_eq!(open_subtasks(&stored, parent), Some(Scalar::Int(10)));
+    assert_eq!(stored.events(&EventQuery::new()).unwrap(), events);
+    drop(stored);
+    std::fs::remove_dir_all(path_dir).unwrap();
+}
+
+#[test]
+fn a_store_at_the_databases_head_derives_what_the_application_does_without_its_code() {
+    let dir = tempdir();
+    let path = dir.join("store");
+    let (before, parent) = {
+        let mut store = Store::open(&path, expression_schema()).unwrap();
+        let parent = store
+            .put(
+                Change::create("task")
+                    .set("title", "Trip")
+                    .set("done", true)
+                    .set("completed_at", 10_i64),
+            )
+            .unwrap();
+        subtask(&mut store, parent);
+        (everything(&store), parent)
+    };
+    let stored = Store::open(&path, Schema::stored()).unwrap();
+    assert_eq!(everything(&stored), before);
+    assert_eq!(open_subtasks(&stored, parent), Some(Scalar::Int(1)));
+    drop(stored);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn two_replicas_derive_the_same_from_expressions() {
+    let (mut a, mut b) = (
+        Store::in_memory(expression_schema()).unwrap(),
+        Store::in_memory(expression_schema()).unwrap(),
+    );
+    let parent = a.put(Change::create("task").set("title", "Trip")).unwrap();
+    let sub = subtask(&mut a, parent);
+    for id in [parent, sub] {
+        b.merge(id, &a.snapshot(id)).unwrap().unwrap();
+    }
+    a.put(Change::update(sub).set("done", true)).unwrap();
+    b.put(
+        Change::update(parent)
+            .set("done", true)
+            .set("completed_at", 99_i64),
+    )
+    .unwrap();
+    for id in [parent, sub] {
+        let (from_a, from_b) = (a.snapshot(id), b.snapshot(id));
+        a.merge(id, &from_b).unwrap().unwrap();
+        b.merge(id, &from_a).unwrap().unwrap();
+    }
+    assert_eq!(everything(&a), everything(&b));
+    assert_eq!(open_subtasks(&a, parent), Some(Scalar::Int(0)));
+    assert_eq!(a.events(&EventQuery::new()).unwrap().len(), 1);
+}
+
+#[test]
+fn an_application_schema_with_a_refused_expression_doesnt_open() {
+    let bad_field = Schema::new().kind("task", KindSchema::new().derived_as("n", "now()"));
+    let refused = Store::in_memory(bad_field.clone()).unwrap_err();
+    assert!(
+        matches!(&refused, Error::ExpressionRefused { kind, name, reason } if kind == "task" && name == "n" && reason.contains("now")),
+        "{refused}"
+    );
+    // A refused first version is the refusal, whatever its lenses would say
+    let refused = Store::in_memory(bad_field.lens(Lens::new().drop_field("task", "nothing", None)))
+        .unwrap_err();
+    assert!(
+        matches!(&refused, Error::ExpressionRefused { name, .. } if name == "n"),
+        "{refused}"
+    );
+    let bad_event = Schema::new().kind(
+        "task",
+        KindSchema::new().event(
+            "e",
+            EventRule::new("true", "1").what("((((((((((1))))))))))"),
+        ),
+    );
+    let refused = Store::in_memory(bad_event).unwrap_err();
+    assert!(
+        matches!(&refused, Error::ExpressionRefused { name, reason, .. } if name == "e" && reason.starts_with("what: ")),
+        "{refused}"
+    );
+    // In a lens, by the operation's position; the lenses after it aren't applied
+    for (lens, reason) in [
+        (
+            Lens::new()
+                .index("task", "title")
+                .derive_as("task", "n", "("),
+            "n: ",
+        ),
+        (
+            Lens::new().index("task", "title").add_event(
+                "task",
+                "e",
+                EventRule::new("true", "later"),
+            ),
+            "e: time: later isn't known",
+        ),
+    ] {
+        let schema = expression_schema()
+            .lens(lens)
+            .lens(Lens::new().drop_kind("nowhere"));
+        let refused = Store::in_memory(schema).unwrap_err();
+        assert!(
+            matches!(&refused, Error::LensRefused { op: 1, reason: r, .. } if r.starts_with(reason)),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn setschema_refuses_an_expression_and_writes_nothing() {
+    let dir = tempdir();
+    let mut store = Store::open(dir.join("store"), Schema::stored()).unwrap();
+    let first = SchemaChange::from_json(
+        r#"{"kinds":{"task":{"fields":{"title":"scalar"},"derive":{"n":"size("}}}}"#,
+    )
+    .unwrap();
+    let refused = store.set_schema(&first).unwrap_err();
+    assert!(
+        matches!(&refused, Error::ExpressionRefused { kind, name, .. } if kind == "task" && name == "n"),
+        "{refused}"
+    );
+    let first = SchemaChange::from_json(
+        r#"{"kinds":{"task":{"fields":{"title":"scalar"},"derive":{"n":"size(item.fields.title)"},"events":{"made":{"when":"true","time":"1","what":"item.fields.title"}}}}}"#,
+    )
+    .unwrap();
+    store.set_schema(&first).unwrap();
+    let lens = SchemaChange::from_json(
+        r#"{"lens":[{"op":"index","kind":"task","field":"title"},{"op":"add_event","kind":"task","event":"e","when":"item.deleted","time":"clock()"}]}"#,
+    )
+    .unwrap();
+    let refused = store.set_schema(&lens).unwrap_err();
+    assert!(
+        matches!(&refused, Error::LensRefused { op: 1, reason, .. } if reason.contains("clock isn't known")),
+        "{refused}"
+    );
+    // Nothing of the refused lens was written: the head is the first version, and a store opened at it derives by it
+    drop(store);
+    let mut store = Store::open(dir.join("store"), Schema::stored()).unwrap();
+    let id = store
+        .put(Change::create("task").set("title", "four"))
+        .unwrap();
+    assert_eq!(
+        derived(&store, id),
+        BTreeMap::from([("n".to_owned(), Scalar::Int(4))])
+    );
+    assert_eq!(
+        store.events(&EventQuery::new()).unwrap(),
+        [(id, Event::new(1, "made").what("four"))]
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

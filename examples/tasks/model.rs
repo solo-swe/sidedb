@@ -2,8 +2,9 @@
 //!
 //! - Two kinds: `task` and `project`. A task's `project` holds its project's ID; its subtasks link to it with
 //!   `subtask_of`.
-//! - A hook derives each task's `open_subtasks`, and a `completed` event when it's done: both are kept in the index,
-//!   never in the documents, so every replica derives the same.
+//! - The schema derives each task's `open_subtasks`, and a `completed` event when it's done, by expressions sidedb
+//!   evaluates: both are kept in the index, never in the documents, so every replica derives the same, and so does
+//!   the `sidedb` command.
 //! - Dates are days in UTC, written `YYYY-MM-DD`, so that they sort as text.
 
 #![allow(dead_code, reason = "each example uses its own part")]
@@ -16,8 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use sidedb::{
-    Change, DerivedData, Direction, Event, EventQuery, FieldType, Hook, Item, ItemId, KindSchema,
-    Neighbor, Query, Scalar, Schema, Store, Value,
+    Change, Direction, EventQuery, EventRule, FieldType, Item, ItemId, KindSchema, Lens, Query,
+    Scalar, Schema, Store, Value,
 };
 
 pub const TASK: &str = "task";
@@ -26,9 +27,33 @@ pub const SUBTASK_OF: &str = "subtask_of";
 /// The lowest priority, a task's when none is given; 1 is the highest.
 pub const DEFAULT_PRIORITY: i64 = 4;
 
-/// The task manager's kinds and its hook: the schema's first version. A later build changes it with a lens
-/// (`Schema::lens`), and the builds before and after it read each other's tasks (the README's "Changing the schema").
+/// How many of a task's subtasks are open: those linking to it with `subtask_of`, neither done nor removed.
+pub const OPEN_SUBTASKS: &str = "size(neighbors.filter(n, n.edge.rel == 'subtask_of' && n.edge.to == item.id \
+    && !n.item.deleted && !(has(n.item.fields.done) && n.item.fields.done)))";
+
+/// When a task is done: then it has a `completed` event, at its `completed_at`.
+pub const COMPLETED: &str =
+    "!item.deleted && has(item.fields.done) && item.fields.done && has(item.fields.completed_at)";
+
+/// The task manager's schema: its kinds, and a lens for each version since. A later build adds a lens, and the builds
+/// before and after it read each other's tasks (the README's "Changing the schema").
 pub fn schema() -> Schema {
+    first_version().lens(
+        // Version 2: the derived data, which version 1 left to a hook in this code, is the schema's own, so sidedb
+        // derives it in every program that opens the tasks
+        Lens::new()
+            .underive(TASK, "open_subtasks")
+            .derive_as(TASK, "open_subtasks", OPEN_SUBTASKS)
+            .add_event(
+                TASK,
+                "completed",
+                EventRule::new(COMPLETED, "item.fields.completed_at").what("item.fields.title"),
+            ),
+    )
+}
+
+/// The task manager's kinds: the schema's first version.
+fn first_version() -> Schema {
     Schema::new()
         .kind(
             TASK,
@@ -58,7 +83,6 @@ pub fn schema() -> Schema {
                 .index("name")
                 .field("color", FieldType::Scalar),
         )
-        .hook(Rules)
 }
 
 /// The database's name: what sidedb keeps and syncs the tasks by, and what `sidedb listdbs` lists.
@@ -68,36 +92,6 @@ pub const NAME: &str = "tasks";
 pub fn open(repo: &Path) -> anyhow::Result<Store> {
     Store::open_in_repository(repo, NAME, schema())
         .with_context(|| format!("opening the tasks of {}", repo.display()))
-}
-
-/// The task manager's derived data: a task's open subtasks, and a `completed` event at the time it was done.
-#[derive(Debug)]
-struct Rules;
-
-impl Hook for Rules {
-    fn version(&self) -> &'static str {
-        "tasks-1"
-    }
-
-    fn derive(&self, item: &Item, neighbors: &[Neighbor]) -> DerivedData {
-        if item.kind().as_str() != TASK {
-            return DerivedData::new();
-        }
-        let open = neighbors
-            .iter()
-            .filter(|n| n.edge.rel == SUBTASK_OF && n.edge.to == item.id())
-            .filter(|n| !n.item.is_deleted() && !flag(&n.item, "done"))
-            .count();
-        let mut derived =
-            DerivedData::new().field("open_subtasks", i64::try_from(open).unwrap_or(i64::MAX));
-        if !item.is_deleted()
-            && flag(item, "done")
-            && let Some(at) = int(item, "completed_at")
-        {
-            derived = derived.event(Event::new(at, "completed").what(text(item, "title")));
-        }
-        derived
-    }
 }
 
 fn scalar<'a>(item: &'a Item, field: &str) -> Option<&'a Scalar> {
@@ -507,7 +501,7 @@ pub fn subtasks(store: &Store, id: ItemId) -> anyhow::Result<Vec<Task>> {
     Ok(found)
 }
 
-/// How many of the task's subtasks are open, as the hook derived it.
+/// How many of the task's subtasks are open, as the schema derives it.
 pub fn open_subtasks(store: &Store, id: ItemId) -> anyhow::Result<i64> {
     Ok(match store.derived(id)?.get("open_subtasks") {
         Some(Scalar::Int(n)) => *n,

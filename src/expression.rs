@@ -1,0 +1,333 @@
+//! The schema's expressions (ADR-005): CEL, for the fields and events sidedb derives itself wherever it opens a
+//! database. `sidedb setschema` and an application's schema check each one ([`Expression::check`]); every store
+//! compiles them with the same limits, so none takes more than its share of the stack, and each evaluation is held to
+//! [`MAX_ITERATIONS`].
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+
+use cel::objects::{Key, Map};
+use cel::{Context, Env, ExecutionError, IdedExpr, RuntimeOptions, Value as Cel};
+
+use crate::{DerivedData, Event, EventRule, Item, KindSchema, Neighbor, Scalar, Value};
+
+/// The most bytes an expression may have.
+pub(crate) const MAX_SOURCE_BYTES: usize = 4096;
+/// How deep brackets may nest: cel's parser recurses for each, before its own depth check counts them.
+pub(crate) const MAX_BRACKETS: usize = 8;
+/// How deep cel's parser may go: operators chained, members selected.
+const MAX_PARSE_DEPTH: u16 = 32;
+/// How many steps `filter`, `map`, `exists` and `all` may take in one evaluation, all of them together.
+pub(crate) const MAX_ITERATIONS: u64 = 100_000;
+/// How deep a value given to an expression may nest; one past it reads as null.
+const MAX_VALUE_DEPTH: usize = 16;
+
+/// What evaluates them, in the index's signature: another engine may derive otherwise, so the index is rebuilt.
+pub(crate) const ENGINE: &str = "cel 0.16.1";
+
+/// CEL's standard functions and macros, with the iteration budget. No clock, no randomness: every replica derives the
+/// same.
+static ENV: LazyLock<Arc<Env>> = LazyLock::new(|| {
+    let mut env = Env::stdlib();
+    env.set_options(RuntimeOptions::default().with_max_iterations(MAX_ITERATIONS));
+    Arc::new(env)
+});
+
+/// A compiled expression.
+#[derive(Debug, Clone)]
+pub(crate) struct Expression(Arc<IdedExpr>);
+
+impl Expression {
+    /// Compiles `source` within the limits; why not, when it can't be.
+    pub(crate) fn compile(source: &str) -> Result<Self, String> {
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err(format!("an expression is at most {MAX_SOURCE_BYTES} bytes"));
+        }
+        if bracket_depth(source) > MAX_BRACKETS {
+            return Err(format!(
+                "brackets nest at most {MAX_BRACKETS} deep in an expression"
+            ));
+        }
+        ENV.parser()
+            .max_recursion_depth(MAX_PARSE_DEPTH)
+            .parse(source)
+            .map(|expr| Self(Arc::new(expr)))
+            .map_err(|errors| {
+                let message = errors.to_string();
+                message.lines().next().unwrap_or(&message).to_owned()
+            })
+    }
+
+    /// Compiles `source`, and refuses a name it reads that is neither `item`, `neighbors` nor CEL's: found by
+    /// evaluating it for an item with no fields and no neighbors.
+    pub(crate) fn check(source: &str) -> Result<(), String> {
+        let expression = Self::compile(source)?;
+        let blank = Input::blank();
+        match expression.eval(&blank) {
+            Err(ExecutionError::UndeclaredReference(name)) => Err(format!(
+                "{name} isn't known: an expression reads item and neighbors, with CEL's standard functions"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn eval(&self, input: &Input) -> Result<Cel, ExecutionError> {
+        Cel::resolve(&self.0, &input.context)
+    }
+}
+
+/// How deep brackets nest in `source`, outside its string literals and comments, lexed as CEL lexes them.
+pub(crate) fn bracket_depth(source: &str) -> usize {
+    let bytes = source.as_bytes();
+    let (mut at, mut depth, mut deepest) = (0, 0_usize, 0);
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                while bytes.get(at).is_some_and(|b| *b != b'\n') {
+                    at += 1;
+                }
+            }
+            b'"' | b'\'' => {
+                at = string_end(bytes, at, is_raw(bytes, at));
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    deepest
+}
+
+/// Whether the string literal starting at `quote` is raw: its prefix, the letters and digits right before it, is `r`,
+/// with or without `b`. Any other run is an identifier or a number, which ends before the quote.
+fn is_raw(bytes: &[u8], quote: usize) -> bool {
+    let start = bytes[..quote]
+        .iter()
+        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+        .map_or(0, |at| at + 1);
+    let prefix = bytes[start..quote].to_ascii_lowercase();
+    matches!(prefix.as_slice(), b"r" | b"br" | b"rb")
+}
+
+/// Where the string literal starting at `quote` ends: past its closing quote, or the end of `bytes`.
+fn string_end(bytes: &[u8], quote: usize, raw: bool) -> usize {
+    let mark = bytes[quote];
+    let triple = bytes.get(quote + 1) == Some(&mark) && bytes.get(quote + 2) == Some(&mark);
+    let close: &[u8] = if triple { &[mark; 3] } else { &[mark] };
+    let mut at = quote + close.len();
+    while at < bytes.len() {
+        if bytes[at..].starts_with(close) {
+            return at + close.len();
+        }
+        at += if !raw && bytes[at] == b'\\' { 2 } else { 1 };
+    }
+    bytes.len()
+}
+
+/// What an expression reads: `item`, the item being derived, and `neighbors`, the items one link away with their links.
+pub(crate) struct Input {
+    context: Context<'static, 'static>,
+}
+
+impl Input {
+    pub(crate) fn new(item: &Item, neighbors: &[Neighbor]) -> Self {
+        let neighbors = neighbors
+            .iter()
+            .map(|n| {
+                map([
+                    (
+                        "edge",
+                        map([
+                            ("rel", Cel::from(n.edge.rel.clone())),
+                            ("from", Cel::from(n.edge.from.to_string())),
+                            ("to", Cel::from(n.edge.to.to_string())),
+                        ]),
+                    ),
+                    ("item", item_value(&n.item)),
+                ])
+            })
+            .collect::<Vec<_>>();
+        Self::of(item_value(item), Cel::List(Arc::new(neighbors)))
+    }
+
+    /// An item with no ID, kind or fields, and no neighbors.
+    fn blank() -> Self {
+        let item = map([
+            ("id", Cel::from(String::new())),
+            ("kind", Cel::from(String::new())),
+            ("deleted", Cel::Bool(false)),
+            ("fields", map::<&str>([])),
+        ]);
+        Self::of(item, Cel::List(Arc::new(Vec::new())))
+    }
+
+    fn of(item: Cel, neighbors: Cel) -> Self {
+        let mut context = Context::with_env(Arc::clone(&ENV));
+        context.add_variable_from_value("item", item);
+        context.add_variable_from_value("neighbors", neighbors);
+        Self { context }
+    }
+}
+
+fn map<K: Into<String>>(entries: impl IntoIterator<Item = (K, Cel)>) -> Cel {
+    let map: HashMap<Key, Cel> = entries
+        .into_iter()
+        .map(|(k, v)| (Key::from(k.into()), v))
+        .collect();
+    Cel::Map(Map { map: Arc::new(map) })
+}
+
+fn item_value(item: &Item) -> Cel {
+    map([
+        ("id", Cel::from(item.id().to_string())),
+        ("kind", Cel::from(item.kind().as_str().to_owned())),
+        ("deleted", Cel::Bool(item.is_deleted())),
+        (
+            "fields",
+            map(item
+                .fields()
+                .map(|(name, value)| (name.to_owned(), field_value(value)))),
+        ),
+    ])
+}
+
+/// A field as CEL sees it: a text as a string, a list as a list, a counter as a double.
+fn field_value(value: &Value) -> Cel {
+    match value {
+        Value::Scalar(scalar) => scalar_value(scalar, 0),
+        Value::Text(text) => Cel::from(text.clone()),
+        Value::List(entries) => list_value(entries, 0),
+        Value::Counter(n) => Cel::Float(*n),
+    }
+}
+
+fn list_value(entries: &[Scalar], depth: usize) -> Cel {
+    Cel::List(Arc::new(
+        entries.iter().map(|s| scalar_value(s, depth + 1)).collect(),
+    ))
+}
+
+fn scalar_value(scalar: &Scalar, depth: usize) -> Cel {
+    if depth > MAX_VALUE_DEPTH {
+        return Cel::Null;
+    }
+    match scalar {
+        Scalar::Null => Cel::Null,
+        Scalar::Bool(b) => Cel::Bool(*b),
+        Scalar::Int(i) => Cel::Int(*i),
+        Scalar::Float(f) => Cel::Float(*f),
+        Scalar::String(s) => Cel::from(s.clone()),
+        Scalar::List(entries) => list_value(entries, depth),
+        Scalar::Map(entries) => map(entries
+            .iter()
+            .map(|(k, v)| (k.clone(), scalar_value(v, depth + 1)))),
+    }
+}
+
+/// A result the index keeps: a bool, a number or a string; anything else, null included, is no value.
+fn scalar_of(value: Cel) -> Option<Scalar> {
+    match value {
+        Cel::Bool(b) => Some(Scalar::Bool(b)),
+        Cel::Int(i) => Some(Scalar::Int(i)),
+        Cel::UInt(u) => i64::try_from(u).ok().map(Scalar::Int),
+        Cel::Float(f) => Some(Scalar::Float(f)),
+        Cel::String(s) => Some(Scalar::String(s.as_str().to_owned())),
+        _ => None,
+    }
+}
+
+/// A kind's expressions, compiled: what a store derives for its items itself.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct KindRules {
+    fields: Vec<(String, Expression)>,
+    events: Vec<(String, EventExpressions)>,
+}
+
+#[derive(Debug, Clone)]
+struct EventExpressions {
+    when: Expression,
+    time: Expression,
+    what: Option<Expression>,
+    actor: Option<Expression>,
+}
+
+impl KindRules {
+    /// The kind's expressions, compiled; one that doesn't compile (written past `setschema`) derives nothing.
+    pub(crate) fn compile(schema: &KindSchema) -> Self {
+        let fields = schema
+            .expressions
+            .iter()
+            .filter_map(|(field, source)| Some((field.clone(), Expression::compile(source).ok()?)))
+            .collect();
+        let events = schema
+            .events
+            .iter()
+            .filter_map(|(name, rule)| Some((name.clone(), EventExpressions::compile(rule)?)))
+            .collect();
+        Self { fields, events }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.events.is_empty()
+    }
+
+    /// Adds what the expressions derive for `item` to `derived`: a field's value takes the place of the hook's, and a
+    /// field whose expression gives no value (an error, null, a list or a map) has none.
+    pub(crate) fn apply(&self, item: &Item, neighbors: &[Neighbor], derived: &mut DerivedData) {
+        let input = Input::new(item, neighbors);
+        for (field, expression) in &self.fields {
+            match expression.eval(&input).ok().and_then(scalar_of) {
+                Some(value) => derived.fields.insert(field.clone(), value),
+                None => derived.fields.remove(field),
+            };
+        }
+        for (name, event) in &self.events {
+            if let Some(event) = event.eval(name, &input) {
+                derived.events.push(event);
+            }
+        }
+    }
+}
+
+impl EventExpressions {
+    fn compile(rule: &EventRule) -> Option<Self> {
+        let optional = |source: &Option<String>| match source {
+            Some(source) => Expression::compile(source).ok().map(Some),
+            None => Some(None),
+        };
+        Some(Self {
+            when: Expression::compile(&rule.when).ok()?,
+            time: Expression::compile(&rule.time).ok()?,
+            what: optional(&rule.what)?,
+            actor: optional(&rule.actor)?,
+        })
+    }
+
+    /// The event, when `when` is true and `time` an integer; `what` and `actor` when they are strings.
+    fn eval(&self, name: &str, input: &Input) -> Option<Event> {
+        if !matches!(self.when.eval(input), Ok(Cel::Bool(true))) {
+            return None;
+        }
+        let Some(Scalar::Int(time)) = self.time.eval(input).ok().and_then(scalar_of) else {
+            return None;
+        };
+        let string = |expression: &Option<Expression>| match expression
+            .as_ref()
+            .map(|e| e.eval(input).ok().and_then(scalar_of))
+        {
+            Some(Some(Scalar::String(s))) => Some(s),
+            _ => None,
+        };
+        let mut event = Event::new(time, name).what(string(&self.what).unwrap_or_default());
+        event.actor = string(&self.actor);
+        Some(event)
+    }
+}
+
+#[cfg(test)]
+mod tests;
