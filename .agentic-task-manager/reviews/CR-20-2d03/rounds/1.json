@@ -1,0 +1,37 @@
+{
+  "number": 1,
+  "kind": {
+    "kind": "range",
+    "base": "838538fdfa77d214efe817d3b24673c53db1088d",
+    "head": "8b681f6d55225c2c6f0e93acb9dfbe04ccb6252d"
+  },
+  "files": [
+    {
+      "path": "examples/tasks/main.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/model.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/seed.sh",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/example_tasks.rs",
+      "status": "added",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T09:17:10Z"
+}

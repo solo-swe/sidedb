@@ -1608,7 +1608,7 @@
       "description": "A script that creates a database to try the task manager with: `examples/tasks/seed.sh [file]` (default `tasks.sqlite`, refusing to overwrite an existing file).\n\n## What it creates\nIt builds the example once (`cargo build --example tasks`) and runs the built binary, so it takes seconds:\n- 3 projects (e.g. Home, Work, Side project) with colors;\n- about 25 tasks across them and the inbox (no project), with priorities 1 to 4, labels, descriptions on some;\n- due dates relative to the day it runs: some overdue, some today, some in the next two weeks, some none;\n- a few completed, one removed, and a task with three subtasks, one done.\n\nPOSIX `sh` (runs on Linux, macOS and Git Bash on Windows); dates computed without GNU-only `date` flags.\n\n## Test\nAn integration test (`tests/example_tasks.rs`) runs the built example binary through a whole session in a folder of its own: add, list with each filter, find, show, update, complete, reopen, remove, restore, projects, labels, history, and a sync between two databases through a folder. Within the integration budget (SDB-20). The script itself isn't run by CI.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [
         "01a27d37-f8bb-7372-9247-b95a0ee4f029"
       ],
@@ -1617,7 +1617,7 @@
         "tests/example_tasks.rs"
       ],
       "created_at": "2026-12-16T04:59:09Z",
-      "updated_at": "2026-12-16T09:13:04Z",
+      "updated_at": "2026-12-16T09:17:10Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1634,7 +1634,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "8b681f6d55225c2c6f0e93acb9dfbe04ccb6252d",
+      "code_reviews": [
+        {
+          "id": "01a27e24-2f04-73db-80f4-1afe1b722d03",
+          "ref": "CR-20"
+        }
+      ],
+      "review_requested_at": "2026-12-16T09:17:10Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-16T09:17:10Z",
+          "kind": "review",
+          "text": "CR-20: The task manager seed script and its end-to-end test",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     },
     {
       "id": "01a27d37-f8bb-7372-9247-b95c19dc4be9",
