@@ -1,0 +1,207 @@
+{
+  "number": 3,
+  "kind": {
+    "kind": "range",
+    "base": "ba6a4b2ada533e3f13f76d840dad31317cccbac0",
+    "head": "d571549ea5043c18dbbbf2c215227dd80f8d57df"
+  },
+  "files": [
+    {
+      "path": ".gitignore",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "benches/sync.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "docs/adr/ADR-001-the-model-sync-and-storage.md",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "docs/adr/ADR-002-sidedb-keeps-the-store.md",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/main.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/model.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/seed.sh",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks_web/main.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks_web/watch.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/changes.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/error.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/lib.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/changes.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/changes/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/derive/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/index/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/merge_props.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/migrate/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/watch/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git/command_line.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git/transport_tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/common/example.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/common/git.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/compose/replica/src/main.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/crash.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/encoding_fixtures.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/example_tasks.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/example_tasks_web.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/git_transport.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/migration.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/sync_folder.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/watch.rs",
+      "status": "modified",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T19:34:42Z"
+}

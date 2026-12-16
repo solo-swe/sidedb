@@ -1,0 +1,2367 @@
+diff --git a/.gitignore b/.gitignore
+index ec31420..b83d222 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,5 +1 @@
+ /target/
+-# The task manager example's default database (examples/tasks/README.md), and SQLite's files beside it
+-/tasks.sqlite
+-/tasks.sqlite-wal
+-/tasks.sqlite-shm
+diff --git a/README.md b/README.md
+index 0e45a4c..8fae7ee 100644
+--- a/README.md
++++ b/README.md
+@@ -55,26 +55,31 @@ let schema = Schema::new().kind(
+     "task",
+     KindSchema::new().field("title", FieldType::Scalar).field("description", FieldType::Text).search("description"),
+ );
+-let mut store = Store::open("items.sqlite", schema)?;
++// The items of this git repository, for the application "myapp": sidedb keeps them, out of the working tree
++let mut store = Store::open_in_repository(".", "myapp", schema)?;
+ let id = store.put(Change::create("task").set("title", "Sign-in page").message("add the sign-in task"))?;
+ let report = store.sync(&mut GitTransport::new(".", "origin", "refs/sidedb/items")?)?;
+ ```
+ 
++An application names a repository, never a file. Where sidedb keeps the items, and in what form, is its own business
++and changes between releases ([ADR-002](docs/adr/ADR-002-sidedb-keeps-the-store.md)): read them through the
++application or `sidedb export`.
++
+ The model, the merge, trimming and the encoding caveat are in the [crate's docs](https://docs.rs/sidedb).
+ A whole application is in [`examples/tasks`](examples/tasks/README.md): a task manager as a CLI and as a web app on
+-one database, with a demo database to try, and two replicas syncing through git.
++the same tasks, with demo tasks to try, and two clones syncing through git.
+ The `sidedb` command (`cargo install sidedb-cli`) lists the databases among a clone's git refs (`sidedb listdbs`) and
+ prints their items as JSON (`sidedb export --json`), writing nothing.
+ 
+ ## Syncing, and knowing what changed
+ 
+ sidedb syncs on a schedule and tells the application what changed: a write here, one another process made to the
+-same file, or one a sync pulled. It starts no threads: the application decides which thread waits.
++same store, or one a sync pulled. It starts no threads: the application decides which thread waits.
+ 
+ ```rust
+ use sidedb::{GitTransport, Store, SyncPolicy, Update};
+ 
+-let mut store = Store::open("items.sqlite", schema)?;
++let mut store = Store::open_in_repository(".", "myapp", schema)?;
+ // Every minute, 5 s after a write, backing off while offline: the defaults
+ store.sync_through(GitTransport::new(".", "origin", "refs/sidedb/items")?, SyncPolicy::default())?;
+ 
+@@ -93,11 +98,11 @@ store.watch(|update| {
+ 
+ - **Items come already read and checked:** a migrated item arrives in the shape this application knows; an item a
+   newer version wrote arrives with `writable: false`; a field two replicas wrote differently is in `conflicts`.
+-- **Writes** go through a second `Store` on the same file, from the request or UI thread: the watching one sees them.
++- **Writes** go through a second `Store` on the same repository, from the request or UI thread: the watching one sees them.
+ - **It runs until the store fails** (`Err`), or until a flag given to `store.watching().until(&stop)` is set, from
+   any thread, when the application shuts down. `watching()` also takes `kinds([...])`, a `timeout` for each wait (30 s),
+   and `from(cursor)`: each `Status` carries the cursor, for an application that keeps it to start where it left off.
+-- **It's quiet when nothing happens:** another process's commit to the file is seen within 100 ms, a sync runs when
++- **It's quiet when nothing happens:** another process's write to the store is seen within 100 ms, a sync runs when
+   one is due, and a `Status` comes only when the status changed.
+ - **A short command** (a CLI) calls `store.sync_if_due()?` before it exits: it syncs if one is due, pushing a write
+   the command just made, and returns at once.
+diff --git a/benches/sync.rs b/benches/sync.rs
+index 32e4b52..7fb82e1 100644
+--- a/benches/sync.rs
++++ b/benches/sync.rs
+@@ -40,7 +40,7 @@ fn replica(dir: &Path, name: &str, bare: &Path) -> (Store, GitTransport) {
+     );
+     let clone = dir.join(name);
+     git_init(&clone, false);
+-    let store = Store::open(dir.join(format!("{name}.sqlite")), schema).unwrap();
++    let store = Store::open(dir.join(format!("store-{name}")), schema).unwrap();
+     let transport = GitTransport::new(&clone, bare.to_str().unwrap(), "refs/sidedb-bench/data")
+         .unwrap()
+         .with_author("sidedb bench", "bench@example.invalid");
+diff --git a/docs/adr/ADR-001-the-model-sync-and-storage.md b/docs/adr/ADR-001-the-model-sync-and-storage.md
+new file mode 100644
+index 0000000..55c585f
+--- /dev/null
++++ b/docs/adr/ADR-001-the-model-sync-and-storage.md
+@@ -0,0 +1,35 @@
++# ADR-001: Items as Loro documents, synced over git, indexed in SQLite
++
++- **Status:** accepted, 2026-12-15 (atm's CR-422, where [the design](../design.md) was reviewed); its storage location
++  replaced by [ADR-002](ADR-002-sidedb-keeps-the-store.md)
++- **Records:** the design's §8, decisions 1 to 3, and what §8 says the first ADR records
++
++## Context
++
++atm needs a store for its tasks and reviews that several people and agents edit at once, offline included, that
++travels with a git repository without being in its working tree, and that answers lists and searches over tens of
++thousands of items quickly. A spike (atm's ATM-1065) checked that Loro carries it: merges, concurrent writes found,
++corrupt blobs refused, shallow snapshots, and the numbers at 10,000 items.
++
++## Decision
++
++- **The model (design §2):** an item has an ID (UUID v7), a kind set once, fields and links. **One Loro document per
++  item:** its history is kept, and two replicas' changes merge, text character by character.
++- **The sync (§3):** push, pull and merge by version vectors through a transport. A git ref outside `refs/heads/` and
++  `refs/tags/` is the first transport, so a repository's data travels with it; a shared folder is the second. Every
++  blob is checked before its import, and sizes are capped (§5).
++- **Concurrent writes** are found from Loro's history and handed to the application's rules (§3.3): sidedb keeps
++  Loro's choice and reports the other value.
++- **The index (§2.4):** SQLite with FTS5, in one file with the documents (§4.1's option C), so a write is one
++  transaction and the two never disagree.
++- **No archive (§4.2):** finished items stay; history is trimmed behind every replica's recorded version instead.
++- **The encoding policy (§4.3):** `loro` pinned at an exact version, fixtures from each pinned version read by every
++  later one, and a store a later Loro wrote is read and never written.
++- **The name:** sidedb.
++
++## Consequences
++
++- An application brings kinds, rules and hooks; sidedb knows nothing about atm.
++- Loro is at the core, with no stated encoding promise across 1.x: the fixtures and the pin carry that risk.
++- The data isn't readable with plain git tools: `sidedb export` gives it as JSON (§4.4).
++- Concurrent writes to one scalar field keep one value by Loro's rule; the application decides what to tell people.
+diff --git a/docs/adr/ADR-002-sidedb-keeps-the-store.md b/docs/adr/ADR-002-sidedb-keeps-the-store.md
+new file mode 100644
+index 0000000..467fc15
+--- /dev/null
++++ b/docs/adr/ADR-002-sidedb-keeps-the-store.md
+@@ -0,0 +1,41 @@
++# ADR-002: sidedb keeps the store; an application names a repository, never a file
++
++- **Status:** accepted, 2026-12-16 (Hakan, in CR-25). Replaces [ADR-001](ADR-001-the-model-sync-and-storage.md)'s
++  storage location: "under the application's folder (atm: `.git/atm/items.sqlite`)", and `Store::open(path)` on a
++  file
++- **Design:** §4.1, §5, §6, §8 decision 5
++
++## Context
++
++Until 0.1, an application opened a store with `Store::open(path, schema)`, the path a SQLite file it chose. The
++examples passed it on to people as `--db tasks.sqlite`, and the file sat in the working folder, untracked, for git
++to show and for a person to wonder whether to delete.
++
++To a person, sidedb is an application's commands and data synced through git; the file is sidedb's internals. A
++file with a readable name and a `.sqlite` extension invites people and tools to open it, query it and depend on its
++tables. That would make the file an API nobody chose, and sidedb couldn't change its storage once anyone did.
++
++## Decision
++
++- **An application names a git repository and itself:** `Store::open_in_repository(repo, name, schema)`. sidedb
++  finds the clone's common git folder (so the clone's worktrees share one store) and keeps the store there, under
++  `sidedb/<16 hex digits>/`, the digits a hash of the name. One store per name and clone.
++- **Nothing in the path names what it holds:** no application name, no `.sqlite`, no readable file name inside.
++- **Never in the working tree, never committed.** No `.gitignore` entry is needed.
++- **Without git,** `Store::open(folder, schema)` takes a folder, not a file. It's for the folder transport and for
++  tests, and its contents are just as much sidedb's own.
++- **The contents are no API:** their names, format and number of files may change in any release. sidedb migrates
++  what an earlier release wrote, as §4.3 already requires. People and tools read the data through the application or
++  `sidedb export`.
++- **The examples follow:** `tasks` and `tasks_web` take `-C <repo>` (the current folder by default), and `sync` goes
++  through that repository's `origin`.
++
++## Consequences
++
++- Removing a clone removes its store. Starting again is a new clone; each clone is its own replica, as before.
++- An application can't put its store elsewhere, for example on another disk. If one needs to, that's a new option
++  sidedb offers, not a path the application builds.
++- Opening needs git: `open_in_repository` runs `git rev-parse` once. Outside a clone it fails with git's error.
++- A hash isn't a secret: a determined person can still find and open the store. The point is that nothing invites
++  it, and nothing promises it stays the same.
++- Breaking for 0.1's API before release: `Store::open` and `Store::open_read_only` now take a folder.
+diff --git a/docs/design.md b/docs/design.md
+index 7bf4e54..ec8ae6c 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -809,8 +809,17 @@ the failure's time and the transport's message, without a kind.
+ 
+ ### 4.1 Local
+ 
+-Where a replica keeps its documents between commands. For a git repository, in the clone's common dir (shared by every
+-worktree), under the application's folder (atm: `.git/atm/items.sqlite`).
++Where a replica keeps its documents between commands. **sidedb chooses the place, and what is there is its own**
++([ADR-002](adr/ADR-002-sidedb-keeps-the-store.md)): an application names a git repository and itself
++(`Store::open_in_repository(repo, "atm", schema)`), never a file.
++- **For a git repository,** in the clone's common dir (shared by every worktree), never in the working tree and never
++  committed: `.git/sidedb/<16 hex digits>/`, the digits a hash of the application's name. Nothing in the path names the
++  application or the format, so nothing invites a person or a tool to open it.
++- **Without git** (the folder transport, tests), `Store::open(folder, schema)` takes a folder, never a file: what
++  is in it is sidedb's own all the same.
++- **Inside,** today one SQLite file (option C below). Its name, its tables and the files beside it are no API: a
++  release may change them, migrating what an earlier one wrote (§4.3's rule, that data stays readable, holds). An
++  application reads and writes through `Store` only; a person, through the application or `sidedb export` (§4.4).
+ 
+ | | A. One file per item | B. A file per item plus an update log | C. In the index's SQLite file (chosen) | D. No local copy: git's objects only |
+ |---|---|---|---|---|
+@@ -906,7 +915,7 @@ for debugging, and what an application's checks read against its schema.
+ **As built (S11):**
+ - `Store::export(out)` writes the JSON, item by item in creation order, deleted ones included. The format is in the
+   crate's docs and is numbered (`sidedb_export: 1`).
+-- `Store::open_read_only` opens a store's file without a schema, never rebuilds the index and changes nothing in it.
++- `Store::open_read_only` opens a store's folder without a schema, never rebuilds the index and changes nothing in it.
+   Writes and syncs are refused with `Error::ReadOnly`.
+ - `Store::history(id)` lists the item's commits from Loro's change metadata: peer, Lamport time, time, message,
+   operation count, and whether the document was trimmed.
+@@ -1151,7 +1160,11 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
+   merged, since merged into ours it would be a concurrent write ours could win, unseen (found in S2).
+ - **One bad item doesn't stop a sync:** it's refused and reported, the others merge, and it isn't pushed over, since
+   the transport's copy may hold changes this replica lacks.
+-- **No item text in commit messages** or in the index's file names.
++- **No item text in commit messages** or in the index's file names; and no application name in the store's path,
++  which is a hash of it (§4.1).
++- **The store's folder** is in the clone's git folder, which only the clone's user writes: sidedb trusts it as it
++  trusts the clone itself. It is never committed or pushed, so nothing in it reaches another replica except through
++  a sync's checked documents.
+ - **Its dependencies:** `loro` and `rusqlite` (bundled SQLite), through `cargo deny`.
+ - **CI:** the ref triggers nothing.
+ 
+@@ -1160,7 +1173,8 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
+ - **Its own repository,** `solo-swe/sidedb`, Apache-2.0, on crates.io. Applications depend on it by version.
+ - **No application in it:** kinds, rules and transports beyond git ref and folder are the application's. Its tests use
+   their own kinds.
+-- **Its API, in one breath:** `Store::open(path, schema)`, `get`, `put` (a change: fields, links, a message),
++- **Its API, in one breath:** `Store::open_in_repository(repo, name, schema)` (or `Store::open(folder, schema)`
++  without git; §4.1, ADR-002), `get`, `put` (a change: fields, links, a message),
+   `query`, `links_of`, `search`, `history`, `sync(transport)`, `export`. Plus the `Transport` trait and the hooks.
+   As built (S11), also `Store::open_read_only`, `derived`, `events`, `event_counts` and `trim`; and (SDB-21)
+   `GitRepository` with `databases` and `export`, which read a git ref's database without a store (§4.4). And
+@@ -1226,8 +1240,12 @@ flowchart LR
+    long-polling call every application uses, short-lived or not, with no thread of its own. `Since::Now`, an opaque
+    cursor, and the remote's commit reported beside it, never as it. Replaces "syncing is the application's to
+    schedule" (§3.1).
++5. **sidedb keeps the store** (§4.1; Hakan, in CR-25 on 2026-12-16;
++   [ADR-002](adr/ADR-002-sidedb-keeps-the-store.md)): an application names a repository, never a file; the place is
++   a hash in the clone's git folder, and its contents are no API. Replaces "the application's folder" of §4.1
++   (`.git/atm/items.sqlite`) and `Store::open(path)` on a file.
+ 
+-What sidedb's first ADR, in its own repository, records:
++What sidedb's first ADR ([ADR-001](adr/ADR-001-the-model-sync-and-storage.md)) records:
+ - sidedb's model (§2) and its sync (§3), with Loro as the merge.
+ - Concurrent writes found from Loro's history, and handed to the application's rules (§3.3).
+ - No archive: history trimmed behind every replica's version instead (§4.2).
+diff --git a/examples/tasks/README.md b/examples/tasks/README.md
+index 6923f39..5c9eaa1 100644
+--- a/examples/tasks/README.md
++++ b/examples/tasks/README.md
+@@ -1,6 +1,6 @@
+ # tasks: a task manager on sidedb
+ 
+-Two examples on one database: `tasks`, a command-line task manager, and `tasks_web`, the same tasks as a web app.
++Two examples on the same tasks: `tasks`, a command-line task manager, and `tasks_web`, the same tasks as a web app.
+ They show what an application brings to sidedb and what sidedb does with it:
+ 
+ | sidedb | In the example |
+@@ -10,34 +10,32 @@ They show what an application brings to sidedb and what sidedb does with it:
+ | **A hook** | `Rules` derives each task's open subtasks and a `completed` event; both live in the index, so every replica derives the same |
+ | **Search** | `find` runs a full-text query (SQLite FTS5) over titles and descriptions |
+ | **History** | every change is a commit: `history` lists a task's, `undo` and `revert` go back |
+-| **Sync** | two files merge through a shared folder or a git ref, and report what both sides changed |
++| **Sync** | two clones merge through a ref of their remote (or a shared folder), and report what both sides changed |
+ | **Migrations** | version 2 of `task` keeps labels in lower case, and a step brings older tasks there |
+ 
+-Each task is a sidedb item (a Loro document), kept in the SQLite file that `--db` names: `tasks.sqlite` in the current
+-folder by default.
++The tasks belong to a git repository: the one the command runs in, or the one `-C` names. sidedb keeps them for the
++repository, out of its working tree and out of its commits, and syncs them through a ref of its remote. Each clone
++has its own copy, which is what a replica is. Where and how sidedb keeps them is its own business: an application
++only names the repository.
+ 
+ ## Try it
+ 
+-From the repository's root:
++From sidedb's root, in a repository of its own (any git repository will do):
+ 
+ ```sh
+-examples/tasks/seed.sh                 # tasks.sqlite: 3 projects and 25 tasks, due dates relative to today
++git init ../try-tasks
++examples/tasks/seed.sh ../try-tasks      # 3 projects and 25 tasks, due dates relative to today
++t() { cargo run --quiet --example tasks -- -C ../try-tasks "$@"; }
+ ```
+ 
+-`seed.sh other.sqlite` writes another file; it refuses to overwrite one. To start again from a fresh database, stop
+-the web app if it runs, and remove the file with the two SQLite keeps next to it while it's open (git ignores all
+-three):
+-
+-```sh
+-rm -f tasks.sqlite tasks.sqlite-wal tasks.sqlite-shm
+-```
+-
+-A short ID (a task ID's last 8 characters) differs in every database, so use the ones your own `list` prints.
++`seed.sh` refuses a repository that has tasks already. To start again, remove the repository and seed a new one: its
++tasks go with it. A short ID (a task ID's last 8 characters) differs in every repository, so use the ones your own
++`list` prints.
+ 
+ ### The command line
+ 
+ ```console
+-$ cargo run --example tasks -- list --due today
++$ t list --due today
+ [ ] 7b011dde  p3  2026-12-13  Answer the support emails  #Work  @email
+ [ ] a656ec08  p4  2026-12-14  Return the library books
+ [ ] ec0db561  p2  2026-12-15  Pay the electricity bill  #Home  @bills
+@@ -45,23 +43,23 @@ $ cargo run --example tasks -- list --due today
+ [ ] 594871f3  p2  2026-12-16  Review the pull requests  #Work  @code
+ [ ] 9c56b4bb  p4  2026-12-16  Buy groceries  #Home  @errand
+ 
+-$ cargo run --example tasks -- find 'report OR invoice'
++$ t find 'report OR invoice'
+ [x] ff12ec35  p1  2026-12-12  Send the invoice  #Work  @bills
+ [ ] a7b4c7a4  p1  2026-12-21  Write the quarterly report  #Work  @writing
+ 
+-$ cargo run --example tasks -- projects
++$ t projects
+ Inbox  4
+ Home  9  #c8553d
+ Side project  3  #5f8a3a
+ Work  5  #3d7ea6
+ 
+-$ cargo run --example tasks -- add 'Call the plumber' -p Home -P 1 --due +2 -l errand
++$ t add 'Call the plumber' -p Home -P 1 --due +2 -l errand
+ added 6c2da252
+ 
+-$ cargo run --example tasks -- complete 6c2da252
++$ t complete 6c2da252
+ completed 6c2da252
+ 
+-$ cargo run --example tasks -- show 6c2da252
++$ t show 6c2da252
+ Call the plumber  (done)
+ id        01a27fce-47cb-705c-afd5-952c6c2da252
+ project   Home
+@@ -70,31 +68,31 @@ due       2026-12-18
+ labels    @errand
+ history   2 commits
+ 
+-$ cargo run --example tasks -- history 6c2da252
++$ t history 6c2da252
+ 2026-12-16 17:02:34  2953416376933742882:8  add  (9 ops)
+ 2026-12-16 17:02:37  11958524213220997175:1  complete  (2 ops)
+ 
+-$ cargo run --example tasks -- log
++$ t log
+ 2026-12-16  6c2da252  Call the plumber
+ 2026-12-16  ff12ec35  Send the invoice
+ 2026-12-16  0cb65ae3  Send the standup notes
+ 2026-12-16  6428ac66  Sell the old bikes
+ 
+-$ cargo run --example tasks -- undo 6c2da252
++$ t undo 6c2da252
+ 6c2da252 is back as it was after 2953416376933742882:8
+ ```
+ 
+-`list --due today` includes what is overdue. A commit in `history` is named by the replica that wrote it (each
+-process on a file is its own) and a counter. `log` lists the `completed` events the hook derived.
++`list --due today` includes what is overdue. A commit in `history` is named by the writer that made it (each run of
++a command is its own) and a counter. `log` lists the `completed` events the hook derived.
+ 
+-`cargo run --example tasks -- help` lists every command: `add`, `list`, `find`, `show`, `update`, `complete`,
++`t help` lists every command: `add`, `list`, `find`, `show`, `update`, `complete`,
+ `reopen`, `remove`, `restore`, `projects`, `project-add`, `labels`, `history`, `undo`, `revert`, `log` and `sync`;
+ `help <command>` shows its options. A task is named by its short ID, more of its ID's end, or its whole ID.
+ 
+ ### The web app
+ 
+ ```sh
+-cargo run --example tasks_web          # serves tasks.sqlite; --db names another file, --port another port
++cargo run --example tasks_web -- -C ../try-tasks    # --port changes the port
+ ```
+ 
+ Then open <http://127.0.0.1:8080> in a browser. It listens on `127.0.0.1` only.
+@@ -110,22 +108,17 @@ Clicking a task opens it to edit, with its subtasks; completing or deleting one
+ `/` the search, Esc closes the panel.
+ 
+ The page stays current. The server runs sidedb's `Store::watch` on a thread of its own, with a second store on the
+-file, and the page asks it every 2 seconds what it has seen: a task the CLI adds appears without a reload. With
+-`--sync-folder <folder>` or `--sync-git <clone>`, that watch also syncs whenever a sync is due, and the line at the
+-foot of the sidebar says how it goes ("Synced just now", "Changes waiting to sync", "Can't sync: … Changes are kept
+-here."). Changes another replica pushes appear once the watch pulls them, about a minute later.
+-
+-```sh
+-cargo run --example tasks_web -- --sync-folder shared
+-```
++same tasks, and the page asks it every 2 seconds what it has seen: a task the CLI adds appears without a reload. With
++`--sync` (the repository's `origin`) or `--sync-folder <folder>`, that watch also syncs whenever a sync is due, and
++the line at the foot of the sidebar says how it goes ("Synced just now", "Changes waiting to sync", "Can't sync: …
++Changes are kept here."). Changes another clone pushes appear once the watch pulls them, about a minute later.
+ 
+ ## Two replicas
+ 
+-Two database files are two replicas. Each edits on its own, and `sync` merges them through a git ref or a folder they
+-share. A git ref keeps the tasks in a repository, away from its branches: `refs/tasks/data` in the clone's `origin`
+-(`--remote` and `--ref` change them).
++Two clones of a repository are two replicas. Each edits on its own, and `sync` merges them through a ref of their
++remote, away from its branches: `refs/tasks/data` in `origin` (`--remote` and `--ref` change them).
+ 
+-Through git, with a bare repository and two clones of it, one per replica:
++With a bare repository and two clones of it, one per person:
+ 
+ ```console
+ $ git init --bare shared.git
+@@ -133,36 +126,36 @@ $ git clone shared.git alice
+ $ git clone shared.git bob
+ $ t() { cargo run --quiet --example tasks -- "$@"; }
+ 
+-$ t --db alice.sqlite add 'Plan the trip' -l travel
+-added 74023e9d
+-$ t --db alice.sqlite sync --git alice
++$ t -C alice add 'Plan the trip' -l travel
++added 533428e3
++$ t -C alice sync
+ pulled 0, pushed 1
+-$ t --db bob.sqlite sync --git bob
++$ t -C bob sync
+ pulled 1, pushed 0
+-$ t --db bob.sqlite list
+-[ ] 74023e9d  p4              Plan the trip  @travel
++$ t -C bob list
++[ ] 533428e3  p4              Plan the trip  @travel
+ ```
+ 
+ Now both change the title before they sync, and Bob also sets a due date:
+ 
+ ```console
+-$ t --db alice.sqlite update 74023e9d --title 'Plan the trip to Lisbon'
+-updated 74023e9d
+-$ t --db bob.sqlite update 74023e9d --title 'Plan the trip to Porto' --due +7
+-updated 74023e9d
++$ t -C alice update 533428e3 --title 'Plan the trip to Lisbon'
++updated 533428e3
++$ t -C bob update 533428e3 --title 'Plan the trip to Porto' --due +7
++updated 533428e3
+ 
+-$ t --db alice.sqlite sync --git alice
++$ t -C alice sync
+ pulled 0, pushed 1
+-$ t --db bob.sqlite sync --git bob
++$ t -C bob sync
+ pulled 1, pushed 1
+-both changed title of 74023e9d: ours "Plan the trip to Porto", theirs "Plan the trip to Lisbon", kept "Plan the trip to Lisbon"
+-$ t --db alice.sqlite sync --git alice
++both changed title of 533428e3: ours "Plan the trip to Porto", theirs "Plan the trip to Lisbon", kept "Plan the trip to Lisbon"
++$ t -C alice sync
+ pulled 1, pushed 0
+ 
+-$ t --db alice.sqlite list
+-[ ] 74023e9d  p4  2026-12-23  Plan the trip to Lisbon  @travel
+-$ t --db bob.sqlite list
+-[ ] 74023e9d  p4  2026-12-23  Plan the trip to Lisbon  @travel
++$ t -C alice list
++[ ] 533428e3  p4  2026-12-23  Plan the trip to Lisbon  @travel
++$ t -C bob list
++[ ] 533428e3  p4  2026-12-23  Plan the trip to Lisbon  @travel
+ ```
+ 
+ The due date only Bob changed merges in. For the title both changed, the merge keeps one value, the same on every
+@@ -170,24 +163,23 @@ replica, and the sync that saw both writes reports them, so the application can
+ own (sidedb's `Hook::resolve`). Every replica decides which one by the same rule, from the edits themselves, so in
+ your run it may be the other title.
+ 
+-Through a folder, the same commands with `--folder`:
++Without a shared remote, `sync --folder` merges through a folder both reach instead:
+ 
+ ```sh
+-t --db a.sqlite add 'Pay rent'
+-t --db a.sqlite sync --folder shared       # pushed 1: creates the folder
+-t --db b.sqlite sync --folder shared       # b has the task
++t -C a add 'Pay rent'
++t -C a sync --folder shared       # pushed 1: creates the folder
++t -C b sync --folder shared       # b has the task
+ ```
+ 
+ ### Syncing on its own
+ 
+-With `--sync-folder <folder>` or `--sync-git <clone>`, any command syncs before it exits when a sync is due. A change
+-it made is pushed at once; otherwise it syncs once a minute. When the remote fails, the change stays in the file and
+-the command still succeeds, saying so on stderr; it then tries again less often, up to every 15 minutes, until a sync
+-works. Every process on the file shares that schedule, which is kept in the file: that is `sidedb`'s
+-`Store::sync_if_due`.
++With `--sync` (or `--sync-folder <folder>`), any command syncs before it exits when a sync is due. A change it made
++is pushed at once; otherwise it syncs once a minute. When the remote fails, the change is kept and the command still
++succeeds, saying so on stderr; it then tries again less often, up to every 15 minutes, until a sync works. Every
++process on the clone's tasks shares that schedule: that is `sidedb`'s `Store::sync_if_due`.
+ 
+ ```sh
+-t --db a.sqlite --sync-folder shared add 'Water the plants'    # pushed
++t -C alice --sync add 'Water the plants'    # pushed
+ ```
+ 
+ ## Changing the schema
+@@ -198,8 +190,8 @@ sidedb runs the steps when a store opens and when a sync brings an older item. I
+ build edited later, so a step reads the task as it is and returns `None` once it's in the new shape.
+ 
+ Version 2 is the example: labels are kept in lower case, so `@Bills` and `@bills` are one label. The step lowercases
+-a task's labels and merges the ones that become the same; a database made by an older build is migrated the first
+-time this one opens it. `writable_from(0)` lets an older build go on writing tasks at version 2 (what it writes as
++a task's labels and merges the ones that become the same; tasks an older build made are migrated the first time
++this one opens them. `writable_from(0)` lets an older build go on writing tasks at version 2 (what it writes as
+ typed is lowercased at the next open or merge); without it, an older build may not write a task a newer one
+ migrated. The test `a_task_an_older_build_wrote_migrates_to_lower_case_labels_and_lists_by_them` in `tests.rs` walks
+ through it.
+@@ -210,5 +202,5 @@ through it.
+ - `examples/tasks/main.rs`: the CLI (clap); `tests.rs` runs its commands on a store in memory
+ - `examples/tasks_web/`: the server (`main.rs`, tiny_http), its JSON API (`api.rs`), the quick-add parser
+   (`quick.rs`) and the page (`page.html`, one file, loading nothing from elsewhere)
+-- `examples/tasks/seed.sh`: the demo database
++- `examples/tasks/seed.sh`: the demo tasks
+ - `tests/example_tasks.rs` and `tests/example_tasks_web.rs`: both built binaries, run as a user runs them
+diff --git a/examples/tasks/main.rs b/examples/tasks/main.rs
+index a385551..52345dc 100644
+--- a/examples/tasks/main.rs
++++ b/examples/tasks/main.rs
+@@ -1,13 +1,14 @@
+ //! A task manager on sidedb: `cargo run --example tasks -- <command>`. Its README is `examples/tasks/README.md`.
+ //!
+-//! Each task is a sidedb item (a Loro document), indexed in the SQLite file `--db` names. `sync` merges it with
+-//! another replica's through a git ref or a shared folder; two people's concurrent edits merge, and a field both
+-//! changed is reported.
++//! The tasks belong to a git repository: the one it runs in, or `-C` names. Each task is a sidedb item (a Loro
++//! document) that sidedb keeps for the repository, out of its working tree. `sync` merges them with other clones'
++//! through a ref of the repository's `origin` (or a shared folder); two people's concurrent edits merge, and a field
++//! both changed is reported.
+ 
+ mod model;
+ 
+ use std::collections::BTreeMap;
+-use std::path::PathBuf;
++use std::path::{Path, PathBuf};
+ use std::time::{SystemTime, UNIX_EPOCH};
+ 
+ use anyhow::Context;
+@@ -21,22 +22,12 @@ use sidedb::{
+ #[derive(Debug, Parser)]
+ #[command(name = "tasks", about = "A task manager on sidedb")]
+ struct Cli {
+-    /// The database file
+-    #[arg(
+-        long,
+-        value_name = "FILE",
+-        default_value = "tasks.sqlite",
+-        global = true
+-    )]
+-    db: PathBuf,
+-    /// Sync through this clone's `origin` and `refs/tasks/data` whenever a sync is due, after each command
+-    #[arg(
+-        long,
+-        value_name = "CLONE",
+-        global = true,
+-        conflicts_with = "sync_folder"
+-    )]
+-    sync_git: Option<PathBuf>,
++    /// The git repository the tasks belong to (any folder in it)
++    #[arg(short = 'C', value_name = "REPO", default_value = ".", global = true)]
++    repo: PathBuf,
++    /// Sync through the repository's `origin` and `refs/tasks/data` whenever a sync is due, after each command
++    #[arg(long, global = true, conflicts_with = "sync_folder")]
++    sync: bool,
+     /// Sync through this shared folder whenever a sync is due, after each command
+     #[arg(long, value_name = "FOLDER", global = true)]
+     sync_folder: Option<PathBuf>,
+@@ -87,7 +78,7 @@ enum Command {
+     Revert(RevertArgs),
+     /// The tasks completed, newest first
+     Log,
+-    /// Merge with another replica through a git ref or a shared folder
++    /// Merge with the other clones through a ref of the repository's remote, or through a shared folder
+     Sync(SyncArgs),
+ }
+ 
+@@ -152,33 +143,26 @@ struct UpdateArgs {
+ }
+ 
+ #[derive(Debug, Args)]
+-#[group(required = true, multiple = false, id = "through")]
+ struct SyncArgs {
+-    /// A clone of the git repository to sync through
+-    #[arg(long, value_name = "CLONE", group = "through")]
+-    git: Option<PathBuf>,
+-    /// The remote of the clone, by name or URL
+-    #[arg(long, default_value = "origin", requires = "git")]
++    /// The repository's remote to sync through, by name or URL
++    #[arg(long, default_value = "origin", conflicts_with = "folder")]
+     remote: String,
+     /// The ref the tasks are kept in
+     #[arg(
+         long = "ref",
+         value_name = "REF",
+         default_value = "refs/tasks/data",
+-        requires = "git"
++        conflicts_with = "folder"
+     )]
+     data_ref: String,
+-    /// A folder the replicas share
+-    #[arg(long, value_name = "FOLDER", group = "through")]
++    /// Through a folder the replicas share instead
++    #[arg(long, value_name = "FOLDER")]
+     folder: Option<PathBuf>,
+ }
+ 
+ #[derive(Debug, Args)]
+ struct RevertArgs {
+-    /// A clone of the git repository the tasks sync through
+-    #[arg(long, value_name = "CLONE")]
+-    git: PathBuf,
+-    /// The remote of the clone, by name or URL
++    /// The repository's remote, by name or URL
+     #[arg(long, default_value = "origin")]
+     remote: String,
+     /// The ref the tasks are kept in
+@@ -191,34 +175,36 @@ struct RevertArgs {
+ 
+ fn main() -> anyhow::Result<()> {
+     let cli = Cli::parse();
+-    let mut store = model::open(&cli.db)?;
++    let mut store = model::open(&cli.repo)?;
+     let syncs_itself = matches!(cli.command, Command::Sync(_));
+-    for line in run(&mut store, cli.command)? {
++    for line in run(&mut store, &cli.repo, cli.command)? {
+         println!("{line}");
+     }
+-    if !syncs_itself && let Some(failure) = sync_if_due(&mut store, cli.sync_git, cli.sync_folder)?
++    if !syncs_itself
++        && let Some(failure) = sync_if_due(&mut store, &cli.repo, cli.sync, cli.sync_folder)?
+     {
+         eprintln!("{failure}");
+     }
+     Ok(())
+ }
+ 
+-/// With a remote configured, syncs when the store's schedule says one is due: a write pushed at once, else every
+-/// minute, backing off while the remote fails. A line about the failure, when the last sync failed.
++/// With `--sync` or `--sync-folder`, syncs when the store's schedule says one is due: a write pushed at once, else
++/// every minute, backing off while the remote fails. A line about the failure, when the last sync failed.
+ fn sync_if_due(
+     store: &mut Store,
+-    git: Option<PathBuf>,
++    repo: &Path,
++    git: bool,
+     folder: Option<PathBuf>,
+ ) -> anyhow::Result<Option<String>> {
+     match (git, folder) {
+-        (Some(clone), _) => store.sync_through(
+-            GitTransport::new(clone, "origin", "refs/tasks/data")?.with_message("tasks: sync"),
++        (true, _) => store.sync_through(
++            GitTransport::new(repo, "origin", "refs/tasks/data")?.with_message("tasks: sync"),
+             SyncPolicy::default(),
+         )?,
+-        (None, Some(folder)) => {
++        (false, Some(folder)) => {
+             store.sync_through(FolderTransport::new(folder), SyncPolicy::default())?;
+         }
+-        (None, None) => return Ok(None),
++        (false, None) => return Ok(None),
+     }
+     let status = store.sync_if_due()?;
+     Ok(status
+@@ -238,8 +224,8 @@ fn now_millis() -> i64 {
+         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+ }
+ 
+-/// Runs a command; the lines it prints.
+-fn run(store: &mut Store, command: Command) -> anyhow::Result<Vec<String>> {
++/// Runs a command on the store of the repository `repo`; the lines it prints.
++fn run(store: &mut Store, repo: &Path, command: Command) -> anyhow::Result<Vec<String>> {
+     let names = project_names(&model::projects(store)?);
+     let short = |id| model::short_id(id);
+     Ok(match command {
+@@ -309,9 +295,9 @@ fn run(store: &mut Store, command: Command) -> anyhow::Result<Vec<String>> {
+             store.revert_item(id, to)?;
+             vec![format!("{} is back as it was after {to}", short(id))]
+         }
+-        Command::Revert(args) => revert_lines(&revert(store, &args)?, &args.to),
++        Command::Revert(args) => revert_lines(&revert(store, repo, &args)?, &args.to),
+         Command::Log => log_lines(store)?,
+-        Command::Sync(args) => report_lines(&sync(store, args)?),
++        Command::Sync(args) => report_lines(&sync(store, repo, args)?),
+     })
+ }
+ 
+@@ -393,8 +379,8 @@ fn before_last(store: &Store, id: ItemId) -> anyhow::Result<CommitId> {
+     }
+ }
+ 
+-fn revert(store: &mut Store, args: &RevertArgs) -> anyhow::Result<RevertReport> {
+-    let repository = GitRepository::new(&args.git, RefSource::Remote(args.remote.clone()));
++fn revert(store: &mut Store, repo: &Path, args: &RevertArgs) -> anyhow::Result<RevertReport> {
++    let repository = GitRepository::new(repo, RefSource::Remote(args.remote.clone()));
+     let database = repository
+         .databases()?
+         .into_iter()
+@@ -440,16 +426,13 @@ fn log_lines(store: &Store) -> anyhow::Result<Vec<String>> {
+         .collect())
+ }
+ 
+-fn sync(store: &mut Store, args: SyncArgs) -> anyhow::Result<SyncReport> {
+-    Ok(match (args.git, args.folder) {
+-        (Some(clone), _) => {
+-            let mut transport =
+-                GitTransport::new(clone, args.remote, args.data_ref)?.with_message("tasks: sync");
+-            store.sync(&mut transport)?
+-        }
+-        (None, Some(folder)) => store.sync(&mut FolderTransport::new(folder))?,
+-        (None, None) => unreachable!("clap requires one of --git and --folder"),
+-    })
++fn sync(store: &mut Store, repo: &Path, args: SyncArgs) -> anyhow::Result<SyncReport> {
++    if let Some(folder) = args.folder {
++        return Ok(store.sync(&mut FolderTransport::new(folder))?);
++    }
++    let mut transport =
++        GitTransport::new(repo, args.remote, args.data_ref)?.with_message("tasks: sync");
++    Ok(store.sync(&mut transport)?)
+ }
+ 
+ fn project_names(projects: &[Project]) -> BTreeMap<ItemId, String> {
+diff --git a/examples/tasks/model.rs b/examples/tasks/model.rs
+index dab7e22..b77f7ca 100644
+--- a/examples/tasks/model.rs
++++ b/examples/tasks/model.rs
+@@ -74,9 +74,10 @@ pub fn schema_at(version: u32) -> Schema {
+         .hook(Rules)
+ }
+ 
+-/// Opens (or creates) the task manager's database file.
+-pub fn open(path: &Path) -> anyhow::Result<Store> {
+-    Store::open(path, schema()).with_context(|| format!("opening {}", path.display()))
++/// Opens (or creates) the tasks of the git repository `repo` (any folder in it): sidedb keeps them for the repository.
++pub fn open(repo: &Path) -> anyhow::Result<Store> {
++    Store::open_in_repository(repo, "tasks", schema())
++        .with_context(|| format!("opening the tasks of {}", repo.display()))
+ }
+ 
+ /// The task manager's derived data: a task's open subtasks, and a `completed` event at the time it was done.
+diff --git a/examples/tasks/seed.sh b/examples/tasks/seed.sh
+index 64a59af..de06a5f 100755
+--- a/examples/tasks/seed.sh
++++ b/examples/tasks/seed.sh
+@@ -1,24 +1,20 @@
+ #!/bin/sh
+-# Creates a database to try the task manager with: examples/tasks/seed.sh [file], tasks.sqlite by default.
+-# Run it from the repository's root. It refuses to overwrite a file. Due dates are relative to the day it runs.
++# Adds tasks to try the task manager with, to a git repository: examples/tasks/seed.sh [repository], the one it runs
++# in by default. Run it from sidedb's root. It refuses a repository that has tasks already. Due dates are relative to
++# the day it runs.
+ set -eu
+ 
+-db=${1:-tasks.sqlite}
+-if [ -e "$db" ]; then
+-    echo "seed.sh: $db already exists; give another file, or remove it first:" >&2
+-    echo "  rm -f $db $db-wal $db-shm" >&2
+-    exit 1
+-fi
++repo=${1:-.}
+ 
+ cargo build --quiet --example tasks
+-bin=target/debug/examples/tasks
++bin=$PWD/target/debug/examples/tasks
+ if [ -x "$bin.exe" ]; then
+     bin=$bin.exe
+ fi
+ 
+-# Runs the task manager on the database
++# Runs the task manager on the repository
+ t() {
+-    "$bin" --db "$db" "$@"
++    "$bin" -C "$repo" "$@"
+ }
+ 
+ # Adds a task and prints its short ID
+@@ -26,6 +22,11 @@ add() {
+     t add "$@" | sed 's/^added //'
+ }
+ 
++if [ "$(t list --all)" != "no tasks" ]; then
++    echo "seed.sh: $repo has tasks already; give another repository" >&2
++    exit 1
++fi
++
+ t project-add Home --color '#c8553d' >/dev/null
+ t project-add Work --color '#3d7ea6' >/dev/null
+ t project-add 'Side project' --color '#5f8a3a' >/dev/null
+@@ -69,7 +70,7 @@ t complete "$standup" >/dev/null
+ t complete "$invoice" >/dev/null
+ t remove "$old" >/dev/null
+ 
+-echo "seed.sh: $db is ready. Try:"
+-echo "  cargo run --example tasks -- --db $db list"
+-echo "  cargo run --example tasks -- --db $db list --due today"
+-echo "  cargo run --example tasks -- --db $db show $garage"
++echo "seed.sh: $repo has tasks to try. Try:"
++echo "  cargo run --example tasks -- -C $repo list"
++echo "  cargo run --example tasks -- -C $repo list --due today"
++echo "  cargo run --example tasks -- -C $repo show $garage"
+diff --git a/examples/tasks/tests.rs b/examples/tasks/tests.rs
+index 1067b93..25ef77f 100644
+--- a/examples/tasks/tests.rs
++++ b/examples/tasks/tests.rs
+@@ -31,15 +31,28 @@ fn titles(tasks: &[Task]) -> Vec<&str> {
+ fn lines(store: &mut Store, args: &[&str]) -> Vec<String> {
+     let mut argv = vec!["tasks"];
+     argv.extend(args);
+-    run(store, Cli::try_parse_from(argv).unwrap().command).unwrap()
++    run(
++        store,
++        Path::new(REPO),
++        Cli::try_parse_from(argv).unwrap().command,
++    )
++    .unwrap()
+ }
+ 
++/// The repository a command runs for: only git commands read it, and no unit test runs git
++const REPO: &str = ".";
++
+ fn fails(store: &mut Store, args: &[&str]) -> String {
+     let mut argv = vec!["tasks"];
+     argv.extend(args);
+     format!(
+         "{:#}",
+-        run(store, Cli::try_parse_from(argv).unwrap().command).unwrap_err()
++        run(
++            store,
++            Path::new(REPO),
++            Cli::try_parse_from(argv).unwrap().command
++        )
++        .unwrap_err()
+     )
+ }
+ 
+@@ -798,16 +811,18 @@ fn a_revert_report_says_what_changed_and_what_was_left() {
+ #[test]
+ fn the_arguments_parse_and_wrong_ones_are_refused() {
+     let cli = Cli::try_parse_from(["tasks", "list"]).unwrap();
+-    assert_eq!(cli.db, PathBuf::from("tasks.sqlite"));
+-    let cli = Cli::try_parse_from(["tasks", "sync", "--git", ".", "--db", "x.sqlite"]).unwrap();
+-    assert_eq!(cli.db, PathBuf::from("x.sqlite"));
++    assert_eq!((cli.repo, cli.sync), (PathBuf::from("."), false));
++    let cli = Cli::try_parse_from(["tasks", "sync", "-C", "elsewhere"]).unwrap();
++    assert_eq!(cli.repo, PathBuf::from("elsewhere"));
+     let Command::Sync(sync) = cli.command else {
+         panic!()
+     };
+     assert_eq!(
+-        (sync.remote.as_str(), sync.data_ref.as_str()),
+-        ("origin", "refs/tasks/data")
++        (sync.remote.as_str(), sync.data_ref.as_str(), sync.folder),
++        ("origin", "refs/tasks/data", None)
+     );
++    let cli = Cli::try_parse_from(["tasks", "add", "x", "--sync"]).unwrap();
++    assert!(cli.sync);
+     // A due date before today starts with a hyphen, and is a value, not a flag
+     let cli = Cli::try_parse_from(["tasks", "add", "x", "--due", "-2"]).unwrap();
+     let Command::Add(add) = cli.command else {
+@@ -824,9 +839,10 @@ fn the_arguments_parse_and_wrong_ones_are_refused() {
+         &["tasks"][..],
+         &["tasks", "add"],
+         &["tasks", "add", "x", "--due", "soon"],
+-        &["tasks", "sync"],
+-        &["tasks", "sync", "--git", ".", "--folder", "."],
+         &["tasks", "sync", "--folder", ".", "--remote", "x"],
++        &["tasks", "sync", "--folder", ".", "--ref", "refs/x"],
++        &["tasks", "list", "--sync", "--sync-folder", "."],
++        &["tasks", "list", "--db", "x.sqlite"],
+         &["tasks", "list", "--project", "a", "--inbox"],
+     ] {
+         assert!(Cli::try_parse_from(wrong).is_err(), "{wrong:?}");
+diff --git a/examples/tasks_web/main.rs b/examples/tasks_web/main.rs
+index a23b975..217141b 100644
+--- a/examples/tasks_web/main.rs
++++ b/examples/tasks_web/main.rs
+@@ -1,9 +1,9 @@
+-//! The task manager as a web app: `cargo run --example tasks_web -- [--db tasks.sqlite] [--port 8080]`, then open
+-//! the address it prints. It shares its model, and so its database, with the `tasks` CLI.
++//! The task manager as a web app: `cargo run --example tasks_web -- [-C REPO] [--port 8080]`, then open the address
++//! it prints. It shares its model, and so a repository's tasks, with the `tasks` CLI.
+ //!
+ //! It serves `127.0.0.1` only, and answers one request at a time from one store. Its JSON API is in `api.rs`. A
+-//! second store on the file watches it on its own thread (`watch.rs`): it syncs when due, through `--sync-folder` or
+-//! `--sync-git`, and the page asks it what changed.
++//! second store on the same tasks watches them on its own thread (`watch.rs`): it syncs when due, through `--sync` or
++//! `--sync-folder`, and the page asks it what changed.
+ 
+ mod api;
+ mod json;
+@@ -24,37 +24,37 @@ use tiny_http::{Header, Request, Server};
+ #[derive(Debug, Parser)]
+ #[command(name = "tasks_web", about = "The task manager on sidedb, as a web app")]
+ struct Cli {
+-    /// The database file, shared with the tasks CLI
+-    #[arg(long, value_name = "FILE", default_value = "tasks.sqlite")]
+-    db: PathBuf,
++    /// The git repository the tasks belong to (any folder in it), as the tasks CLI's `-C`
++    #[arg(short = 'C', value_name = "REPO", default_value = ".")]
++    repo: PathBuf,
+     /// The port on 127.0.0.1; 0 picks a free one
+     #[arg(long, default_value_t = 8080)]
+     port: u16,
++    /// Sync through the repository's `origin` and `refs/tasks/data` whenever a sync is due
++    #[arg(long, conflicts_with = "sync_folder")]
++    sync: bool,
+     /// Sync through this shared folder whenever a sync is due
+-    #[arg(long, value_name = "FOLDER", conflicts_with = "sync_git")]
++    #[arg(long, value_name = "FOLDER")]
+     sync_folder: Option<PathBuf>,
+-    /// Sync through this clone's `origin` and `refs/tasks/data` whenever a sync is due
+-    #[arg(long, value_name = "CLONE")]
+-    sync_git: Option<PathBuf>,
+ }
+ 
+ fn main() -> anyhow::Result<()> {
+     let cli = Cli::parse();
+-    let mut store = model::open(&cli.db)?;
+-    let target = match (cli.sync_folder, cli.sync_git) {
+-        (Some(folder), _) => Some(watch::SyncTarget::Folder(folder)),
+-        (None, Some(clone)) => Some(watch::SyncTarget::Git(clone)),
+-        (None, None) => None,
++    let mut store = model::open(&cli.repo)?;
++    let target = match (cli.sync, cli.sync_folder) {
++        (true, _) => Some(watch::SyncTarget::Git),
++        (false, Some(folder)) => Some(watch::SyncTarget::Folder(folder)),
++        (false, None) => None,
+     };
+     let state = Arc::new(Mutex::new(watch::WatchState {
+         syncing: target.is_some(),
+         ..watch::WatchState::default()
+     }));
+     {
+-        let (db, state) = (cli.db.clone(), state.clone());
++        let (repo, state) = (cli.repo.clone(), state.clone());
+         std::thread::spawn(move || {
+-            if let Err(e) = watch::run(&db, target, &state) {
+-                eprintln!("watching {}: {e:#}", db.display());
++            if let Err(e) = watch::run(&repo, target, &state) {
++                eprintln!("watching the tasks of {}: {e:#}", repo.display());
+                 if let Ok(mut state) = state.lock() {
+                     state.stopped = Some(format!("{e:#}"));
+                 }
+@@ -69,7 +69,10 @@ fn main() -> anyhow::Result<()> {
+         .to_ip()
+         .context("a TCP address")?
+         .port();
+-    println!("serving {} on http://127.0.0.1:{port}", cli.db.display());
++    println!(
++        "serving the tasks of {} on http://127.0.0.1:{port}",
++        cli.repo.display()
++    );
+     std::io::stdout().flush()?;
+     for request in server.incoming_requests() {
+         if let Err(e) = answer(&mut store, &state, port, request) {
+diff --git a/examples/tasks_web/watch.rs b/examples/tasks_web/watch.rs
+index 9f5fb01..ce48038 100644
+--- a/examples/tasks_web/watch.rs
++++ b/examples/tasks_web/watch.rs
+@@ -14,8 +14,8 @@ use crate::model;
+ #[derive(Debug, Clone)]
+ pub enum SyncTarget {
+     Folder(PathBuf),
+-    /// A clone: through its `origin`, at `refs/tasks/data`, as the CLI's `--sync-git` does
+-    Git(PathBuf),
++    /// The repository's `origin`, at `refs/tasks/data`, as the CLI's `--sync` does
++    Git,
+ }
+ 
+ /// What the watch has seen, for the page.
+@@ -83,19 +83,20 @@ impl WatchState {
+     }
+ }
+ 
+-/// Watches the database on this thread until the store fails, syncing through `target` when it's given.
++/// Watches the tasks of the repository `repo` on this thread until the store fails, syncing through `target` when
++/// it's given.
+ pub fn run(
+-    db: &Path,
++    repo: &Path,
+     target: Option<SyncTarget>,
+     state: &Arc<Mutex<WatchState>>,
+ ) -> anyhow::Result<()> {
+-    let mut store = model::open(db)?;
++    let mut store = model::open(repo)?;
+     match target {
+         Some(SyncTarget::Folder(folder)) => {
+             store.sync_through(FolderTransport::new(folder), SyncPolicy::default())?;
+         }
+-        Some(SyncTarget::Git(clone)) => store.sync_through(
+-            GitTransport::new(&clone, "origin", "refs/tasks/data")?.with_message("tasks: sync"),
++        Some(SyncTarget::Git) => store.sync_through(
++            GitTransport::new(repo, "origin", "refs/tasks/data")?.with_message("tasks: sync"),
+             SyncPolicy::default(),
+         )?,
+         None => {}
+diff --git a/src/changes.rs b/src/changes.rs
+index 9f8024f..d745d4c 100644
+--- a/src/changes.rs
++++ b/src/changes.rs
+@@ -16,7 +16,7 @@ pub enum Since {
+     After(Cursor),
+ }
+ 
+-/// A place in a store file's change log: opaque, and good only in the file it came from. It reads and writes as text
++/// A place in a store's change log: opaque, and good only in the store it came from. It reads and writes as text
+ /// (`Display`, `FromStr`), for a command that keeps it between runs.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+ pub struct Cursor {
+diff --git a/src/error.rs b/src/error.rs
+index dff055e..e85e280 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -101,8 +101,8 @@ pub enum Error {
+     /// A [`SyncPolicy`](crate::SyncPolicy) [`Store::sync_through`](crate::Store::sync_through) refused, and why.
+     #[error("invalid sync policy: {0}")]
+     InvalidPolicy(String),
+-    /// Writing the export failed.
+-    #[error("writing the export: {0}")]
++    /// Creating a store's folder, or writing the export, failed.
++    #[error("{0}")]
+     Io(#[from] std::io::Error),
+ }
+ 
+diff --git a/src/lib.rs b/src/lib.rs
+index fc96aa1..0d1becc 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,9 +1,13 @@
+ //! sidedb: a local-first item store, synced with Loro CRDTs over git refs.
+ //!
+ //! Each item is a [Loro](https://loro.dev) document: an ID, a kind, fields and links, with its history, merged with any
+-//! other replica's changes. A SQLite file holds the documents and an index of them, with full-text search. Replicas
+-//! meet through a [`Transport`]: a git ref ([`GitTransport`]) or a shared folder ([`FolderTransport`]). The design is
+-//! in the repository, <https://github.com/solo-swe/sidedb> (`docs/design.md`).
++//! other replica's changes, and indexed, with full-text search. Replicas meet through a [`Transport`]: a git ref
++//! ([`GitTransport`]) or a shared folder ([`FolderTransport`]). The design is in the repository,
++//! <https://github.com/solo-swe/sidedb> (`docs/design.md`).
++//!
++//! An application opens the store of a git repository by its own name, [`Store::open_in_repository`]; sidedb keeps it
++//! in the clone's git folder, out of the working tree. Where, and in what form, is sidedb's own and changes between
++//! releases: read the items through [`Store`], never its files.
+ //!
+ //! ```
+ //! use sidedb::{Change, FieldType, KindSchema, Schema, Store, Value};
+@@ -12,7 +16,7 @@
+ //!     "task",
+ //!     KindSchema::new().field("title", FieldType::Scalar).field("description", FieldType::Text),
+ //! );
+-//! let mut store = Store::in_memory(schema)?; // or Store::open(path, schema)
++//! let mut store = Store::in_memory(schema)?; // or Store::open_in_repository(".", "myapp", schema)
+ //! let id = store.put(Change::create("task").set("title", "Sign-in page").set_text("description", "Signs people in."))?;
+ //! let task = store.get(id)?.expect("just written");
+ //! assert_eq!(task.field("description"), Some(&Value::Text("Signs people in.".into())));
+@@ -59,7 +63,7 @@
+ //!
+ //! [`Store::changes`] says which items changed after a [`Cursor`] (or [`Since::Now`]), and syncs first when the
+ //! store's [`SyncPolicy`] says one is due, through the transport [`Store::sync_through`] attached. Every write, merge,
+-//! migration and resolve goes in a change log in the store file, so a store learns of another process's writes too.
++//! migration and resolve goes in a change log in the store, so a store learns of another process's writes too.
+ //! A short command calls [`Store::sync_if_due`] before it exits: its own write is pushed at once.
+ //!
+ //! ```
+@@ -76,13 +80,13 @@
+ //! # Ok::<(), sidedb::Error>(())
+ //! ```
+ //!
+-//! - The schedule is kept in the store file, so every process on it shares one: due every minute, 5 s after a write
++//! - The schedule is kept in the store, so every process on it shares one: due every minute, 5 s after a write
+ //!   (at once for a zero timeout), backing off up to 15 minutes while the remote fails.
+ //! - A failed sync doesn't fail the call: [`SyncStatus::last_failure`] says what the transport said.
+-//! - A cursor from another file, or older than the log's last 10,000 rows, gives `complete: false`: read everything
++//! - A cursor from another store, or older than the log's last 10,000 rows, gives `complete: false`: read everything
+ //!   again.
+-//! - With a timeout above zero, `changes` waits: it returns as soon as something changed (another store's commit to
+-//!   the file is seen within 100 ms), when syncing starts or stops failing, or at the timeout, syncing whenever one is
++//! - With a timeout above zero, `changes` waits: it returns as soon as something changed (another process's write
++//!   to the store is seen within 100 ms), when syncing starts or stops failing, or at the timeout, syncing whenever one is
+ //!   due meanwhile. sidedb starts no threads: the caller's thread waits.
+ //!
+ //! [`Store::watch`] runs that loop for an application that stays open, on its own thread, handing a closure one
+@@ -130,7 +134,7 @@
+ //! Loro doesn't promise that one 1.x reads what a later 1.x wrote, so sidedb pins `loro` at an exact version.
+ //!
+ //! - Documents written by each pinned version are kept as test fixtures, and every later sidedb must read them.
+-//! - The store file and the git ref record the Loro version that wrote them. A sidedb with an older Loro reads them,
++//! - The store and the git ref record the Loro version that wrote them. A sidedb with an older Loro reads them,
+ //!   and refuses to write with [`Error::NewerLoro`] (or [`TransportError::NewerLoro`]) until it's upgraded.
+ //! - Replicas syncing through a folder should run the same sidedb version: the folder records no version, and a
+ //!   document an older Loro can't read is refused as corrupt.
+diff --git a/src/store.rs b/src/store.rs
+index 2a61aad..dae75cc 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -36,9 +36,14 @@ use crate::{Change, Error, Item, ItemId, Kind, KindSchema, Result, Schema};
+ /// The most items a search returns.
+ const SEARCH_LIMIT: u32 = 1_000;
+ 
+-/// A replica's items, in one SQLite file.
++/// The database in a store's folder. Its name says nothing on purpose: the folder's contents are sidedb's own.
++pub(crate) fn database_in(folder: &Path) -> std::path::PathBuf {
++    folder.join("0")
++}
++
++/// A replica's items, kept where sidedb chooses ([`Store::open_in_repository`]).
+ ///
+-/// Several processes may open the same file: a write is one transaction, and waits up to 5 seconds for another
++/// Several processes may open the same store: a write is one transaction, and waits up to 5 seconds for another
+ /// process's. Each store writes as a fresh random Loro peer, drawn when it opens and never stored: two writers
+ /// sharing a peer would corrupt a document (design §3.4).
+ #[derive(Debug)]
+@@ -75,19 +80,32 @@ enum ReadOnlyCause {
+ }
+ 
+ impl Store {
+-    /// Opens the store at `path`, creating the file when there is none. The index is rebuilt from the documents when
+-    /// it's missing, or was built for a schema with other indexed or searched fields. Items below their kind's
+-    /// [`version`](KindSchema::version) are migrated through the hook's [`migrate`](crate::Hook::migrate) (design
+-    /// §2.6), 256 a transaction, and so are items an older application wrote in this file since, from its version;
+-    /// a store already migrated does no work.
++    /// Opens the store kept in `folder`, creating both when there are none. Most applications want
++    /// [`Store::open_in_repository`] instead, which keeps the store where sidedb chooses.
++    ///
++    /// The folder's contents are sidedb's own: their names and their format are no API, and change between releases
++    /// (design §4.1). Read and change a store through this type, never through its files.
++    ///
++    /// The index is rebuilt from the documents when it's missing, or was built for a schema with other indexed or
++    /// searched fields. Items below their kind's [`version`](KindSchema::version) are migrated through the hook's
++    /// [`migrate`](crate::Hook::migrate) (design §2.6), 256 a transaction, and so are items an older application wrote
++    /// in this store since, from its version; a store already migrated does no work.
+     ///
+     /// # Errors
+-    /// - [`Error::Sqlite`] when the file can't be opened or isn't a SQLite database;
++    /// - [`Error::Io`] when the folder can't be created;
++    /// - [`Error::Sqlite`] when the store can't be opened or what the folder holds isn't one;
+     /// - [`Error::NewerStoreFormat`] when a later sidedb wrote it in a format this one doesn't know;
+     /// - [`Error::MigrationWrite`] or [`Error::MigrationStep`] for a migration step's change: its batch isn't written,
+     ///   the batches before it are.
+-    pub fn open(path: impl AsRef<Path>, schema: Schema) -> Result<Self> {
+-        Self::with_connection(Connection::open(path)?, schema)
++    pub fn open(folder: impl AsRef<Path>, schema: Schema) -> Result<Self> {
++        let folder = folder.as_ref();
++        std::fs::create_dir_all(folder)?;
++        Self::open_database(database_in(folder), schema)
++    }
++
++    /// [`Store::open`] of the database itself: a path, or one of SQLite's `file:` URIs.
++    pub(crate) fn open_database(database: impl AsRef<Path>, schema: Schema) -> Result<Self> {
++        Self::with_connection(Connection::open(database)?, schema)
+     }
+ 
+     /// A store in memory, gone when it is dropped.
+@@ -144,16 +162,17 @@ impl Store {
+         }
+     }
+ 
+-    /// Opens the store at `path` to read it, without its application's schema: [`Store::get`], [`Store::history`],
+-    /// [`Store::export`] and the index's queries work, and nothing in the file changes, not even its index. A write or
+-    /// a sync is refused with [`Error::ReadOnly`]; [`Store::derived`] is empty, the hook being the application's.
++    /// Opens the store kept in `folder` (as [`Store::open`] keeps one) to read it, without its application's schema:
++    /// [`Store::get`], [`Store::history`], [`Store::export`] and the index's queries work, and nothing in the store
++    /// changes, not even its index. A write or a sync is refused with [`Error::ReadOnly`]; [`Store::derived`] is empty,
++    /// the hook being the application's.
+     ///
+     /// # Errors
+-    /// - [`Error::Sqlite`] when the file doesn't exist, can't be opened or isn't a SQLite database;
+-    /// - [`Error::NewerStoreFormat`] or [`Error::OlderStoreFormat`] for a file in another format than this sidedb's.
+-    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
++    /// - [`Error::Sqlite`] when the folder holds no store, or it can't be opened;
++    /// - [`Error::NewerStoreFormat`] or [`Error::OlderStoreFormat`] for a store in another format than this sidedb's.
++    pub fn open_read_only(folder: impl AsRef<Path>) -> Result<Self> {
+         let conn = Connection::open_with_flags(
+-            path,
++            database_in(folder.as_ref()),
+             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+         )?;
+         db::check_read_only(&conn)?;
+@@ -221,7 +240,7 @@ impl Store {
+     ///
+     /// # Errors
+     /// - [`Error::MalformedDocument`] when its document doesn't hold an item;
+-    /// - [`Error::Sqlite`] or [`Error::Loro`] when the file can't be read.
++    /// - [`Error::Sqlite`] or [`Error::Loro`] when the store can't be read.
+     pub fn get(&self, id: ItemId) -> Result<Option<Item>> {
+         db::load(&self.conn, id)?
+             .map(|doc| Item::read(id, &doc))
+@@ -232,7 +251,7 @@ impl Store {
+     /// replica has no such item.
+     ///
+     /// # Errors
+-    /// [`Error::Sqlite`] or [`Error::Loro`] when the file can't be read.
++    /// [`Error::Sqlite`] or [`Error::Loro`] when the store can't be read.
+     pub fn history(&self, id: ItemId) -> Result<Option<crate::History>> {
+         Ok(db::load(&self.conn, id)?.map(|doc| crate::History::of(&doc)))
+     }
+@@ -286,7 +305,7 @@ impl Store {
+     /// # Errors
+     /// - [`Error::MigrationStep`] or [`Error::MigrationWrite`] for a step's change on a past item: nothing is written;
+     /// - [`Error::ReadOnly`] or [`Error::NewerLoro`] for a store this one may not write;
+-    /// - [`Error::Sqlite`] or [`Error::Loro`] when the file can't be read or written.
++    /// - [`Error::Sqlite`] or [`Error::Loro`] when the store can't be read or written.
+     pub fn revert_to(
+         &mut self,
+         past: &crate::PastState,
+@@ -330,7 +349,7 @@ impl Store {
+     /// schema's [`Hook`](crate::Hook) last derived them. Empty for an item this replica doesn't have.
+     ///
+     /// # Errors
+-    /// [`Error::Sqlite`] when the file can't be read.
++    /// [`Error::Sqlite`] when the store can't be read.
+     pub fn derived(&self, id: ItemId) -> Result<BTreeMap<String, crate::Scalar>> {
+         let Some(kind) = db::kind_of(&self.conn, id)? else {
+             return Ok(BTreeMap::new());
+@@ -344,7 +363,7 @@ impl Store {
+     /// The events the query matches, by time, then item, then the order the hook gave them in.
+     ///
+     /// # Errors
+-    /// [`Error::Sqlite`] when the file can't be read.
++    /// [`Error::Sqlite`] when the store can't be read.
+     pub fn events(&self, query: &crate::EventQuery) -> Result<Vec<(ItemId, crate::Event)>> {
+         index::events(&self.conn, query)
+     }
+@@ -353,7 +372,7 @@ impl Store {
+     /// at a multiple of `width`, and only those with events are given, by time.
+     ///
+     /// # Errors
+-    /// [`Error::Sqlite`] when the file can't be read.
++    /// [`Error::Sqlite`] when the store can't be read.
+     pub fn event_counts(
+         &self,
+         query: &crate::EventQuery,
+@@ -366,7 +385,7 @@ impl Store {
+     /// The items the query matches, in ID order.
+     ///
+     /// # Errors
+-    /// [`Error::Sqlite`] when the file can't be read.
++    /// [`Error::Sqlite`] when the store can't be read.
+     pub fn query(&self, query: &Query) -> Result<Vec<ItemId>> {
+         index::query(&self.conn, query)
+     }
+@@ -374,7 +393,7 @@ impl Store {
+     /// The item's links of relation `rel` (any relation for `None`): those it holds, or those pointing to it.
+     ///
+     /// # Errors
+-    /// [`Error::Sqlite`] when the file can't be read.
++    /// [`Error::Sqlite`] when the store can't be read.
+     pub fn links_of(
+         &self,
+         id: ItemId,
+@@ -389,7 +408,7 @@ impl Store {
+     /// `OR`, `NOT`, `"a phrase"` and `prefix*` work.
+     ///
+     /// # Errors
+-    /// [`Error::Sqlite`] for a query FTS5 can't parse, or when the file can't be read.
++    /// [`Error::Sqlite`] for a query FTS5 can't parse, or when the store can't be read.
+     pub fn search(&self, fts: &str) -> Result<Vec<ItemId>> {
+         index::search(&self.conn, fts, SEARCH_LIMIT)
+     }
+diff --git a/src/store/changes.rs b/src/store/changes.rs
+index d3537d7..bc9d7b7 100644
+--- a/src/store/changes.rs
++++ b/src/store/changes.rs
+@@ -36,7 +36,7 @@ impl fmt::Debug for SyncTarget {
+ 
+ impl Store {
+     /// Attaches the transport the store syncs through, and when: [`Store::changes`] and [`Store::sync_if_due`] then
+-    /// sync whenever `policy` says one is due. Every process on the file shares one schedule, kept in it.
++    /// sync whenever `policy` says one is due. Every process on the store shares one schedule, kept in it.
+     ///
+     /// # Errors
+     /// [`Error::InvalidPolicy`] for an interval under [`SyncPolicy::MIN_INTERVAL`], a delay after a write over the
+diff --git a/src/store/changes/tests.rs b/src/store/changes/tests.rs
+index ceffe90..faebf4d 100644
+--- a/src/store/changes/tests.rs
++++ b/src/store/changes/tests.rs
+@@ -286,7 +286,7 @@ fn a_push_left_for_later_or_failing_keeps_the_writes_pending() {
+ #[test]
+ fn two_stores_on_one_file_make_one_sync_and_see_each_others_changes() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let clock = clock();
+     let remote = SharedTransport::default();
+     let open = || {
+@@ -329,7 +329,7 @@ fn two_stores_on_one_file_make_one_sync_and_see_each_others_changes() {
+ #[test]
+ fn conflicts_a_merge_found_are_seen_by_another_store_on_the_file() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let clock = clock();
+     let remote = SharedTransport::default();
+     let mut elsewhere = attached(&clock, &remote);
+@@ -619,7 +619,7 @@ fn a_sync_by_hand_counts_as_one_and_the_status_names_the_remotes_commit() {
+ #[test]
+ fn a_store_opened_read_only_reports_changes_and_never_syncs() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let id = {
+         let mut store = Store::open(&path, schema()).unwrap();
+         add(&mut store, "One")
+@@ -639,7 +639,7 @@ fn a_store_opened_read_only_reports_changes_and_never_syncs() {
+     assert_eq!(all.sync.next_due, None);
+     drop(reader);
+     // Nothing was written: the file reads the same
+-    let conn = Connection::open(&path).unwrap();
++    let conn = Connection::open(crate::store::database_in(&path)).unwrap();
+     let attempts: i64 = conn
+         .query_row("SELECT attempts FROM sync_state", [], |r| r.get(0))
+         .unwrap();
+@@ -698,7 +698,7 @@ fn a_change_already_after_the_cursor_or_a_lost_cursor_returns_at_once() {
+ #[test]
+ fn a_wait_is_woken_by_another_stores_write_to_the_file_within_a_poll() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let clock = clock();
+     let open = || {
+         Store::open(&path, schema())
+diff --git a/src/store/derive/tests.rs b/src/store/derive/tests.rs
+index d30a905..c3df711 100644
+--- a/src/store/derive/tests.rs
++++ b/src/store/derive/tests.rs
+@@ -400,7 +400,7 @@ fn two_replicas_derive_the_same() {
+ #[test]
+ fn a_rebuilt_index_derives_the_same() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let before = {
+         let mut store = Store::open(&path, schema()).unwrap();
+         let dependency = task(&mut store, "todo");
+diff --git a/src/store/index/tests.rs b/src/store/index/tests.rs
+index e35a704..b86c078 100644
+--- a/src/store/index/tests.rs
++++ b/src/store/index/tests.rs
+@@ -436,7 +436,7 @@ fn tempdir() -> std::path::PathBuf {
+ #[test]
+ fn the_index_is_rebuilt_for_a_schema_with_other_indexed_fields() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let id = {
+         let mut store = Store::open(&path, schema()).unwrap();
+         store
+@@ -474,7 +474,7 @@ fn the_index_is_rebuilt_for_a_schema_with_other_indexed_fields() {
+ #[test]
+ fn a_missing_index_is_rebuilt_from_the_documents() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let (a, b) = {
+         let mut store = Store::open(&path, schema()).unwrap();
+         let a = task(&mut store, "todo", "S1");
+@@ -487,7 +487,7 @@ fn a_missing_index_is_rebuilt_from_the_documents() {
+             .unwrap();
+         (a, b)
+     };
+-    rusqlite::Connection::open(&path)
++    rusqlite::Connection::open(crate::store::database_in(&path))
+         .unwrap()
+         .execute_batch(super::DROP)
+         .unwrap();
+@@ -510,7 +510,7 @@ fn a_missing_index_is_rebuilt_from_the_documents() {
+ #[test]
+ fn items_of_a_kind_the_schema_lacks_are_indexed_by_kind_and_links() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let newer = schema().kind(
+         "comment",
+         KindSchema::new()
+diff --git a/src/store/merge_props.rs b/src/store/merge_props.rs
+index 207fea1..9ca9da9 100644
+--- a/src/store/merge_props.rs
++++ b/src/store/merge_props.rs
+@@ -470,14 +470,14 @@ fn written_in_shared_file(
+     owner: &str,
+     writable: bool,
+ ) -> Result<Option<Store>, TestCaseError> {
+-    let mut old_app = Store::open(shared, old_schema()).unwrap();
++    let mut old_app = Store::open_database(shared, old_schema()).unwrap();
+     match old_app.put(Change::update(id).set("owner", owner)) {
+         Ok(_) => {}
+         Err(crate::Error::NewerItem { .. }) if !writable => return Ok(None),
+         Err(e) => panic!("{e}"),
+     }
+     drop(old_app);
+-    let reopened = Store::open(shared, new_schema(writable)).unwrap();
++    let reopened = Store::open_database(shared, new_schema(writable)).unwrap();
+     let item = reopened.get(id).unwrap().unwrap();
+     prop_assert_eq!(item.field("assignee"), Some(&Value::Scalar(owner.into())));
+     Ok(Some(reopened))
+@@ -500,7 +500,7 @@ fn replicas_at_two_versions(actions: &[Action], writable: bool) -> Result<(), Te
+     let mut stores = vec![old];
+     for n in 1..3 {
+         let mut store = if n == 1 {
+-            Store::open(&shared, new_schema(writable)).unwrap()
++            Store::open_database(&shared, new_schema(writable)).unwrap()
+         } else {
+             Store::in_memory(new_schema(writable)).unwrap()
+         };
+diff --git a/src/store/migrate/tests.rs b/src/store/migrate/tests.rs
+index 91dfbef..8136933 100644
+--- a/src/store/migrate/tests.rs
++++ b/src/store/migrate/tests.rs
+@@ -163,7 +163,7 @@ fn commits(store: &Store, id: ItemId) -> Vec<(u32, Option<String>)> {
+ }
+ 
+ fn index_versions(path: &Path) -> Vec<i64> {
+-    let conn = Connection::open(path).unwrap();
++    let conn = Connection::open(crate::store::database_in(path)).unwrap();
+     let mut statement = conn
+         .prepare("SELECT version FROM item_index ORDER BY id")
+         .unwrap();
+@@ -203,7 +203,7 @@ fn a_store_with_nothing_below_its_version_runs_no_step() {
+     let dir = tempdir();
+     // A kind at version 0 has nothing to migrate to; and an item at its kind's version, nothing to migrate
+     for version in [0, 1] {
+-        let path = dir.join(format!("{version}.sqlite"));
++        let path = dir.join(format!("store-{version}"));
+         let id = {
+             let (schema, _) = new(version, None, owner_to_assignee);
+             let mut store = Store::open(&path, schema).unwrap();
+@@ -222,7 +222,7 @@ fn a_store_with_nothing_below_its_version_runs_no_step() {
+ #[test]
+ fn an_open_migrates_an_old_item_in_one_commit_and_the_next_open_does_nothing() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let id = old_task(&path, "ada");
+     let (schema, count) = new(2, None, owner_to_assignee);
+     let store = Store::open(&path, schema).unwrap();
+@@ -255,7 +255,7 @@ fn an_open_migrates_an_old_item_in_one_commit_and_the_next_open_does_nothing() {
+ #[test]
+ fn steps_run_in_order_each_reading_the_last_ones_result() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let id = old_task(&path, "ada");
+     let (schema, count) = new(3, None, two_steps);
+     let store = Store::open(&path, schema).unwrap();
+@@ -281,7 +281,7 @@ fn an_item_no_step_changes_still_gets_its_versions_recorded() {
+         ((3, Some(2)), (3, 2)),
+     ];
+     for (n, ((version, floor), want)) in cases.into_iter().enumerate() {
+-        let path = dir.join(format!("{n}.sqlite"));
++        let path = dir.join(format!("store-{n}"));
+         let id = old_task(&path, "ada");
+         let (schema, count) = new(version, floor, no_step);
+         let store = Store::open(&path, schema).unwrap();
+@@ -337,7 +337,7 @@ fn a_hook_without_steps_and_a_schema_without_a_hook_record_the_versions() {
+ #[test]
+ fn a_step_the_schema_refuses_fails_the_open_and_leaves_the_item_as_it_was() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let id = old_task(&path, "ada");
+     let (schema, _) = new(2, None, unknown_field);
+     let error = Store::open(&path, schema).unwrap_err();
+@@ -446,7 +446,7 @@ fn a_failure_in_a_later_batch_keeps_the_batches_before_it_and_a_fixed_hook_finis
+         Some(Change::update(item.id()).set("status", "migrated"))
+     }
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let mut ids = {
+         let mut store = Store::open(&path, old()).unwrap();
+         store
+@@ -484,7 +484,7 @@ fn a_failure_in_a_later_batch_keeps_the_batches_before_it_and_a_fixed_hook_finis
+ #[test]
+ fn a_deleted_item_is_migrated_too() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let id = old_task(&path, "ada");
+     {
+         let mut store = Store::open(&path, old()).unwrap();
+@@ -504,9 +504,9 @@ fn a_deleted_item_is_migrated_too() {
+ #[test]
+ fn a_store_a_later_loro_wrote_is_not_migrated() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let id = old_task(&path, "ada");
+-    Connection::open(&path)
++    Connection::open(crate::store::database_in(&path))
+         .unwrap()
+         .execute("UPDATE meta SET value = '99.0.0' WHERE key = 'loro'", [])
+         .unwrap();
+@@ -722,7 +722,7 @@ fn write_owner(path: &Path, id: ItemId, version: u32, floor: Option<u32>, owner:
+ }
+ 
+ fn marks(path: &Path) -> Vec<(String, i64)> {
+-    let conn = Connection::open(path).unwrap();
++    let conn = Connection::open(crate::store::database_in(path)).unwrap();
+     let mut statement = conn
+         .prepare("SELECT item, from_version FROM remigrate ORDER BY item")
+         .unwrap();
+@@ -736,7 +736,7 @@ fn marks(path: &Path) -> Vec<(String, i64)> {
+ #[test]
+ fn an_older_apps_write_in_the_same_file_is_migrated_again_at_the_next_open() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let id = old_task(&path, "ada");
+     let (schema, count) = new(2, Some(1), copy_owner);
+     drop(Store::open(&path, schema).unwrap());
+@@ -768,7 +768,7 @@ fn an_older_apps_write_in_the_same_file_is_migrated_again_at_the_next_open() {
+ #[test]
+ fn a_write_at_the_items_version_marks_nothing() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let id = old_task(&path, "ada");
+     let (schema, _) = new(2, Some(1), copy_owner);
+     drop(Store::open(&path, schema).unwrap());
+@@ -780,7 +780,7 @@ fn a_write_at_the_items_version_marks_nothing() {
+ #[test]
+ fn the_lowest_older_version_is_kept_and_the_steps_run_from_it() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let id = old_task(&path, "ada");
+     let (schema, _) = new(3, Some(1), counted);
+     drop(Store::open(&path, schema).unwrap());
+@@ -800,7 +800,7 @@ fn the_lowest_older_version_is_kept_and_the_steps_run_from_it() {
+ #[test]
+ fn a_mark_is_left_for_the_newer_application_it_was_made_for() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let id = old_task(&path, "ada");
+     let (schema, _) = new(3, Some(1), counted);
+     drop(Store::open(&path, schema).unwrap());
+@@ -822,7 +822,7 @@ fn a_mark_is_left_for_the_newer_application_it_was_made_for() {
+ #[test]
+ fn a_step_failing_on_a_marked_item_fails_the_open_and_keeps_the_mark() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let id = old_task(&path, "ada");
+     let (schema, _) = new(2, Some(1), copy_owner);
+     drop(Store::open(&path, schema).unwrap());
+@@ -844,7 +844,7 @@ fn a_step_failing_on_a_marked_item_fails_the_open_and_keeps_the_mark() {
+ #[test]
+ fn many_marked_items_are_migrated_a_batch_at_a_time() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     // Created at version 2 already, so no open has anything to migrate before the old application writes
+     let ids: Vec<ItemId> = {
+         let (schema, _) = new(2, Some(1), copy_owner);
+diff --git a/src/store/tests.rs b/src/store/tests.rs
+index ab29de6..95a174c 100644
+--- a/src/store/tests.rs
++++ b/src/store/tests.rs
+@@ -335,7 +335,7 @@ fn rows(store: &Store, table: &str) -> i64 {
+ #[test]
+ fn a_store_reopens_with_its_items() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let id = {
+         let mut store = Store::open(&path, schema()).unwrap();
+         let id = task(&mut store, "T", "kept");
+@@ -353,9 +353,9 @@ fn a_store_reopens_with_its_items() {
+ #[test]
+ fn a_store_of_a_later_format_is_refused() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     drop(Store::open(&path, schema()).unwrap());
+-    Connection::open(&path)
++    Connection::open(database_in(&path))
+         .unwrap()
+         .pragma_update(None, "user_version", db::FORMAT + 1)
+         .unwrap();
+@@ -369,7 +369,7 @@ fn a_store_of_a_later_format_is_refused() {
+ #[test]
+ fn a_store_keeps_its_replica_across_opens_and_each_file_has_its_own() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let first = Store::open(&path, schema()).unwrap().replica();
+     assert_eq!(Store::open(&path, schema()).unwrap().replica(), first);
+     assert_ne!(memory(schema()).replica(), first);
+@@ -394,12 +394,12 @@ fn a_store_of_an_earlier_format_is_migrated() {
+     ];
+     for (format, undo) in earlier {
+         let dir = tempdir();
+-        let path = dir.join("items.sqlite");
++        let path = dir.join("store");
+         let id = {
+             let mut store = Store::open(&path, schema()).unwrap();
+             task(&mut store, "Sign-in page", "From an earlier format.")
+         };
+-        let conn = Connection::open(&path).unwrap();
++        let conn = Connection::open(database_in(&path)).unwrap();
+         conn.execute_batch(&undo).unwrap();
+         drop(conn);
+         let store = Store::open(&path, schema()).unwrap();
+@@ -410,7 +410,7 @@ fn a_store_of_an_earlier_format_is_migrated() {
+         );
+         let replica = store.replica();
+         drop(store);
+-        let conn = Connection::open(&path).unwrap();
++        let conn = Connection::open(database_in(&path)).unwrap();
+         let found: i64 = conn
+             .pragma_query_value(None, "user_version", |r| r.get(0))
+             .unwrap();
+@@ -435,14 +435,14 @@ fn a_store_of_an_earlier_format_is_migrated() {
+ }
+ 
+ fn set_loro_marker(path: &std::path::Path, version: &str) {
+-    Connection::open(path)
++    Connection::open(database_in(path))
+         .unwrap()
+         .execute("UPDATE meta SET value = ?1 WHERE key = 'loro'", [version])
+         .unwrap();
+ }
+ 
+ fn loro_marker(path: &std::path::Path) -> String {
+-    Connection::open(path)
++    Connection::open(database_in(path))
+         .unwrap()
+         .query_row("SELECT value FROM meta WHERE key = 'loro'", [], |r| {
+             r.get(0)
+@@ -453,7 +453,7 @@ fn loro_marker(path: &std::path::Path) -> String {
+ #[test]
+ fn a_store_records_the_loro_that_writes_it() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     drop(Store::open(&path, schema()).unwrap());
+     assert_eq!(loro_marker(&path), crate::encoding::LORO_VERSION);
+     // An earlier Loro's store is this one's from now on
+@@ -468,7 +468,7 @@ fn a_store_records_the_loro_that_writes_it() {
+ #[test]
+ fn a_store_a_later_loro_wrote_is_read_and_never_written() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let id = {
+         let mut store = Store::open(&path, schema()).unwrap();
+         task(&mut store, "Sign-in page", "Readable.")
+@@ -494,11 +494,12 @@ fn a_store_a_later_loro_wrote_is_read_and_never_written() {
+ }
+ 
+ #[test]
+-fn a_file_that_isnt_a_database_is_refused() {
++fn a_folder_that_holds_no_store_or_cant_be_made_is_refused() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
++    std::fs::create_dir_all(&path).unwrap();
+     std::fs::write(
+-        &path,
++        database_in(&path),
+         b"not a database, just some bytes long enough to have a header",
+     )
+     .unwrap();
+@@ -506,6 +507,27 @@ fn a_file_that_isnt_a_database_is_refused() {
+         Store::open(&path, schema()),
+         Err(Error::Sqlite(_))
+     ));
++    // A folder below a file can't be made
++    let file = dir.join("a-file");
++    std::fs::write(&file, b"").unwrap();
++    let refused = Store::open(file.join("store"), schema());
++    assert!(matches!(refused, Err(Error::Io(_))), "{refused:?}");
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn a_store_is_kept_in_its_folder_and_found_there_again() {
++    let dir = tempdir();
++    let path = dir.join("deeper").join("store");
++    let id = {
++        let mut store = Store::open(&path, schema()).unwrap();
++        task(&mut store, "Kept", "In the folder.")
++    };
++    assert!(database_in(&path).is_file());
++    let store = Store::open(&path, schema()).unwrap();
++    assert_eq!(field(&store, id, "description"), text("In the folder."));
++    let read = Store::open_read_only(&path).unwrap();
++    assert_eq!(field(&read, id, "description"), text("In the folder."));
+     std::fs::remove_dir_all(dir).unwrap();
+ }
+ 
+@@ -1040,12 +1062,12 @@ fn an_items_links_are_exported_in_order_separated_by_commas() {
+ #[test]
+ fn a_store_opened_read_only_reads_and_changes_nothing() {
+     let dir = tempdir();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let id = {
+         let mut store = Store::open(&path, schema()).unwrap();
+         task(&mut store, "Sign-in page", "Readable.")
+     };
+-    let before = std::fs::read(&path).unwrap();
++    let before = std::fs::read(database_in(&path)).unwrap();
+ 
+     let mut store = Store::open_read_only(&path).unwrap();
+     assert_eq!(field(&store, id, "description"), text("Readable."));
+@@ -1062,7 +1084,7 @@ fn a_store_opened_read_only_reads_and_changes_nothing() {
+     assert!(matches!(store.sync(&mut folder), Err(Error::ReadOnly)));
+     drop(store);
+ 
+-    assert_eq!(std::fs::read(&path).unwrap(), before);
++    assert_eq!(std::fs::read(database_in(&path)).unwrap(), before);
+     assert!(!dir.join("shared").exists());
+     std::fs::remove_dir_all(dir).unwrap();
+ }
+@@ -1070,18 +1092,18 @@ fn a_store_opened_read_only_reads_and_changes_nothing() {
+ #[test]
+ fn a_read_only_open_refuses_what_it_cant_read_as_is() {
+     let dir = tempdir();
+-    // A file that isn't there isn't created
+-    let missing = dir.join("missing.sqlite");
++    // A store that isn't there isn't created
++    let missing = dir.join("missing");
+     assert!(matches!(
+         Store::open_read_only(&missing),
+         Err(Error::Sqlite(_))
+     ));
+     assert!(!missing.exists());
+     // Another format than this sidedb's
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     drop(Store::open(&path, schema()).unwrap());
+     let set_format = |format: i64| {
+-        Connection::open(&path)
++        Connection::open(database_in(&path))
+             .unwrap()
+             .pragma_update(None, "user_version", format)
+             .unwrap();
+@@ -1097,8 +1119,13 @@ fn a_read_only_open_refuses_what_it_cant_read_as_is() {
+         Err(Error::OlderStoreFormat { found, current }) if found == db::FORMAT - 1 && current == db::FORMAT
+     ));
+     // Not a database
+-    let junk = dir.join("junk.sqlite");
+-    std::fs::write(&junk, b"not a database at all, not even close to one").unwrap();
++    let junk = dir.join("junk");
++    std::fs::create_dir_all(&junk).unwrap();
++    std::fs::write(
++        database_in(&junk),
++        b"not a database at all, not even close to one",
++    )
++    .unwrap();
+     assert!(matches!(
+         Store::open_read_only(&junk),
+         Err(Error::Sqlite(_))
+diff --git a/src/store/watch/tests.rs b/src/store/watch/tests.rs
+index c077bc4..161affa 100644
+--- a/src/store/watch/tests.rs
++++ b/src/store/watch/tests.rs
+@@ -267,7 +267,7 @@ fn a_reset_shows_only_the_watched_kinds() {
+ fn a_store_that_may_not_write_shows_its_items_read_only() {
+     let dir = std::env::temp_dir().join(format!("sidedb-watch-{}", ItemId::generate()));
+     std::fs::create_dir_all(&dir).unwrap();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     {
+         let mut store = Store::open(&path, schema(0)).unwrap();
+         add(&mut store, "task", "Read me");
+diff --git a/src/sync/git.rs b/src/sync/git.rs
+index 4257dd3..e8258e4 100644
+--- a/src/sync/git.rs
++++ b/src/sync/git.rs
+@@ -681,6 +681,22 @@ impl GitTransport {
+     }
+ }
+ 
++/// The folder the store of the application named `name` is kept in, for the clone `git` runs in: in the clone's git
++/// folder (shared by its worktrees), never committed and never in the working tree, under a hash of the name, so that
++/// nothing there names what it holds (design §4.1).
++fn store_folder(git: &dyn Git, name: &str) -> Result<PathBuf, TransportError> {
++    let git_dir = text(&checked(
++        git,
++        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
++        None,
++        &[],
++    )?);
++    let hash = fnv1a(format!("sidedb store\0{name}").as_bytes());
++    Ok(PathBuf::from(git_dir)
++        .join("sidedb")
++        .join(format!("{hash:016x}")))
++}
++
+ /// Runs git; a failure is [`TransportError::Git`] with its stderr.
+ fn checked(
+     git: &dyn Git,
+diff --git a/src/sync/git/command_line.rs b/src/sync/git/command_line.rs
+index 8536bdb..1c710c2 100644
+--- a/src/sync/git/command_line.rs
++++ b/src/sync/git/command_line.rs
+@@ -84,6 +84,27 @@ impl GitTransport {
+     }
+ }
+ 
++impl crate::Store {
++    /// Opens the store of the application named `name` (one store per name and clone), creating it when there is
++    /// none, for the git clone at `repo` (or any folder in one): what a store syncs through [`GitTransport`]. sidedb
++    /// chooses where it is kept, in the clone's git folder, never committed and shared by the clone's worktrees; the
++    /// place and what it holds are sidedb's own, and change between releases. Opening is as [`Store::open`] says.
++    ///
++    /// [`Store::open`]: crate::Store::open
++    ///
++    /// # Errors
++    /// [`Error::Transport`](crate::Error::Transport) when `repo` isn't in a git clone or git can't run; otherwise as
++    /// [`Store::open`].
++    pub fn open_in_repository(
++        repo: impl Into<PathBuf>,
++        name: &str,
++        schema: crate::Schema,
++    ) -> crate::Result<Self> {
++        let folder = super::store_folder(&GitCommandLine { repo: repo.into() }, name)?;
++        Self::open(folder, schema)
++    }
++}
++
+ impl GitRepository {
+     /// The databases of the git repository at `repo` (a clone, or any folder in one), read from `source`.
+     pub fn new(repo: impl Into<PathBuf>, source: RefSource) -> Self {
+diff --git a/src/sync/git/transport_tests.rs b/src/sync/git/transport_tests.rs
+index 9808a89..dbac049 100644
+--- a/src/sync/git/transport_tests.rs
++++ b/src/sync/git/transport_tests.rs
+@@ -234,6 +234,52 @@ fn a_ref_git_refuses_a_folder_that_isnt_a_clone_and_a_missing_git_fail_the_open(
+     ));
+ }
+ 
++#[test]
++fn a_store_is_kept_in_the_git_folder_under_a_hash_of_its_name() {
++    let folder_of = |name: &str| {
++        let git = ScriptedGit::default();
++        git.expect(
++            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
++            prints("/repo/.git\n"),
++        );
++        let folder = store_folder(&git, name).unwrap();
++        git.assert_done();
++        folder
++    };
++    let tasks = folder_of("tasks");
++    assert_eq!(tasks.parent().unwrap(), Path::new("/repo/.git/sidedb"));
++    let hash = tasks.file_name().unwrap().to_str().unwrap();
++    assert!(
++        hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
++        "{hash}"
++    );
++    // The same name finds the same store; another name another; and no name shows in the path
++    assert_eq!(folder_of("tasks"), tasks);
++    for other in ["notes", "", "Tasks", "tasks "] {
++        assert_ne!(folder_of(other), tasks, "{other:?}");
++    }
++    assert!(!tasks.to_str().unwrap().contains("tasks"));
++    // A folder outside a clone, or no git, is the transport's error
++    let git = ScriptedGit::default();
++    git.expect(
++        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
++        Answer::Fails("fatal: not a git repository"),
++    );
++    assert!(matches!(
++        store_folder(&git, "tasks"),
++        Err(TransportError::Git { command, .. }) if command == "rev-parse"
++    ));
++    let git = ScriptedGit::default();
++    git.expect(
++        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
++        Answer::Unstartable,
++    );
++    assert!(matches!(
++        store_folder(&git, "tasks"),
++        Err(TransportError::Io(_))
++    ));
++}
++
+ #[test]
+ fn each_remote_has_its_own_tracking_ref_outside_the_data_ref() {
+     let dir = GitDir::new();
+diff --git a/tests/common/example.rs b/tests/common/example.rs
+index c33d2c0..fcd29ee 100644
+--- a/tests/common/example.rs
++++ b/tests/common/example.rs
+@@ -1,4 +1,6 @@
+-//! What the examples' end-to-end tests share: the examples' binaries, and folders of their own.
++//! What the examples' end-to-end tests share: the examples' binaries, folders and repositories of their own.
++
++#![allow(dead_code, reason = "each test file uses its own part")]
+ 
+ use std::path::PathBuf;
+ use std::process::Command;
+@@ -24,6 +26,34 @@ pub fn example(name: &str) -> PathBuf {
+         .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+ }
+ 
++/// Runs git in `dir`, panicking with its stderr when it fails
++pub fn git(dir: &std::path::Path, args: &[&str]) {
++    let output = Command::new("git")
++        .current_dir(dir)
++        .args(args)
++        .output()
++        .unwrap();
++    assert!(
++        output.status.success(),
++        "git {args:?}: {}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++}
++
++/// A new git repository `name` in `dir`, whose `origin` is `remote` when one is given
++pub fn repository(dir: &std::path::Path, name: &str, remote: Option<&std::path::Path>) -> PathBuf {
++    let repo = dir.join(name);
++    std::fs::create_dir_all(&repo).unwrap();
++    git(&repo, &["init", "--quiet"]);
++    if let Some(remote) = remote {
++        git(
++            &repo,
++            &["remote", "add", "origin", remote.to_str().unwrap()],
++        );
++    }
++    repo
++}
++
+ /// A folder of the test's own, emptied first
+ pub fn scratch(name: &str) -> PathBuf {
+     let dir = std::env::temp_dir().join(format!("sidedb-{name}-{}", std::process::id()));
+diff --git a/tests/common/git.rs b/tests/common/git.rs
+index a5a9ae0..98da454 100644
+--- a/tests/common/git.rs
++++ b/tests/common/git.rs
+@@ -66,7 +66,7 @@ impl Scratch {
+     }
+ 
+     pub fn store(&self, name: &str) -> Store {
+-        Store::open(self.0.join(format!("{name}.sqlite")), schema()).unwrap()
++        Store::open(self.0.join(format!("store-{name}")), schema()).unwrap()
+     }
+ }
+ 
+diff --git a/tests/compose/replica/src/main.rs b/tests/compose/replica/src/main.rs
+index 525ddb1..6105e2f 100644
+--- a/tests/compose/replica/src/main.rs
++++ b/tests/compose/replica/src/main.rs
+@@ -136,7 +136,7 @@ fn main() -> anyhow::Result<()> {
+             bail!("git init: {status}");
+         }
+     }
+-    let mut store = Store::open(dir.join("store.sqlite"), schema(cli.schema_version))
++    let mut store = Store::open_in_repository(&clone, "replica", schema(cli.schema_version))
+         .context("opening the store")?;
+     match cli.command {
+         Action::Create { status } => {
+diff --git a/tests/crash.rs b/tests/crash.rs
+index d68e6c0..99bf15b 100644
+--- a/tests/crash.rs
++++ b/tests/crash.rs
+@@ -59,11 +59,17 @@ fn crash_writer() {
+     }
+ }
+ 
++/// The database in a store's folder: sidedb's own name for it, no API. This test reads past the store to check what a
++/// kill left, so it follows the name when it changes.
++fn database_in(folder: &Path) -> std::path::PathBuf {
++    folder.join("0")
++}
++
+ #[test]
+ fn a_killed_write_leaves_both_or_neither() {
+     let dir = std::env::temp_dir().join(format!("sidedb-crash-{}", std::process::id()));
+     std::fs::create_dir_all(&dir).unwrap();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let exe = std::env::current_exe().unwrap();
+     for round in 0..ROUNDS {
+         let mut writer = Command::new(&exe)
+@@ -93,7 +99,7 @@ fn a_killed_write_leaves_both_or_neither() {
+         );
+         check(&path, round);
+     }
+-    let written: i64 = rusqlite::Connection::open(&path)
++    let written: i64 = rusqlite::Connection::open(database_in(&path))
+         .unwrap()
+         .query_row("SELECT count(*) FROM items", [], |r| r.get(0))
+         .unwrap();
+@@ -107,7 +113,7 @@ fn a_killed_write_leaves_both_or_neither() {
+ /// The file after a kill: every item has its index row and no index row lacks its item, every document loads, and
+ /// the index's kind, tombstone and version agree with it
+ fn check(path: &Path, round: u32) {
+-    let db = rusqlite::Connection::open(path).unwrap();
++    let db = rusqlite::Connection::open(database_in(path)).unwrap();
+     let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+     let items = count("SELECT count(*) FROM items");
+     assert_eq!(
+diff --git a/tests/encoding_fixtures.rs b/tests/encoding_fixtures.rs
+index 5a054ab..19e5a40 100644
+--- a/tests/encoding_fixtures.rs
++++ b/tests/encoding_fixtures.rs
+@@ -98,12 +98,19 @@ fn read_document(id: ItemId, bytes: &[u8]) -> Item {
+     item
+ }
+ 
+-/// Every item of a store file, read from a copy of it
++/// The database in a store's folder: sidedb's own name for it, no API. The fixtures keep a store's database as it was
++/// written, so these tests follow the name when it changes.
++fn database_in(folder: &Path) -> PathBuf {
++    folder.join("0")
++}
++
++/// Every item of a store's database, read from a copy of it in a store's folder
+ fn read_store(file: &Path) -> String {
+     let dir = temp("store");
+-    let copy = dir.join("items.sqlite");
+-    std::fs::copy(file, &copy).unwrap();
+-    let store = Store::open(&copy, schema()).unwrap();
++    let folder = dir.join("store");
++    std::fs::create_dir_all(&folder).unwrap();
++    std::fs::copy(file, database_in(&folder)).unwrap();
++    let store = Store::open(&folder, schema()).unwrap();
+     let out = dump_store(&store);
+     drop(store);
+     std::fs::remove_dir_all(dir).unwrap();
+@@ -194,7 +201,7 @@ fn write_fixtures_for_the_pinned_loro() {
+     let shared = work.join("shared");
+     let mut folder = FolderTransport::new(&shared);
+ 
+-    let mut a = Store::open(dir.join("store.sqlite"), schema()).unwrap();
++    let mut a = Store::open(work.join("store"), schema()).unwrap();
+     let mut b = Store::in_memory(schema()).unwrap();
+     let dependency = a
+         .put(Change::create("task").set("title", "A dependency"))
+@@ -276,6 +283,7 @@ fn write_fixtures_for_the_pinned_loro() {
+ 
+     let all = dump_store(&a);
+     drop(a);
++    std::fs::copy(database_in(&work.join("store")), dir.join("store.sqlite")).unwrap();
+     std::fs::write(dir.join("store.txt"), all).unwrap();
+     std::fs::remove_dir_all(work).unwrap();
+ }
+diff --git a/tests/example_tasks.rs b/tests/example_tasks.rs
+index 47313c5..805e5ed 100644
+--- a/tests/example_tasks.rs
++++ b/tests/example_tasks.rs
+@@ -1,5 +1,5 @@
+ //! The task manager example (`examples/tasks`), end to end: its built binary through a whole session, as a person would
+-//! run it, and a sync between two databases through a folder.
++//! run it, and syncs between two clones through their remote and through a folder.
+ 
+ #[path = "common/example.rs"]
+ mod common;
+@@ -7,18 +7,17 @@ mod common;
+ use std::path::{Path, PathBuf};
+ use std::process::{Command, Output};
+ 
+-use common::{example, scratch};
++use common::{example, git, repository, scratch};
+ 
+ struct Session {
+     bin: PathBuf,
+-    db: PathBuf,
++    repo: PathBuf,
+ }
+ 
+ impl Session {
+     fn output(&self, args: &[&str]) -> Output {
+         Command::new(&self.bin)
+-            .arg("--db")
+-            .arg(&self.db)
++            .current_dir(&self.repo)
+             .args(args)
+             .output()
+             .unwrap()
+@@ -67,27 +66,73 @@ fn titles(listing: &str) -> Vec<String> {
+         .collect()
+ }
+ 
+-fn session(bin: &Path, dir: &Path, name: &str) -> Session {
++/// A clone `name` in `dir`, whose `origin` is `remote`, and the task manager run in it
++fn session(bin: &Path, dir: &Path, name: &str, remote: &Path) -> Session {
+     Session {
+         bin: bin.to_path_buf(),
+-        db: dir.join(format!("{name}.sqlite")),
++        repo: repository(dir, name, Some(remote)),
+     }
+ }
+ 
+ #[test]
+-fn a_whole_session_and_a_sync_through_a_folder() {
++fn a_whole_session_and_syncs_through_the_remote_and_a_folder() {
+     let bin = example("tasks");
+     let dir = scratch("example-tasks");
+-    let a = session(&bin, &dir, "a");
++    let remote = dir.join("remote.git");
++    std::fs::create_dir_all(&remote).unwrap();
++    git(&remote, &["init", "--bare", "--quiet"]);
++    let a = session(&bin, &dir, "a", &remote);
+     let tasks = adds(&a);
+     lists_and_finds(&a, &tasks);
+     changes(&a, &tasks);
+-    let b = session(&bin, &dir, "b");
++    // The tasks are the repository's, kept out of its working tree; and found from any folder in it
++    let status = a.run_git(&["status", "--porcelain", "--ignored"]);
++    assert_eq!(status, "", "the working tree has {status}");
++    let inner = a.repo.join("src");
++    std::fs::create_dir_all(&inner).unwrap();
++    let from_inner = Session {
++        bin: bin.clone(),
++        repo: inner,
++    };
++    assert_eq!(from_inner.run(&["list"]), a.run(&["list"]));
++    let b = session(&bin, &dir, "b", &remote);
++    assert_eq!(b.run(&["list"]), "no tasks\n");
++    through_the_remote(&a, &b, &tasks);
+     syncs(&a, &b, &dir.join("shared"), &tasks);
+     drop((a, b));
+     std::fs::remove_dir_all(dir).unwrap();
+ }
+ 
++impl Session {
++    /// Runs git in the session's repository; what it printed
++    fn run_git(&self, args: &[&str]) -> String {
++        let output = Command::new("git")
++            .current_dir(&self.repo)
++            .args(args)
++            .output()
++            .unwrap();
++        assert!(output.status.success(), "{output:?}");
++        String::from_utf8(output.stdout).unwrap()
++    }
++}
++
++/// Two clones of one remote: `sync` pushes one's tasks and pulls them into the other
++fn through_the_remote(a: &Session, b: &Session, Tasks { report, .. }: &Tasks) {
++    assert!(a.run(&["sync"]).starts_with("pulled 0, pushed "));
++    assert!(b.run(&["sync"]).starts_with("pulled "));
++    assert_eq!(titles(&b.run(&["list"])), titles(&a.run(&["list"])));
++    // --sync pushes a command's write before it exits
++    b.run(&[
++        "update",
++        report,
++        "--title",
++        "Write the report today",
++        "--sync",
++    ]);
++    assert!(a.run(&["sync"]).starts_with("pulled 1,"));
++    assert!(a.run(&["list"]).contains("Write the report today"));
++}
++
+ /// The short IDs of the tasks [`adds`] adds
+ struct Tasks {
+     rent: String,
+diff --git a/tests/example_tasks_web.rs b/tests/example_tasks_web.rs
+index 3365b74..1f2e52a 100644
+--- a/tests/example_tasks_web.rs
++++ b/tests/example_tasks_web.rs
+@@ -1,5 +1,5 @@
+ //! The web task manager example (`examples/tasks_web`), end to end: its built server on a free port, called over
+-//! HTTP, every endpoint and its refusals; and the CLI writing the same database while the server runs.
++//! HTTP, every endpoint and its refusals; and the CLI writing the same repository's tasks while the server runs.
+ 
+ #[path = "common/example.rs"]
+ mod common;
+@@ -9,7 +9,7 @@ use std::net::TcpStream;
+ use std::path::Path;
+ use std::process::{Child, Command, Stdio};
+ 
+-use common::{example, scratch};
++use common::{example, repository, scratch};
+ 
+ /// The server, stopped when dropped
+ struct Server {
+@@ -18,11 +18,11 @@ struct Server {
+ }
+ 
+ impl Server {
+-    /// The server on `db`, syncing through `folder`
+-    fn start(db: &Path, folder: &Path) -> Self {
++    /// The server on the tasks of `repo`, syncing through `folder`
++    fn start(repo: &Path, folder: &Path) -> Self {
+         let mut child = Command::new(example("tasks_web"))
+-            .arg("--db")
+-            .arg(db)
++            .arg("-C")
++            .arg(repo)
+             .args(["--port", "0"])
+             .arg("--sync-folder")
+             .arg(folder)
+@@ -131,8 +131,8 @@ fn string_field(body: &str, key: &str) -> String {
+ #[test]
+ fn every_endpoint_answers_over_http_and_refuses_what_it_should() {
+     let dir = scratch("example-tasks-web");
+-    let db = dir.join("tasks.sqlite");
+-    let server = Server::start(&db, &dir.join("shared"));
++    let repo = repository(&dir, "repo", None);
++    let server = Server::start(&repo, &dir.join("shared"));
+ 
+     // The page, which may load nothing from elsewhere nor be framed
+     let (head, page) = server.exchange("GET", "/", &[&server.host()], b"");
+@@ -218,24 +218,24 @@ fn every_endpoint_answers_over_http_and_refuses_what_it_should() {
+             .contains("Water the plants")
+     );
+ 
+-    // The CLI writes the same file while the server runs, and the server sees it
++    // The CLI writes the same tasks while the server runs, and the server sees it
+     let cli = Command::new(example("tasks"))
+-        .arg("--db")
+-        .arg(&db)
++        .arg("-C")
++        .arg(&repo)
+         .args(["add", "Added from the CLI"])
+         .output()
+         .unwrap();
+     assert!(cli.status.success(), "{cli:?}");
+     assert!(server.get("/api/tasks").1.contains("Added from the CLI"));
+ 
+-    watches(&server, &db);
++    watches(&server, &repo);
+     refuses(&server);
+     drop(server);
+     std::fs::remove_dir_all(dir).unwrap();
+ }
+ 
+ /// The watch on its own thread: it synced through the folder, and counts the changes it sees, the CLI's included
+-fn watches(server: &Server, db: &Path) {
++fn watches(server: &Server, repo: &Path) {
+     let synced = server.live_until(|body| body.contains("\"last_success\":1"));
+     assert!(synced.contains("\"syncing\":true"), "{synced}");
+     assert!(synced.contains("\"stopped\":null"), "{synced}");
+@@ -246,8 +246,8 @@ fn watches(server: &Server, db: &Path) {
+     };
+     let seen = changes(&synced);
+     let cli = Command::new(example("tasks"))
+-        .arg("--db")
+-        .arg(db)
++        .arg("-C")
++        .arg(repo)
+         .args(["add", "Seen by the watch"])
+         .output()
+         .unwrap();
+diff --git a/tests/git_transport.rs b/tests/git_transport.rs
+index d5d3116..76b9e30 100644
+--- a/tests/git_transport.rs
++++ b/tests/git_transport.rs
+@@ -71,6 +71,65 @@ fn two_clones_converge_offline_edits_included() {
+     assert_eq!(b.query(&Query::kind("task")).unwrap().len(), 3);
+ }
+ 
++#[test]
++fn a_store_opened_in_a_repository_is_kept_out_of_the_working_tree_one_per_name() {
++    let scratch = Scratch::new("in-repository");
++    let clone = scratch.clone_dir("clone");
++    let id = {
++        let mut store =
++            sidedb::Store::open_in_repository(&clone, "tasks", common::schema()).unwrap();
++        store
++            .put(Change::create("task").set("title", "kept"))
++            .unwrap()
++    };
++    // Nothing in the working tree, nothing for git to commit, and no name that says what it is
++    assert_eq!(git(&clone, &["status", "--porcelain", "--ignored"]), "");
++    let mut kept = Vec::new();
++    let mut folders = vec![clone.join(".git").join("sidedb")];
++    while let Some(folder) = folders.pop() {
++        for entry in std::fs::read_dir(folder).unwrap() {
++            let path = entry.unwrap().path();
++            kept.push(path.file_name().unwrap().to_string_lossy().into_owned());
++            if path.is_dir() {
++                folders.push(path);
++            }
++        }
++    }
++    assert!(
++        kept.iter()
++            .all(|name| !name.contains("tasks") && !name.contains("sqlite")),
++        "{kept:?}"
++    );
++    // Found again from any folder in the clone, and from a worktree of it
++    let deeper = clone.join("a").join("b");
++    std::fs::create_dir_all(&deeper).unwrap();
++    let again = sidedb::Store::open_in_repository(&deeper, "tasks", common::schema()).unwrap();
++    assert!(again.get(id).unwrap().is_some());
++    drop(again);
++    git(
++        &clone,
++        &["commit", "--allow-empty", "--quiet", "-m", "first"],
++    );
++    let worktree = scratch.0.join("worktree");
++    git(
++        &clone,
++        &["worktree", "add", "--quiet", worktree.to_str().unwrap()],
++    );
++    let from_worktree =
++        sidedb::Store::open_in_repository(&worktree, "tasks", common::schema()).unwrap();
++    assert!(from_worktree.get(id).unwrap().is_some());
++    // Another name is another store
++    let other = sidedb::Store::open_in_repository(&clone, "notes", common::schema()).unwrap();
++    assert_eq!(other.get(id).unwrap(), None);
++    // Outside a clone, git's refusal
++    let outside = scratch.0.join("not-a-clone");
++    std::fs::create_dir_all(&outside).unwrap();
++    assert!(matches!(
++        sidedb::Store::open_in_repository(&outside, "tasks", common::schema()),
++        Err(sidedb::Error::Transport(TransportError::Git { .. }))
++    ));
++}
++
+ #[test]
+ fn a_remote_ref_deleted_is_pushed_back() {
+     let scratch = Scratch::new("deleted");
+diff --git a/tests/migration.rs b/tests/migration.rs
+index 71dedf5..8ba7900 100644
+--- a/tests/migration.rs
++++ b/tests/migration.rs
+@@ -81,8 +81,10 @@ fn scratch(name: &str) -> PathBuf {
+     dir
+ }
+ 
++/// The index's versions, read past the store: its database's name in the folder is sidedb's own, no API, and this
++/// test follows it when it changes
+ fn index_versions(path: &Path) -> Vec<i64> {
+-    let conn = rusqlite::Connection::open(path).unwrap();
++    let conn = rusqlite::Connection::open(path.join("0")).unwrap();
+     let mut statement = conn.prepare("SELECT version FROM item_index").unwrap();
+     statement
+         .query_map([], |r| r.get(0))
+@@ -94,7 +96,7 @@ fn index_versions(path: &Path) -> Vec<i64> {
+ #[test]
+ fn a_file_version_1_wrote_is_migrated_once_when_version_2_opens_it() {
+     let dir = scratch("open");
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     {
+         let mut store = Store::open(&path, version_1()).unwrap();
+         store
+@@ -169,7 +171,7 @@ fn run_version_1(path: &Path, id: ItemId) -> String {
+ fn two_processes_at_two_versions_share_one_file() {
+     for writable in [false, true] {
+         let dir = scratch(if writable { "writable" } else { "refused" });
+-        let path = dir.join("items.sqlite");
++        let path = dir.join("store");
+         let id = {
+             let mut store = Store::open(&path, version_1()).unwrap();
+             store
+diff --git a/tests/sync_folder.rs b/tests/sync_folder.rs
+index a3f7e05..66567b7 100644
+--- a/tests/sync_folder.rs
++++ b/tests/sync_folder.rs
+@@ -32,8 +32,8 @@ fn setup(name: &str) -> Setup {
+     let dir = std::env::temp_dir().join(format!("sidedb-sync-{name}-{}", std::process::id()));
+     let _ = std::fs::remove_dir_all(&dir);
+     std::fs::create_dir_all(&dir).unwrap();
+-    let mut a = Store::open(dir.join("a.sqlite"), schema()).unwrap();
+-    let mut b = Store::open(dir.join("b.sqlite"), schema()).unwrap();
++    let mut a = Store::open(dir.join("a"), schema()).unwrap();
++    let mut b = Store::open(dir.join("b"), schema()).unwrap();
+     let mut transport = FolderTransport::new(dir.join("shared"));
+     let id = a
+         .put(
+@@ -121,7 +121,7 @@ fn a_corrupt_blob_refused() {
+     bytes[middle] ^= 0xff;
+     std::fs::write(&path, &bytes).unwrap();
+     // A version that claims changes b lacks, so b fetches the broken document
+-    let mut writer = Store::open(dir.join("c.sqlite"), schema()).unwrap();
++    let mut writer = Store::open(dir.join("c"), schema()).unwrap();
+     let mut other_transport = FolderTransport::new(dir.join("other"));
+     let other = writer.put(Change::create("task")).unwrap();
+     writer.sync(&mut other_transport).unwrap();
+diff --git a/tests/watch.rs b/tests/watch.rs
+index 92eea42..b91c3f8 100644
+--- a/tests/watch.rs
++++ b/tests/watch.rs
+@@ -44,7 +44,7 @@ fn a_store_watching_on_its_own_thread_sees_another_stores_writes_and_stops_when_
+     let dir = std::env::temp_dir().join(format!("sidedb-watch-{}", std::process::id()));
+     let _ = std::fs::remove_dir_all(&dir);
+     std::fs::create_dir_all(&dir).unwrap();
+-    let path = dir.join("items.sqlite");
++    let path = dir.join("store");
+     let mut writer = Store::open(&path, schema()).unwrap();
+     let first = writer
+         .put(Change::create("task").set("title", "Before the watch"))
