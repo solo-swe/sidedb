@@ -1,0 +1,1888 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index f538c8d..b8968d3 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1456,6 +1456,8 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+ name = "sidedb"
+ version = "0.1.0"
+ dependencies = [
++ "anyhow",
++ "clap",
+  "criterion",
+  "loro",
+  "proptest",
+diff --git a/Cargo.toml b/Cargo.toml
+index f570e85..7197c60 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -49,6 +49,9 @@ opt-level = 3
+ workspace = true
+ 
+ [dev-dependencies]
++# The task manager examples (examples/tasks, examples/tasks_web): errors and arguments, as an application's
++anyhow = "1"
++clap = { version = "4.6", features = ["derive"] }
+ # The benchmarks in benches/ (the Rust guide); no plots or HTML reports
+ criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+ # The merge's property tests (AGENTS.md); no forking or timeouts, so fewer crates
+diff --git a/Makefile.toml b/Makefile.toml
+index a7b312e..0523cea 100644
+--- a/Makefile.toml
++++ b/Makefile.toml
+@@ -23,8 +23,8 @@ description = "Run clippy on every target, warnings as errors"
+ command = "cargo"
+ args = ["clippy", "--all-targets", "--", "-D", "warnings"]
+ 
+-# The tests, in two suites with a time budget each (AGENTS.md, Testing conventions): the unit tests (`--lib --bins`,
+-# in src/) and the integration tests (tests/, and the doctests). Each is built first, untimed, then run and timed.
++# The tests, in two suites with a time budget each (AGENTS.md, Testing conventions): the unit tests (`--lib --bins
++# --examples`, in src/ and examples/) and the integration tests (tests/, and the doctests). Each is built first, untimed, then run and timed.
+ # The time depends on the machine, so a suite past its budget is reported, never a failure: a check passes or fails
+ # by what the tests assert alone. BUDGET_STRICT=1 makes it a failure, for a run by hand on a known machine. The
+ # budgets, in milliseconds, are UNIT_BUDGET_MS and INTEGRATION_BUDGET_MS.
+@@ -36,7 +36,7 @@ dependencies = ["unit", "integration"]
+ [tasks.build-tests]
+ description = "Build every test, so the suites' times leave the build out"
+ command = "cargo"
+-args = ["test", "--workspace", "--no-run"]
++args = ["test", "--workspace", "--lib", "--bins", "--tests", "--examples", "--no-run"]
+ 
+ [tasks.unit]
+ description = "The unit tests (src/), within UNIT_BUDGET_MS"
+@@ -44,7 +44,7 @@ dependencies = ["build-tests"]
+ script_runner = "@duckscript"
+ script = '''
+ start = current_time
+-exec --fail-on-error cargo test --workspace --lib --bins --quiet
++exec --fail-on-error cargo test --workspace --lib --bins --examples --quiet
+ end = current_time
+ took = calc ${end} - ${start}
+ echo "unit tests: ${took} ms of ${UNIT_BUDGET_MS}"
+diff --git a/examples/tasks/main.rs b/examples/tasks/main.rs
+new file mode 100644
+index 0000000..33d3102
+--- /dev/null
++++ b/examples/tasks/main.rs
+@@ -0,0 +1,516 @@
++//! A task manager on sidedb: `cargo run --example tasks -- <command>`. Its README is `examples/tasks/README.md`.
++//!
++//! Each task is a sidedb item (a Loro document), indexed in the SQLite file `--db` names. `sync` merges it with
++//! another replica's through a git ref or a shared folder; two people's concurrent edits merge, and a field both
++//! changed is reported.
++
++mod model;
++
++use std::collections::BTreeMap;
++use std::path::PathBuf;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use anyhow::Context;
++use clap::{Args, Parser, Subcommand};
++use model::{Date, Due, Edit, NewTask, Project, Task, TaskFilter, TaskUpdate};
++use sidedb::{FolderTransport, GitTransport, ItemId, Store, SyncReport};
++
++#[derive(Debug, Parser)]
++#[command(name = "tasks", about = "A task manager on sidedb")]
++struct Cli {
++    /// The database file
++    #[arg(
++        long,
++        value_name = "FILE",
++        default_value = "tasks.sqlite",
++        global = true
++    )]
++    db: PathBuf,
++    #[command(subcommand)]
++    command: Command,
++}
++
++#[derive(Debug, Subcommand)]
++enum Command {
++    /// Add a task; prints its ID
++    Add(AddArgs),
++    /// List open tasks, by due date then priority
++    List(ListArgs),
++    /// Search titles and descriptions: words, "a phrase", prefix*, OR
++    Find { words: Vec<String> },
++    /// Show a task: every field, its subtasks and its history's size
++    Show { id: String },
++    /// Change a task
++    Update(UpdateArgs),
++    /// Mark a task done
++    Complete { id: String },
++    /// Mark a done task open again
++    Reopen { id: String },
++    /// Remove a task (restore undoes it)
++    Remove { id: String },
++    /// Bring a removed task back
++    Restore { id: String },
++    /// List the projects, with their open tasks
++    Projects,
++    /// Add a project
++    ProjectAdd {
++        name: String,
++        #[arg(long, default_value = "#808080")]
++        color: String,
++    },
++    /// List the labels on open tasks
++    Labels,
++    /// A task's history: every commit, from every replica
++    History { id: String },
++    /// The tasks completed, newest first
++    Log,
++    /// Merge with another replica through a git ref or a shared folder
++    Sync(SyncArgs),
++}
++
++#[derive(Debug, Args)]
++struct AddArgs {
++    title: String,
++    #[arg(long, short)]
++    project: Option<String>,
++    /// 1 (highest) to 4 (the default)
++    #[arg(long, short = 'P')]
++    priority: Option<i64>,
++    /// YYYY-MM-DD, today or tomorrow
++    #[arg(long, short)]
++    due: Option<Date>,
++    #[arg(long = "label", short, value_name = "LABEL")]
++    labels: Vec<String>,
++    /// The task it's a subtask of
++    #[arg(long, value_name = "ID")]
++    parent: Option<String>,
++    #[arg(long, default_value = "")]
++    description: String,
++}
++
++#[derive(Debug, Args)]
++struct ListArgs {
++    #[arg(long, short)]
++    project: Option<String>,
++    /// Tasks in no project
++    #[arg(long, conflicts_with = "project")]
++    inbox: bool,
++    #[arg(long, short)]
++    label: Option<String>,
++    #[arg(long, short = 'P')]
++    priority: Option<i64>,
++    /// today, overdue, upcoming, or a date
++    #[arg(long, short, value_name = "WHEN")]
++    due: Option<String>,
++    /// Completed tasks too
++    #[arg(long, short)]
++    all: bool,
++}
++
++#[derive(Debug, Args)]
++struct UpdateArgs {
++    id: String,
++    #[arg(long)]
++    title: Option<String>,
++    /// A project's name, or none for the inbox
++    #[arg(long, short)]
++    project: Option<String>,
++    #[arg(long, short = 'P')]
++    priority: Option<i64>,
++    /// A date, or none
++    #[arg(long, short)]
++    due: Option<String>,
++    #[arg(long, value_name = "LABEL")]
++    add_label: Vec<String>,
++    #[arg(long, value_name = "LABEL")]
++    remove_label: Vec<String>,
++    #[arg(long)]
++    description: Option<String>,
++}
++
++#[derive(Debug, Args)]
++#[group(required = true, multiple = false, id = "through")]
++struct SyncArgs {
++    /// A clone of the git repository to sync through
++    #[arg(long, value_name = "CLONE", group = "through")]
++    git: Option<PathBuf>,
++    /// The remote of the clone, by name or URL
++    #[arg(long, default_value = "origin", requires = "git")]
++    remote: String,
++    /// The ref the tasks are kept in
++    #[arg(
++        long = "ref",
++        value_name = "REF",
++        default_value = "refs/tasks/data",
++        requires = "git"
++    )]
++    data_ref: String,
++    /// A folder the replicas share
++    #[arg(long, value_name = "FOLDER", group = "through")]
++    folder: Option<PathBuf>,
++}
++
++fn main() -> anyhow::Result<()> {
++    let cli = Cli::parse();
++    let mut store = model::open(&cli.db)?;
++    for line in run(&mut store, cli.command)? {
++        println!("{line}");
++    }
++    Ok(())
++}
++
++fn now_millis() -> i64 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
++}
++
++/// Runs a command; the lines it prints.
++fn run(store: &mut Store, command: Command) -> anyhow::Result<Vec<String>> {
++    let names = project_names(&model::projects(store)?);
++    let short = |id| model::short_id(id);
++    Ok(match command {
++        Command::Add(args) => vec![format!("added {}", short(add(store, args)?))],
++        Command::List(args) => {
++            let filter = list_filter(store, &args)?;
++            task_lines(&model::tasks(store, &filter)?, &names, "no tasks")
++        }
++        Command::Find { words } => task_lines(
++            &model::find(store, &words.join(" "))?,
++            &names,
++            "nothing found",
++        ),
++        Command::Show { id } => show(store, &id, &names)?,
++        Command::Update(args) => {
++            let id = model::resolve(store, &args.id)?;
++            let update = task_update(store, args)?;
++            model::update(store, id, update)?;
++            vec![format!("updated {}", short(id))]
++        }
++        Command::Complete { id } => {
++            let id = model::resolve(store, &id)?;
++            model::complete(store, id, now_millis())?;
++            vec![format!("completed {}", short(id))]
++        }
++        Command::Reopen { id } => {
++            let id = model::resolve(store, &id)?;
++            model::reopen(store, id)?;
++            vec![format!("reopened {}", short(id))]
++        }
++        Command::Remove { id } => {
++            let id = model::resolve(store, &id)?;
++            model::remove(store, id)?;
++            vec![format!(
++                "removed {0} (restore {0} brings it back)",
++                short(id)
++            )]
++        }
++        Command::Restore { id } => {
++            let id = model::resolve(store, &id)?;
++            model::restore(store, id)?;
++            vec![format!("restored {}", short(id))]
++        }
++        Command::Projects => project_lines(store)?,
++        Command::ProjectAdd { name, color } => {
++            model::add_project(store, &name, &color)?;
++            vec![format!("added the project {}", name.trim())]
++        }
++        Command::Labels => {
++            let labels = model::labels(store)?;
++            if labels.is_empty() {
++                vec!["no labels".to_owned()]
++            } else {
++                labels
++                    .into_iter()
++                    .map(|(label, n)| format!("@{label}  {n}"))
++                    .collect()
++            }
++        }
++        Command::History { id } => history_lines(store, &id)?,
++        Command::Log => log_lines(store)?,
++        Command::Sync(args) => report_lines(&sync(store, args)?),
++    })
++}
++
++fn add(store: &mut Store, args: AddArgs) -> anyhow::Result<ItemId> {
++    let project = args
++        .project
++        .map(|name| model::require_project(store, &name))
++        .transpose()?;
++    let parent = args.parent.map(|p| model::resolve(store, &p)).transpose()?;
++    model::add(
++        store,
++        NewTask {
++            title: args.title,
++            description: args.description,
++            project: project.map(|p| p.id),
++            priority: args.priority,
++            due: args.due,
++            labels: args.labels,
++            parent,
++        },
++    )
++}
++
++fn task_lines(tasks: &[Task], names: &BTreeMap<ItemId, String>, none: &str) -> Vec<String> {
++    if tasks.is_empty() {
++        vec![none.to_owned()]
++    } else {
++        tasks.iter().map(|t| line(t, names)).collect()
++    }
++}
++
++fn show(store: &Store, id: &str, names: &BTreeMap<ItemId, String>) -> anyhow::Result<Vec<String>> {
++    let id = model::resolve(store, id)?;
++    let task = model::get(store, id)?;
++    let subtasks = model::subtasks(store, id)?;
++    let open = model::open_subtasks(store, id)?;
++    let commits = store.history(id)?.map_or(0, |h| h.commits.len());
++    Ok(details(&task, names, &subtasks, open, commits))
++}
++
++fn project_lines(store: &Store) -> anyhow::Result<Vec<String>> {
++    let counts = model::open_counts(store)?;
++    let mut lines = vec![format!(
++        "Inbox  {}",
++        counts.get(&None).copied().unwrap_or(0)
++    )];
++    for project in model::projects(store)? {
++        let open = counts.get(&Some(project.id)).copied().unwrap_or(0);
++        lines.push(format!("{}  {open}  {}", project.name, project.color));
++    }
++    Ok(lines)
++}
++
++fn history_lines(store: &Store, id: &str) -> anyhow::Result<Vec<String>> {
++    let id = model::resolve(store, id)?;
++    let history = store
++        .history(id)?
++        .with_context(|| format!("no task {id}"))?;
++    let mut lines: Vec<String> = history
++        .commits
++        .iter()
++        .map(|c| commit_line(c.time, c.peer, c.message.as_deref(), c.operations))
++        .collect();
++    if history.trimmed {
++        lines.insert(0, "(earlier history trimmed)".to_owned());
++    }
++    Ok(lines)
++}
++
++fn log_lines(store: &Store) -> anyhow::Result<Vec<String>> {
++    let done = model::completions(store)?;
++    if done.is_empty() {
++        return Ok(vec!["nothing completed yet".to_owned()]);
++    }
++    Ok(done
++        .into_iter()
++        .map(|(id, at, title)| format!("{}  {}  {title}", Date::of_millis(at), model::short_id(id)))
++        .collect())
++}
++
++fn sync(store: &mut Store, args: SyncArgs) -> anyhow::Result<SyncReport> {
++    Ok(match (args.git, args.folder) {
++        (Some(clone), _) => {
++            let mut transport =
++                GitTransport::new(clone, args.remote, args.data_ref)?.with_message("tasks: sync");
++            store.sync(&mut transport)?
++        }
++        (None, Some(folder)) => store.sync(&mut FolderTransport::new(folder))?,
++        (None, None) => unreachable!("clap requires one of --git and --folder"),
++    })
++}
++
++fn project_names(projects: &[Project]) -> BTreeMap<ItemId, String> {
++    projects.iter().map(|p| (p.id, p.name.clone())).collect()
++}
++
++/// A `--due` value: today, overdue, upcoming, or a date.
++fn due_filter(text: &str) -> anyhow::Result<Due> {
++    Ok(match text {
++        "today" => Due::ByToday,
++        "overdue" => Due::Overdue,
++        "upcoming" => Due::Upcoming,
++        date => Due::On(date.parse()?),
++    })
++}
++
++fn list_filter(store: &Store, args: &ListArgs) -> anyhow::Result<TaskFilter> {
++    Ok(TaskFilter {
++        project: args
++            .project
++            .as_deref()
++            .map(|name| model::require_project(store, name).map(|p| p.id))
++            .transpose()?,
++        inbox: args.inbox,
++        label: args
++            .label
++            .as_deref()
++            .map(|l| l.trim_start_matches('@').to_owned()),
++        priority: args.priority,
++        due: args.due.as_deref().map(due_filter).transpose()?,
++        done: args.all,
++    })
++}
++
++fn task_update(store: &Store, args: UpdateArgs) -> anyhow::Result<TaskUpdate> {
++    let project = match args.project.as_deref() {
++        None => Edit::Keep,
++        Some("none") => Edit::Clear,
++        Some(name) => Edit::Set(model::require_project(store, name)?.id),
++    };
++    let due = match args.due.as_deref() {
++        None => Edit::Keep,
++        Some("none") => Edit::Clear,
++        Some(date) => Edit::Set(date.parse()?),
++    };
++    Ok(TaskUpdate {
++        title: args.title,
++        description: args.description,
++        project,
++        priority: args.priority,
++        due,
++        add_labels: args.add_label,
++        remove_labels: args.remove_label,
++    })
++}
++
++/// One task on one line: done mark, short ID, priority, due date, title, project, labels.
++fn line(task: &Task, projects: &BTreeMap<ItemId, String>) -> String {
++    let mut line = format!(
++        "[{}] {}  p{}  {:<10}  {}",
++        if task.done { "x" } else { " " },
++        model::short_id(task.id),
++        task.priority,
++        task.due.map_or_else(String::new, |d| d.to_string()),
++        task.title
++    );
++    if let Some(name) = task.project.and_then(|p| projects.get(&p)) {
++        line.push_str("  #");
++        line.push_str(name);
++    }
++    for label in &task.labels {
++        line.push_str("  @");
++        line.push_str(label);
++    }
++    if task.removed {
++        line.push_str("  (removed)");
++    }
++    line
++}
++
++fn details(
++    task: &Task,
++    projects: &BTreeMap<ItemId, String>,
++    subtasks: &[Task],
++    open: i64,
++    commits: usize,
++) -> Vec<String> {
++    let mut lines = vec![
++        format!("{}  {}", task.title, if task.done { "(done)" } else { "" })
++            .trim_end()
++            .to_owned(),
++        format!("id        {}", task.id),
++        format!(
++            "project   {}",
++            task.project
++                .and_then(|p| projects.get(&p).cloned())
++                .unwrap_or_else(|| "Inbox".to_owned())
++        ),
++        format!("priority  p{}", task.priority),
++        format!(
++            "due       {}",
++            task.due.map_or_else(|| "-".to_owned(), |d| d.to_string())
++        ),
++        format!(
++            "labels    {}",
++            if task.labels.is_empty() {
++                "-".to_owned()
++            } else {
++                task.labels
++                    .iter()
++                    .map(|l| format!("@{l}"))
++                    .collect::<Vec<_>>()
++                    .join(" ")
++            }
++        ),
++    ];
++    if let Some(parent) = task.parent {
++        lines.push(format!("subtask of {}", model::short_id(parent)));
++    }
++    if task.removed {
++        lines.push("removed   yes (restore brings it back)".to_owned());
++    }
++    lines.push(format!(
++        "history   {commits} commit{}",
++        if commits == 1 { "" } else { "s" }
++    ));
++    if !task.description.is_empty() {
++        lines.push(String::new());
++        lines.extend(task.description.lines().map(str::to_owned));
++    }
++    if !subtasks.is_empty() {
++        lines.push(String::new());
++        lines.push(format!("subtasks, {open} open:"));
++        lines.extend(subtasks.iter().map(|s| format!("  {}", line(s, projects))));
++    }
++    lines
++}
++
++fn commit_line(time: Option<i64>, peer: u64, message: Option<&str>, operations: u32) -> String {
++    let when = time.map_or_else(
++        || "-".repeat(19),
++        |ms| {
++            let seconds = ms.div_euclid(1000).rem_euclid(86_400);
++            format!(
++                "{} {:02}:{:02}:{:02}",
++                Date::of_millis(ms),
++                seconds / 3600,
++                seconds / 60 % 60,
++                seconds % 60
++            )
++        },
++    );
++    format!(
++        "{when}  peer {:08x}  {}  ({operations} op{})",
++        peer & 0xffff_ffff,
++        message.unwrap_or("-"),
++        if operations == 1 { "" } else { "s" }
++    )
++}
++
++fn report_lines(report: &SyncReport) -> Vec<String> {
++    let mut lines = vec![format!(
++        "pulled {}, pushed {}",
++        report.pulled.len(),
++        report.pushed.len()
++    )];
++    for write in &report.concurrent_writes {
++        let show = |v: &Option<sidedb::Scalar>| {
++            v.as_ref()
++                .map_or_else(|| "(unset)".to_owned(), |s| format!("{s:?}"))
++        };
++        lines.push(format!(
++            "both changed {} of {}: ours {}, theirs {}, kept {}",
++            write.field,
++            model::short_id(write.item),
++            show(&write.ours),
++            show(&write.theirs),
++            show(&write.kept)
++        ));
++    }
++    for refused in &report.refused {
++        lines.push(format!(
++            "refused {}: {:?}",
++            model::short_id(refused.item),
++            refused.reason
++        ));
++    }
++    if !report.deferred.is_empty() {
++        lines.push(format!("{} left for the next sync", report.deferred.len()));
++    }
++    lines
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/examples/tasks/model.rs b/examples/tasks/model.rs
+new file mode 100644
+index 0000000..562e6a3
+--- /dev/null
++++ b/examples/tasks/model.rs
+@@ -0,0 +1,676 @@
++//! The task manager's data on sidedb, shared by the `tasks` (CLI) and `tasks_web` examples.
++//!
++//! - Two kinds: `task` and `project`. A task's `project` holds its project's ID; its subtasks link to it with
++//!   `subtask_of`.
++//! - A hook derives each task's `open_subtasks`, and a `completed` event when it's done: both are kept in the index,
++//!   never in the documents, so every replica derives the same.
++//! - Dates are days in UTC, written `YYYY-MM-DD`, so that they sort as text.
++
++#![allow(dead_code, reason = "each example uses its own part")]
++
++use std::collections::BTreeMap;
++use std::fmt;
++use std::path::Path;
++use std::str::FromStr;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use anyhow::{Context, bail};
++use sidedb::{
++    Change, DerivedData, Direction, Event, EventQuery, FieldType, Hook, Item, ItemId, KindSchema,
++    Neighbor, Query, Scalar, Schema, Store, Value,
++};
++
++pub const TASK: &str = "task";
++pub const PROJECT: &str = "project";
++pub const SUBTASK_OF: &str = "subtask_of";
++/// The lowest priority, a task's when none is given; 1 is the highest.
++pub const DEFAULT_PRIORITY: i64 = 4;
++
++/// The task manager's kinds and its hook.
++pub fn schema() -> Schema {
++    Schema::new()
++        .kind(
++            TASK,
++            KindSchema::new()
++                .field("title", FieldType::Scalar)
++                .search("title")
++                .field("description", FieldType::Text)
++                .search("description")
++                .field("project", FieldType::Scalar)
++                .index("project")
++                .field("priority", FieldType::Scalar)
++                .index("priority")
++                .field("due", FieldType::Scalar)
++                .index("due")
++                .field("done", FieldType::Scalar)
++                .index("done")
++                .field("completed_at", FieldType::Scalar)
++                // One value holding the list, so a label can be taken off: a list field is only appended to
++                .field("labels", FieldType::Scalar)
++                .link(SUBTASK_OF, [TASK])
++                .derived("open_subtasks"),
++        )
++        .kind(
++            PROJECT,
++            KindSchema::new()
++                .field("name", FieldType::Scalar)
++                .index("name")
++                .field("color", FieldType::Scalar),
++        )
++        .hook(Rules)
++}
++
++/// Opens (or creates) the task manager's database file.
++pub fn open(path: &Path) -> anyhow::Result<Store> {
++    Store::open(path, schema()).with_context(|| format!("opening {}", path.display()))
++}
++
++/// The task manager's derived data: a task's open subtasks, and a `completed` event at the time it was done.
++#[derive(Debug)]
++struct Rules;
++
++impl Hook for Rules {
++    fn version(&self) -> &'static str {
++        "tasks-1"
++    }
++
++    fn derive(&self, item: &Item, neighbors: &[Neighbor]) -> DerivedData {
++        if item.kind().as_str() != TASK {
++            return DerivedData::new();
++        }
++        let open = neighbors
++            .iter()
++            .filter(|n| n.edge.rel == SUBTASK_OF && n.edge.to == item.id())
++            .filter(|n| !n.item.is_deleted() && !flag(&n.item, "done"))
++            .count();
++        let mut derived =
++            DerivedData::new().field("open_subtasks", i64::try_from(open).unwrap_or(i64::MAX));
++        if !item.is_deleted()
++            && flag(item, "done")
++            && let Some(at) = int(item, "completed_at")
++        {
++            derived = derived.event(Event::new(at, "completed").what(text(item, "title")));
++        }
++        derived
++    }
++}
++
++fn scalar<'a>(item: &'a Item, field: &str) -> Option<&'a Scalar> {
++    match item.field(field) {
++        Some(Value::Scalar(scalar)) => Some(scalar),
++        _ => None,
++    }
++}
++
++fn flag(item: &Item, field: &str) -> bool {
++    matches!(scalar(item, field), Some(Scalar::Bool(true)))
++}
++
++fn int(item: &Item, field: &str) -> Option<i64> {
++    match scalar(item, field) {
++        Some(Scalar::Int(n)) => Some(*n),
++        _ => None,
++    }
++}
++
++fn text(item: &Item, field: &str) -> String {
++    match item.field(field) {
++        Some(Value::Scalar(Scalar::String(s)) | Value::Text(s)) => s.clone(),
++        _ => String::new(),
++    }
++}
++
++/// A day, as days since 1970-01-01, in UTC.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
++pub struct Date(i64);
++
++impl Date {
++    /// Today, in UTC.
++    pub fn today() -> Self {
++        let seconds = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .map_or(0, |d| d.as_secs());
++        Self(i64::try_from(seconds / 86_400).unwrap_or(0))
++    }
++
++    /// The day of a time in milliseconds since the epoch.
++    pub fn of_millis(millis: i64) -> Self {
++        Self(millis.div_euclid(86_400_000))
++    }
++
++    #[must_use]
++    pub fn plus_days(self, days: i64) -> Self {
++        Self(self.0 + days)
++    }
++
++    fn from_civil(year: i64, month: i64, day: i64) -> Self {
++        // Howard Hinnant's days_from_civil
++        let year = if month <= 2 { year - 1 } else { year };
++        let era = year.div_euclid(400);
++        let year_of_era = year.rem_euclid(400);
++        let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
++        let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
++        Self(era * 146_097 + day_of_era - 719_468)
++    }
++
++    fn civil(self) -> (i64, i64, i64) {
++        // Howard Hinnant's civil_from_days
++        let z = self.0 + 719_468;
++        let era = z.div_euclid(146_097);
++        let day_of_era = z.rem_euclid(146_097);
++        let year_of_era =
++            (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
++        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
++        let mp = (5 * day_of_year + 2) / 153;
++        let day = day_of_year - (153 * mp + 2) / 5 + 1;
++        let month = if mp < 10 { mp + 3 } else { mp - 9 };
++        let year = year_of_era + era * 400 + i64::from(month <= 2);
++        (year, month, day)
++    }
++}
++
++impl fmt::Display for Date {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let (year, month, day) = self.civil();
++        write!(f, "{year:04}-{month:02}-{day:02}")
++    }
++}
++
++impl FromStr for Date {
++    type Err = anyhow::Error;
++
++    /// `YYYY-MM-DD`, a day that exists; or `today`, `tomorrow`.
++    fn from_str(text: &str) -> anyhow::Result<Self> {
++        match text {
++            "today" => return Ok(Self::today()),
++            "tomorrow" => return Ok(Self::today().plus_days(1)),
++            _ => {}
++        }
++        let parts: Vec<&str> = text.split('-').collect();
++        let [year, month, day] = parts.as_slice() else {
++            bail!("{text:?} is no date: write YYYY-MM-DD, today or tomorrow");
++        };
++        let number = |part: &str, len: usize| -> Option<i64> {
++            (part.len() == len && part.bytes().all(|b| b.is_ascii_digit()))
++                .then(|| part.parse().ok())
++                .flatten()
++        };
++        let (Some(y), Some(m), Some(d)) = (number(year, 4), number(month, 2), number(day, 2))
++        else {
++            bail!("{text:?} is no date: write YYYY-MM-DD, today or tomorrow");
++        };
++        let date = Self::from_civil(y, m, d);
++        if !(1..=12).contains(&m) || date.civil() != (y, m, d) {
++            bail!("{text} is no day of the calendar");
++        }
++        Ok(date)
++    }
++}
++
++/// A task as the apps show it.
++#[derive(Debug, Clone, PartialEq)]
++pub struct Task {
++    pub id: ItemId,
++    pub title: String,
++    pub description: String,
++    pub project: Option<ItemId>,
++    pub priority: i64,
++    pub due: Option<Date>,
++    pub done: bool,
++    /// When it was completed, in milliseconds since the epoch.
++    pub completed_at: Option<i64>,
++    pub labels: Vec<String>,
++    pub parent: Option<ItemId>,
++    pub removed: bool,
++}
++
++impl Task {
++    /// The task an item holds; `None` for an item of another kind.
++    pub fn from_item(item: &Item) -> Option<Self> {
++        if item.kind().as_str() != TASK {
++            return None;
++        }
++        let labels = match scalar(item, "labels") {
++            Some(Scalar::List(labels)) => labels
++                .iter()
++                .filter_map(|l| match l {
++                    Scalar::String(s) => Some(s.clone()),
++                    _ => None,
++                })
++                .collect(),
++            _ => Vec::new(),
++        };
++        let project = match scalar(item, "project") {
++            Some(Scalar::String(id)) => id.parse().ok(),
++            _ => None,
++        };
++        let due = match scalar(item, "due") {
++            Some(Scalar::String(date)) => date.parse().ok(),
++            _ => None,
++        };
++        Some(Self {
++            id: item.id(),
++            title: text(item, "title"),
++            description: text(item, "description"),
++            project,
++            priority: int(item, "priority").unwrap_or(DEFAULT_PRIORITY),
++            due,
++            done: flag(item, "done"),
++            completed_at: int(item, "completed_at"),
++            labels,
++            parent: item
++                .links()
++                .find(|(_, link)| link.rel == SUBTASK_OF)
++                .map(|(_, link)| link.target),
++            removed: item.is_deleted(),
++        })
++    }
++}
++
++/// A project.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Project {
++    pub id: ItemId,
++    pub name: String,
++    pub color: String,
++}
++
++/// What a new task holds besides its title.
++#[derive(Debug, Clone, Default)]
++pub struct NewTask {
++    pub title: String,
++    pub description: String,
++    pub project: Option<ItemId>,
++    pub priority: Option<i64>,
++    pub due: Option<Date>,
++    pub labels: Vec<String>,
++    pub parent: Option<ItemId>,
++}
++
++/// What an update does to a field that may be empty.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub enum Edit<T> {
++    #[default]
++    Keep,
++    Set(T),
++    Clear,
++}
++
++/// What an update changes: each `Some` (or [`Edit::Set`]) is written, the rest left alone.
++#[derive(Debug, Clone, Default)]
++pub struct TaskUpdate {
++    pub title: Option<String>,
++    pub description: Option<String>,
++    pub project: Edit<ItemId>,
++    pub priority: Option<i64>,
++    pub due: Edit<Date>,
++    pub add_labels: Vec<String>,
++    pub remove_labels: Vec<String>,
++}
++
++/// Which day a list's tasks are due.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Due {
++    /// Due before today.
++    Overdue,
++    /// Due today or before: what's to do now.
++    ByToday,
++    /// Due today exactly.
++    On(Date),
++    /// Due today or later.
++    Upcoming,
++}
++
++/// Which tasks a list shows.
++#[derive(Debug, Clone, Default)]
++pub struct TaskFilter {
++    pub project: Option<ItemId>,
++    /// Tasks in no project.
++    pub inbox: bool,
++    pub label: Option<String>,
++    pub priority: Option<i64>,
++    pub due: Option<Due>,
++    /// Completed tasks too.
++    pub done: bool,
++}
++
++fn check_priority(priority: i64) -> anyhow::Result<i64> {
++    if (1..=4).contains(&priority) {
++        Ok(priority)
++    } else {
++        bail!("priority {priority} isn't one of 1 (highest) to 4")
++    }
++}
++
++fn label_list(labels: &[String]) -> Scalar {
++    Scalar::List(labels.iter().map(|l| Scalar::from(l.as_str())).collect())
++}
++
++/// Labels without the leading `@` one may type, trimmed, empty ones dropped, each once.
++fn clean_labels(labels: &[String]) -> Vec<String> {
++    let mut clean: Vec<String> = Vec::new();
++    for label in labels {
++        let label = label.trim().trim_start_matches('@').to_owned();
++        if !label.is_empty() && !clean.contains(&label) {
++            clean.push(label);
++        }
++    }
++    clean
++}
++
++/// Adds a task; its ID.
++pub fn add(store: &mut Store, task: NewTask) -> anyhow::Result<ItemId> {
++    let title = task.title.trim();
++    if title.is_empty() {
++        bail!("a task needs a title");
++    }
++    let mut change = Change::create(TASK)
++        .set("title", title)
++        .set(
++            "priority",
++            check_priority(task.priority.unwrap_or(DEFAULT_PRIORITY))?,
++        )
++        .set("done", false)
++        .set("labels", label_list(&clean_labels(&task.labels)))
++        .message("add");
++    if !task.description.is_empty() {
++        change = change.set_text("description", task.description);
++    }
++    if let Some(project) = task.project {
++        change = change.set("project", project.to_string());
++    }
++    if let Some(due) = task.due {
++        change = change.set("due", due.to_string());
++    }
++    if let Some(parent) = task.parent {
++        get(store, parent)?;
++        change = change.link(SUBTASK_OF, parent);
++    }
++    Ok(store.put(change)?)
++}
++
++/// The task with this ID, removed ones too; an error for no such task.
++pub fn get(store: &Store, id: ItemId) -> anyhow::Result<Task> {
++    store
++        .get(id)?
++        .as_ref()
++        .and_then(Task::from_item)
++        .with_context(|| format!("no task {id}"))
++}
++
++/// The tasks the filter asks for: by due date (none last), then priority, then creation.
++pub fn tasks(store: &Store, filter: &TaskFilter) -> anyhow::Result<Vec<Task>> {
++    let mut query = Query::kind(TASK);
++    if !filter.done {
++        query = query.eq("done", false);
++    }
++    if let Some(project) = filter.project {
++        query = query.eq("project", project.to_string());
++    }
++    if let Some(priority) = filter.priority {
++        query = query.eq("priority", priority);
++    }
++    if let Some(Due::On(date)) = filter.due {
++        query = query.eq("due", date.to_string());
++    }
++    let today = Date::today();
++    let mut found = Vec::new();
++    for id in store.query(&query)? {
++        let Some(task) = store.get(id)?.as_ref().and_then(Task::from_item) else {
++            continue;
++        };
++        if keeps(filter, &task, today) {
++            found.push(task);
++        }
++    }
++    sort(&mut found);
++    Ok(found)
++}
++
++/// Whether the filter keeps the task, past what the index answered.
++fn keeps(filter: &TaskFilter, task: &Task, today: Date) -> bool {
++    if filter.inbox && task.project.is_some() {
++        return false;
++    }
++    if let Some(label) = &filter.label
++        && !task.labels.contains(label)
++    {
++        return false;
++    }
++    match (filter.due, task.due) {
++        (None | Some(Due::On(_)), _) => true,
++        (Some(_), None) => false,
++        (Some(Due::Overdue), Some(due)) => due < today,
++        (Some(Due::ByToday), Some(due)) => due <= today,
++        (Some(Due::Upcoming), Some(due)) => due >= today,
++    }
++}
++
++/// By due date, none last; then priority, highest first; then creation.
++pub fn sort(tasks: &mut [Task]) {
++    tasks.sort_by_key(|t| (t.due.is_none(), t.due, t.priority, t.id));
++}
++
++/// The tasks whose title or description match the words (an FTS5 query: `"a phrase"`, `prefix*`, `OR`), best first.
++pub fn find(store: &Store, words: &str) -> anyhow::Result<Vec<Task>> {
++    let mut found = Vec::new();
++    for id in store
++        .search(words)
++        .with_context(|| format!("searching for {words:?}"))?
++    {
++        if let Some(task) = store.get(id)?.as_ref().and_then(Task::from_item) {
++            found.push(task);
++        }
++    }
++    Ok(found)
++}
++
++/// The task's subtasks, removed ones left out, in order.
++pub fn subtasks(store: &Store, id: ItemId) -> anyhow::Result<Vec<Task>> {
++    let mut found = Vec::new();
++    for edge in store.links_of(id, Some(SUBTASK_OF), Direction::Incoming)? {
++        let task = get(store, edge.from)?;
++        if !task.removed {
++            found.push(task);
++        }
++    }
++    sort(&mut found);
++    Ok(found)
++}
++
++/// How many of the task's subtasks are open, as the hook derived it.
++pub fn open_subtasks(store: &Store, id: ItemId) -> anyhow::Result<i64> {
++    Ok(match store.derived(id)?.get("open_subtasks") {
++        Some(Scalar::Int(n)) => *n,
++        _ => 0,
++    })
++}
++
++/// Writes the update: one commit.
++pub fn update(store: &mut Store, id: ItemId, update: TaskUpdate) -> anyhow::Result<()> {
++    let task = get(store, id)?;
++    let mut change = Change::update(id).message("update");
++    if let Some(title) = update.title {
++        let title = title.trim();
++        if title.is_empty() {
++            bail!("a task needs a title");
++        }
++        change = change.set("title", title);
++    }
++    if let Some(description) = update.description {
++        change = change.set_text("description", description);
++    }
++    match update.project {
++        Edit::Set(project) => change = change.set("project", project.to_string()),
++        Edit::Clear => change = change.unset("project"),
++        Edit::Keep => {}
++    }
++    if let Some(priority) = update.priority {
++        change = change.set("priority", check_priority(priority)?);
++    }
++    match update.due {
++        Edit::Set(due) => change = change.set("due", due.to_string()),
++        Edit::Clear => change = change.unset("due"),
++        Edit::Keep => {}
++    }
++    if !update.add_labels.is_empty() || !update.remove_labels.is_empty() {
++        let removed = clean_labels(&update.remove_labels);
++        let mut labels: Vec<String> = task
++            .labels
++            .into_iter()
++            .filter(|l| !removed.contains(l))
++            .collect();
++        labels.extend(update.add_labels);
++        change = change.set("labels", label_list(&clean_labels(&labels)));
++    }
++    store.put(change)?;
++    Ok(())
++}
++
++/// Marks the task done at `now` (milliseconds since the epoch).
++pub fn complete(store: &mut Store, id: ItemId, now: i64) -> anyhow::Result<()> {
++    get(store, id)?;
++    store.put(
++        Change::update(id)
++            .set("done", true)
++            .set("completed_at", now)
++            .message("complete"),
++    )?;
++    Ok(())
++}
++
++pub fn reopen(store: &mut Store, id: ItemId) -> anyhow::Result<()> {
++    get(store, id)?;
++    store.put(
++        Change::update(id)
++            .set("done", false)
++            .unset("completed_at")
++            .message("reopen"),
++    )?;
++    Ok(())
++}
++
++/// Removes the task: a tombstone, so the removal merges like any edit and [`restore`] undoes it.
++pub fn remove(store: &mut Store, id: ItemId) -> anyhow::Result<()> {
++    get(store, id)?;
++    store.put(Change::update(id).delete().message("remove"))?;
++    Ok(())
++}
++
++pub fn restore(store: &mut Store, id: ItemId) -> anyhow::Result<()> {
++    get(store, id)?;
++    store.put(Change::update(id).restore().message("restore"))?;
++    Ok(())
++}
++
++/// Every project, by name.
++pub fn projects(store: &Store) -> anyhow::Result<Vec<Project>> {
++    let mut found = Vec::new();
++    for id in store.query(&Query::kind(PROJECT))? {
++        if let Some(item) = store.get(id)? {
++            found.push(Project {
++                id,
++                name: text(&item, "name"),
++                color: text(&item, "color"),
++            });
++        }
++    }
++    found.sort_by_key(|p| p.name.to_lowercase());
++    Ok(found)
++}
++
++/// The project of this name, case ignored.
++pub fn project_named(store: &Store, name: &str) -> anyhow::Result<Option<Project>> {
++    let name = name.trim().trim_start_matches('#');
++    Ok(projects(store)?
++        .into_iter()
++        .find(|p| p.name.eq_ignore_ascii_case(name)))
++}
++
++/// The project of this name, or an error saying how to add it.
++pub fn require_project(store: &Store, name: &str) -> anyhow::Result<Project> {
++    project_named(store, name)?
++        .with_context(|| format!("no project {name:?}: add it first (`project-add {name}`)"))
++}
++
++/// Adds a project; refused when one has the name already.
++pub fn add_project(store: &mut Store, name: &str, color: &str) -> anyhow::Result<ItemId> {
++    let name = name.trim().trim_start_matches('#');
++    if name.is_empty() {
++        bail!("a project needs a name");
++    }
++    if project_named(store, name)?.is_some() {
++        bail!("there is a project {name:?} already");
++    }
++    Ok(store.put(
++        Change::create(PROJECT)
++            .set("name", name)
++            .set("color", color)
++            .message("add a project"),
++    )?)
++}
++
++/// How many open tasks each project holds; the inbox is `None`.
++pub fn open_counts(store: &Store) -> anyhow::Result<BTreeMap<Option<ItemId>, usize>> {
++    let mut counts = BTreeMap::new();
++    for task in tasks(store, &TaskFilter::default())? {
++        *counts.entry(task.project).or_insert(0) += 1;
++    }
++    Ok(counts)
++}
++
++/// Every label on an open task, with how many carry it.
++pub fn labels(store: &Store) -> anyhow::Result<BTreeMap<String, usize>> {
++    let mut counts = BTreeMap::new();
++    for task in tasks(store, &TaskFilter::default())? {
++        for label in task.labels {
++            *counts.entry(label).or_insert(0) += 1;
++        }
++    }
++    Ok(counts)
++}
++
++/// The completed events, newest first: (task, when, its title then).
++pub fn completions(store: &Store) -> anyhow::Result<Vec<(ItemId, i64, String)>> {
++    let mut found: Vec<(ItemId, i64, String)> = store
++        .events(&EventQuery::new().kind("completed"))?
++        .into_iter()
++        .map(|(id, event)| (id, event.time, event.what))
++        .collect();
++    found.sort_by_key(|(id, time, _)| (std::cmp::Reverse(*time), *id));
++    Ok(found)
++}
++
++/// A task's short ID: the last 8 hex digits of its ID, which are random (the first are its creation time).
++pub fn short_id(id: ItemId) -> String {
++    let text = id.to_string();
++    text[text.len() - 8..].to_owned()
++}
++
++/// The ID `text` names among `ids`: the whole ID, or its last 8 or more characters (a short ID).
++pub fn resolve_among(ids: &[ItemId], text: &str) -> anyhow::Result<ItemId> {
++    let text = text.trim().to_lowercase();
++    if let Ok(id) = text.parse::<ItemId>() {
++        return Ok(id);
++    }
++    if text.len() < 8 {
++        bail!(
++            "{text:?} is too short for an ID: give at least its last 8 characters, as `list` prints them"
++        );
++    }
++    let matching: Vec<ItemId> = ids
++        .iter()
++        .copied()
++        .filter(|id| id.to_string().ends_with(&text))
++        .collect();
++    match matching.as_slice() {
++        [id] => Ok(*id),
++        [] => bail!("no task {text}"),
++        _ => bail!("{text} names {} tasks: give more of its ID", matching.len()),
++    }
++}
++
++/// The task `text` names: its whole ID or its short ID; removed tasks too, so they can be restored.
++pub fn resolve(store: &Store, text: &str) -> anyhow::Result<ItemId> {
++    resolve_among(&store.query(&Query::kind(TASK).with_deleted())?, text)
++}
+diff --git a/examples/tasks/tests.rs b/examples/tasks/tests.rs
+new file mode 100644
+index 0000000..7c16498
+--- /dev/null
++++ b/examples/tasks/tests.rs
+@@ -0,0 +1,618 @@
++//! The task manager's model and commands on a store in memory (`cargo test --example tasks`). The built binary, run
++//! as a user runs it, is in `tests/example_tasks.rs`.
++
++use super::*;
++use model::{Date, Due, NewTask, TaskFilter, TaskUpdate};
++
++fn store() -> Store {
++    Store::in_memory(model::schema()).unwrap()
++}
++
++fn date(text: &str) -> Date {
++    text.parse().unwrap()
++}
++
++fn add(store: &mut Store, title: &str) -> ItemId {
++    model::add(
++        store,
++        NewTask {
++            title: title.into(),
++            ..NewTask::default()
++        },
++    )
++    .unwrap()
++}
++
++fn titles(tasks: &[Task]) -> Vec<&str> {
++    tasks.iter().map(|t| t.title.as_str()).collect()
++}
++
++fn lines(store: &mut Store, args: &[&str]) -> Vec<String> {
++    let mut argv = vec!["tasks"];
++    argv.extend(args);
++    run(store, Cli::try_parse_from(argv).unwrap().command).unwrap()
++}
++
++fn fails(store: &mut Store, args: &[&str]) -> String {
++    let mut argv = vec!["tasks"];
++    argv.extend(args);
++    format!(
++        "{:#}",
++        run(store, Cli::try_parse_from(argv).unwrap().command).unwrap_err()
++    )
++}
++
++#[test]
++fn dates_read_and_print_as_days_of_the_calendar() {
++    for text in [
++        "1970-01-01",
++        "2000-02-29",
++        "2024-12-31",
++        "2026-03-01",
++        "1969-12-31",
++        "2400-02-29",
++    ] {
++        assert_eq!(date(text).to_string(), text);
++    }
++    assert_eq!(date("1970-01-02"), Date::of_millis(86_400_000));
++    assert_eq!(Date::of_millis(-1).to_string(), "1969-12-31");
++    assert_eq!(date("2026-12-31").plus_days(1).to_string(), "2027-01-01");
++    assert_eq!(date("today"), Date::today());
++    assert_eq!(date("tomorrow"), Date::today().plus_days(1));
++    for wrong in [
++        "",
++        "x",
++        "2026-1-01",
++        "26-01-01",
++        "2026-13-01",
++        "2026-00-10",
++        "2026-02-29",
++        "2026-04-31",
++        "2026-01-01-01",
++        "２０２６-01-01",
++    ] {
++        assert!(wrong.parse::<Date>().is_err(), "{wrong:?}");
++    }
++}
++
++#[test]
++fn a_short_id_is_the_random_end_of_an_id_and_names_one_task() {
++    let a: ItemId = "0190f0e0-1111-7000-8000-0000aaaa0001".parse().unwrap();
++    let b: ItemId = "0190f0e0-2222-7000-8000-1111aaaa0001".parse().unwrap();
++    let c: ItemId = "0190f0e0-3333-7000-8000-2222bbbb0002".parse().unwrap();
++    assert_eq!(model::short_id(a), "aaaa0001");
++    let ids = [a, b, c];
++    assert_eq!(model::resolve_among(&ids, "bbbb0002").unwrap(), c);
++    assert_eq!(model::resolve_among(&ids, " BBBB0002 ").unwrap(), c);
++    assert_eq!(model::resolve_among(&ids, "1111aaaa0001").unwrap(), b);
++    assert_eq!(model::resolve_among(&ids, &a.to_string()).unwrap(), a);
++    let message = |text| format!("{:#}", model::resolve_among(&ids, text).unwrap_err());
++    assert_eq!(
++        message("aaaa0001"),
++        "aaaa0001 names 2 tasks: give more of its ID"
++    );
++    assert_eq!(message("cccc0003"), "no task cccc0003");
++    assert!(message("0001").contains("too short"));
++}
++
++#[test]
++fn subtasks_open_are_derived_and_completions_are_events() {
++    let mut store = store();
++    let parent = add(&mut store, "Move house");
++    let subs: Vec<ItemId> = ["Pack", "Rent a van", "Clean"]
++        .iter()
++        .map(|title| {
++            model::add(
++                &mut store,
++                NewTask {
++                    title: (*title).into(),
++                    parent: Some(parent),
++                    ..NewTask::default()
++                },
++            )
++            .unwrap()
++        })
++        .collect();
++    assert_eq!(model::open_subtasks(&store, parent).unwrap(), 3);
++    model::complete(&mut store, subs[0], 1_765_843_200_000).unwrap();
++    assert_eq!(model::open_subtasks(&store, parent).unwrap(), 2);
++    model::remove(&mut store, subs[1]).unwrap();
++    assert_eq!(model::open_subtasks(&store, parent).unwrap(), 1);
++    assert_eq!(
++        titles(&model::subtasks(&store, parent).unwrap()),
++        ["Pack", "Clean"]
++    );
++    assert_eq!(model::get(&store, subs[2]).unwrap().parent, Some(parent));
++    assert_eq!(
++        model::completions(&store).unwrap(),
++        [(subs[0], 1_765_843_200_000, "Pack".to_owned())]
++    );
++    model::restore(&mut store, subs[1]).unwrap();
++    model::reopen(&mut store, subs[0]).unwrap();
++    assert_eq!(model::open_subtasks(&store, parent).unwrap(), 3);
++    assert_eq!(model::completions(&store).unwrap(), []);
++    // A project derives nothing
++    let project = model::add_project(&mut store, "Home", "#e44").unwrap();
++    assert_eq!(store.derived(project).unwrap(), BTreeMap::new());
++}
++
++#[test]
++fn lists_filter_by_project_label_priority_due_and_done_and_sort_by_due_then_priority() {
++    let mut store = store();
++    let home = model::add_project(&mut store, "Home", "#e44").unwrap();
++    let today = Date::today();
++    let mut add_task = |title: &str, project, priority, due: Option<Date>, labels: &[&str]| {
++        model::add(
++            &mut store,
++            NewTask {
++                title: title.into(),
++                project,
++                priority: Some(priority),
++                due,
++                labels: labels.iter().map(|l| (*l).to_owned()).collect(),
++                ..NewTask::default()
++            },
++        )
++        .unwrap()
++    };
++    add_task("Late", Some(home), 2, Some(today.plus_days(-2)), &["bills"]);
++    add_task("Now", None, 1, Some(today), &["@errand", "errand", " "]);
++    add_task("Soon low", Some(home), 4, Some(today.plus_days(3)), &[]);
++    add_task("Soon high", None, 1, Some(today.plus_days(3)), &["bills"]);
++    add_task("Someday", None, 3, None, &[]);
++    let done = add_task("Done", Some(home), 1, Some(today), &[]);
++    model::complete(&mut store, done, 0).unwrap();
++
++    let list = |filter: TaskFilter| titles(&model::tasks(&store, &filter).unwrap()).join(", ");
++    assert_eq!(
++        list(TaskFilter::default()),
++        "Late, Now, Soon high, Soon low, Someday"
++    );
++    assert_eq!(
++        list(TaskFilter {
++            done: true,
++            ..TaskFilter::default()
++        }),
++        "Late, Now, Done, Soon high, Soon low, Someday"
++    );
++    assert_eq!(
++        list(TaskFilter {
++            project: Some(home),
++            ..TaskFilter::default()
++        }),
++        "Late, Soon low"
++    );
++    assert_eq!(
++        list(TaskFilter {
++            inbox: true,
++            ..TaskFilter::default()
++        }),
++        "Now, Soon high, Someday"
++    );
++    assert_eq!(
++        list(TaskFilter {
++            label: Some("bills".into()),
++            ..TaskFilter::default()
++        }),
++        "Late, Soon high"
++    );
++    assert_eq!(
++        list(TaskFilter {
++            priority: Some(1),
++            ..TaskFilter::default()
++        }),
++        "Now, Soon high"
++    );
++    assert_eq!(
++        list(TaskFilter {
++            due: Some(Due::Overdue),
++            ..TaskFilter::default()
++        }),
++        "Late"
++    );
++    assert_eq!(
++        list(TaskFilter {
++            due: Some(Due::ByToday),
++            ..TaskFilter::default()
++        }),
++        "Late, Now"
++    );
++    assert_eq!(
++        list(TaskFilter {
++            due: Some(Due::On(today)),
++            ..TaskFilter::default()
++        }),
++        "Now"
++    );
++    assert_eq!(
++        list(TaskFilter {
++            due: Some(Due::Upcoming),
++            ..TaskFilter::default()
++        }),
++        "Now, Soon high, Soon low"
++    );
++    // Labels are cleaned: no @, no blanks, each once
++    let now = model::find(&store, "now").unwrap();
++    assert_eq!(now[0].labels, ["errand"]);
++    assert_eq!(
++        model::labels(&store).unwrap(),
++        BTreeMap::from([("bills".into(), 2), ("errand".into(), 1)])
++    );
++    assert_eq!(
++        model::open_counts(&store).unwrap(),
++        BTreeMap::from([(None, 3), (Some(home), 2)])
++    );
++}
++
++#[test]
++fn an_update_writes_what_it_names_and_leaves_the_rest() {
++    let mut store = store();
++    let home = model::add_project(&mut store, "Home", "#e44").unwrap();
++    let id = model::add(
++        &mut store,
++        NewTask {
++            title: "Paint".into(),
++            project: Some(home),
++            due: Some(date("2026-05-01")),
++            labels: vec!["a".into(), "b".into()],
++            ..NewTask::default()
++        },
++    )
++    .unwrap();
++    model::update(
++        &mut store,
++        id,
++        TaskUpdate {
++            title: Some(" Paint the fence ".into()),
++            description: Some("White.".into()),
++            priority: Some(2),
++            add_labels: vec!["c".into(), "a".into()],
++            remove_labels: vec!["@b".into()],
++            ..TaskUpdate::default()
++        },
++    )
++    .unwrap();
++    let task = model::get(&store, id).unwrap();
++    assert_eq!(
++        (
++            task.title.as_str(),
++            task.description.as_str(),
++            task.priority,
++            task.labels.clone()
++        ),
++        (
++            "Paint the fence",
++            "White.",
++            2,
++            vec!["a".to_owned(), "c".to_owned()]
++        )
++    );
++    assert_eq!(
++        (task.project, task.due),
++        (Some(home), Some(date("2026-05-01")))
++    );
++    model::update(
++        &mut store,
++        id,
++        TaskUpdate {
++            project: model::Edit::Clear,
++            due: model::Edit::Clear,
++            ..TaskUpdate::default()
++        },
++    )
++    .unwrap();
++    let task = model::get(&store, id).unwrap();
++    assert_eq!((task.project, task.due), (None, None));
++    // Loro folds a peer's consecutive commits of one message: the two updates may be one commit
++    let messages: Vec<Option<String>> = store
++        .history(id)
++        .unwrap()
++        .unwrap()
++        .commits
++        .into_iter()
++        .map(|c| c.message)
++        .collect();
++    assert_eq!(messages.first(), Some(&Some("add".to_owned())));
++    assert_eq!(messages.last(), Some(&Some("update".to_owned())));
++}
++
++#[test]
++fn what_isnt_allowed_is_refused_saying_why() {
++    let mut store = store();
++    let id = add(&mut store, "T");
++    let message = |result: anyhow::Result<()>| format!("{:#}", result.unwrap_err());
++    assert_eq!(
++        message(model::update(
++            &mut store,
++            id,
++            TaskUpdate {
++                priority: Some(5),
++                ..TaskUpdate::default()
++            }
++        )),
++        "priority 5 isn't one of 1 (highest) to 4"
++    );
++    assert_eq!(
++        message(model::update(
++            &mut store,
++            id,
++            TaskUpdate {
++                title: Some("  ".into()),
++                ..TaskUpdate::default()
++            }
++        )),
++        "a task needs a title"
++    );
++    assert!(model::add(&mut store, NewTask::default()).is_err());
++    assert!(
++        model::add(
++            &mut store,
++            NewTask {
++                title: "x".into(),
++                priority: Some(0),
++                ..NewTask::default()
++            }
++        )
++        .is_err()
++    );
++    let missing: ItemId = "0190f0e0-1111-7000-8000-000000000001".parse().unwrap();
++    assert!(
++        model::add(
++            &mut store,
++            NewTask {
++                title: "x".into(),
++                parent: Some(missing),
++                ..NewTask::default()
++            }
++        )
++        .is_err()
++    );
++    for result in [
++        model::complete(&mut store, missing, 0),
++        model::reopen(&mut store, missing),
++        model::remove(&mut store, missing),
++        model::restore(&mut store, missing),
++    ] {
++        assert_eq!(message(result), format!("no task {missing}"));
++    }
++    model::add_project(&mut store, "Home", "#e44").unwrap();
++    assert_eq!(
++        format!(
++            "{:#}",
++            model::add_project(&mut store, "#home", "#000").unwrap_err()
++        ),
++        "there is a project \"home\" already"
++    );
++    assert!(model::add_project(&mut store, " ", "#000").is_err());
++    assert_eq!(
++        format!("{:#}", model::require_project(&store, "Work").unwrap_err()),
++        "no project \"Work\": add it first (`project-add Work`)"
++    );
++    assert!(model::find(&store, "\"unclosed").is_err());
++}
++
++#[test]
++fn the_commands_run_end_to_end_on_a_store() {
++    let mut store = store();
++    assert_eq!(lines(&mut store, &["list"]), ["no tasks"]);
++    assert_eq!(lines(&mut store, &["labels"]), ["no labels"]);
++    assert_eq!(lines(&mut store, &["log"]), ["nothing completed yet"]);
++    assert_eq!(
++        lines(&mut store, &["project-add", "Home", "--color", "#e44"]),
++        ["added the project Home"]
++    );
++    let added = lines(
++        &mut store,
++        &[
++            "add",
++            "Pay rent",
++            "-p",
++            "home",
++            "-P",
++            "1",
++            "-d",
++            "2026-01-31",
++            "-l",
++            "bills",
++        ],
++    );
++    let short = added[0].strip_prefix("added ").unwrap().to_owned();
++    lines(
++        &mut store,
++        &[
++            "add",
++            "Receipts",
++            "--parent",
++            &short,
++            "--description",
++            "Two lines\nof text",
++        ],
++    );
++    assert_eq!(
++        lines(&mut store, &["list", "--project", "Home"]),
++        [format!(
++            "[ ] {short}  p1  2026-01-31  Pay rent  #Home  @bills"
++        )]
++    );
++    assert_eq!(lines(&mut store, &["list", "--inbox"]).len(), 1);
++    assert_eq!(
++        lines(
++            &mut store,
++            &[
++                "list",
++                "--label",
++                "@bills",
++                "--due",
++                "2026-01-31",
++                "-P",
++                "1"
++            ]
++        )
++        .len(),
++        1
++    );
++    assert_eq!(lines(&mut store, &["list", "--due", "overdue"]).len(), 1);
++    assert_eq!(lines(&mut store, &["find", "rent"]).len(), 1);
++    assert_eq!(lines(&mut store, &["find", "nothing"]), ["nothing found"]);
++
++    let shown = lines(&mut store, &["show", &short]);
++    assert_eq!(shown[0], "Pay rent");
++    assert!(shown.contains(&"project   Home".to_owned()), "{shown:?}");
++    assert!(shown.contains(&"subtasks, 1 open:".to_owned()), "{shown:?}");
++
++    assert_eq!(
++        lines(
++            &mut store,
++            &[
++                "update",
++                &short,
++                "--due",
++                "none",
++                "--project",
++                "none",
++                "--add-label",
++                "home"
++            ]
++        ),
++        [format!("updated {short}")]
++    );
++    assert_eq!(
++        lines(&mut store, &["complete", &short]),
++        [format!("completed {short}")]
++    );
++    assert_eq!(lines(&mut store, &["list"]).len(), 1);
++    assert_eq!(
++        lines(&mut store, &["list", "--all"])
++            .iter()
++            .filter(|l| l.starts_with("[x] "))
++            .count(),
++        1
++    );
++    assert!(lines(&mut store, &["log"])[0].ends_with(&format!("{short}  Pay rent")));
++    assert_eq!(
++        lines(&mut store, &["reopen", &short]),
++        [format!("reopened {short}")]
++    );
++    assert_eq!(
++        lines(&mut store, &["remove", &short]),
++        [format!("removed {short} (restore {short} brings it back)")]
++    );
++    assert!(
++        lines(&mut store, &["show", &short])
++            .iter()
++            .any(|l| l.starts_with("removed"))
++    );
++    assert_eq!(
++        lines(&mut store, &["restore", &short]),
++        [format!("restored {short}")]
++    );
++
++    let history = lines(&mut store, &["history", &short]);
++    assert!(history.iter().any(|l| l.contains("  add  ")), "{history:?}");
++    assert!(
++        history.iter().any(|l| l.contains("  restore  ")),
++        "{history:?}"
++    );
++    assert_eq!(
++        lines(&mut store, &["projects"]),
++        ["Inbox  2", "Home  0  #e44"]
++    );
++    assert_eq!(lines(&mut store, &["labels"]), ["@bills  1", "@home  1"]);
++
++    assert_eq!(fails(&mut store, &["show", "zzzzzzzz"]), "no task zzzzzzzz");
++    assert!(fails(&mut store, &["list", "--project", "Work"]).starts_with("no project"));
++    assert!(fails(&mut store, &["list", "--due", "someday"]).contains("no date"));
++    assert!(fails(&mut store, &["update", &short, "--due", "2026-02-30"]).contains("no day"));
++    assert!(fails(&mut store, &["add", "x", "--project", "Work"]).starts_with("no project"));
++}
++
++#[test]
++fn two_stores_sync_through_a_folder_and_report_what_both_changed() {
++    let folder = std::env::temp_dir().join(format!(
++        "sidedb-example-tasks-{}",
++        model::short_id(add(&mut store(), "x"))
++    ));
++    let path = folder.to_str().unwrap().to_owned();
++    let (mut a, mut b) = (store(), store());
++    let added = lines(&mut a, &["add", "Shared"]);
++    let short = added[0].strip_prefix("added ").unwrap().to_owned();
++    assert_eq!(
++        lines(&mut a, &["sync", "--folder", &path]),
++        ["pulled 0, pushed 1"]
++    );
++    assert_eq!(
++        lines(&mut b, &["sync", "--folder", &path]),
++        ["pulled 1, pushed 0"]
++    );
++    lines(&mut a, &["update", &short, "--title", "From a"]);
++    lines(&mut b, &["update", &short, "--title", "From b"]);
++    lines(&mut a, &["sync", "--folder", &path]);
++    let report = lines(&mut b, &["sync", "--folder", &path]);
++    assert_eq!(report[0], "pulled 1, pushed 1");
++    assert!(report[1].starts_with(&format!("both changed title of {short}: ours String(\"From b\"), theirs String(\"From a\"), kept ")), "{report:?}");
++    std::fs::remove_dir_all(folder).unwrap();
++}
++
++#[test]
++fn a_sync_report_names_what_was_refused_and_left_for_later() {
++    let id: ItemId = "0190f0e0-1111-7000-8000-0000aaaa0001".parse().unwrap();
++    let report = SyncReport {
++        refused: vec![sidedb::RefusedItem {
++            item: id,
++            reason: sidedb::Refusal::Corrupt,
++        }],
++        deferred: vec![id, id],
++        ..SyncReport::default()
++    };
++    assert_eq!(
++        report_lines(&report),
++        [
++            "pulled 0, pushed 0",
++            "refused aaaa0001: Corrupt",
++            "2 left for the next sync"
++        ]
++    );
++}
++
++#[test]
++fn a_commit_line_shows_when_who_why_and_how_much() {
++    assert_eq!(
++        commit_line(
++            Some(1_765_843_261_000),
++            0x1234_5678_9abc_def0,
++            Some("add"),
++            3
++        ),
++        "2025-12-16 00:01:01  peer 9abcdef0  add  (3 ops)"
++    );
++    assert_eq!(
++        commit_line(None, 1, None, 1),
++        format!("{}  peer 00000001  -  (1 op)", "-".repeat(19))
++    );
++}
++
++#[test]
++fn the_arguments_parse_and_wrong_ones_are_refused() {
++    let cli = Cli::try_parse_from(["tasks", "list"]).unwrap();
++    assert_eq!(cli.db, PathBuf::from("tasks.sqlite"));
++    let cli = Cli::try_parse_from(["tasks", "sync", "--git", ".", "--db", "x.sqlite"]).unwrap();
++    assert_eq!(cli.db, PathBuf::from("x.sqlite"));
++    let Command::Sync(sync) = cli.command else {
++        panic!()
++    };
++    assert_eq!(
++        (sync.remote.as_str(), sync.data_ref.as_str()),
++        ("origin", "refs/tasks/data")
++    );
++    for wrong in [
++        &["tasks"][..],
++        &["tasks", "add"],
++        &["tasks", "add", "x", "--due", "soon"],
++        &["tasks", "sync"],
++        &["tasks", "sync", "--git", ".", "--folder", "."],
++        &["tasks", "sync", "--folder", ".", "--remote", "x"],
++        &["tasks", "list", "--project", "a", "--inbox"],
++    ] {
++        assert!(Cli::try_parse_from(wrong).is_err(), "{wrong:?}");
++    }
++}
