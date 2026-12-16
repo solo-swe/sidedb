@@ -2110,13 +2110,13 @@
     },
     {
       "id": "01a27ddc-804f-755b-a4f4-fb8dd7c0c999",
-      "name": "Design: when to sync, a sync policy and a background syncer",
+      "name": "Design: Store::changes, one long-polling API for changes and syncing",
       "type": "docs",
       "priority": "P1",
       "labels": [
         "sync"
       ],
-      "description": "A short section in `docs/design.md` (and an ADR if it changes a decision) for scheduling syncs in sidedb, so apps don't each rebuild it.\n\n## Covers\n- **`SyncPolicy`**: interval (e.g. 60 s), delay after a write (e.g. 5 s), backoff after failures (doubling up to a cap), jitter; the defaults and their limits.\n- **`Store::sync_if_due(&mut transport, &policy)`** for short-lived commands: no threads; syncs only when due, otherwise returns at once.\n- **Sync state in the store file**: the last sync, the last failure, the failure count and pending writes, kept in SQLite so separate processes share one schedule; its table, and how it is migrated in an existing store file.\n- **`Syncer`** for long-running apps: a thread with its own connection; triggers (interval, `nudge()` after a write, on demand); `SyncReport`s through a channel; `stop()` finishing the sync in progress; errors and panics on the thread.\n- **What stays with the app**: the transport, credentials, whether to sync at all, what to do with conflicts.\n- **Testing**: time only through the `Clock` trait, a fake clock in unit tests, no sleeps and no timing assertions.\n- §5 if anything new is read from a remote (nothing is expected).\n\nIts review comes before the policy and the syncer are built (they depend on this task).",
+      "description": "A section in `docs/design.md` (and an ADR if it changes a decision) for how apps learn of changes and when sidedb syncs, agreed with the user in chat on 2026-12-16: **one long-polling API for every app**, short-lived commands and long-running ones alike, with **no threads in sidedb**.\n\n## The API\n- **`Store::changes(since: Since, timeout: Duration) -> Result<Changes>`**: blocks until something changed after `since`, or the timeout passes. Inside, it syncs whenever the policy says one is due, and waits in between.\n- **`Since::Now`** (nothing before this call) or **`Since::After(Cursor)`**.\n- **`Cursor`** is opaque: a replica-local sequence number in the store file, raised by every write, merge, migration and resolve. Never a git commit ID: local writes have no commit, and the folder transport has none.\n- **A timeout of zero** is how a short-lived command calls it: it syncs if due and returns at once. With a zero timeout, a pending local write counts as due, so a CLI pushes its own write before it exits.\n- `Store::sync` stays, for \"sync right now\" and the full `SyncReport`.\n\n## What it returns\n- `Changes { cursor, items: Vec<ItemChange>, refused: Vec<RefusedItem>, complete: bool, sync: SyncStatus }`\n- `ItemChange { id, kind, deleted, sources: Vec<ChangeSource>, concurrent_writes: Vec<ConcurrentWrite> }`: one entry per item, oldest change first. It carries IDs, not contents: the app calls `get`. `ChangeSource` is write, pull, migration or resolve.\n- `SyncStatus { last_success, last_failure, failures, next_due, pending_writes, last_commit }`; `last_commit` is the remote's commit when the transport is git.\n- A failed sync (offline, rejected) doesn't fail the call: it shows in `sync.last_failure`, and local changes are still returned. Only store errors are `Err`.\n\n## Decide and describe\n- **The change log:** its table, how concurrent writes and refusals are kept with the merge row (so a process that only waits sees conflicts from another process's sync), how it is bounded and trimmed, and `complete: false` for a cursor older than the log.\n- **Seeing other processes' writes** on the same file while waiting (`PRAGMA data_version`), without sleeping in tests.\n- **The policy** (`SyncPolicy`): interval (e.g. 60 s), delay after a write (e.g. 5 s), backoff after failures (doubling up to a cap), jitter, the defaults and their limits; its state (last sync, last failure, failure count, pending writes) in the store file, so separate processes share one schedule.\n- **Upgrading an existing store file** with the new tables.\n- **What stays with the app:** the transport, credentials, whether to sync at all, what to do with conflicts, which thread waits.\n- **Testing:** time only through the `Clock` trait and a fake waiter; no sleeps and no timing assertions in unit tests.\n- §5, if anything new is read from a remote (nothing is expected).\n\nIts review comes before SDB-35 and SDB-36 are built.\n",
       "requirements": [],
       "use_cases": [],
       "status": "todo",
@@ -2125,7 +2125,7 @@
         "docs/design.md"
       ],
       "created_at": "2026-12-16T07:58:52Z",
-      "updated_at": "2026-12-16T07:58:52Z",
+      "updated_at": "2026-12-16T08:09:43Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -2139,13 +2139,13 @@
     },
     {
       "id": "01a27ddc-804f-755b-a4f4-fb8e8a3ca53d",
-      "name": "Sync policy: SyncPolicy and Store::sync_if_due, its state in the store file",
+      "name": "Changes API: the policy, the change log and cursor, Store::changes without waiting",
       "type": "feature",
       "priority": "P1",
       "labels": [
         "sync"
       ],
-      "description": "Build the policy as the design (SDB-34) says.\n\n## Change\n- `SyncPolicy` with its defaults and a builder; refuses invalid settings (zero interval, cap below the interval).\n- The sync state table in the store file, added to existing store files on open.\n- A write records that a sync is pending.\n- `Store::sync_if_due` returns whether it synced (and the `SyncReport` when it did); a failure counts towards the backoff and leaves the store as it was.\n- The `tasks` example CLI calls `sync_if_due` after each command when a remote is configured.\n- Crate docs and README: when to call it.\n\n## Tests\nUnit tests with a fake `Clock` and a fake transport: not due, due by interval, due after a write, backoff doubling and its cap, jitter within bounds, reset after a success, state shared by two stores on one file, a failed sync leaving the state consistent. No sleeps.\n",
+      "description": "Build the first half of the changes API as the design (SDB-34) says: everything except waiting.\n\n## Change\n- `SyncPolicy` with its defaults and a builder; refuses invalid settings (zero interval, cap below the interval). Its state in the store file.\n- The change log and the opaque `Cursor`: every write, merge, migration and resolve adds a row; concurrent writes and refusals kept with the merge; trimmed to its bound.\n- `Since::Now` / `Since::After(Cursor)`, `Changes`, `ItemChange`, `ChangeSource`, `SyncStatus`.\n- `Store::changes(since, Duration::ZERO)`: syncs when the policy says it's due (a pending local write counts as due), returns at once with what changed since `since`; `complete: false` for a cursor older than the log; a failed sync reported in `SyncStatus`, not as `Err`.\n- Existing store files get the new tables on open.\n- The `tasks` example CLI calls it after each command when a remote is configured.\n- Crate docs and README: how to call it.\n\n## Tests\nUnit tests with a fake `Clock` and a fake transport: not due, due by interval, due by a pending write, backoff doubling and its cap, jitter within bounds, reset after a success; each `ChangeSource`; one entry per item; conflicts seen by a second store on the same file; `Since::Now`; a cursor past the log's bound; a failed sync leaving the state consistent. No sleeps.\n",
       "requirements": [],
       "use_cases": [],
       "status": "todo",
@@ -2156,11 +2156,11 @@
       "files": [
         "src/sync.rs",
         "src/store.rs",
-        "src/store/db.rs",
-        "examples/tasks"
+        "examples/tasks",
+        "src/changes.rs"
       ],
       "created_at": "2026-12-16T07:58:52Z",
-      "updated_at": "2026-12-16T07:59:04Z",
+      "updated_at": "2026-12-16T08:09:47Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -2174,13 +2174,13 @@
     },
     {
       "id": "01a27ddc-804f-755b-a4f4-fb8fd66d8548",
-      "name": "Background syncer: Syncer::spawn, nudge, reports through a channel, stop",
+      "name": "Changes API: the long poll, Store::changes with a timeout",
       "type": "feature",
       "priority": "P1",
       "labels": [
         "sync"
       ],
-      "description": "Build the background syncer on top of the policy (SDB-35), as the design (SDB-34) says.\n\n## Change\n- `Syncer::spawn(path, schema, transport, policy)`: a thread with its own connection to the store file, running the policy.\n- `nudge()` after a write, `sync_now()` on demand, `stop()` finishing the sync in progress and joining the thread.\n- Each `SyncReport` (with concurrent writes and refusals) and each failure reaches the app through a channel.\n- The `tasks_web` example runs a `Syncer` and shows its status (last sync, offline, conflicts) in the page.\n\n## Tests\nUnit tests drive the syncer's loop with a fake clock and a fake transport, step by step, with no sleeps: the interval, a nudge, a manual sync, backoff, stop during a sync, a transport error reported, the thread ending cleanly. An integration test runs a real `Syncer` with the folder transport between two stores and waits on reports from the channel, not on time.\n",
+      "description": "Build the long poll on top of SDB-35, as the design (SDB-34) says: `Store::changes(since, timeout)` with a real timeout. No threads in sidedb: the caller picks the thread that waits.\n\n## Change\n- Waiting until the next sync is due, a change appears in the change log (including another process's write to the same file, through `PRAGMA data_version`), or the timeout passes.\n- Waiting goes through the `Clock` and a waiter the tests replace.\n- The `tasks_web` example waits on `changes` (for example on its own thread, or once per request) and shows live updates and the sync status (last sync, offline, conflicts, `last_commit`) in the page.\n\n## Tests\nUnit tests drive the wait with a fake clock and waiter, step by step, with no sleeps: timeout with nothing changed, woken by a local write, by another store on the same file, by a due sync that pulls, backoff while offline. An integration test runs two processes or stores with the folder transport and waits on `changes`' results, not on time.\n",
       "requirements": [],
       "use_cases": [],
       "status": "todo",
@@ -2190,12 +2190,12 @@
         "01a27d37-f8bb-7372-9247-b95d784aaf85"
       ],
       "files": [
-        "src/syncer.rs",
         "src/lib.rs",
-        "examples/tasks_web"
+        "examples/tasks_web",
+        "src/changes.rs"
       ],
       "created_at": "2026-12-16T07:58:52Z",
-      "updated_at": "2026-12-16T07:59:04Z",
+      "updated_at": "2026-12-16T08:09:47Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
