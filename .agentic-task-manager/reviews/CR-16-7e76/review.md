@@ -2,12 +2,12 @@
 id = "01a27ded-7a35-72bc-871c-efca4f207e76"
 number = 16
 title = "Design: Store::changes, one long-polling API"
-status = "open"
+status = "approved"
 tasks = ["SDB-34"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T08:17:25Z
-updated = 2026-12-16T08:40:11Z
+updated = 2026-12-16T08:42:37Z
 +++
 
 # SDB-34: design for `Store::changes`, one long-polling API

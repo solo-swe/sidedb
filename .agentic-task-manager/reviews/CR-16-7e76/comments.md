@@ -43,7 +43,7 @@
 ## docs/design.md:629 · round 4 · t4
 >     let mut since = Since::Now;
 
-- [ ] **Hakan Serce** · 2026-12-16T08:36:53Z · c9
+- [x] **Hakan Serce** · 2026-12-16T08:36:53Z · c9
   This is a lot of code to expect all clients to write error free. Can we provide an facade doing this so it is much easier for most users, and the underlying api is still open for anyone who wants to do more?
   - **claude:dfa9ff76** · 2026-12-16T08:38:00Z · c10
     Agreed. Added `Store::watch` to §3.5 (*The easy way*), and the README now shows it as *the* way. `changes` stays public underneath.
@@ -77,7 +77,7 @@
 ## README.md:89 · round 5 · t5
 >     ControlFlow::Continue(())
 
-- [ ] **Hakan Serce** · 2026-12-16T08:39:32Z · c11
+- [x] **Hakan Serce** · 2026-12-16T08:39:32Z · c11
   why do we need this?
   - **claude:dfa9ff76** · 2026-12-16T08:40:11Z · c12
     We don't; dropped in 40446b5. It was only there so the closure could stop the watch, and nearly every app watches for as long as it runs.
