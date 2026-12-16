@@ -1,0 +1,96 @@
+{
+  "number": 1,
+  "kind": {
+    "kind": "range",
+    "base": "0e57597700922de67299962b55a7b63015239ec6",
+    "head": "d29137183df59f9b748449200066e5de74b0b2ca"
+  },
+  "files": [
+    {
+      "path": "AGENTS.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "Cargo.lock",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "Cargo.toml",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "Makefile.toml",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks_web/api.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks_web/json.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks_web/main.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks_web/tests.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/common/example.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/common/git.rs",
+      "status": {
+        "renamed": {
+          "from": "tests/common/mod.rs"
+        }
+      },
+      "binary": false
+    },
+    {
+      "path": "tests/example_tasks.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/example_tasks_web.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/git_costs.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/git_transport.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/git_trim.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/revert.rs",
+      "status": "modified",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T09:26:49Z"
+}

@@ -1,0 +1,2129 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 46001d6..d71cbd2 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -39,7 +39,7 @@ sidedb is written in American English: its API, errors, docs, code and tests (co
+ ## Commands
+ From the repository root:
+ - `cargo make check` runs every check CI runs: fmt, the type-name rules (`ast-grep scan`, `sgconfig.yml` and `rules/`,
+-  from [hstack](https://github.com/hakanserce/hstack/tree/main/ast-grep)), clippy, the tests and `cargo deny check`;
++  from [hstack](https://github.com/hakanserce/hstack/tree/main/ast-grep)), no `mod.rs` (`module-files`), clippy, the tests and `cargo deny check`;
+   `cargo make dev` formats first. Its tasks are in `Makefile.toml`
+ - `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all`, `cargo deny check`
+ - `cargo make fuzz` fuzzes the import, 5 minutes a target (`FUZZ_SECONDS` sets it; by hand, never over 15 minutes);
+diff --git a/Cargo.lock b/Cargo.lock
+index b8968d3..3703d88 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -129,6 +129,12 @@ version = "0.1.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "2ccd462b64c3c72f1be8305905a85d85403d768e8690c9b8bd3b9009a5761679"
+ 
++[[package]]
++name = "ascii"
++version = "1.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d92bec98840b8f03a5ff5413de5293bfcd8bf96467cf5452609f939ec6f5de16"
++
+ [[package]]
+ name = "atomic-polyfill"
+ version = "1.0.3"
+@@ -207,6 +213,12 @@ dependencies = [
+  "rand_core 0.10.1",
+ ]
+ 
++[[package]]
++name = "chunked_transfer"
++version = "1.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6e4de3bc4ea267985becf712dc6d9eed8b04c953b3fcfb339ebc87acd9804901"
++
+ [[package]]
+ name = "ciborium"
+ version = "0.2.2"
+@@ -656,6 +668,12 @@ version = "0.5.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
+ 
++[[package]]
++name = "httpdate"
++version = "1.0.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
++
+ [[package]]
+ name = "ident_case"
+ version = "1.0.1"
+@@ -1463,6 +1481,7 @@ dependencies = [
+  "proptest",
+  "rusqlite",
+  "thiserror 2.0.21",
++ "tiny_http",
+  "uuid",
+ ]
+ 
+@@ -1603,6 +1622,18 @@ dependencies = [
+  "cfg-if",
+ ]
+ 
++[[package]]
++name = "tiny_http"
++version = "0.12.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "389915df6413a2e74fb181895f933386023c71110878cd0825588928e64cdc82"
++dependencies = [
++ "ascii",
++ "chunked_transfer",
++ "httpdate",
++ "log",
++]
++
+ [[package]]
+ name = "tinytemplate"
+ version = "1.2.1"
+diff --git a/Cargo.toml b/Cargo.toml
+index 7197c60..34aa48e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -56,6 +56,8 @@ clap = { version = "4.6", features = ["derive"] }
+ criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+ # The merge's property tests (AGENTS.md); no forking or timeouts, so fewer crates
+ proptest = { version = "1.12", default-features = false, features = ["std"] }
++# The web task manager example's server (examples/tasks_web): small and synchronous; no TLS, it serves 127.0.0.1
++tiny_http = { version = "0.12.0", default-features = false }
+ 
+ [[bench]]
+ name = "index"
+diff --git a/Makefile.toml b/Makefile.toml
+index 0523cea..91ed933 100644
+--- a/Makefile.toml
++++ b/Makefile.toml
+@@ -18,6 +18,18 @@ install_crate = { crate_name = "ast-grep", binary = "ast-grep", test_arg = "--ve
+ command = "ast-grep"
+ args = ["scan"]
+ 
++[tasks.module-files]
++description = "Check no module is a mod.rs: foo.rs next to a foo/ folder (docs/guides/rust.md)"
++script_runner = "@duckscript"
++script = '''
++found = exec --fail-on-error git ls-files -- */mod.rs mod.rs
++files = trim ${found.stdout}
++if not is_empty ${files}
++    echo "${files}"
++    trigger_error "a module in mod.rs: name it foo.rs next to its foo/ folder (in tests/, include it with #[path]), as docs/guides/rust.md says"
++end
++'''
++
+ [tasks.lint]
+ description = "Run clippy on every target, warnings as errors"
+ command = "cargo"
+@@ -117,11 +129,11 @@ args = ["deny", "check"]
+ [tasks.check]
+ description = "Every check CI runs"
+ clear = true # cargo-make's own check task would add a `cargo check`
+-dependencies = ["fmt-check", "type-names", "lint", "test", "coverage-gate", "deny"]
++dependencies = ["fmt-check", "type-names", "module-files", "lint", "test", "coverage-gate", "deny"]
+ 
+ [tasks.dev]
+ description = "Format, then every check"
+-dependencies = ["fmt", "type-names", "lint", "test", "coverage-gate", "deny"]
++dependencies = ["fmt", "type-names", "module-files", "lint", "test", "coverage-gate", "deny"]
+ 
+ # Fuzzing (S9, design §5): needs a nightly toolchain and cargo-fuzz, on Linux or macOS. Each target runs for
+ # FUZZ_SECONDS, 5 minutes by default; a longer run by hand stays under 15 minutes. A finding is saved under
+diff --git a/examples/tasks_web/api.rs b/examples/tasks_web/api.rs
+new file mode 100644
+index 0000000..14a7c0d
+--- /dev/null
++++ b/examples/tasks_web/api.rs
+@@ -0,0 +1,512 @@
++//! The task manager's JSON API, as a function from a request to its response, so it's tested without a socket.
++//!
++//! IDs in paths and bodies are whole item IDs, as the API returns them. A request body is a JSON object; a member
++//! the endpoint doesn't know is refused, so a misspelt field isn't silently ignored.
++
++use std::collections::{BTreeMap, BTreeSet};
++use std::io::Read;
++
++use sidedb::{ItemId, Store};
++
++use crate::json::Json;
++use crate::model::{self, Date, Due, Edit, NewTask, Task, TaskFilter, TaskUpdate};
++
++/// The largest request body read; a longer one is refused with 413.
++pub const MAX_BODY: usize = 64 * 1024;
++/// A new project's color when the request gives none.
++const DEFAULT_COLOR: &str = "#808080";
++
++/// What the server sends back.
++#[derive(Debug, PartialEq)]
++pub struct Response {
++    pub status: u16,
++    pub content_type: &'static str,
++    pub body: String,
++}
++
++impl Response {
++    fn json(status: u16, body: &Json) -> Self {
++        Self {
++            status,
++            content_type: "application/json",
++            body: body.to_string(),
++        }
++    }
++
++    pub fn error(status: u16, message: &str) -> Self {
++        Self::json(status, &Json::object([("error", message.into())]))
++    }
++}
++
++/// A refusal: its status, and the message for `{"error": …}`.
++#[derive(Debug)]
++struct Refusal {
++    status: u16,
++    message: String,
++}
++
++fn bad(message: impl Into<String>) -> Refusal {
++    Refusal {
++        status: 400,
++        message: message.into(),
++    }
++}
++
++fn not_found(message: impl Into<String>) -> Refusal {
++    Refusal {
++        status: 404,
++        message: message.into(),
++    }
++}
++
++/// The model refuses what a request asked for (an empty title, a priority out of range): the client's error.
++impl From<anyhow::Error> for Refusal {
++    fn from(e: anyhow::Error) -> Self {
++        bad(format!("{e:#}"))
++    }
++}
++
++type Answer = Result<Response, Refusal>;
++
++/// Refuses a request another website could have made the browser send:
++/// - a `Host` other than this server's own address (a DNS-rebinding page names its own host);
++/// - a body that isn't `application/json`: a cross-site page can send a form or plain text with no preflight, but
++///   JSON needs a CORS preflight, which this server never grants.
++pub fn check_origin(
++    method: &str,
++    host: Option<&str>,
++    content_type: Option<&str>,
++    port: u16,
++) -> Result<(), Response> {
++    let ours = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
++    if !host.is_some_and(|h| ours.iter().any(|o| h.eq_ignore_ascii_case(o))) {
++        return Err(Response::error(
++            403,
++            &format!("this server answers only to http://127.0.0.1:{port}"),
++        ));
++    }
++    let json = content_type.is_some_and(|ct| {
++        ct.split(';')
++            .next()
++            .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"))
++    });
++    if !matches!(method, "GET" | "HEAD") && !json {
++        return Err(Response::error(
++            415,
++            "a request that changes data must send Content-Type: application/json",
++        ));
++    }
++    Ok(())
++}
++
++/// Reads a request body of at most [`MAX_BODY`] bytes; `None` when it's longer.
++pub fn read_body(reader: impl Read) -> std::io::Result<Option<Vec<u8>>> {
++    let mut body = Vec::new();
++    reader.take(MAX_BODY as u64 + 1).read_to_end(&mut body)?;
++    Ok((body.len() <= MAX_BODY).then_some(body))
++}
++
++/// Answers one request. `url` is the path and query as the request line gives them; `now` is the time in
++/// milliseconds since the epoch, for a completion.
++pub fn handle(store: &mut Store, method: &str, url: &str, body: &[u8], now: i64) -> Response {
++    let (path, query) = url.split_once('?').unwrap_or((url, ""));
++    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
++    let answer = match (method, segments.as_slice()) {
++        ("GET", [""]) => Ok(page()),
++        ("GET", ["api", "tasks"]) => list(store, &query_pairs(query)),
++        ("POST", ["api", "tasks"]) => add(store, body),
++        ("GET", ["api", "tasks", id]) => task_id(store, id).and_then(|id| show(store, id)),
++        ("PATCH", ["api", "tasks", id]) => {
++            task_id(store, id).and_then(|id| update(store, id, body))
++        }
++        ("DELETE", ["api", "tasks", id]) => {
++            task_id(store, id).and_then(|id| act(store, id, model::remove))
++        }
++        ("POST", ["api", "tasks", id, "complete"]) => task_id(store, id)
++            .and_then(|id| act(store, id, |store, id| model::complete(store, id, now))),
++        ("POST", ["api", "tasks", id, "reopen"]) => {
++            task_id(store, id).and_then(|id| act(store, id, model::reopen))
++        }
++        ("POST", ["api", "tasks", id, "restore"]) => {
++            task_id(store, id).and_then(|id| act(store, id, model::restore))
++        }
++        ("GET", ["api", "projects"]) => projects(store),
++        ("POST", ["api", "projects"]) => add_project(store, body),
++        ("GET", ["api", "labels"]) => labels_list(store),
++        (
++            _,
++            [""]
++            | ["api", "tasks" | "projects" | "labels"]
++            | ["api", "tasks", _]
++            | ["api", "tasks", _, "complete" | "reopen" | "restore"],
++        ) => Err(Refusal {
++            status: 405,
++            message: format!("{method} isn't allowed on {path}"),
++        }),
++        _ => Err(not_found(format!("no such path: {path}"))),
++    };
++    answer.unwrap_or_else(|refusal| Response::error(refusal.status, &refusal.message))
++}
++
++/// The page; the web app's (SDB-25) replaces this one.
++fn page() -> Response {
++    Response {
++        status: 200,
++        content_type: "text/html; charset=utf-8",
++        body: "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Tasks</title></head>\
++               <body><p>The task manager's API is at <code>/api/tasks</code>.</p></body></html>"
++            .to_owned(),
++    }
++}
++
++/// A query string's pairs, `+` and `%XX` decoded; a pair that isn't UTF-8 once decoded is left out.
++fn query_pairs(query: &str) -> BTreeMap<String, String> {
++    let decode = |text: &str| {
++        let bytes = text.as_bytes();
++        let mut out = Vec::with_capacity(bytes.len());
++        let mut at = 0;
++        while at < bytes.len() {
++            match bytes[at] {
++                b'+' => out.push(b' '),
++                b'%' if at + 2 < bytes.len() => {
++                    match std::str::from_utf8(&bytes[at + 1..at + 3])
++                        .ok()
++                        .and_then(|hex| u8::from_str_radix(hex, 16).ok())
++                    {
++                        Some(b) => {
++                            out.push(b);
++                            at += 2;
++                        }
++                        None => out.push(b'%'),
++                    }
++                }
++                b => out.push(b),
++            }
++            at += 1;
++        }
++        String::from_utf8(out).ok()
++    };
++    query
++        .split('&')
++        .filter(|pair| !pair.is_empty())
++        .filter_map(|pair| {
++            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
++            Some((decode(key)?, decode(value)?))
++        })
++        .collect()
++}
++
++/// The task a path names: 400 for text that isn't an ID, 404 for no such task.
++fn task_id(store: &Store, text: &str) -> Result<ItemId, Refusal> {
++    let id: ItemId = text
++        .parse()
++        .map_err(|_| bad(format!("{text:?} is no task ID")))?;
++    model::get(store, id).map_err(|_| not_found(format!("no task {id}")))?;
++    Ok(id)
++}
++
++fn task_json(store: &Store, task: &Task) -> Result<Json, Refusal> {
++    Ok(Json::object([
++        ("id", task.id.to_string().into()),
++        ("short", model::short_id(task.id).into()),
++        ("title", task.title.as_str().into()),
++        ("description", task.description.as_str().into()),
++        ("project", task.project.map(|p| p.to_string()).into()),
++        ("priority", task.priority.into()),
++        ("due", task.due.map(|d| d.to_string()).into()),
++        ("done", task.done.into()),
++        ("completed_at", task.completed_at.into()),
++        ("labels", task.labels.clone().into()),
++        ("parent", task.parent.map(|p| p.to_string()).into()),
++        (
++            "open_subtasks",
++            model::open_subtasks(store, task.id)?.into(),
++        ),
++        ("removed", task.removed.into()),
++    ]))
++}
++
++fn tasks_json(store: &Store, tasks: &[Task]) -> Result<Json, Refusal> {
++    let tasks = tasks
++        .iter()
++        .map(|task| task_json(store, task))
++        .collect::<Result<Vec<_>, _>>()?;
++    Ok(Json::object([("tasks", Json::Array(tasks))]))
++}
++
++/// `GET /api/tasks?view=inbox|today|upcoming|all&project=&label=&q=&done=true`
++fn list(store: &Store, query: &BTreeMap<String, String>) -> Answer {
++    for key in query.keys() {
++        if !["view", "project", "label", "q", "done"].contains(&key.as_str()) {
++            return Err(bad(format!("unknown parameter {key:?}")));
++        }
++    }
++    let mut filter = TaskFilter {
++        done: query.get("done").is_some_and(|d| d == "true"),
++        label: query.get("label").filter(|l| !l.is_empty()).cloned(),
++        ..TaskFilter::default()
++    };
++    match query.get("view").map_or("all", String::as_str) {
++        "all" => {}
++        "inbox" => filter.inbox = true,
++        "today" => filter.due = Some(Due::ByToday),
++        "upcoming" => filter.due = Some(Due::Upcoming),
++        other => {
++            return Err(bad(format!(
++                "no view {other:?}: inbox, today, upcoming or all"
++            )));
++        }
++    }
++    if let Some(project) = query.get("project").filter(|p| !p.is_empty()) {
++        filter.project = Some(project_id(store, project)?);
++    }
++    let mut tasks = model::tasks(store, &filter)?;
++    if let Some(words) = query.get("q").filter(|q| !q.trim().is_empty()) {
++        // Best match first, among the tasks the filter keeps
++        let kept: BTreeSet<ItemId> = tasks.iter().map(|t| t.id).collect();
++        tasks = model::find(store, words)?
++            .into_iter()
++            .filter(|t| kept.contains(&t.id))
++            .collect();
++    }
++    Ok(Response::json(200, &tasks_json(store, &tasks)?))
++}
++
++/// `GET /api/tasks/<id>`: the task, with its subtasks.
++fn show(store: &Store, id: ItemId) -> Answer {
++    let task = model::get(store, id)?;
++    let Json::Object(mut members) = task_json(store, &task)? else {
++        unreachable!("a task is an object")
++    };
++    let subtasks = model::subtasks(store, id)?
++        .iter()
++        .map(|t| task_json(store, t))
++        .collect::<Result<Vec<_>, _>>()?;
++    members.push(("subtasks".to_owned(), Json::Array(subtasks)));
++    Ok(Response::json(200, &Json::Object(members)))
++}
++
++/// Runs an action on the task, then answers with the task as it is after.
++fn act(
++    store: &mut Store,
++    id: ItemId,
++    action: impl FnOnce(&mut Store, ItemId) -> anyhow::Result<()>,
++) -> Answer {
++    action(store, id)?;
++    Ok(Response::json(
++        200,
++        &task_json(store, &model::get(store, id)?)?,
++    ))
++}
++
++/// The body's object, with only the members `allowed`.
++fn object(body: &[u8], allowed: &[&str]) -> Result<Json, Refusal> {
++    let text = std::str::from_utf8(body).map_err(|_| bad("the body isn't UTF-8"))?;
++    let value = Json::parse(text).map_err(bad)?;
++    let Json::Object(members) = &value else {
++        return Err(bad("the body must be a JSON object"));
++    };
++    for (key, _) in members {
++        if !allowed.contains(&key.as_str()) {
++            return Err(bad(format!(
++                "unknown field {key:?}: expected {}",
++                allowed.join(", ")
++            )));
++        }
++    }
++    Ok(value)
++}
++
++/// A member that's a string or missing; `null` reads as missing.
++fn string(body: &Json, key: &str) -> Result<Option<String>, Refusal> {
++    match body.get(key) {
++        None | Some(Json::Null) => Ok(None),
++        Some(Json::String(s)) => Ok(Some(s.clone())),
++        Some(_) => Err(bad(format!("{key} must be a string"))),
++    }
++}
++
++fn priority(body: &Json) -> Result<Option<i64>, Refusal> {
++    match body.get("priority") {
++        None | Some(Json::Null) => Ok(None),
++        Some(value) => value
++            .as_i64()
++            .map(Some)
++            .ok_or_else(|| bad("priority must be a whole number, 1 to 4")),
++    }
++}
++
++fn labels(body: &Json) -> Result<Option<Vec<String>>, Refusal> {
++    match body.get("labels") {
++        None | Some(Json::Null) => Ok(None),
++        Some(Json::Array(values)) => values
++            .iter()
++            .map(|v| v.as_str().map(str::to_owned))
++            .collect::<Option<Vec<_>>>()
++            .map(Some)
++            .ok_or_else(|| bad("labels must be a list of strings")),
++        Some(_) => Err(bad("labels must be a list of strings")),
++    }
++}
++
++fn date(text: &str) -> Result<Date, Refusal> {
++    text.parse::<Date>().map_err(Refusal::from)
++}
++
++/// A project's ID, which must name a project: 400 otherwise.
++fn project_id(store: &Store, text: &str) -> Result<ItemId, Refusal> {
++    let id: ItemId = text
++        .parse()
++        .map_err(|_| bad(format!("{text:?} is no project ID")))?;
++    if !model::projects(store)?.iter().any(|p| p.id == id) {
++        return Err(bad(format!("no project {id}")));
++    }
++    Ok(id)
++}
++
++/// A member that may be set, cleared with `null`, or left out.
++fn edit<T>(
++    body: &Json,
++    key: &str,
++    read: impl FnOnce(&str) -> Result<T, Refusal>,
++) -> Result<Edit<T>, Refusal> {
++    match body.get(key) {
++        None => Ok(Edit::Keep),
++        Some(Json::Null) => Ok(Edit::Clear),
++        Some(Json::String(s)) => read(s).map(Edit::Set),
++        Some(_) => Err(bad(format!("{key} must be a string or null"))),
++    }
++}
++
++/// `POST /api/tasks`
++fn add(store: &mut Store, body: &[u8]) -> Answer {
++    let body = object(
++        body,
++        &[
++            "title",
++            "description",
++            "project",
++            "priority",
++            "due",
++            "labels",
++            "parent",
++        ],
++    )?;
++    let project = string(&body, "project")?
++        .map(|p| project_id(store, &p))
++        .transpose()?;
++    let parent = string(&body, "parent")?
++        .map(|p| task_id(store, &p).map_err(|r| bad(r.message)))
++        .transpose()?;
++    let task = NewTask {
++        title: string(&body, "title")?.unwrap_or_default(),
++        description: string(&body, "description")?.unwrap_or_default(),
++        project,
++        priority: priority(&body)?,
++        due: string(&body, "due")?.map(|d| date(&d)).transpose()?,
++        labels: labels(&body)?.unwrap_or_default(),
++        parent,
++    };
++    let id = model::add(store, task)?;
++    Ok(Response::json(
++        201,
++        &task_json(store, &model::get(store, id)?)?,
++    ))
++}
++
++/// `PATCH /api/tasks/<id>`: `labels` is the whole new list.
++fn update(store: &mut Store, id: ItemId, body: &[u8]) -> Answer {
++    let body = object(
++        body,
++        &[
++            "title",
++            "description",
++            "project",
++            "priority",
++            "due",
++            "labels",
++        ],
++    )?;
++    let current = model::get(store, id)?;
++    let mut update = TaskUpdate {
++        title: string(&body, "title")?,
++        description: string(&body, "description")?,
++        project: edit(&body, "project", |p| project_id(store, p))?,
++        priority: priority(&body)?,
++        due: edit(&body, "due", date)?,
++        ..TaskUpdate::default()
++    };
++    if let Some(labels) = labels(&body)? {
++        update.remove_labels.clone_from(&current.labels);
++        update.add_labels = labels;
++    }
++    model::update(store, id, update)?;
++    Ok(Response::json(
++        200,
++        &task_json(store, &model::get(store, id)?)?,
++    ))
++}
++
++/// `GET /api/projects`: each with its open tasks, and the inbox's.
++fn projects(store: &Store) -> Answer {
++    let counts = model::open_counts(store)?;
++    let projects = model::projects(store)?
++        .into_iter()
++        .map(|p| {
++            Json::object([
++                ("id", p.id.to_string().into()),
++                ("name", p.name.into()),
++                ("color", p.color.into()),
++                ("open", counts.get(&Some(p.id)).copied().unwrap_or(0).into()),
++            ])
++        })
++        .collect();
++    Ok(Response::json(
++        200,
++        &Json::object([
++            ("inbox", counts.get(&None).copied().unwrap_or(0).into()),
++            ("projects", Json::Array(projects)),
++        ]),
++    ))
++}
++
++/// Whether a color is `#rrggbb`: it goes into the page's styles, so nothing else is accepted.
++fn is_color(text: &str) -> bool {
++    text.len() == 7 && text.starts_with('#') && text[1..].bytes().all(|b| b.is_ascii_hexdigit())
++}
++
++/// `POST /api/projects`
++fn add_project(store: &mut Store, body: &[u8]) -> Answer {
++    let body = object(body, &["name", "color"])?;
++    let name = string(&body, "name")?.unwrap_or_default();
++    let color = string(&body, "color")?.unwrap_or_else(|| DEFAULT_COLOR.to_owned());
++    if !is_color(&color) {
++        return Err(bad(format!("{color:?} is no color: write #rrggbb")));
++    }
++    let id = model::add_project(store, &name, &color)?;
++    let project = model::projects(store)?
++        .into_iter()
++        .find(|p| p.id == id)
++        .ok_or_else(|| not_found(format!("no project {id}")))?;
++    Ok(Response::json(
++        201,
++        &Json::object([
++            ("id", project.id.to_string().into()),
++            ("name", project.name.into()),
++            ("color", project.color.into()),
++            ("open", 0_usize.into()),
++        ]),
++    ))
++}
++
++/// `GET /api/labels`: each label on an open task, with how many carry it.
++fn labels_list(store: &Store) -> Answer {
++    let labels = model::labels(store)?
++        .into_iter()
++        .map(|(name, open)| Json::object([("name", name.into()), ("open", open.into())]))
++        .collect();
++    Ok(Response::json(
++        200,
++        &Json::object([("labels", Json::Array(labels))]),
++    ))
++}
+diff --git a/examples/tasks_web/json.rs b/examples/tasks_web/json.rs
+new file mode 100644
+index 0000000..1bdb00f
+--- /dev/null
++++ b/examples/tasks_web/json.rs
+@@ -0,0 +1,364 @@
++//! Just enough JSON for the task manager's API: a value, a parser for request bodies, and a writer.
++//!
++//! A request body is untrusted: the server caps its size before parsing, and the parser caps how deep arrays and
++//! objects nest, so a hostile body can't exhaust the stack.
++
++use std::fmt::{self, Write};
++
++/// How deep arrays and objects may nest in a parsed body.
++const MAX_DEPTH: usize = 32;
++
++#[derive(Debug, Clone, PartialEq)]
++pub enum Json {
++    Null,
++    Bool(bool),
++    Number(f64),
++    String(String),
++    Array(Vec<Json>),
++    /// Its members in the order written; a repeated key's last value wins in [`Json::get`].
++    Object(Vec<(String, Json)>),
++}
++
++impl Json {
++    /// An object of these members.
++    pub fn object<const N: usize>(members: [(&str, Json); N]) -> Self {
++        Self::Object(
++            members
++                .into_iter()
++                .map(|(k, v)| (k.to_owned(), v))
++                .collect(),
++        )
++    }
++
++    /// The member `key` of an object; `None` when it's missing, or for a value that isn't an object.
++    pub fn get(&self, key: &str) -> Option<&Json> {
++        match self {
++            Self::Object(members) => members.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
++            _ => None,
++        }
++    }
++
++    pub fn as_str(&self) -> Option<&str> {
++        match self {
++            Self::String(s) => Some(s),
++            _ => None,
++        }
++    }
++
++    /// A whole number in `i64`'s range, which a JSON number holds exactly up to 2^53.
++    pub fn as_i64(&self) -> Option<i64> {
++        const EXACT: f64 = 9_007_199_254_740_992.0;
++        match self {
++            #[allow(
++                clippy::cast_possible_truncation,
++                reason = "a whole number within ±2^53"
++            )]
++            Self::Number(n) if n.fract() == 0.0 && n.abs() <= EXACT => Some(*n as i64),
++            _ => None,
++        }
++    }
++
++    /// Parses a whole document: one value, with only whitespace around it.
++    pub fn parse(text: &str) -> Result<Self, String> {
++        let mut parser = Parser {
++            text: text.as_bytes(),
++            at: 0,
++        };
++        let value = parser.value(0)?;
++        parser.space();
++        if parser.at < parser.text.len() {
++            return Err(parser.error("text after the value"));
++        }
++        Ok(value)
++    }
++}
++
++impl From<&str> for Json {
++    fn from(s: &str) -> Self {
++        Self::String(s.to_owned())
++    }
++}
++
++impl From<String> for Json {
++    fn from(s: String) -> Self {
++        Self::String(s)
++    }
++}
++
++impl From<bool> for Json {
++    fn from(b: bool) -> Self {
++        Self::Bool(b)
++    }
++}
++
++impl From<i64> for Json {
++    fn from(n: i64) -> Self {
++        #[allow(
++            clippy::cast_precision_loss,
++            reason = "the API's numbers are counts, priorities and times"
++        )]
++        Self::Number(n as f64)
++    }
++}
++
++impl From<usize> for Json {
++    fn from(n: usize) -> Self {
++        Self::from(i64::try_from(n).unwrap_or(i64::MAX))
++    }
++}
++
++impl<T: Into<Json>> From<Option<T>> for Json {
++    fn from(value: Option<T>) -> Self {
++        value.map_or(Self::Null, Into::into)
++    }
++}
++
++impl<T: Into<Json>> From<Vec<T>> for Json {
++    fn from(values: Vec<T>) -> Self {
++        Self::Array(values.into_iter().map(Into::into).collect())
++    }
++}
++
++impl fmt::Display for Json {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            // JSON has no infinity or NaN
++            Self::Number(n) if !n.is_finite() => f.write_str("null"),
++            Self::Null => f.write_str("null"),
++            Self::Bool(b) => write!(f, "{b}"),
++            Self::Number(n) => write!(f, "{n}"),
++            Self::String(s) => write_string(f, s),
++            Self::Array(values) => {
++                f.write_char('[')?;
++                for (n, value) in values.iter().enumerate() {
++                    if n > 0 {
++                        f.write_char(',')?;
++                    }
++                    write!(f, "{value}")?;
++                }
++                f.write_char(']')
++            }
++            Self::Object(members) => {
++                f.write_char('{')?;
++                for (n, (key, value)) in members.iter().enumerate() {
++                    if n > 0 {
++                        f.write_char(',')?;
++                    }
++                    write_string(f, key)?;
++                    write!(f, ":{value}")?;
++                }
++                f.write_char('}')
++            }
++        }
++    }
++}
++
++/// A string, quoted and escaped; `<`, `>` and `&` too, so the text is safe inside a page's `<script>`.
++fn write_string(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
++    f.write_char('"')?;
++    for c in s.chars() {
++        match c {
++            '"' => f.write_str("\\\"")?,
++            '\\' => f.write_str("\\\\")?,
++            '\n' => f.write_str("\\n")?,
++            '\r' => f.write_str("\\r")?,
++            '\t' => f.write_str("\\t")?,
++            '\u{0}'..='\u{1f}' | '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
++                write!(f, "\\u{:04x}", u32::from(c))?;
++            }
++            c => f.write_char(c)?,
++        }
++    }
++    f.write_char('"')
++}
++
++struct Parser<'a> {
++    text: &'a [u8],
++    at: usize,
++}
++
++impl Parser<'_> {
++    fn error(&self, what: &str) -> String {
++        format!("malformed JSON at byte {}: {what}", self.at)
++    }
++
++    fn space(&mut self) {
++        while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.text.get(self.at) {
++            self.at += 1;
++        }
++    }
++
++    fn eat(&mut self, word: &str) -> bool {
++        let found = self.text[self.at..].starts_with(word.as_bytes());
++        if found {
++            self.at += word.len();
++        }
++        found
++    }
++
++    fn value(&mut self, depth: usize) -> Result<Json, String> {
++        self.space();
++        match self.text.get(self.at) {
++            Some(b'n') if self.eat("null") => Ok(Json::Null),
++            Some(b't') if self.eat("true") => Ok(Json::Bool(true)),
++            Some(b'f') if self.eat("false") => Ok(Json::Bool(false)),
++            Some(b'"') => self.string().map(Json::String),
++            Some(b'-' | b'0'..=b'9') => self.number(),
++            Some(b'[' | b'{') if depth >= MAX_DEPTH => Err(self.error("nested too deep")),
++            Some(b'[') => self.array(depth),
++            Some(b'{') => self.object(depth),
++            None | Some(_) => Err(self.error("a value expected")),
++        }
++    }
++
++    fn array(&mut self, depth: usize) -> Result<Json, String> {
++        self.at += 1;
++        let mut values = Vec::new();
++        self.space();
++        if self.eat("]") {
++            return Ok(Json::Array(values));
++        }
++        loop {
++            values.push(self.value(depth + 1)?);
++            self.space();
++            if self.eat("]") {
++                return Ok(Json::Array(values));
++            }
++            if !self.eat(",") {
++                return Err(self.error("',' or ']' expected"));
++            }
++        }
++    }
++
++    fn object(&mut self, depth: usize) -> Result<Json, String> {
++        self.at += 1;
++        let mut members = Vec::new();
++        self.space();
++        if self.eat("}") {
++            return Ok(Json::Object(members));
++        }
++        loop {
++            self.space();
++            if self.text.get(self.at) != Some(&b'"') {
++                return Err(self.error("a key expected"));
++            }
++            let key = self.string()?;
++            self.space();
++            if !self.eat(":") {
++                return Err(self.error("':' expected"));
++            }
++            members.push((key, self.value(depth + 1)?));
++            self.space();
++            if self.eat("}") {
++                return Ok(Json::Object(members));
++            }
++            if !self.eat(",") {
++                return Err(self.error("',' or '}' expected"));
++            }
++        }
++    }
++
++    fn number(&mut self) -> Result<Json, String> {
++        let start = self.at;
++        let digits = |p: &mut Self| {
++            let from = p.at;
++            while p.text.get(p.at).is_some_and(u8::is_ascii_digit) {
++                p.at += 1;
++            }
++            p.at > from
++        };
++        self.eat("-");
++        if !self.eat("0") && !digits(self) {
++            return Err(self.error("a digit expected"));
++        }
++        if self.eat(".") && !digits(self) {
++            return Err(self.error("a digit expected after '.'"));
++        }
++        if matches!(self.text.get(self.at), Some(b'e' | b'E')) {
++            self.at += 1;
++            if !self.eat("+") {
++                self.eat("-");
++            }
++            if !digits(self) {
++                return Err(self.error("a digit expected in the exponent"));
++            }
++        }
++        // Only ASCII digits and signs were read
++        let text = std::str::from_utf8(&self.text[start..self.at]).unwrap_or_default();
++        text.parse()
++            .ok()
++            .filter(|n: &f64| n.is_finite())
++            .map(Json::Number)
++            .ok_or_else(|| self.error("a number out of range"))
++    }
++
++    fn string(&mut self) -> Result<String, String> {
++        self.at += 1;
++        let mut out = Vec::new();
++        loop {
++            match self.text.get(self.at) {
++                None => return Err(self.error("an unterminated string")),
++                Some(b'"') => {
++                    self.at += 1;
++                    // The input was a &str, and escapes add whole characters
++                    return String::from_utf8(out).map_err(|_| self.error("not UTF-8"));
++                }
++                Some(b'\\') => {
++                    self.at += 1;
++                    let c = self.escape()?;
++                    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
++                }
++                Some(0..=0x1f) => return Err(self.error("a control character in a string")),
++                Some(&b) => {
++                    out.push(b);
++                    self.at += 1;
++                }
++            }
++        }
++    }
++
++    fn escape(&mut self) -> Result<char, String> {
++        let Some(&b) = self.text.get(self.at) else {
++            return Err(self.error("an unterminated escape"));
++        };
++        self.at += 1;
++        Ok(match b {
++            b'"' => '"',
++            b'\\' => '\\',
++            b'/' => '/',
++            b'b' => '\u{8}',
++            b'f' => '\u{c}',
++            b'n' => '\n',
++            b'r' => '\r',
++            b't' => '\t',
++            b'u' => {
++                let high = self.hex()?;
++                let code = if (0xd800..0xdc00).contains(&high) {
++                    if !self.eat("\\u") {
++                        return Err(self.error("a lone surrogate"));
++                    }
++                    let low = self.hex()?;
++                    if !(0xdc00..0xe000).contains(&low) {
++                        return Err(self.error("a lone surrogate"));
++                    }
++                    0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00)
++                } else {
++                    high
++                };
++                char::from_u32(code).ok_or_else(|| self.error("a lone surrogate"))?
++            }
++            _ => return Err(self.error("an unknown escape")),
++        })
++    }
++
++    fn hex(&mut self) -> Result<u32, String> {
++        let digits = self
++            .text
++            .get(self.at..self.at + 4)
++            .filter(|d| d.iter().all(u8::is_ascii_hexdigit))
++            .ok_or_else(|| self.error("four hex digits expected"))?;
++        self.at += 4;
++        // Four ASCII hex digits
++        Ok(u32::from_str_radix(std::str::from_utf8(digits).unwrap_or("0"), 16).unwrap_or(0))
++    }
++}
+diff --git a/examples/tasks_web/main.rs b/examples/tasks_web/main.rs
+new file mode 100644
+index 0000000..dcc2366
+--- /dev/null
++++ b/examples/tasks_web/main.rs
+@@ -0,0 +1,96 @@
++//! The task manager as a web app: `cargo run --example tasks_web -- [--db tasks.sqlite] [--port 8080]`, then open
++//! the address it prints. It shares its model, and so its database, with the `tasks` CLI.
++//!
++//! It serves `127.0.0.1` only, and answers one request at a time from one store. Its JSON API is in `api.rs`.
++
++mod api;
++mod json;
++#[path = "../tasks/model.rs"]
++mod model;
++
++use std::io::Write;
++use std::path::PathBuf;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use anyhow::Context;
++use clap::Parser;
++use tiny_http::{Header, Request, Server};
++
++#[derive(Debug, Parser)]
++#[command(name = "tasks_web", about = "The task manager on sidedb, as a web app")]
++struct Cli {
++    /// The database file, shared with the tasks CLI
++    #[arg(long, value_name = "FILE", default_value = "tasks.sqlite")]
++    db: PathBuf,
++    /// The port on 127.0.0.1; 0 picks a free one
++    #[arg(long, default_value_t = 8080)]
++    port: u16,
++}
++
++fn main() -> anyhow::Result<()> {
++    let cli = Cli::parse();
++    let mut store = model::open(&cli.db)?;
++    let server = Server::http(("127.0.0.1", cli.port))
++        .map_err(|e| anyhow::anyhow!("{e}"))
++        .with_context(|| format!("listening on 127.0.0.1:{}", cli.port))?;
++    let port = server
++        .server_addr()
++        .to_ip()
++        .context("a TCP address")?
++        .port();
++    println!("serving {} on http://127.0.0.1:{port}", cli.db.display());
++    std::io::stdout().flush()?;
++    for request in server.incoming_requests() {
++        if let Err(e) = answer(&mut store, port, request) {
++            eprintln!("answering a request: {e}");
++        }
++    }
++    Ok(())
++}
++
++fn now_millis() -> i64 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
++}
++
++fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
++    request
++        .headers()
++        .iter()
++        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
++        .map(|h| h.value.as_str())
++}
++
++fn answer(store: &mut sidedb::Store, port: u16, mut request: Request) -> std::io::Result<()> {
++    let method = request.method().to_string();
++    let checked = api::check_origin(
++        &method,
++        header(&request, "Host"),
++        header(&request, "Content-Type"),
++        port,
++    );
++    let response = match checked {
++        Err(refusal) => refusal,
++        Ok(()) => match api::read_body(request.as_reader())? {
++            None => api::Response::error(413, &format!("the body is over {} bytes", api::MAX_BODY)),
++            Some(body) => api::handle(store, &method, request.url(), &body, now_millis()),
++        },
++    };
++    let headers = [
++        ("Content-Type", response.content_type),
++        ("X-Content-Type-Options", "nosniff"),
++        ("Cache-Control", "no-store"),
++    ];
++    let mut reply =
++        tiny_http::Response::from_string(response.body).with_status_code(response.status);
++    for (name, value) in headers {
++        if let Ok(header) = Header::from_bytes(name, value) {
++            reply = reply.with_header(header);
++        }
++    }
++    request.respond(reply)
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/examples/tasks_web/tests.rs b/examples/tasks_web/tests.rs
+new file mode 100644
+index 0000000..174c3ce
+--- /dev/null
++++ b/examples/tasks_web/tests.rs
+@@ -0,0 +1,611 @@
++//! The web app's JSON, its checks and its API on a store in memory (`cargo test --example tasks_web`). The built
++//! server, called over HTTP, is in `tests/example_tasks_web.rs`.
++
++use sidedb::Store;
++
++use crate::api::{self, Response};
++use crate::json::Json;
++use crate::model::{self, Date};
++
++const NOW: i64 = 1_765_000_000_000;
++
++fn store() -> Store {
++    Store::in_memory(model::schema()).unwrap()
++}
++
++/// Calls the API, and returns the status and the body parsed
++fn call(store: &mut Store, method: &str, url: &str, body: &str) -> (u16, Json) {
++    let response = api::handle(store, method, url, body.as_bytes(), NOW);
++    let parsed = Json::parse(&response.body)
++        .unwrap_or_else(|e| panic!("{method} {url}: {e}: {}", response.body));
++    (response.status, parsed)
++}
++
++fn ok(store: &mut Store, method: &str, url: &str, body: &str) -> Json {
++    let (status, json) = call(store, method, url, body);
++    assert!(
++        status == 200 || status == 201,
++        "{method} {url} {body}: {status} {json}"
++    );
++    json
++}
++
++/// The error a refused call answers, with its status
++fn refused(store: &mut Store, method: &str, url: &str, body: &str) -> (u16, String) {
++    let (status, json) = call(store, method, url, body);
++    assert!(status >= 400, "{method} {url} {body}: {status} {json}");
++    let message = json.get("error").and_then(Json::as_str).unwrap();
++    (status, message.to_owned())
++}
++
++fn field<'a>(json: &'a Json, key: &str) -> &'a str {
++    json.get(key)
++        .and_then(Json::as_str)
++        .unwrap_or_else(|| panic!("no {key} in {json}"))
++}
++
++fn titles(json: &Json) -> Vec<String> {
++    let Some(Json::Array(tasks)) = json.get("tasks") else {
++        panic!("no tasks in {json}")
++    };
++    tasks.iter().map(|t| field(t, "title").to_owned()).collect()
++}
++
++#[test]
++fn json_reads_what_it_writes_and_refuses_what_isnt_json() {
++    for text in [
++        "null",
++        "true",
++        "false",
++        "0",
++        "-12",
++        "3.5",
++        "1e3",
++        "-2.5E-3",
++        "\"\"",
++        "\"a \\\"quoted\\\" word\"",
++        "[]",
++        "[1,[2,[]],{}]",
++        "{\"a\":1,\"b\":[\"x\",null],\"c\":{\"d\":false}}",
++    ] {
++        let value = Json::parse(text).unwrap();
++        assert_eq!(Json::parse(&value.to_string()).unwrap(), value, "{text}");
++    }
++    assert_eq!(
++        Json::parse(" { \"a\" : [ 1 , 2 ] } ").unwrap().to_string(),
++        "{\"a\":[1,2]}"
++    );
++    assert_eq!(
++        Json::parse(r#""\n\t\r\b\f\/\\ \u00e9 \ud83d\ude00""#).unwrap(),
++        Json::from("\n\t\r\u{8}\u{c}/\\ é 😀")
++    );
++    // Written so that it's safe inside a page's script, and a control character is escaped
++    assert_eq!(
++        Json::from("</script>&\u{1}\u{2028}").to_string(),
++        r#""\u003c/script\u003e\u0026\u0001\u2028""#
++    );
++    assert_eq!(Json::Number(f64::NAN).to_string(), "null");
++    assert_eq!(Json::from(Some(3_i64)).to_string(), "3");
++    assert_eq!(Json::from(None::<String>).to_string(), "null");
++    // The last of a repeated key
++    assert_eq!(
++        Json::parse("{\"a\":1,\"a\":2}").unwrap().get("a"),
++        Some(&Json::Number(2.0))
++    );
++    assert_eq!(Json::Null.get("a"), None);
++    for (text, whole) in [
++        ("2", Some(2)),
++        ("-7", Some(-7)),
++        ("2.5", None),
++        ("1e300", None),
++        ("\"2\"", None),
++    ] {
++        assert_eq!(Json::parse(text).unwrap().as_i64(), whole, "{text}");
++    }
++    let deep = format!("{}{}", "[".repeat(33), "]".repeat(33));
++    let at_limit = format!("{}{}", "[".repeat(32), "]".repeat(32));
++    assert!(Json::parse(&at_limit).is_ok());
++    for wrong in [
++        "",
++        " ",
++        "nul",
++        "tru",
++        "01x",
++        "-",
++        "1.",
++        "1e",
++        ".5",
++        "+1",
++        "1e999",
++        "\"open",
++        "\"a\u{1}b\"",
++        "\"\\x\"",
++        "\"\\u12\"",
++        "\"\\ud83d\"",
++        "\"\\ud83d\\u0041\"",
++        "\"\\udc00\"",
++        "\"\\",
++        "[1,]",
++        "[1 2]",
++        "{\"a\"}",
++        "{\"a\":1,}",
++        "{a:1}",
++        "{\"a\":1 \"b\":2}",
++        "[",
++        "{",
++        "1 2",
++        "@",
++        &deep,
++    ] {
++        assert!(Json::parse(wrong).is_err(), "{wrong:?}");
++    }
++}
++
++#[test]
++fn a_request_another_site_could_send_is_refused() {
++    let json = Some("application/json; charset=utf-8");
++    for (method, host, content_type, allowed) in [
++        ("GET", Some("127.0.0.1:8080"), None, true),
++        ("GET", Some("localhost:8080"), None, true),
++        ("GET", Some("LOCALHOST:8080"), None, true),
++        ("POST", Some("127.0.0.1:8080"), json, true),
++        (
++            "PATCH",
++            Some("127.0.0.1:8080"),
++            Some("Application/JSON"),
++            true,
++        ),
++        ("GET", None, None, false),
++        ("GET", Some("evil.example:8080"), None, false),
++        ("GET", Some("127.0.0.1:9090"), None, false),
++        ("GET", Some("127.0.0.1"), None, false),
++        ("POST", Some("127.0.0.1:8080"), None, false),
++        ("POST", Some("127.0.0.1:8080"), Some("text/plain"), false),
++        (
++            "DELETE",
++            Some("127.0.0.1:8080"),
++            Some("application/x-www-form-urlencoded"),
++            false,
++        ),
++        (
++            "POST",
++            Some("127.0.0.1:8080"),
++            Some("application/jsonx"),
++            false,
++        ),
++    ] {
++        let checked = api::check_origin(method, host, content_type, 8080);
++        assert_eq!(
++            checked.is_ok(),
++            allowed,
++            "{method} {host:?} {content_type:?}"
++        );
++        if let Err(refusal) = checked {
++            assert!(
++                refusal.status == 403 || refusal.status == 415,
++                "{refusal:?}"
++            );
++        }
++    }
++}
++
++#[test]
++fn a_body_is_read_up_to_its_limit() {
++    for (len, read) in [
++        (0, true),
++        (10, true),
++        (api::MAX_BODY, true),
++        (api::MAX_BODY + 1, false),
++    ] {
++        let body = vec![b'x'; len];
++        assert_eq!(
++            api::read_body(body.as_slice()).unwrap().is_some(),
++            read,
++            "{len}"
++        );
++    }
++}
++
++#[test]
++fn tasks_are_added_listed_by_view_and_found() {
++    let mut store = store();
++    let home = ok(
++        &mut store,
++        "POST",
++        "/api/projects",
++        r##"{"name": "Home", "color": "#db4035"}"##,
++    );
++    let home_id = field(&home, "id").to_owned();
++    let today = Date::today();
++    let add = |store: &mut Store, body: String| ok(store, "POST", "/api/tasks", &body);
++    let rent = add(
++        &mut store,
++        format!(
++            r#"{{"title": "Pay rent", "project": "{home_id}", "priority": 1, "due": "{}", "labels": ["bills"]}}"#,
++            today.plus_days(3)
++        ),
++    );
++    add(
++        &mut store,
++        format!(
++            r#"{{"title": "Late bill", "due": "{}"}}"#,
++            today.plus_days(-1)
++        ),
++    );
++    add(
++        &mut store,
++        r#"{"title": "Read", "description": "the design, slowly"}"#.to_owned(),
++    );
++    let sub = add(
++        &mut store,
++        format!(
++            r#"{{"title": "Find the lease", "parent": "{}"}}"#,
++            field(&rent, "id")
++        ),
++    );
++
++    assert_eq!(field(&rent, "title"), "Pay rent");
++    assert_eq!(rent.get("priority"), Some(&Json::Number(1.0)));
++    assert_eq!(rent.get("labels"), Some(&Json::from(vec!["bills"])));
++    assert_eq!(field(&rent, "project"), home_id);
++    assert_eq!(field(&rent, "short").len(), 8);
++    assert_eq!(field(&sub, "parent"), field(&rent, "id"));
++
++    let list = |store: &mut Store, query: &str| {
++        titles(&ok(store, "GET", &format!("/api/tasks{query}"), ""))
++    };
++    // By due date, none last; then priority; then creation
++    assert_eq!(
++        list(&mut store, ""),
++        ["Late bill", "Pay rent", "Read", "Find the lease"]
++    );
++    assert_eq!(list(&mut store, "?view=all"), list(&mut store, ""));
++    assert_eq!(
++        list(&mut store, "?view=inbox"),
++        ["Late bill", "Read", "Find the lease"]
++    );
++    assert_eq!(list(&mut store, "?view=today"), ["Late bill"]);
++    assert_eq!(list(&mut store, "?view=upcoming"), ["Pay rent"]);
++    assert_eq!(
++        list(&mut store, &format!("?project={home_id}")),
++        ["Pay rent"]
++    );
++    assert_eq!(list(&mut store, "?label=bills"), ["Pay rent"]);
++    assert_eq!(list(&mut store, "?label="), list(&mut store, ""));
++    assert_eq!(list(&mut store, "?q=slowly"), ["Read"]);
++    assert_eq!(list(&mut store, "?q=the+design"), ["Read"]);
++    assert_eq!(list(&mut store, "?q=%22the%20design%22"), ["Read"]);
++    assert_eq!(list(&mut store, "?q=read&view=today"), Vec::<String>::new());
++    assert_eq!(list(&mut store, "?q=+"), list(&mut store, ""));
++
++    // A task in full: its subtasks, and how many are open
++    let shown = ok(
++        &mut store,
++        "GET",
++        &format!("/api/tasks/{}", field(&rent, "id")),
++        "",
++    );
++    assert_eq!(shown.get("open_subtasks"), Some(&Json::Number(1.0)));
++    let Some(Json::Array(subtasks)) = shown.get("subtasks") else {
++        panic!("{shown}")
++    };
++    assert_eq!(field(&subtasks[0], "title"), "Find the lease");
++
++    // Projects and labels, with their open tasks
++    let projects = ok(&mut store, "GET", "/api/projects", "");
++    assert_eq!(projects.get("inbox"), Some(&Json::Number(3.0)));
++    let Some(Json::Array(projects)) = projects.get("projects") else {
++        panic!()
++    };
++    assert_eq!(field(&projects[0], "name"), "Home");
++    assert_eq!(field(&projects[0], "color"), "#db4035");
++    assert_eq!(projects[0].get("open"), Some(&Json::Number(1.0)));
++    assert_eq!(
++        ok(&mut store, "GET", "/api/labels", "").to_string(),
++        r#"{"labels":[{"name":"bills","open":1}]}"#
++    );
++    let gray = ok(&mut store, "POST", "/api/projects", r#"{"name": "Work"}"#);
++    assert_eq!(field(&gray, "color"), "#808080");
++}
++
++#[test]
++fn a_task_is_updated_completed_reopened_removed_and_restored() {
++    let mut store = store();
++    let work = ok(&mut store, "POST", "/api/projects", r#"{"name": "Work"}"#);
++    let task = ok(
++        &mut store,
++        "POST",
++        "/api/tasks",
++        r#"{"title": "Draft", "due": "2030-01-02", "labels": ["a", "b"], "priority": 3}"#,
++    );
++    let url = format!("/api/tasks/{}", field(&task, "id"));
++
++    let updated = ok(
++        &mut store,
++        "PATCH",
++        &url,
++        &format!(
++            r#"{{"title": "Final", "description": "more", "project": "{}", "labels": ["b", "c"], "priority": 2}}"#,
++            field(&work, "id")
++        ),
++    );
++    assert_eq!(field(&updated, "title"), "Final");
++    assert_eq!(field(&updated, "description"), "more");
++    assert_eq!(field(&updated, "project"), field(&work, "id"));
++    assert_eq!(updated.get("labels"), Some(&Json::from(vec!["b", "c"])));
++    assert_eq!(updated.get("priority"), Some(&Json::Number(2.0)));
++    // What a patch leaves out stays
++    assert_eq!(field(&updated, "due"), "2030-01-02");
++    // null clears what may be empty
++    let cleared = ok(
++        &mut store,
++        "PATCH",
++        &url,
++        r#"{"due": null, "project": null, "labels": []}"#,
++    );
++    assert_eq!(cleared.get("due"), Some(&Json::Null));
++    assert_eq!(cleared.get("project"), Some(&Json::Null));
++    assert_eq!(cleared.get("labels"), Some(&Json::Array(vec![])));
++    assert_eq!(field(&cleared, "title"), "Final");
++
++    let done = ok(&mut store, "POST", &format!("{url}/complete"), "");
++    assert_eq!(done.get("done"), Some(&Json::Bool(true)));
++    assert_eq!(done.get("completed_at"), Some(&Json::from(NOW)));
++    assert_eq!(
++        titles(&ok(&mut store, "GET", "/api/tasks", "")),
++        Vec::<String>::new()
++    );
++    assert_eq!(
++        titles(&ok(&mut store, "GET", "/api/tasks?done=true", "")),
++        ["Final"]
++    );
++    let open = ok(&mut store, "POST", &format!("{url}/reopen"), "");
++    assert_eq!(open.get("done"), Some(&Json::Bool(false)));
++    assert_eq!(open.get("completed_at"), Some(&Json::Null));
++
++    let removed = ok(&mut store, "DELETE", &url, "");
++    assert_eq!(removed.get("removed"), Some(&Json::Bool(true)));
++    assert_eq!(
++        titles(&ok(&mut store, "GET", "/api/tasks", "")),
++        Vec::<String>::new()
++    );
++    let restored = ok(&mut store, "POST", &format!("{url}/restore"), "");
++    assert_eq!(restored.get("removed"), Some(&Json::Bool(false)));
++    assert_eq!(titles(&ok(&mut store, "GET", "/api/tasks", "")), ["Final"]);
++}
++
++#[test]
++fn what_isnt_allowed_is_refused_with_its_status_and_why() {
++    let mut store = store();
++    let task = ok(&mut store, "POST", "/api/tasks", r#"{"title": "One"}"#);
++    let id = field(&task, "id").to_owned();
++    let url = format!("/api/tasks/{id}");
++    let project = ok(&mut store, "POST", "/api/projects", r#"{"name": "Home"}"#);
++    let unknown = "01a27d37-f8bb-7372-9247-b95c19dc4be9";
++
++    for (method, url, body, status, says) in [
++        // Paths and methods
++        ("GET", "/nowhere", "", 404, "no such path"),
++        ("GET", "/api/tasks/x/y/z", "", 404, "no such path"),
++        ("PUT", "/api/tasks", "", 405, "PUT isn't allowed"),
++        ("POST", "/", "", 405, "isn't allowed"),
++        ("GET", &format!("{url}/complete"), "", 405, "isn't allowed"),
++        // IDs
++        ("GET", "/api/tasks/abc", "", 400, "is no task ID"),
++        ("GET", &format!("/api/tasks/{unknown}"), "", 404, "no task"),
++        (
++            "GET",
++            &format!("/api/tasks/{}", field(&project, "id")),
++            "",
++            404,
++            "no task",
++        ),
++        (
++            "POST",
++            &format!("/api/tasks/{unknown}/complete"),
++            "",
++            404,
++            "no task",
++        ),
++        ("GET", "/api/tasks?project=abc", "", 400, "is no project ID"),
++        (
++            "GET",
++            &format!("/api/tasks?project={unknown}"),
++            "",
++            400,
++            "no project",
++        ),
++        ("GET", "/api/tasks?view=week", "", 400, "no view"),
++        ("GET", "/api/tasks?sort=due", "", 400, "unknown parameter"),
++        ("GET", "/api/tasks?q=%22open", "", 400, "searching"),
++        // Bodies
++        ("POST", "/api/tasks", "", 400, "malformed JSON"),
++        ("POST", "/api/tasks", "[1]", 400, "must be a JSON object"),
++        (
++            "POST",
++            "/api/tasks",
++            "{\"title\": \"x\"",
++            400,
++            "malformed JSON",
++        ),
++        (
++            "POST",
++            "/api/tasks",
++            r#"{"titel": "x"}"#,
++            400,
++            "unknown field \"titel\"",
++        ),
++        ("POST", "/api/tasks", r#"{}"#, 400, "needs a title"),
++        (
++            "POST",
++            "/api/tasks",
++            r#"{"title": "  "}"#,
++            400,
++            "needs a title",
++        ),
++        (
++            "POST",
++            "/api/tasks",
++            r#"{"title": 3}"#,
++            400,
++            "title must be a string",
++        ),
++        (
++            "POST",
++            "/api/tasks",
++            r#"{"title": "x", "priority": 5}"#,
++            400,
++            "priority",
++        ),
++        (
++            "POST",
++            "/api/tasks",
++            r#"{"title": "x", "priority": 1.5}"#,
++            400,
++            "whole number",
++        ),
++        (
++            "POST",
++            "/api/tasks",
++            r#"{"title": "x", "priority": "1"}"#,
++            400,
++            "whole number",
++        ),
++        (
++            "POST",
++            "/api/tasks",
++            r#"{"title": "x", "due": "2026-02-30"}"#,
++            400,
++            "no day of the calendar",
++        ),
++        (
++            "POST",
++            "/api/tasks",
++            r#"{"title": "x", "due": 3}"#,
++            400,
++            "due must be a string",
++        ),
++        (
++            "POST",
++            "/api/tasks",
++            r#"{"title": "x", "labels": "a"}"#,
++            400,
++            "list of strings",
++        ),
++        (
++            "POST",
++            "/api/tasks",
++            r#"{"title": "x", "labels": [1]}"#,
++            400,
++            "list of strings",
++        ),
++        (
++            "POST",
++            "/api/tasks",
++            &format!(r#"{{"title": "x", "project": "{unknown}"}}"#),
++            400,
++            "no project",
++        ),
++        (
++            "POST",
++            "/api/tasks",
++            &format!(r#"{{"title": "x", "parent": "{unknown}"}}"#),
++            400,
++            "no task",
++        ),
++        ("PATCH", &url, r#"{"done": true}"#, 400, "unknown field"),
++        ("PATCH", &url, r#"{"title": ""}"#, 400, "needs a title"),
++        ("PATCH", &url, r#"{"due": 1}"#, 400, "string or null"),
++        (
++            "PATCH",
++            &url,
++            r#"{"project": "abc"}"#,
++            400,
++            "is no project ID",
++        ),
++        (
++            "POST",
++            "/api/projects",
++            r##"{"color": "#ffffff"}"##,
++            400,
++            "needs a name",
++        ),
++        (
++            "POST",
++            "/api/projects",
++            r#"{"name": "home"}"#,
++            400,
++            "already",
++        ),
++        (
++            "POST",
++            "/api/projects",
++            r#"{"name": "X", "color": "red"}"#,
++            400,
++            "is no color",
++        ),
++        (
++            "POST",
++            "/api/projects",
++            r##"{"name": "X", "color": "#12345"}"##,
++            400,
++            "is no color",
++        ),
++        (
++            "POST",
++            "/api/projects",
++            r##"{"name": "X", "color": "#1234567"}"##,
++            400,
++            "is no color",
++        ),
++        (
++            "POST",
++            "/api/projects",
++            r##"{"name": "X", "color": "#12345g"}"##,
++            400,
++            "is no color",
++        ),
++    ] {
++        let (got, message) = refused(&mut store, method, url, body);
++        assert_eq!(got, status, "{method} {url} {body}: {message}");
++        assert!(
++            message.contains(says),
++            "{method} {url} {body}: {message:?} lacks {says:?}"
++        );
++    }
++    // A body that isn't UTF-8
++    let response = api::handle(&mut store, "POST", "/api/tasks", &[0xff, 0xfe], NOW);
++    assert_eq!(response.status, 400);
++    assert!(response.body.contains("UTF-8"), "{}", response.body);
++    // Nothing refused was written
++    assert_eq!(titles(&ok(&mut store, "GET", "/api/tasks", "")), ["One"]);
++}
++
++#[test]
++fn the_page_is_html_and_errors_are_json() {
++    let mut store = store();
++    let page = api::handle(&mut store, "GET", "/", b"", NOW);
++    assert_eq!(
++        (page.status, page.content_type),
++        (200, "text/html; charset=utf-8")
++    );
++    assert!(page.body.starts_with("<!DOCTYPE html>"));
++    assert_eq!(
++        Response::error(404, "x"),
++        Response {
++            status: 404,
++            content_type: "application/json",
++            body: r#"{"error":"x"}"#.to_owned()
++        }
++    );
++    // A query string that doesn't decode to UTF-8 is left out; a lone % stays as it is
++    assert_eq!(
++        titles(&ok(&mut store, "GET", "/api/tasks?q=%ff", "")),
++        Vec::<String>::new()
++    );
++    let (status, message) = refused(&mut store, "GET", "/api/tasks?view=%zz", "");
++    assert_eq!(status, 400);
++    assert!(message.contains("\"%zz\""), "{message}");
++    let (_, message) = refused(&mut store, "GET", "/api/tasks?view=a%", "");
++    assert!(message.contains("\"a%\""), "{message}");
++}
+diff --git a/tests/common/example.rs b/tests/common/example.rs
+new file mode 100644
+index 0000000..c33d2c0
+--- /dev/null
++++ b/tests/common/example.rs
+@@ -0,0 +1,33 @@
++//! What the examples' end-to-end tests share: the examples' binaries, and folders of their own.
++
++use std::path::PathBuf;
++use std::process::Command;
++
++/// The example's binary, built first (cargo doesn't build examples for `cargo test --test`), in the same profile and
++/// target folder as this test.
++pub fn example(name: &str) -> PathBuf {
++    let deps = std::env::current_exe()
++        .unwrap()
++        .parent()
++        .unwrap()
++        .to_path_buf();
++    let profile_dir = deps.parent().unwrap();
++    let mut build = Command::new(env!("CARGO"));
++    build.args(["build", "--quiet", "--example", name]);
++    if profile_dir.file_name().is_some_and(|dir| dir == "release") {
++        build.arg("--release");
++    }
++    let status = build.status().unwrap();
++    assert!(status.success(), "cargo build --example {name}: {status}");
++    profile_dir
++        .join("examples")
++        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
++}
++
++/// A folder of the test's own, emptied first
++pub fn scratch(name: &str) -> PathBuf {
++    let dir = std::env::temp_dir().join(format!("sidedb-{name}-{}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&dir);
++    std::fs::create_dir_all(&dir).unwrap();
++    dir
++}
+diff --git a/tests/common/mod.rs b/tests/common/git.rs
+similarity index 100%
+rename from tests/common/mod.rs
+rename to tests/common/git.rs
+diff --git a/tests/example_tasks.rs b/tests/example_tasks.rs
+index a82c65d..73eceab 100644
+--- a/tests/example_tasks.rs
++++ b/tests/example_tasks.rs
+@@ -1,32 +1,13 @@
+ //! The task manager example (`examples/tasks`), end to end: its built binary through a whole session, as a person would
+ //! run it, and a sync between two databases through a folder.
+ 
++#[path = "common/example.rs"]
++mod common;
++
+ use std::path::{Path, PathBuf};
+ use std::process::{Command, Output};
+ 
+-/// The example's binary, built first (cargo doesn't build examples for `cargo test --test`), in the same profile and
+-/// target folder as this test.
+-fn example() -> PathBuf {
+-    let deps = std::env::current_exe()
+-        .unwrap()
+-        .parent()
+-        .unwrap()
+-        .to_path_buf();
+-    let profile_dir = deps.parent().unwrap();
+-    let mut build = Command::new(env!("CARGO"));
+-    build.args(["build", "--quiet", "--example", "tasks"]);
+-    if profile_dir
+-        .file_name()
+-        .is_some_and(|name| name == "release")
+-    {
+-        build.arg("--release");
+-    }
+-    let status = build.status().unwrap();
+-    assert!(status.success(), "cargo build --example tasks: {status}");
+-    profile_dir
+-        .join("examples")
+-        .join(format!("tasks{}", std::env::consts::EXE_SUFFIX))
+-}
++use common::{example, scratch};
+ 
+ struct Session {
+     bin: PathBuf,
+@@ -86,16 +67,6 @@ fn titles(listing: &str) -> Vec<String> {
+         .collect()
+ }
+ 
+-fn scratch(name: &str) -> PathBuf {
+-    let dir = std::env::temp_dir().join(format!(
+-        "sidedb-example-tasks-{name}-{}",
+-        std::process::id()
+-    ));
+-    let _ = std::fs::remove_dir_all(&dir);
+-    std::fs::create_dir_all(&dir).unwrap();
+-    dir
+-}
+-
+ fn session(bin: &Path, dir: &Path, name: &str) -> Session {
+     Session {
+         bin: bin.to_path_buf(),
+@@ -105,8 +76,8 @@ fn session(bin: &Path, dir: &Path, name: &str) -> Session {
+ 
+ #[test]
+ fn a_whole_session_and_a_sync_through_a_folder() {
+-    let bin = example();
+-    let dir = scratch("session");
++    let bin = example("tasks");
++    let dir = scratch("example-tasks");
+     let a = session(&bin, &dir, "a");
+     let tasks = adds(&a);
+     lists_and_finds(&a, &tasks);
+diff --git a/tests/example_tasks_web.rs b/tests/example_tasks_web.rs
+new file mode 100644
+index 0000000..e42e14a
+--- /dev/null
++++ b/tests/example_tasks_web.rs
+@@ -0,0 +1,223 @@
++//! The web task manager example (`examples/tasks_web`), end to end: its built server on a free port, called over
++//! HTTP, every endpoint and its refusals; and the CLI writing the same database while the server runs.
++
++#[path = "common/example.rs"]
++mod common;
++
++use std::io::{BufRead, BufReader, Read, Write};
++use std::net::TcpStream;
++use std::path::Path;
++use std::process::{Child, Command, Stdio};
++
++use common::{example, scratch};
++
++/// The server, stopped when dropped
++struct Server {
++    child: Child,
++    port: u16,
++}
++
++impl Server {
++    fn start(db: &Path) -> Self {
++        let mut child = Command::new(example("tasks_web"))
++            .arg("--db")
++            .arg(db)
++            .args(["--port", "0"])
++            .stdout(Stdio::piped())
++            .spawn()
++            .unwrap();
++        // It prints its address once it listens
++        let mut line = String::new();
++        BufReader::new(child.stdout.take().unwrap())
++            .read_line(&mut line)
++            .unwrap();
++        let port = line
++            .trim()
++            .rsplit(':')
++            .next()
++            .and_then(|p| p.parse().ok())
++            .unwrap_or_else(|| panic!("no address in {line:?}"));
++        Self { child, port }
++    }
++
++    /// Sends a request; its status and body. `headers` come after `Host`, which names the server.
++    fn send(&self, method: &str, path: &str, headers: &[&str], body: &[u8]) -> (u16, String) {
++        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
++        let mut request = format!(
++            "{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n",
++            body.len()
++        );
++        for header in headers {
++            request.push_str(header);
++            request.push_str("\r\n");
++        }
++        request.push_str("\r\n");
++        stream.write_all(request.as_bytes()).unwrap();
++        // The server may answer and close before reading a body it refuses
++        let _ = stream.write_all(body);
++        let mut response = Vec::new();
++        stream.read_to_end(&mut response).unwrap();
++        let response = String::from_utf8(response).unwrap();
++        let (head, body) = response.split_once("\r\n\r\n").unwrap();
++        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
++        (status, body.to_owned())
++    }
++
++    fn host(&self) -> String {
++        format!("Host: 127.0.0.1:{}", self.port)
++    }
++
++    fn get(&self, path: &str) -> (u16, String) {
++        self.send("GET", path, &[&self.host()], b"")
++    }
++
++    fn json(&self, method: &str, path: &str, body: &str) -> (u16, String) {
++        self.send(
++            method,
++            path,
++            &[&self.host(), "Content-Type: application/json"],
++            body.as_bytes(),
++        )
++    }
++}
++
++impl Drop for Server {
++    fn drop(&mut self) {
++        let _ = self.child.kill();
++        // Waited for, so the database file is closed before the folder is removed
++        let _ = self.child.wait();
++    }
++}
++
++/// The value of `"key":"…"` in a JSON body, the first one
++fn string_field(body: &str, key: &str) -> String {
++    let start = body
++        .find(&format!("\"{key}\":\""))
++        .unwrap_or_else(|| panic!("no {key} in {body}"))
++        + key.len()
++        + 4;
++    body[start..start + body[start..].find('"').unwrap()].to_owned()
++}
++
++#[test]
++fn every_endpoint_answers_over_http_and_refuses_what_it_should() {
++    let dir = scratch("example-tasks-web");
++    let db = dir.join("tasks.sqlite");
++    let server = Server::start(&db);
++
++    let (status, page) = server.get("/");
++    assert_eq!(status, 200);
++    assert!(page.starts_with("<!DOCTYPE html>"), "{page}");
++
++    let (status, project) = server.json("POST", "/api/projects", r#"{"name": "Home"}"#);
++    assert_eq!(status, 201, "{project}");
++    let home = string_field(&project, "id");
++    let (status, task) = server.json(
++        "POST",
++        "/api/tasks",
++        &format!(
++            r#"{{"title": "Pay rent", "project": "{home}", "due": "+2", "labels": ["bills"]}}"#
++        ),
++    );
++    assert_eq!(status, 201, "{task}");
++    let id = string_field(&task, "id");
++    let url = format!("/api/tasks/{id}");
++
++    let (status, list) = server.get("/api/tasks?view=upcoming");
++    assert_eq!(status, 200);
++    assert!(list.contains("Pay rent"), "{list}");
++    assert_eq!(server.get(&url).0, 200);
++    let (status, updated) = server.json("PATCH", &url, r#"{"title": "Pay the rent"}"#);
++    assert_eq!(
++        (status, string_field(&updated, "title").as_str()),
++        (200, "Pay the rent")
++    );
++    assert!(
++        server
++            .json("POST", &format!("{url}/complete"), "")
++            .1
++            .contains("\"done\":true")
++    );
++    assert!(
++        server
++            .json("POST", &format!("{url}/reopen"), "")
++            .1
++            .contains("\"done\":false")
++    );
++    assert!(
++        server
++            .json("DELETE", &url, "")
++            .1
++            .contains("\"removed\":true")
++    );
++    assert!(
++        server
++            .json("POST", &format!("{url}/restore"), "")
++            .1
++            .contains("\"removed\":false")
++    );
++    assert_eq!(
++        server.get("/api/labels"),
++        (200, r#"{"labels":[{"name":"bills","open":1}]}"#.to_owned())
++    );
++    assert!(server.get("/api/projects").1.contains("\"open\":1"));
++
++    // The CLI writes the same file while the server runs, and the server sees it
++    let cli = Command::new(example("tasks"))
++        .arg("--db")
++        .arg(&db)
++        .args(["add", "Added from the CLI"])
++        .output()
++        .unwrap();
++    assert!(cli.status.success(), "{cli:?}");
++    assert!(server.get("/api/tasks").1.contains("Added from the CLI"));
++
++    refuses(&server);
++    drop(server);
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++/// Refusals over HTTP, each with its status; nothing refused is written
++fn refuses(server: &Server) {
++    let host = server.host();
++    let too_large = vec![b' '; 64 * 1024 + 1];
++    for (method, path, headers, body, status) in [
++        ("GET", "/nowhere", vec![host.as_str()], &b""[..], 404),
++        (
++            "PUT",
++            "/api/tasks",
++            vec![host.as_str(), "Content-Type: application/json"],
++            b"",
++            405,
++        ),
++        ("GET", "/api/tasks/abc", vec![host.as_str()], b"", 400),
++        (
++            "POST",
++            "/api/tasks",
++            vec![host.as_str(), "Content-Type: application/json"],
++            b"{",
++            400,
++        ),
++        (
++            "POST",
++            "/api/tasks",
++            vec![host.as_str(), "Content-Type: application/json"],
++            &too_large,
++            413,
++        ),
++        // Another website's page: its own host name, or a form it could post without asking
++        ("GET", "/api/tasks", vec!["Host: evil.example"], b"", 403),
++        (
++            "POST",
++            "/api/tasks",
++            vec![host.as_str(), "Content-Type: text/plain"],
++            br#"{"title": "x"}"#,
++            415,
++        ),
++    ] {
++        let (got, body) = server.send(method, path, &headers, body);
++        assert_eq!(got, status, "{method} {path} {headers:?}: {body}");
++        assert!(body.starts_with("{\"error\":"), "{body}");
++    }
++    assert!(!server.get("/api/tasks").1.contains("\"title\":\"x\""));
++}
+diff --git a/tests/git_costs.rs b/tests/git_costs.rs
+index 6b79e5e..f35e7c5 100644
+--- a/tests/git_costs.rs
++++ b/tests/git_costs.rs
+@@ -2,6 +2,7 @@
+ //! git objects a push adds), never in how long it takes, so the machine's speed can't fail it. The timings are
+ //! measured by hand: `cargo bench --bench sync`.
+ 
++#[path = "common/git.rs"]
+ mod common;
+ 
+ use std::path::Path;
+diff --git a/tests/git_transport.rs b/tests/git_transport.rs
+index 71bff11..d5d3116 100644
+--- a/tests/git_transport.rs
++++ b/tests/git_transport.rs
+@@ -1,6 +1,7 @@
+ //! The git-ref transport on real git (S10): two clones of one bare repository converge, offline edits included; a
+ //! remote ref deleted or rewritten is merged and pushed back; a push another replica beat is pulled and pushed again.
+ 
++#[path = "common/git.rs"]
+ mod common;
+ 
+ use common::{DATA_REF, Scratch, git, transport};
+diff --git a/tests/git_trim.rs b/tests/git_trim.rs
+index 9e2a19e..c608011 100644
+--- a/tests/git_trim.rs
++++ b/tests/git_trim.rs
+@@ -2,6 +2,7 @@
+ //! trim held back by a replica that hasn't pushed since; a replica dropped after its time, whose edit from before the
+ //! trim is refused as too far behind and kept, never lost silently.
+ 
++#[path = "common/git.rs"]
+ mod common;
+ 
+ use std::time::Duration;
+diff --git a/tests/revert.rs b/tests/revert.rs
+index 7f7a2a6..a767bb2 100644
+--- a/tests/revert.rs
++++ b/tests/revert.rs
+@@ -1,6 +1,7 @@
+ //! Going back in time on real git (design §4.5): a replica sets the database back to a tag while another edits the
+ //! same items; both sync and converge, and the revert is undone in turn.
+ 
++#[path = "common/git.rs"]
+ mod common;
+ 
+ use common::{DATA_REF, Scratch, git, transport};

@@ -1688,7 +1688,7 @@
       "description": "The web version of the task manager, as a second Cargo example: `cargo run --example tasks_web -- [--db tasks.sqlite] [--port 8080]`, serving on `127.0.0.1` only.\n\n## Server\n- `examples/tasks_web/main.rs`, with `tiny_http` as a new dev-dependency of `sidedb` (approved by the user: small, synchronous, MIT/Apache); `cargo deny check` passes. It includes the CLI's model (`#[path = \"../tasks/model.rs\"] mod model;`), so both apps read the same database.\n- One store, opened at start; requests handled one at a time.\n\n## API (JSON)\n- `GET /api/tasks?view=inbox|today|upcoming|all&project=&label=&q=`\n- `POST /api/tasks`, `PATCH /api/tasks/<id>`, `POST /api/tasks/<id>/complete`, `POST /api/tasks/<id>/reopen`, `DELETE /api/tasks/<id>`\n- `GET /api/projects`, `POST /api/projects`, `GET /api/labels`\n- Errors as `{\"error\": \"...\"}` with 400 or 404; a body over 64 KiB is refused (413).\n- JSON written and read without a new crate if that stays small, else propose `serde_json` first.\n- `GET /` serves the page (new-4); until then a placeholder.\n\n## Tests\nAn integration test starts the example on a free port and calls each endpoint, the errors included.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [
         "01a27d37-f8bb-7372-9247-b95a0ee4f029"
       ],
@@ -1698,7 +1698,7 @@
         "tests/example_tasks_web.rs"
       ],
       "created_at": "2026-12-16T04:59:09Z",
-      "updated_at": "2026-12-16T09:17:13Z",
+      "updated_at": "2026-12-16T09:26:49Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1715,7 +1715,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "d29137183df59f9b748449200066e5de74b0b2ca",
+      "code_reviews": [
+        {
+          "id": "01a27e2d-06df-7349-ad8c-5495efacc04c",
+          "ref": "CR-21"
+        }
+      ],
+      "review_requested_at": "2026-12-16T09:26:49Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-16T09:26:49Z",
+          "kind": "review",
+          "text": "CR-21: The web task manager server and JSON API",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     },
     {
       "id": "01a27d37-f8bb-7372-9247-b95d784aaf85",
