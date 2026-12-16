@@ -1982,7 +1982,7 @@
       "description": "Implement the reading half of [§4.5](docs/design.md#45-going-back-in-time), asked for in CR-12 c9.\n\n## Change\n- `GitRepository::log(&db, limit) -> Vec<DataCommit>`: commit ID, time, author, message and the item IDs each commit changed, newest first, from one `git log … -z --raw --no-renames <commit> -- items`.\n- `GitRepository::database_at(&db, rev) -> GitDatabase`:\n  - `rev` is a commit ID or a tag name, resolved with `git rev-parse --verify --end-of-options <rev>^{commit}`;\n  - a tag is fetched by name on stdin from the remote source, or resolved in the clone offline, and checked with `git check-ref-format` as `refs/tags/<name>`;\n  - a commit ID must be in the database's history (`git merge-base --is-ancestor`);\n  - the tree must hold `store.json`.\n- `GitRepository::past_state(&db) -> PastState`: every item of the database at that point, each checked as a sync checks it (§5). SDB-33's `revert_to` consumes it.\n- The command (`crates/sidedb-cli`): `sidedb log [--db] [--limit N]` (default 100) and `sidedb export --at <commit or tag>`. Both write nothing.\n- Docs: §4.5 \"as built\", the CLI's README.\n\n## Tests\n- Unit tests with `ScriptedGit` for every case: the log (empty, one, many, the limit, a commit changing many items, a malformed line); `database_at` (a commit in the history, one outside it, a tag remote and offline, a tag without `store.json`, a malformed or option-like `rev`, an unknown one); `past_state` (a refused blob named).\n- CLI unit tests for the new arguments.\n- Integration on real git (`crates/sidedb-cli/tests/command.rs`): three syncs, then `log` and `export --at` the first commit and a tag.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [
         "01a27d53-0daf-72e2-9752-3dda39b48329"
       ],
@@ -1997,7 +1997,7 @@
         "docs/design.md"
       ],
       "created_at": "2026-12-16T06:18:29Z",
-      "updated_at": "2026-12-16T07:38:12Z",
+      "updated_at": "2026-12-16T07:48:44Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -2014,7 +2014,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "521820d46947ecc0c37917d44a809c0b0e56048b",
+      "code_reviews": [
+        {
+          "id": "01a27dd3-392d-777a-bba5-f19991051d1e",
+          "ref": "CR-14"
+        }
+      ],
+      "review_requested_at": "2026-12-16T07:48:44Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-16T07:48:44Z",
+          "kind": "review",
+          "text": "CR-14: Going back in time: log, database_at, past_state, and the CLI",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     },
     {
       "id": "01a27d80-978e-7390-96d2-7ccb8741ade6",
