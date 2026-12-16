@@ -1,0 +1,97 @@
+{
+  "number": 1,
+  "kind": {
+    "kind": "range",
+    "base": "fbf40d447007392fb7ad1ea1dd0f51cf921ebc5a",
+    "head": "9b7fc065870b84fea35be5840140afc93a7f23ad"
+  },
+  "files": [
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/main.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/change.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/error.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/history.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/lib.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/schema.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/db.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/merge_props.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/migrate.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/revert.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/revert/tests.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/sync/git/repository.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/revert.rs",
+      "status": "added",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T09:01:59Z"
+}
