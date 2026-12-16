@@ -1,0 +1,196 @@
+diff --git a/docs/design.md b/docs/design.md
+index 0ea35fa..432f8ed 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -368,11 +368,11 @@ A replica keeps every item's document locally (§4.1). Sync with a transport is:
+    writes (§3.3), runs the derived-data hook, and updates the index.
+ 3. **Push:** send every item whose local version has changes the remote lacks.
+ 
+-**Made to run often, in the background.** A write never waits for a sync: it is local, and syncing is the
+-application's to schedule (atm: every minute by default, and soon after a write). So a sync with nothing new must be
+-cheap: the git transport asks the remote for its ref's commit first and stops there when it's the one last merged, and
+-pushes only when there are local changes. A sync that fails (offline, rejected) leaves the replica as it was, and the
+-next one picks up.
++**Made to run often, in the background.** A write never waits for a sync: it is local. When to sync was the
++application's to schedule until SDB-34; sidedb now schedules it inside `Store::changes` (§3.5), and `sync` stays for a
++sync right now. Either way a sync with nothing new must be cheap: the git transport asks the remote for its ref's
++commit first and stops there when it's the one last merged, and pushes only when there are local changes. A sync that
++fails (offline, rejected) leaves the replica as it was, and the next one picks up.
+ 
+ ### 3.2 The git-ref transport
+ 
+@@ -467,6 +467,144 @@ A Loro peer ID is a random 64-bit number. Two writers sharing one corrupts a doc
+ fresh random peer ID: never stored, never shared. Many short-lived peers make each document's version vector longer,
+ which history trimming (§4.2) shortens.
+ 
++### 3.5 What changed, and when to sync
++
++Every application needs two things sidedb didn't give it before SDB-34: to learn what changed (a page to redraw, a
++command's "3 new since you last looked"), and a schedule for syncing (every so often, soon after a write, backing off
++while offline). Each would rebuild both. **One call does both, for every application:**
++
++```rust
++let mut since = Since::Now;
++loop {
++    let changes = store.changes(since, Duration::from_secs(30))?; // returns early when something changes
++    for item in &changes.items { redraw(item.id); }
++    show(&changes.sync); // last sync, offline, conflicts
++    since = Since::After(changes.cursor);
++}
++```
++
++- **`Store::changes(&mut self, since: Since, timeout: Duration) -> Result<Changes>`** returns as soon as something
++  changed after `since`, or when `timeout` has passed. Inside, it syncs whenever the policy says one is due, and waits
++  in between.
++- **A short-lived command calls it with a timeout of zero:** it syncs if one is due and returns at once. With a zero
++  timeout, a write this store made and hasn't pushed counts as due at once (the delay after a write is for a process
++  that stays), so a command pushes its own write before it exits: one push per writing command, what a person running
++  it expects. A command that ran in the last minute and wrote nothing costs nothing.
++- **A long-running application** calls it in a loop with a real timeout, on a thread of its choosing (or once per
++  request). **sidedb starts no threads:** no `spawn`, no `stop`, no channel lifetimes. One store waits, so a server
++  opens a second `Store` on the same file for its writes; the waiting one sees them (below).
++- **The transport and the policy are the store's:** `Store::sync_through(transport, policy)` attaches them once, so
++  `changes(since, timeout)` needs nothing else. A store without one syncs nothing and reports local changes only,
++  which is also what a store opened read-only does. `Store::sync(transport)` stays for a sync right now, with the full
++  `SyncReport`; its merges are in the change log too.
++  - *Not chosen:* the transport as an argument of every call. A loop passes the same one each time, and a store that
++    holds it can tell `SyncStatus` which remote it's about.
++
++**`Since` and the cursor.**
++- **`Since::Now`:** nothing from before this call. A command that doesn't keep a cursor uses it, and gets what its own
++  sync brought.
++- **`Since::After(cursor)`:** everything after the cursor a call returned.
++- **`Cursor` is opaque:** this store file's replica ID and a sequence number, raised by every write, merge, migration
++  and resolve, in the file. It is never a git commit ID: a local write has no commit until the next push, the folder
++  transport has no commits, and one sync is many steps (a pull, merges, a migration, a push). It reads and writes as
++  text (`Display`, `FromStr`), for a command that keeps it between runs; a cursor from another store file reads as
++  `complete: false`.
++
++**What a call returns.**
++
++```rust
++pub struct Changes {
++    pub cursor: Cursor,
++    pub items: Vec<ItemChange>,     // each item that changed, once, by its latest change
++    pub refused: Vec<RefusedItem>,  // what a sync refused since `since`, and why
++    pub complete: bool,             // false: `since` is older than the log keeps; read everything again
++    pub sync: SyncStatus,
++}
++
++pub struct ItemChange {
++    pub id: ItemId,
++    pub kind: Kind,
++    pub deleted: bool,
++    pub sources: Vec<ChangeSource>,            // Write, Pull, Migration, Resolve: each once, latest first
++    pub concurrent_writes: Vec<ConcurrentWrite>, // §3.3, from the merges since `since`
++}
++
++pub struct SyncStatus {
++    pub last_success: Option<i64>,          // ms
++    pub last_failure: Option<SyncFailure>,  // when, and what: offline, rejected, refused by the remote
++    pub failures: u32,                      // in a row; the backoff follows it
++    pub next_due: Option<i64>,              // ms; None without a transport
++    pub pending_writes: bool,               // this file has writes no sync has pushed
++    pub last_commit: Option<String>,        // the remote's commit, with the git transport
++}
++```
++
++- **IDs, not contents:** the application calls `get` for what it shows. An item may change again before it reads it,
++  and contents would make a big sync's answer big.
++- **One entry per item:** what to redraw, not every step. `sources` still says where a change came from, so a page can
++  mark what came from elsewhere.
++- **Conflicts belong to the item:** concurrent writes are kept in the log with the merge that found them, so a store
++  that only waits sees conflicts from a sync another process ran on the same file.
++- **A failed sync doesn't fail the call:** a `TransportError` (offline, a rejected push, a remote refusing) is recorded
++  in `sync.last_failure`, and local changes are still returned. Only the store's own errors are `Err` (SQLite, a
++  malformed document, a store a later Loro wrote, a migration failing).
++- **When a call returns early:** when the log has an entry after `since` (a refusal included), or when syncing starts
++  or stops failing (offline, back online), so a status line follows it. A sync with nothing new returns nothing early.
++- `last_commit` is in the status, not the cursor: a page can show it, and link it to `sidedb log` or
++  `GitRepository::database_at` (§4.5).
++
++**The change log.** Two tables in the store file, written in the same transaction as the change they record:
++- `change_log(seq INTEGER PRIMARY KEY AUTOINCREMENT, item, kind, deleted, source, time)`: a row per item a write,
++  a merge, a migration or a resolve wrote, and a row per refusal (`source` refused, with its reason). `AUTOINCREMENT`,
++  so a number is never used twice, also after rows are trimmed.
++- `change_conflicts(seq, field, ours, theirs, kept)`: the concurrent writes a merge found, against the merge's row.
++- Written where the documents are (`db::write` gets the source): nothing writes an item without its row.
++- **Bounded:** past 10,000 rows, a write drops the oldest. A cursor older than the oldest row kept may have missed
++  changes, so it gets what the log has and `complete: false`, and the application reads everything again. A row is
++  small (an ID, a kind, a number), so 10,000 are under a megabyte.
++
++**Seeing another process's writes.** The waiting store checks, every 100 ms while it waits, SQLite's
++`PRAGMA data_version`, which changes when another connection commits to the file, and reads the log only when it has.
++One pragma is a few microseconds, with no file watching and no new dependency. Its own writes it knows.
++
++**The policy.**
++
++```rust
++SyncPolicy::default()                    // every 60 s; 5 s after a write; backoff from 60 s to 15 min; jitter 10%
++    .every(Duration::from_secs(60))      // at least 5 s
++    .after_write(Duration::from_secs(5)) // at most the interval
++    .backoff_cap(Duration::from_secs(900)) // at least the interval
++```
++
++- **Due when:** no sync has run; or the interval has passed since the last attempt; or a write is pending and its delay
++  has passed (zero for a zero timeout, above). After failures in a row, the interval doubles per failure up to the cap,
++  and a pending write waits for it too: an offline command doesn't try at every run.
++- **Jitter** spreads replicas that started together: each wait is lengthened by up to 10%, by a fraction derived from
++  the replica ID and the attempt number, not drawn at random, so tests know it and no RNG is needed.
++- **Its state is in the store file,** in a one-row table `sync_state` (last attempt, last success, last failure and its
++  kind, failures in a row, the oldest pending write's time, the last commit), so every process on the file shares one
++  schedule. A sync starts only after a process takes it in an immediate transaction (the last attempt still the one it
++  read): two processes finding it due at once make one sync, not two.
++- An invalid policy (an interval under 5 s, a write delay over the interval, a cap under it) is refused when it's
++  attached, with `Error::InvalidPolicy`.
++
++**Upgrading a store file:** the three tables come with store format 3; opening a format 2 file creates them, empty,
++and its first call is `complete: true` from `Since::Now`, as for a new file. A format 3 file is refused by an older
++sidedb (`NewerStoreFormat`), as every format change is: an older one would write without logging.
++
++**What stays with the application:** which transport, its credentials, whether to sync at all (no `sync_through`:
++an offline mode), what to do with conflicts (the hook's `resolve`, §3.3, or the person), and which thread waits.
++
++**Tests** (SDB-35, SDB-36): time only through the `Clock`, whose `sleep` the fake clock turns into moving its time, so
++a wait of a minute runs instantly and a test steps through it; no sleeps and no time asserted. A fake transport fails
++or succeeds on cue. Unit cases: each due rule, backoff and its cap, jitter's bounds, two stores on one file taking one
++sync, each source, one entry per item, conflicts seen by another store, a refusal, `Since::Now`, a cursor past the
++log's bound or from another file, an early return for a write, for another store's write and for going offline,
++the timeout. An integration test: two stores on one file in two threads, one waiting, one writing, with the folder
++transport, waiting on what `changes` returns, never on time.
++
++**Untrusted input (§5):** nothing new is read from a remote; the log records what the merge already checked.
++
+ ## 4. Storage and keeping it small
+ 
+ ### 4.1 Local
+@@ -488,6 +626,7 @@ worktree), under the application's folder (atm: `.git/atm/items.sqlite`).
+ a write is one transaction that also updates the index, so the two can never disagree. Files per item (A, B) cost the
+ most on Windows. D makes every command pay for git processes, and applications like atm run many short commands.
+ 
++- **The change log and the sync schedule** (§3.5) are tables in the same file, written in the same transactions.
+ - **With the git transport, the ref is the shared record:** the SQLite file holds what the last sync merged plus the
+   changes not yet pushed (S10 dropped the plan to commit each write to a local ref: two records to keep in step, for
+   nothing a sync needs). It isn't in the working tree, and is never committed.
+@@ -799,7 +938,9 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
+   `GitRepository` with `databases` and `export`, which read a git ref's database without a store (§4.4). And
+   (SDB-28, SDB-29) `KindSchema::version` and `writable_from`, `Hook::migrate`, `Item::schema_version`, `Commit::schema_version`, and the
+   errors `NewerItem` and `MigrationWrite` (§2.6). And (SDB-32, SDB-33) `GitRepository::log`, `database_at` and
+-  `past_state`, `Store::revert_to` and `revert_item`, and `Commit::id` (§4.5).
++  `past_state`, `Store::revert_to` and `revert_item`, and `Commit::id` (§4.5). And (SDB-35, SDB-36)
++  `Store::changes`, `sync_through`, `SyncPolicy`, `Since`, `Cursor`, `Changes`, `ItemChange`, `ChangeSource` and
++  `SyncStatus` (§3.5).
+ - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
+ 
+ ## 7. Implementation, in order
+@@ -853,6 +994,10 @@ flowchart LR
+    GitHub repositories use the name (`Viesha/sidedb`, last changed 2022, and `Parkchansik/sideDb`, 2023).
+ 2. **One document per item** (§2.1, CR-422).
+ 3. **The index:** SQLite with FTS5 (§2.4, CR-422).
++4. **What changed, and when to sync** (§3.5; Hakan, in chat on 2026-12-16): sidedb schedules syncs, inside one
++   long-polling call every application uses, short-lived or not, with no thread of its own. `Since::Now`, an opaque
++   cursor, and the remote's commit reported beside it, never as it. Replaces "syncing is the application's to
++   schedule" (§3.1).
+ 
+ What sidedb's first ADR, in its own repository, records:
+ - sidedb's model (§2) and its sync (§3), with Loro as the merge.

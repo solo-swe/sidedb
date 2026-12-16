@@ -1,0 +1,17 @@
+{
+  "number": 1,
+  "kind": {
+    "kind": "range",
+    "base": "90c62dd75ed381f7fc7d496531585fdc78ac14f6",
+    "head": "b8061f07a00870cb75130023b69be25435535add"
+  },
+  "files": [
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T08:17:25Z"
+}
