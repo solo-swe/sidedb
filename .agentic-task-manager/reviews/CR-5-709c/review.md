@@ -2,12 +2,12 @@
 id = "01a27c97-dc03-723e-a10f-6e0e9c81709c"
 number = 5
 title = "SDB-17: git sync tests over Docker Compose, and a push race fix"
-status = "open"
+status = "approved"
 tasks = ["SDB-17"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T02:04:16Z
-updated = 2026-12-16T02:04:16Z
+updated = 2026-12-16T04:05:44Z
 +++
 
 Git push, pull and merge between replicas on separate machines, through a git server, over Docker Compose. It found a real bug in the git transport, fixed here.

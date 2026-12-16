@@ -973,14 +973,14 @@
       "description": "Push, pull and merge between replicas on separate machines, through a git server, as they will be used.\n\n## Change\nA compose setup in `tests/compose/`: a git server container (a bare repository served over the network) and three client containers, each a replica with its own clone and store, driven by a small test program.\n\n## Limits\nThe machine is shared with other projects. All the containers together get at most 4 CPUs (a `cpus` limit on each, adding up to 4 or less), and the setup never runs while a test VM (SDB-12, SDB-18) does. Everything is torn down after the run.\n\n## Cases\n- Simultaneous pushes from all three: conflicts, retries, and every replica converging.\n- Offline edits on one replica, merged when it comes back.\n- The remote data ref rewritten, or deleted.\n- Trimming with a replica that stays away, and its old edit refused as too far behind.\n- A push the server refuses.\n- The server going down in the middle of a sync, and the next sync recovering.\n\n## Done when\n`cargo make compose-test` runs every case and passes.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [],
       "files": [
         "tests/compose/",
         "Makefile.toml"
       ],
       "created_at": "2026-12-16T00:30:43Z",
-      "updated_at": "2026-12-16T02:04:16Z",
+      "updated_at": "2026-12-16T04:05:50Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1018,6 +1018,18 @@
           "kind": "review",
           "text": "CR-5: SDB-17: git sync tests over Docker Compose, and a push race fix",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-16T04:05:44Z",
+          "kind": "note",
+          "text": "Approved: in CR-5 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-16T04:05:50Z",
+          "kind": "outcome",
+          "text": "Approved in CR-5. Push, pull and merge between three replicas through a git server in Docker Compose, six cases, and the server-side push race treated as a conflict.",
+          "by": "claude:dfa9ff76"
         }
       ],
       "started_at": "2026-12-16T01:35:19Z",
@@ -1034,7 +1046,19 @@
         }
       ],
       "review_requested_at": "2026-12-16T02:04:16Z",
-      "review_state": "waiting"
+      "reviews": [
+        {
+          "from": "2026-12-16T02:04:16Z",
+          "to": "2026-12-16T04:05:44Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-16T04:05:50Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27c42-3574-7555-8048-91b0b13eadc1",
