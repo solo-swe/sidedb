@@ -5,7 +5,7 @@
     "description": "A local-first item store synced with Loro CRDTs over git refs",
     "key": "SDB",
     "format": 2,
-    "next_number": 22,
+    "next_number": 27,
     "id": "820732ab",
     "repository": "https://github.com/solo-swe/sidedb",
     "sprints": [
@@ -1292,7 +1292,7 @@
       "description": "Publish sidedb 0.1.0 and sidedb-cli 0.1.0, split out of SDB-11 (whose work, export, history and the docs, is done).\n\n## Steps\n1. Check that no commit to be pushed mentions Claude or an AI session (`git log origin/main..HEAD -i --grep=claude`); stop if one does.\n2. Push `main`, with the user's approval.\n3. Wait for CI to pass on Linux, macOS and Windows.\n4. With the user's approval: `cargo publish --dry-run -p sidedb`, then `cargo publish -p sidedb`; then the same for `sidedb-cli`, which depends on the published `sidedb`.\n\n## Done when\nBoth crates are on crates.io, with the maintainer's approval. Publishing can't be undone (a version can only be yanked).\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "todo",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a588b913193e",
         "01a27c42-3574-7555-8048-91aa7bd909e6",
@@ -1302,14 +1302,19 @@
         "01a27c42-3574-7555-8048-91ae500a8f0f",
         "01a27c42-3574-7555-8048-91af6d9cfccd",
         "01a27c4d-f487-7709-8915-c60b3e5eb84b",
-        "01a27c56-17ee-77f0-b9c8-703ff61af029"
+        "01a27c56-17ee-77f0-b9c8-703ff61af029",
+        "01a27d37-f8bb-7372-9247-b95a0ee4f029",
+        "01a27d37-f8bb-7372-9247-b95b17fc9201",
+        "01a27d37-f8bb-7372-9247-b95c19dc4be9",
+        "01a27d37-f8bb-7372-9247-b95d784aaf85",
+        "01a27d37-f8bb-7372-9247-b95e18221b8a"
       ],
       "files": [
         "Cargo.toml",
         "crates/sidedb-cli/Cargo.toml"
       ],
       "created_at": "2026-12-16T00:32:17Z",
-      "updated_at": "2026-12-16T04:42:08Z",
+      "updated_at": "2026-12-16T04:59:18Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1321,12 +1326,21 @@
       "sprint": "0.1",
       "review": "async",
       "number": 19,
-      "started_at": "2026-12-16T04:42:08Z",
-      "started_by": "claude:dfa9ff76",
-      "started_by_person": {
-        "name": "Hakan Serce",
-        "email": "hakanserce@gmail.com"
-      }
+      "attempts": [
+        {
+          "from": "2026-12-16T04:42:08Z",
+          "to": "2026-12-16T04:59:18Z",
+          "by": "claude:dfa9ff76"
+        }
+      ],
+      "notes": [
+        {
+          "at": "2026-12-16T04:59:18Z",
+          "kind": "handoff",
+          "text": "Nothing pushed or published. Commit check clean (52 commits), sidedb dry run passes. Now waits on the example apps, SDB-22 to SDB-26, which the user tries before the release.",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     },
     {
       "id": "01a27c4d-f487-7709-8915-c60b3e5eb84b",
@@ -1492,6 +1506,173 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       }
+    },
+    {
+      "id": "01a27d37-f8bb-7372-9247-b95a0ee4f029",
+      "name": "Example: the task manager's model and CLI",
+      "type": "feature",
+      "priority": "P1",
+      "labels": [
+        "examples"
+      ],
+      "description": "A task manager on sidedb, as a Cargo example of the lib (`cargo run --example tasks -- <command>`). The user tries it before the 0.1 release, so it should show the library at its best: the schema, links, a hook, search, history and sync.\n\n## Layout\n- `examples/tasks/main.rs`: the CLI (clap, anyhow: the Rust guide). `examples/tasks/model.rs`: the schema, the hook and the queries, shared with the web example (`examples/tasks_web/`, which includes it with `#[path]`).\n- `clap` and `anyhow` become dev-dependencies of `sidedb` (both already approved). Keep `examples/` out of the published package (check `include` in `Cargo.toml`; `cargo publish --dry-run` still passes).\n\n## The model\n- Kind `task`: `title` (scalar, searched), `description` (text, searched), `project` (scalar, indexed), `priority` (scalar 1 to 4, indexed), `due` (scalar date `YYYY-MM-DD`, indexed), `done` (scalar bool, indexed), `labels` (list); link `subtask_of` to a task.\n- Kind `project`: `name`, `color`.\n- A hook derives `open_subtasks` for a task (its subtasks not done) and an event when it's completed.\n\n## Commands\n`--db <file>` (default `tasks.sqlite`) on every command.\n- `add <title> [--project P] [--priority N] [--due DATE] [--label L]... [--parent ID] [--description TEXT]`, prints the new ID\n- `list [--project P] [--label L] [--priority N] [--due today|overdue|DATE] [--all]` (open tasks by default; `--all` includes completed), one line each: short ID, priority, due, title, labels\n- `find <words>`: full-text search\n- `show <ID>`: every field, subtasks, open subtasks count\n- `update <ID> [--title] [--project] [--priority] [--due] [--add-label] [--remove-label] [--description]`\n- `complete <ID>`, `reopen <ID>`, `remove <ID>`, `restore <ID>`\n- `projects` (with open task counts), `project-add <name> [--color]`, `labels`\n- `history <ID>`: the item's commits\n- `sync --git <clone> [--remote origin] [--ref refs/tasks/data]` or `sync --folder <dir>`: prints the sync report (pulled, pushed, concurrent writes, refused)\n- An ID may be given by a unique prefix of at least 8 characters, as `list` prints it; an ambiguous or unknown one fails, saying so.\n\n## Tests\nUnit tests in the example for what isn't glue (ID prefix matching, date filters, line formatting, the hook), run by `cargo test --examples`, which `cargo make unit` should include. Whole-command runs are new-2's integration test.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "examples/tasks/main.rs",
+        "examples/tasks/model.rs",
+        "Cargo.toml",
+        "Makefile.toml"
+      ],
+      "created_at": "2026-12-16T04:59:09Z",
+      "updated_at": "2026-12-16T04:59:09Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-16T04:59:09Z"
+        }
+      ],
+      "sprint": "0.1",
+      "review": "async",
+      "number": 22
+    },
+    {
+      "id": "01a27d37-f8bb-7372-9247-b95b17fc9201",
+      "name": "Example: a seed script for the task manager, and its end-to-end test",
+      "type": "feature",
+      "priority": "P1",
+      "labels": [
+        "examples"
+      ],
+      "description": "A script that creates a database to try the task manager with: `examples/tasks/seed.sh [file]` (default `tasks.sqlite`, refusing to overwrite an existing file).\n\n## What it creates\nIt builds the example once (`cargo build --example tasks`) and runs the built binary, so it takes seconds:\n- 3 projects (e.g. Home, Work, Side project) with colors;\n- about 25 tasks across them and the inbox (no project), with priorities 1 to 4, labels, descriptions on some;\n- due dates relative to the day it runs: some overdue, some today, some in the next two weeks, some none;\n- a few completed, one removed, and a task with three subtasks, one done.\n\nPOSIX `sh` (runs on Linux, macOS and Git Bash on Windows); dates computed without GNU-only `date` flags.\n\n## Test\nAn integration test (`tests/example_tasks.rs`) runs the built example binary through a whole session in a folder of its own: add, list with each filter, find, show, update, complete, reopen, remove, restore, projects, labels, history, and a sync between two databases through a folder. Within the integration budget (SDB-20). The script itself isn't run by CI.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27d37-f8bb-7372-9247-b95a0ee4f029"
+      ],
+      "files": [
+        "examples/tasks/seed.sh",
+        "tests/example_tasks.rs"
+      ],
+      "created_at": "2026-12-16T04:59:09Z",
+      "updated_at": "2026-12-16T04:59:09Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-16T04:59:09Z"
+        }
+      ],
+      "sprint": "0.1",
+      "review": "async",
+      "number": 23
+    },
+    {
+      "id": "01a27d37-f8bb-7372-9247-b95c19dc4be9",
+      "name": "Example: the task manager as a web app, its server and JSON API",
+      "type": "feature",
+      "priority": "P1",
+      "labels": [
+        "examples"
+      ],
+      "description": "The web version of the task manager, as a second Cargo example: `cargo run --example tasks_web -- [--db tasks.sqlite] [--port 8080]`, serving on `127.0.0.1` only.\n\n## Server\n- `examples/tasks_web/main.rs`, with `tiny_http` as a new dev-dependency of `sidedb` (approved by the user: small, synchronous, MIT/Apache); `cargo deny check` passes. It includes the CLI's model (`#[path = \"../tasks/model.rs\"] mod model;`), so both apps read the same database.\n- One store, opened at start; requests handled one at a time.\n\n## API (JSON)\n- `GET /api/tasks?view=inbox|today|upcoming|all&project=&label=&q=`\n- `POST /api/tasks`, `PATCH /api/tasks/<id>`, `POST /api/tasks/<id>/complete`, `POST /api/tasks/<id>/reopen`, `DELETE /api/tasks/<id>`\n- `GET /api/projects`, `POST /api/projects`, `GET /api/labels`\n- Errors as `{\"error\": \"...\"}` with 400 or 404; a body over 64 KiB is refused (413).\n- JSON written and read without a new crate if that stays small, else propose `serde_json` first.\n- `GET /` serves the page (new-4); until then a placeholder.\n\n## Tests\nAn integration test starts the example on a free port and calls each endpoint, the errors included.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27d37-f8bb-7372-9247-b95a0ee4f029"
+      ],
+      "files": [
+        "examples/tasks_web/main.rs",
+        "Cargo.toml",
+        "tests/example_tasks_web.rs"
+      ],
+      "created_at": "2026-12-16T04:59:09Z",
+      "updated_at": "2026-12-16T04:59:09Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-16T04:59:09Z"
+        }
+      ],
+      "sprint": "0.1",
+      "review": "async",
+      "number": 24
+    },
+    {
+      "id": "01a27d37-f8bb-7372-9247-b95d784aaf85",
+      "name": "Example: the web app's page, a two-pane task manager",
+      "type": "feature",
+      "priority": "P1",
+      "labels": [
+        "examples"
+      ],
+      "description": "The page the web example serves: one HTML file with its CSS and JavaScript, embedded with `include_str!`, no frontend build and nothing loaded from the network.\n\n## Layout\n```wireframe\n+------------------+---------------------------------------------+\n| [search]         | Today                                       |\n| Inbox        4   | [+ Add a task...........................]   |\n| Today        3   | ( ) Pay rent            p1  Today   #home   |\n| Upcoming         | ( ) Review PR           p2  Today   #work   |\n|                  |     2 of 3 subtasks open                    |\n| Projects         | ( ) Call the bank       p3  Tomorrow        |\n|  * Home          |                                             |\n|  * Work          |                                             |\n| Labels           |                                             |\n+------------------+---------------------------------------------+\n```\n- Sidebar: search, Inbox, Today (overdue included), Upcoming (grouped by day), projects with their colors and counts, labels.\n- Main pane: the view's title, a quick-add bar (title, then optional `p1`-`p4`, `#project`, `@label`, `today`/`tomorrow`/a date parsed from the text), tasks with a round checkbox colored by priority, due date, project and labels, subtasks indented.\n- Clicking a task opens an edit panel: title, description, project, priority, due, labels, subtasks; delete.\n- Completing a task strikes it out briefly, then removes it from the view, with an undo.\n\n## Look\nA calm, light theme with one accent color, rounded checkboxes and generous spacing, in the spirit of popular to-do apps, but an original design: its own name for the app, its own palette and icons (inline SVG drawn here), no other product's name, logo or assets. Keyboard: `q` focuses quick add, `/` search, `Esc` closes the panel. Works at phone width (the sidebar collapses).\n\n## Tests\nThe quick-add parser is unit-tested where it lives if it is in Rust, or in a small JS test run by the integration test through the API's behavior. The page is checked by hand by the user.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27d37-f8bb-7372-9247-b95c19dc4be9"
+      ],
+      "files": [
+        "examples/tasks_web/page.html",
+        "examples/tasks_web/main.rs"
+      ],
+      "created_at": "2026-12-16T04:59:09Z",
+      "updated_at": "2026-12-16T04:59:09Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-16T04:59:09Z"
+        }
+      ],
+      "sprint": "0.1",
+      "review": "async",
+      "number": 25
+    },
+    {
+      "id": "01a27d37-f8bb-7372-9247-b95e18221b8a",
+      "name": "Example: how to try the task manager, in its README",
+      "type": "docs",
+      "priority": "P1",
+      "labels": [
+        "examples"
+      ],
+      "description": "`examples/tasks/README.md`: what the two examples show of sidedb (the schema, links, the hook, search, history, sync), then how to try them:\n1. `examples/tasks/seed.sh` for a demo database;\n2. the CLI's commands, with sample output;\n3. the web app: `cargo run --example tasks_web`, then the browser at `http://127.0.0.1:8080`;\n4. syncing two databases through a git ref (two clones of a bare repository) and through a folder, with a concurrent edit and what the sync reports.\n\nA line in the main `README.md` points to it. The user tries both apps from this README before the 0.1 release (SDB-19).",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a27d37-f8bb-7372-9247-b95b17fc9201",
+        "01a27d37-f8bb-7372-9247-b95d784aaf85"
+      ],
+      "files": [
+        "examples/tasks/README.md",
+        "README.md"
+      ],
+      "created_at": "2026-12-16T04:59:09Z",
+      "updated_at": "2026-12-16T04:59:09Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-16T04:59:09Z"
+        }
+      ],
+      "sprint": "0.1",
+      "review": "async",
+      "number": 26
     }
   ]
 }
