@@ -1,0 +1,2 @@
+# The VM's SSH key, known hosts and the files vm.sh mounts
+.state/

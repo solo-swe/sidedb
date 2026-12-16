@@ -45,6 +45,12 @@ From the repository root:
 - `cargo make fuzz` fuzzes the import, 5 minutes a target (`FUZZ_SECONDS` sets it; by hand, never over 15 minutes);
   it needs a nightly toolchain and cargo-fuzz. `cargo make deny-fuzz` checks the fuzz crate's dependencies
 - `cargo publish --dry-run` before a release; publishing is the maintainer's to approve
+- `ci/windows/vm.sh up`, `wait`, `check`, `down`: `cargo make check` on Windows, in this project's own
+  [dockur/windows](https://github.com/dockur/windows) VM (Windows 11 LTSC). It needs KVM and access to Docker, and
+  about 40 GB of disk, kept in `~/.local/share/sidedb-windows`. The first `up` downloads and installs Windows and the
+  build tools, an hour or more (watch it at http://127.0.0.1:18006); later starts take a minute. The machine is
+  shared: the VM gets 4 CPUs, `up` refuses while another `sidedb-*` container runs, and `down` stops it when the
+  checks end
 
 ## Testing conventions
 - **Unit or integration.** A unit test tests its unit alone: what it integrates with (git, the clock, the file system

@@ -1,0 +1,33 @@
+# sidedb's own Windows VM (dockur/windows), for running `cargo make check` on Windows before CI does.
+# Started and used through ci/windows/vm.sh, never alone: it creates the files this mounts.
+#
+# The machine is shared with other projects: the VM gets 4 CPUs at most, and vm.sh refuses to start it while
+# sidedb's macOS VM or compose tests run. Its ports listen on 127.0.0.1 only.
+name: sidedb-windows
+
+services:
+  windows:
+    image: dockurr/windows
+    container_name: sidedb-windows
+    environment:
+      VERSION: "11l" # Windows 11 LTSC: the smallest current download (4.7 GB), no Store apps
+      CPU_CORES: "4"
+      RAM_SIZE: "8G"
+      DISK_SIZE: "96G" # sparse: it takes on the host what Windows writes
+      USERNAME: "sidedb"
+      PASSWORD: "${SIDEDB_WINDOWS_PASSWORD:-sidedb}" # for RDP or the web viewer; vm.sh logs in with a key
+    devices:
+      - /dev/kvm
+      - /dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    ports:
+      - "127.0.0.1:18006:8006" # the web viewer, to watch the install
+      - "127.0.0.1:13389:3389/tcp" # RDP
+      - "127.0.0.1:12222:22/tcp" # SSH, which install.ps1 sets up
+    volumes:
+      - "${SIDEDB_WINDOWS_STORAGE:?run through ci/windows/vm.sh}:/storage"
+      - "./.state/oem:/oem:ro" # install.bat runs at the end of the unattended install
+      - "../..:/shared:ro" # the repository, \\host.lan\Data in Windows; check.ps1 copies it before building
+    restart: "no"
+    stop_grace_period: 2m
