@@ -2,12 +2,12 @@
 id = "01a27e2d-06df-7349-ad8c-5495efacc04c"
 number = 21
 title = "The web task manager server and JSON API"
-status = "open"
+status = "approved"
 tasks = ["SDB-24"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T09:26:49Z
-updated = 2026-12-16T09:26:49Z
+updated = 2026-12-16T09:30:59Z
 +++
 
 # SDB-24: the web task manager's server and JSON API
