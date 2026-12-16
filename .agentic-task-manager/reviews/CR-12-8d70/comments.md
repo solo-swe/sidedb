@@ -86,3 +86,37 @@
     - Nothing else changes. The re-migration in a merge already handles edits from older writers.
 
     Should I add `writable_from` to §2.6, with scenarios 2 and 3 as the design's worked examples? My view: without it, every schema change forces everyone to upgrade at once, which works against the reason for syncing local copies in the first place.
+    - **Hakan Serce** · 2026-12-16T05:51:08Z · c3
+      How will writable_from protect  an old version from updating a record and loosing all the fields they are not aware of?
+      - **claude:dfa9ff76** · 2026-12-16T05:51:46Z · c4
+        `writable_from` isn't what protects fields an older app doesn't know. sidedb's write model already does that, and it holds with or without this design.
+
+        **Why an old app can't drop fields it doesn't know**
+        - A `put` never replaces a record. A `Change` is a list of operations on the item's Loro document: set this field, unset that one, add this link, insert this text. Fields the change doesn't name aren't touched, whether or not the writer's schema knows them.
+        - There is no "save the whole record" operation in the API. So v1, when it updates task X, writes `title`, and the `in_project` link or the `estimate` field v2 added stays as it was.
+        - An old app can't write a field it doesn't know either: `put` refuses it with `UnknownField`.
+        - This is tested today, in `src/store/tests.rs`, `fields_a_newer_schema_wrote_are_carried_through`. An older app renames an item that a newer app gave `estimate` (a scalar) and `log` (text). After the sync, the newer app still has both, and the older app was refused when it tried to set `estimate`.
+        - The design's §2.3 rule ("an unknown field … is kept and carried through, never dropped") is that test.
+
+        **What `writable_from` is for: fields both versions know, whose meaning changed**
+        The real risk with an older writer isn't loss. It's a write that is valid in v1's terms and wrong in v2's:
+        - v2 keeps the field `due` but writes it as a number. v1 writes `"2026-12-20"` into it.
+        - v2 moves the project to a link. v1 sets `project`, which v2 no longer reads.
+
+        `writable_from(1)` is the application's promise that v2 can absorb v1's writes. Either v2 didn't change the meaning of any field v1 writes, or v2's step repairs a v1-shaped write when it runs again (the `project` case: the step turns the leftover field into the link). Without that promise, which is the default, v1 is refused (`NewerItem`) and can't make such a write at all.
+
+        **One way an app can still lose data, and why sidedb can't stop it**
+        A scalar holding a whole object or list is one value, last writer wins. The task example's `labels` is one: a list held in one scalar, so that a label can be removed. If v2 starts storing more inside that value (say `{"name": …, "color": …}` per label) and v1 rewrites the list, v1's write replaces it and drops what v2 added.
+        - To sidedb that is an ordinary write to a field v1 knows.
+        - The rule for applications: new data goes into new fields, never inside a value an older version rewrites. A version that breaks this rule must not declare `writable_from` an older one.
+        - I'll put this rule in §2.6, next to the step rules.
+
+        **What sidedb checks, and what it can't**
+        - Checked: a v1 write only names fields in v1's schema, with v1's types. Fields v1 doesn't know are never touched. With the strict default, v1 can't write a v2 item at all.
+        - Not checked: whether v2 still understands v1's writes. That depends on what the fields mean, which sidedb doesn't know, so it stays the application's declaration. Strict is the default, so forgetting to declare anything is safe.
+
+        **Tests** (added to SDB-30's plan):
+        - Property tests: mixed-version replicas where v1 edits items that v2 has extended; after convergence, every field v2 wrote is still there.
+        - A unit test for each refusal: v1 against a v2 item with no `writable_from` (refused), with `writable_from(1)` (allowed), and with `writable_from(2)` against a v1 writer (refused).
+
+        If that answers it, I'll add `writable_from`, the "new data in new fields" rule and scenarios 2 and 3 to §2.6, and start round 2.
