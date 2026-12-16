@@ -5,15 +5,37 @@
 > **0.1, the first release.** Until 1.0 a minor release may change the API; data written by any release stays
 > readable by every later one.
 
-sidedb stores **items**: each has an ID, a kind, key/value fields and links to other items. Every item is a Loro
-document, so its history is kept and two replicas' changes merge, text character by character. A local SQLite index
-(with FTS5 search) answers lists, filters, link lookups and full-text search without loading every item, and derived
-data is computed by the application's own rules after every change and merge. Replicas push, pull and merge through a
-transport: a **git ref** first, so a repository's data travels with it without ever being in its working tree (and
-without branches, pull requests or CI runs), and a folder second, for tests and replicas sharing a disk.
+sidedb stores **items**: each has an ID, a kind, key/value fields and links to other items. Replicas work offline,
+then push, pull and merge through a git ref or a shared folder.
 
-What that gives an application: no archive (50,000 settled items cost what their index rows cost), concurrent edits
-that both survive, every item's history, and working offline first.
+## Why
+
+An application that keeps its data next to a repository (tasks, reviews, notes) wants it to:
+- **travel with the repository** without being in its working tree, its branches, its pull requests or its CI;
+- **work offline,** on every machine, and merge when machines meet, with two people's concurrent edits both kept;
+- **keep every item's history,** by whom and when;
+- **stay fast as it grows,** without archiving finished items;
+- **survive the application changing:** the people sharing the data upgrade on their own schedules, so for days or
+  weeks an old version and a new one edit the same items. Neither may erase what the other wrote, and the data has
+  to move to the new shape on every machine without anyone coordinating it.
+
+## How
+
+- **Every item is a [Loro](https://loro.dev) document,** a CRDT: its history is kept, and two replicas' changes merge
+  without a merge driver, text character by character. A field both sides wrote is reported, so the application's
+  rules decide.
+- **A write is a set of operations, never a whole record:** set this field, unset that one, add a link, insert text.
+  Fields a write doesn't name are left alone, so an older application updating an item keeps every field a newer one
+  added, and is refused when it tries to write a field it doesn't know.
+- **Each kind has a version,** recorded in every item and every commit. The application's `migrate` hook moves an
+  item to the new shape when a store opens and when a sync brings an older item, and again when an older replica's
+  edit arrives after the item was migrated, so that edit isn't lost. An item newer than the application is read but
+  not written, unless the newer version declares the older one may still write it ([below](#changing-the-schema)).
+- **A local SQLite index** (with FTS5 search) answers lists, filters, link lookups and full-text search without
+  loading every item, so 50,000 settled items cost what their index rows cost. Derived data comes from the
+  application's own rules, after every change and merge.
+- **Sync goes through a transport:** a **git ref** outside `refs/heads/`, so a repository's data travels with it and
+  no branch rule or CI run applies, or a folder, for tests and replicas sharing a disk.
 
 ## Use
 
@@ -37,6 +59,71 @@ let report = store.sync(&mut GitTransport::new(".", "origin", "refs/sidedb/items
 The model, the merge, trimming and the encoding caveat are in the [crate's docs](https://docs.rs/sidedb).
 The `sidedb` command (`cargo install sidedb-cli`) lists the databases among a clone's git refs (`sidedb listdbs`) and
 prints their items as JSON (`sidedb export --json`), writing nothing.
+
+## Changing the schema
+
+Say version 1 of a task manager keeps a task's project as a field holding the project's ID, and version 2 makes it a
+link, so a project's tasks are one lookup. Some people upgrade today, some next week.
+
+**Version 2, the expand step:** it adds the link and keeps the old field in step with it, so version 1 can go on
+editing the task. Version 2 itself writes both when a task changes project.
+
+```rust
+use sidedb::{Change, FieldType, Hook, Item, KindSchema, Scalar, Value};
+
+let task = KindSchema::new()
+    .version(2)
+    .writable_from(1) // version 1 may still write a version 2 task: this step absorbs what it writes
+    .field("title", FieldType::Scalar)
+    .field("project", FieldType::Scalar) // kept until version 3
+    .link("in_project", ["project"]);
+
+impl Hook for Rules {
+    // … version and derive, as before
+    fn migrate(&self, item: &Item, to: u32) -> Option<Change> {
+        if item.kind().as_str() != "task" || to != 2 {
+            return None;
+        }
+        let Some(Value::Scalar(Scalar::String(project))) = item.field("project") else { return None };
+        let project = project.parse().ok()?;
+        if item.links().any(|(_, link)| link.rel == "in_project" && link.target == project) {
+            return None; // already in the new shape: a step runs on any item, migrated or not
+        }
+        let mut change = Change::update(item.id()).link("in_project", project);
+        for (id, _) in item.links().filter(|(_, link)| link.rel == "in_project") {
+            change = change.unlink(id); // the project was changed since: one link, to the field's project
+        }
+        Some(change.message("the project as a link"))
+    }
+}
+```
+
+What happens, machine by machine:
+- **Alice upgrades her laptop.** Opening the store migrates every task once, in batches; later opens do nothing.
+  The laptop's next sync pushes the migrated tasks.
+- **Her desktop still runs version 1.** It pulls the tasks at version 2 and reads them. It can still edit them,
+  because version 2 is `writable_from(1)`: it sets `project`, the only shape it knows, and never touches the link it
+  doesn't know about.
+- **That edit reaches the laptop** in a commit marked as version 1's. The laptop runs the step again on that task, and
+  the link follows the field. Nothing Alice did on the desktop is lost, and both machines converge.
+- **Two machines migrating the same task** before they sync write the same values and the same link (its ID is derived
+  from the task, the relation, the target and the version), so the merge holds one, and no conflict is reported.
+
+**Version 3, the contract step, weeks later,** once nobody runs version 1: `version(3)`, without `writable_from`,
+and a step that unsets `project`. From then on, a version 1 replica still reads every task but is refused
+(`Error::NewerItem`) when it writes one, and says to upgrade, so it can't write a field whose meaning has gone.
+
+The rules a step keeps:
+- **It reads the item as it is,** which may be half old and half new after a merge, and returns `None` when there is
+  nothing left to move. It reads nothing but the item: no clock, no randomness.
+- **It writes scalars, links and the tombstone,** never text, lists or counters: two replicas migrating one item would
+  both insert the text, and the merge would keep it twice.
+- **New data goes into new fields,** never inside a value an older version rewrites whole (a list or an object held
+  in one scalar): an older version's write replaces that value, and drops what the newer version put inside. A version
+  that does so isn't `writable_from` the older one.
+
+The [design](docs/design.md#26-schema-versions-and-migrations) has the details: where versions are kept, when steps
+run, and what is checked on data from a remote.
 
 ## Read more
 

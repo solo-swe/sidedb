@@ -167,9 +167,12 @@ again.
   aren't one schema), and a version per kind means a change to one kind migrates only its items.
   - *The alternative, one `Schema::version`:* simpler to state, but every bump would visit every item of every kind,
     and kinds an application shares with another (none yet) couldn't move on their own.
+- **The oldest version that may still write it:** `KindSchema::writable_from(m)`, at most the version, and the
+  version itself when not set (only the same version or a newer one writes the kind's items). It's the application's
+  promise that its steps absorb what version `m` writes (below, *Items newer than the application*).
 - **An item's version is in its document,** in a root map `schema` beside `item`, `fields` and `links`: one key per
-  version the item was migrated to, its decimal number, with the value `true`. The item's version is the highest key.
-  An item without the map is at version 0.
+  version the item was migrated to, its decimal number, with that version's `writable_from` as the value. The item's
+  version is the highest key, and its floor that key's value. An item without the map is at version 0.
   - *Why a map of keys, not one number:* a number in the `item` map would be a last-writer-wins value, so two replicas
     migrating concurrently to 2 and to 3 could leave it at 2 when the data is at 3. Keys only accumulate, so the merge
     keeps the highest. A root map, not a map nested in `item`, because two peers creating the same nested map
@@ -258,10 +261,44 @@ sequenceDiagram
 An item whose version is above its kind's version in the application's schema was written by a newer application.
 - It reads: `get`, `query`, `search`, `links_of`, `history` and the export serve it as it is; unknown fields are carried
   as before (§2.3). The derive hook runs on it as on any item, and reads what it understands.
-- `put` refuses to change it with `Error::NewerItem { item, kind, item_version, schema_version }`, so an older
-  application can't write into a shape whose meaning it doesn't know. That's the whole change refused, like any
-  other refused change.
+- `put` changes it only if the application's version is at least the item's floor (its version's `writable_from`).
+  Otherwise it refuses with `Error::NewerItem { item, kind, item_version, writable_from, schema_version }`: the whole
+  change refused, like any other refused change.
 - A sync merges it and pushes it on, never migrating it.
+
+**What protects what.** An older application can't lose a newer one's fields: a write is operations on the fields it
+names (§2.3), never a whole record, and a field its schema lacks is refused (`UnknownField`;
+`fields_a_newer_schema_wrote_are_carried_through` tests it). What it can do is write a field both versions know in
+the older meaning: a date as text where the newer one keeps a number, a project in a field the newer one replaced by a
+link. The floor is about that:
+- **By default** an older application writes no newer item: nothing it writes can mean the wrong thing.
+- **`writable_from(m)`** lets version `m` on write, because the newer version's steps absorb its writes: an older
+  writer's commit is stamped with its version, and the merge runs the step again on it (*When it runs*). That allows
+  **expand, then contract**: version 2 adds the new shape and keeps the old one in step (`writable_from(1)`, its step
+  turning a version 1 write into the new shape); version 3, once nobody runs version 1, drops the old shape without it.
+- **What sidedb can't check** is whether the promise holds: it doesn't know what a field means. One way to break it:
+  a scalar holding a list or an object is one value, last writer wins, so an older version rewriting it drops what a
+  newer version put inside. The rule for applications: **new data goes into new fields,** never inside a value an
+  older version rewrites; a version that breaks it isn't `writable_from` the older one.
+
+**Worked through** (the README's *Changing the schema* has the code): version 1 of a task manager keeps a task's project
+as a field; version 2 adds a link `in_project`, keeps the field in step, and is `writable_from(1)`.
+- *One machine:* the open migrates every task once, in batches of 256; later opens find nothing. A crash between
+  batches leaves the rest for the next open; a step that fails leaves the batch unwritten and the open failed.
+- *A laptop at 2, a desktop at 1:* the desktop pulls the tasks at 2, reads them, and edits them through the field. Its
+  commit, stamped 1, reaches the laptop, whose merge runs the step again: the link follows the field, and nothing the
+  desktop did is lost. Without `writable_from(1)`, the desktop's edits to tasks at 2 are refused (`NewerItem`).
+- *The desktop's edit while the laptop migrates:* the merge holds the link and the field set again; the step, run
+  again for the commit stamped 1, makes the link the field's project. Both converge.
+- *Two machines migrating one task before they sync:* equal scalars and the same derived link ID; one shape, no
+  concurrent write reported.
+- *A team on 1, 2 and 3 at once:* each item's version is its highest key, the same everywhere after a sync. A replica
+  at 3 runs steps 2 and 3 on a commit stamped 1; a replica at 2 reads an item at 3, and writes it only if 3 is
+  `writable_from` 2 or lower.
+- *Two applications on one store file* (a command and a server, one upgraded): the upgraded one migrates the file on
+  open; the other reads the migrated items, and writes them as the floor allows.
+- *A bad step:* never rolled back; the next version's step repairs, from the item's history where it still has it.
+  *A downgrade:* the items stay at their version, read, and written as the floor allows.
 - An item of a kind the schema doesn't have is neither migrated nor refused by version: `put` refuses its kind
   already.
 
@@ -275,8 +312,8 @@ An item whose version is above its kind's version in the application's schema wa
 - **The export (§4.4):** each item gets `schema_version`, and each commit in the history summary its
   `schema_version` and the application's message without sidedb's line. The format stays `sidedb_export: 1`: the
   fields are added, none changed.
-- **Untrusted input (§5):** a `schema` map's key that isn't a decimal `u32`, or whose value isn't `true`, is a
-  malformed item: refused on import like any other. A forged commit message can claim any version; the most it does
+- **Untrusted input (§5):** a `schema` map's key that isn't a decimal `u32`, or whose value isn't a `u32` at most the
+  key, is a malformed item: refused on import like any other. A forged commit message can claim any version; the most it does
   is skip the migration of the forger's own edits, and anyone who can push can do worse to the ref.
 
 #### Tests (SDB-28 to SDB-30)
@@ -284,9 +321,11 @@ An item whose version is above its kind's version in the application's schema wa
 - **Unit,** with fakes: every case of reading the version and the message (none, each value, malformed); create and
   update writing them; each step's outcome (none, one, several, `None`, invalid, a refused write); on open (nothing to
   do, a batch, a crash between batches); in a merge (an older item, a newer item, an older replica's concurrent edit,
-  two replicas migrating one item); refusing writes to a newer item; equal concurrent writes not reported.
-- **Property tests:** replicas at mixed versions making random edits, migrating and syncing in any order converge,
-  and no edit an older replica made is lost once a newer replica has migrated it.
+  two replicas migrating one item); writes to a newer item, for each floor (refused below it, made at it and above);
+  equal concurrent writes not reported.
+- **Property tests:** replicas at mixed versions making random edits, migrating and syncing in any order converge;
+  no edit an older replica made is lost once a newer replica has migrated it; and every field a newer replica wrote
+  is still there after an older one edited the item.
 - **Integration:** a store file written at version 1 opened at version 2; two processes at two versions on one file.
 - **Over git** (`cargo make compose-test`): three replicas, one staying at version 1, converge.
 - **Fuzzing:** the import's targets with seeds holding versions and stamped messages.
@@ -572,8 +611,9 @@ clone and finds its data through the refs, never a store file's path.
       error: every bad document must be refused, never stop the sync.
     - A run is 5 minutes a target; longer runs are by hand, never over 15 minutes.
 - **Schema versions** (§2.6) come from the remote with the documents. A `schema` map whose key isn't a decimal `u32`,
-  or whose value isn't `true`, makes the item malformed, refused like any other. A commit message can claim any
-  version: a forged one at most skips the migration of the forger's own edits. Migrations are the application's code,
+  or whose value isn't a `u32` at most the key, makes the item malformed, refused like any other. A commit message
+  can claim any version: a forged one at most skips the migration of the forger's own edits. A forged floor can let
+  an older application write an item, or stop one, which anyone who can push can do to the item's fields anyway. Migrations are the application's code,
   run on items from the remote: a step gets the item as data, and what it writes is checked against the schema like
   any change.
 - **A document stored under another item's name** is refused: its `id` is read from the document alone before it's
@@ -593,7 +633,7 @@ clone and finds its data through the refs, never a store file's path.
   `query`, `links_of`, `search`, `history`, `sync(transport)`, `export`. Plus the `Transport` trait and the hooks.
   As built (S11), also `Store::open_read_only`, `derived`, `events`, `event_counts` and `trim`; and (SDB-21)
   `GitRepository` with `databases` and `export`, which read a git ref's database without a store (§4.4). And
-  (SDB-28, SDB-29) `KindSchema::version`, `Hook::migrate`, `Item::schema_version`, `Commit::schema_version`, and the
+  (SDB-28, SDB-29) `KindSchema::version` and `writable_from`, `Hook::migrate`, `Item::schema_version`, `Commit::schema_version`, and the
   errors `NewerItem` and `MigrationWrite` (§2.6).
 - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
 
