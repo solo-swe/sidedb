@@ -34,6 +34,10 @@ pub(crate) enum FieldOp {
     InsertText(String, usize, String),
     DeleteText(String, usize, usize),
     Push(String, Scalar),
+    /// Inserts a list entry at an index: only a revert writes it (design §4.5), from a diff of the list's values
+    ListInsert(String, usize, Scalar),
+    /// Deletes the list entry at an index: only a revert writes it
+    ListDelete(String, usize),
     Increment(String, f64),
     Link {
         id: LinkId,
@@ -54,7 +58,9 @@ impl FieldOp {
             Self::SetText(f, _) | Self::InsertText(f, ..) | Self::DeleteText(f, ..) => {
                 Some((f, FieldType::Text))
             }
-            Self::Push(f, _) => Some((f, FieldType::List)),
+            Self::Push(f, _) | Self::ListInsert(f, ..) | Self::ListDelete(f, _) => {
+                Some((f, FieldType::List))
+            }
             Self::Increment(f, _) => Some((f, FieldType::Counter)),
             Self::Link { .. } | Self::Unlink(_) | Self::Delete | Self::Restore => None,
         }

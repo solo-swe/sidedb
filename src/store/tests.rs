@@ -786,6 +786,31 @@ fn links_added_on_both_sides_are_both_kept() {
 }
 
 #[test]
+fn writes_with_one_message_stay_commits_of_their_own_unless_in_one_second() {
+    // Loro folds a peer's consecutive commits with one message: on import, those of one second; sidedb lets it fold
+    // nothing more, so a later write can always be gone back past (design §4.5)
+    let clock = Arc::new(FakeClock::at_millis(1_700_000_000_000));
+    let mut store = memory(schema()).with_clock(clock.clone());
+    let id = store
+        .put(Change::create("task").set("title", "a").message("edit"))
+        .unwrap();
+    for title in ["b", "c"] {
+        clock.advance(Duration::from_secs(1));
+        store
+            .put(Change::update(id).set("title", title).message("edit"))
+            .unwrap();
+    }
+    for title in ["d", "e"] {
+        store
+            .put(Change::update(id).set("title", title).message("edit"))
+            .unwrap();
+    }
+    let history = store.history(id).unwrap().unwrap();
+    let operations: Vec<u32> = history.commits.iter().map(|c| c.operations).collect();
+    assert_eq!(&operations[1..], [1, 3], "{operations:?}");
+}
+
+#[test]
 fn the_history_holds_each_write_with_its_message_and_time() {
     let clock = Arc::new(FakeClock::at_millis(1_700_000_000_250));
     let mut store = memory(schema()).with_clock(clock.clone());

@@ -38,31 +38,7 @@ pub(crate) fn migrate(
         return Ok(false);
     }
     doc.set_peer_id(committer.peer)?;
-    let mut wrote = false;
-    let mut message = None;
-    for step in from + 1..=target {
-        let current = Item::read(id, doc)?;
-        let Some(change) = schema
-            .derive_hook()
-            .and_then(|hook| hook.migrate(&current, step))
-        else {
-            continue;
-        };
-        if change.message.is_some() {
-            message.clone_from(&change.message);
-        }
-        let ops = step_ops(change, &current, step)?;
-        check(conn, id, &kind, kind_schema, doc, &ops).map_err(|cause| Error::MigrationStep {
-            item: id,
-            kind: kind.clone(),
-            step,
-            cause: Box::new(cause),
-        })?;
-        for op in ops {
-            apply(doc, op)?;
-            wrote = true;
-        }
-    }
+    let (mut wrote, message) = run_steps(conn, doc, id, (schema, kind_schema), from)?;
     let version = item.schema_version();
     if version < target {
         let versions = doc.get_map(SCHEMA);
@@ -81,6 +57,45 @@ pub(crate) fn migrate(
     doc.set_next_commit_timestamp(committer.seconds);
     doc.commit();
     Ok(true)
+}
+
+/// Runs the hook's steps after `from` up to the kind's version on the item in `doc`, each checked and applied, without
+/// committing: whether any wrote, and the last message a step gave. The caller writes the version keys and commits (a
+/// migration, or a revert to a past state at a lower version, design §4.5).
+pub(crate) fn run_steps(
+    conn: &Connection,
+    doc: &LoroDoc,
+    id: ItemId,
+    (schema, kind_schema): (&Schema, &KindSchema),
+    from: u32,
+) -> Result<(bool, Option<String>)> {
+    let mut wrote = false;
+    let mut message = None;
+    for step in from + 1..=kind_schema.schema_version() {
+        let current = Item::read(id, doc)?;
+        let Some(change) = schema
+            .derive_hook()
+            .and_then(|hook| hook.migrate(&current, step))
+        else {
+            continue;
+        };
+        if change.message.is_some() {
+            message.clone_from(&change.message);
+        }
+        let kind = current.kind().clone();
+        let ops = step_ops(change, &current, step)?;
+        check(conn, id, &kind, kind_schema, doc, &ops).map_err(|cause| Error::MigrationStep {
+            item: id,
+            kind,
+            step,
+            cause: Box::new(cause),
+        })?;
+        for op in ops {
+            apply(doc, op)?;
+            wrote = true;
+        }
+    }
+    Ok((wrote, message))
 }
 
 /// A step's operations, once checked to be what a step may write: scalars, links and the tombstone, of its own item. A
@@ -118,7 +133,9 @@ fn step_ops(change: Change, item: &Item, step: u32) -> Result<Vec<FieldOp>> {
             FieldOp::SetText(field, ..)
             | FieldOp::InsertText(field, ..)
             | FieldOp::DeleteText(field, ..) => Err(refuse(format!("text field {field}"))),
-            FieldOp::Push(field, _) => Err(refuse(format!("list field {field}"))),
+            FieldOp::Push(field, _)
+            | FieldOp::ListInsert(field, ..)
+            | FieldOp::ListDelete(field, _) => Err(refuse(format!("list field {field}"))),
             FieldOp::Increment(field, _) => Err(refuse(format!("counter field {field}"))),
         })
         .collect()

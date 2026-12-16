@@ -579,15 +579,80 @@ fn a_commit_line_shows_when_who_why_and_how_much() {
     assert_eq!(
         commit_line(
             Some(1_765_843_261_000),
-            0x1234_5678_9abc_def0,
+            CommitId {
+                peer: 4660,
+                counter: 7
+            },
             Some("add"),
             3
         ),
-        "2025-12-16 00:01:01  peer 9abcdef0  add  (3 ops)"
+        "2025-12-16 00:01:01  4660:7  add  (3 ops)"
     );
     assert_eq!(
-        commit_line(None, 1, None, 1),
-        format!("{}  peer 00000001  -  (1 op)", "-".repeat(19))
+        commit_line(
+            None,
+            CommitId {
+                peer: 1,
+                counter: 0
+            },
+            None,
+            1
+        ),
+        format!("{}  1:0  -  (1 op)", "-".repeat(19))
+    );
+}
+
+#[test]
+fn undo_goes_back_one_commit_or_to_the_one_named() {
+    let mut store = store();
+    let added = lines(&mut store, &["add", "First title"]);
+    let short = added[0].strip_prefix("added ").unwrap().to_owned();
+    assert_eq!(
+        fails(&mut store, &["undo", &short]),
+        format!("nothing to undo: {short} has one commit")
+    );
+    let first = lines(&mut store, &["history", &short])[0]
+        .split("  ")
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    // Commands with other messages: two of one message in one second are one commit (Loro folds them)
+    lines(&mut store, &["update", &short, "--title", "Second"]);
+    lines(&mut store, &["complete", &short]);
+
+    let undone = lines(&mut store, &["undo", &short]);
+    assert!(
+        undone[0].starts_with(&format!("{short} is back as it was after ")),
+        "{undone:?}"
+    );
+    assert_eq!(lines(&mut store, &["show", &short])[0], "Second");
+    assert_eq!(
+        lines(&mut store, &["undo", &short, "--to", &first]),
+        [format!("{short} is back as it was after {first}")]
+    );
+    assert!(lines(&mut store, &["show", &short])[0].starts_with("First title"));
+    assert!(fails(&mut store, &["undo", &short, "--to", "1:999999"]).contains("has no commit"));
+}
+
+#[test]
+fn a_revert_report_says_what_changed_and_what_was_left() {
+    let id: ItemId = "0190f0e0-1111-7000-8000-0000aaaa0001".parse().unwrap();
+    let mut report = RevertReport::default();
+    report.changed = vec![id, id];
+    report.deleted = vec![id];
+    report.newer = vec![id];
+    report.refused = vec![sidedb::RefusedItem {
+        item: id,
+        reason: sidedb::Refusal::WrongItem,
+    }];
+    assert_eq!(
+        revert_lines(&report, "v1"),
+        [
+            "back to v1: 2 changed, 1 removed (created since), 0 as they were, 0 brought in",
+            "left aaaa0001: a newer version of tasks wrote it",
+            "refused aaaa0001: WrongItem",
+            "sync to share it"
+        ]
     );
 }
 

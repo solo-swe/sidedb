@@ -117,11 +117,11 @@ mod value;
 pub use change::Change;
 pub use derive::{DerivedData, Event, EventQuery, Hook, Neighbor};
 pub use error::{Error, Result};
-pub use history::{Commit, History};
+pub use history::{Commit, CommitId, History, MalformedCommitId};
 pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
 pub use query::{Direction, Edge, Query};
 pub use schema::{FieldType, Kind, KindSchema, Schema};
-pub use store::Store;
+pub use store::{RevertReport, Store};
 pub use sync::{
     ConcurrentWrite, DataCommit, FolderTransport, GitDatabase, GitRepository, GitTransport,
     PastState, RefSource, Refusal, RefusedItem, RemoteItem, ReplicaRecord, RevisionRefusal,

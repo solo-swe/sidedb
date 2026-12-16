@@ -158,6 +158,11 @@ impl KindSchema {
         self.fields.get(name).copied()
     }
 
+    /// Every field it declares, by name.
+    pub(crate) fn fields(&self) -> impl Iterator<Item = (&str, FieldType)> {
+        self.fields.iter().map(|(name, ty)| (name.as_str(), *ty))
+    }
+
     /// The kinds a link of `rel` may point to (empty: any), or `None` when the kind has no such relation.
     #[must_use]
     pub fn link_targets(&self, rel: &str) -> Option<&BTreeSet<Kind>> {

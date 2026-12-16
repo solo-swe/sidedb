@@ -98,6 +98,22 @@ pub struct PastState {
 }
 
 impl PastState {
+    /// A past state of these documents, as `past_state` would read them, for a store's tests.
+    #[cfg(test)]
+    pub(crate) fn of(
+        commit: &str,
+        mut items: Vec<(ItemId, LoroDoc, Item)>,
+        refused: Vec<RefusedItem>,
+    ) -> Self {
+        items.sort_by_key(|(id, ..)| *id);
+        Self {
+            data_ref: "refs/sidedb/data".to_owned(),
+            commit: commit.to_owned(),
+            items,
+            refused,
+        }
+    }
+
     /// The database's ref.
     #[must_use]
     pub fn data_ref(&self) -> &str {

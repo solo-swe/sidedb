@@ -247,6 +247,103 @@ proptest! {
     fn replicas_at_two_versions_converge_and_lose_no_edit((actions, writable) in versions_case()) {
         replicas_at_two_versions(&actions, writable)?;
     }
+
+    #[test]
+    fn a_revert_with_concurrent_edits_converges((before, at, after, whole) in revert_case()) {
+        reverted_while_others_edit(&before, at, &after, whole)?;
+    }
+}
+
+// Going back in time (design §4.5): replicas edit and share an item; replica 0 sets it back to one of its commits
+// (alone, or as part of a past state) while the others go on editing; then they exchange documents.
+
+/// Edits before, the commit to go back to, the others' edits during the revert, and whether through a past state
+fn revert_case()
+-> impl Strategy<Value = (Vec<Vec<Edit>>, prop::sample::Index, Vec<Vec<Edit>>, bool)> {
+    (
+        prop::collection::vec(prop::collection::vec(edit(), 0..4), 3),
+        any::<prop::sample::Index>(),
+        prop::collection::vec(prop::collection::vec(edit(), 0..3), 2),
+        any::<bool>(),
+    )
+}
+
+/// The fields that read as something: an empty text, list or zero counter reads as one never written, since a
+/// revert can empty a container but not remove it
+fn present(item: &Item) -> Vec<(String, Value)> {
+    item.fields()
+        .filter(|(_, value)| match value {
+            Value::Text(text) => !text.is_empty(),
+            Value::List(list) => !list.is_empty(),
+            Value::Counter(n) => *n != 0.0,
+            Value::Scalar(_) => true,
+        })
+        .map(|(field, value)| (field.to_owned(), value.clone()))
+        .collect()
+}
+
+fn reverted_while_others_edit(
+    before: &[Vec<Edit>],
+    at: prop::sample::Index,
+    after: &[Vec<Edit>],
+    whole: bool,
+) -> Result<(), TestCaseError> {
+    let targets = [ItemId::generate(), ItemId::generate()];
+    let (mut stores, id) = replicas(3);
+    for (store, edits) in stores.iter_mut().zip(before) {
+        for edit in edits {
+            apply(store, id, &targets, edit);
+        }
+    }
+    exchange(&mut stores, id);
+
+    let commits = stores[0].history(id).unwrap().unwrap().commits;
+    let commit = at.get(&commits).id;
+    let doc = loro::LoroDoc::new();
+    doc.import(&stores[0].snapshot(id)).unwrap();
+    let past_doc = super::revert::past_of(&doc, id, commit).unwrap();
+    let past = Item::read(id, &past_doc).unwrap();
+
+    for (store, edits) in stores[1..].iter_mut().zip(after) {
+        for edit in edits {
+            apply(store, id, &targets, edit);
+        }
+    }
+    if whole {
+        let state = crate::PastState::of("c", vec![(id, past_doc, past.clone())], vec![]);
+        stores[0].revert_to(&state, Some(&[id])).unwrap();
+    } else {
+        stores[0].revert_item(id, commit).unwrap();
+    }
+    if after.iter().all(Vec::is_empty) {
+        let now = stores[0].get(id).unwrap().unwrap();
+        prop_assert_eq!(present(&now), present(&past));
+        prop_assert_eq!(now.is_deleted(), past.is_deleted());
+        prop_assert_eq!(
+            now.links().collect::<Vec<_>>(),
+            past.links().collect::<Vec<_>>()
+        );
+    }
+
+    exchange(&mut stores, id);
+    let first = stores[0].get(id).unwrap();
+    for store in &stores {
+        prop_assert_eq!(&store.get(id).unwrap(), &first);
+        assert_index_agrees(store, id, &targets);
+    }
+    Ok(())
+}
+
+/// Every replica merges every other's document as it is now, so all hold the same changes after
+fn exchange(stores: &mut [Store], id: ItemId) {
+    let documents: Vec<Vec<u8>> = stores.iter().map(|s| s.snapshot(id)).collect();
+    for (n, store) in stores.iter_mut().enumerate() {
+        for (from, document) in documents.iter().enumerate() {
+            if from != n {
+                store.merge(id, document).unwrap().unwrap();
+            }
+        }
+    }
 }
 
 // Migrations (design §2.6): one replica keeps version 1 of the application, where a task has an `owner`; two run

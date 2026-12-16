@@ -1,6 +1,9 @@
 //! An item's history as its document keeps it: one commit per write or merge a replica made, read from Loro's change
 //! metadata. What a trim (design §4.2) dropped isn't there.
 
+use std::fmt;
+use std::str::FromStr;
+
 use loro::{ID, LoroDoc};
 
 /// The commits of an item's document, oldest first: by Lamport time, then peer.
@@ -18,6 +21,8 @@ pub struct History {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Commit {
+    /// Names it for [`Store::revert_item`](crate::Store::revert_item).
+    pub id: CommitId,
     /// The Loro peer that wrote it: a store draws a new one each time it opens (design §3.4).
     pub peer: u64,
     pub lamport: u32,
@@ -32,6 +37,47 @@ pub struct Commit {
     pub operations: u32,
 }
 
+/// A commit of an item's history (design §4.5): its peer and its last operation's counter, which together name it in
+/// every replica's copy of the document. Written and read as `<peer>:<counter>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CommitId {
+    pub peer: u64,
+    pub counter: i32,
+}
+
+impl CommitId {
+    pub(crate) fn id(self) -> ID {
+        ID::new(self.peer, self.counter)
+    }
+}
+
+impl fmt::Display for CommitId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.peer, self.counter)
+    }
+}
+
+impl FromStr for CommitId {
+    type Err = MalformedCommitId;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (peer, counter) = s.split_once(':').ok_or(MalformedCommitId)?;
+        let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        if !digits(peer) || !digits(counter) {
+            return Err(MalformedCommitId);
+        }
+        Ok(Self {
+            peer: peer.parse().map_err(|_| MalformedCommitId)?,
+            counter: counter.parse().map_err(|_| MalformedCommitId)?,
+        })
+    }
+}
+
+/// A [`CommitId`]'s text that isn't `<peer>:<counter>`, both decimal, in range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("not a commit ID: expected <peer>:<counter>")]
+pub struct MalformedCommitId;
+
 impl History {
     pub(crate) fn of(doc: &LoroDoc) -> Self {
         let trimmed = doc.is_shallow();
@@ -44,7 +90,12 @@ impl History {
                     break;
                 };
                 let (schema_version, message) = unstamped(change.message.as_deref());
+                let len = i32::try_from(change.len).unwrap_or(i32::MAX);
                 commits.push(Commit {
+                    id: CommitId {
+                        peer: *peer,
+                        counter: change.id.counter.saturating_add(len.saturating_sub(1)),
+                    },
                     peer: *peer,
                     lamport: change.lamport,
                     time: (change.timestamp != 0).then(|| change.timestamp.saturating_mul(1000)),
@@ -193,6 +244,82 @@ mod tests {
             .map(|c| (c.schema_version, c.message.as_deref()))
             .collect();
         assert_eq!(read, [(2, Some("by sidedb")), (0, Some("by hand"))]);
+    }
+
+    #[test]
+    fn a_commit_id_reads_back_from_its_text_and_nothing_else_does() {
+        for id in [
+            CommitId {
+                peer: 0,
+                counter: 0,
+            },
+            CommitId {
+                peer: u64::MAX,
+                counter: i32::MAX,
+            },
+            CommitId {
+                peer: 7,
+                counter: 12,
+            },
+        ] {
+            assert_eq!(id.to_string().parse::<CommitId>(), Ok(id));
+        }
+        assert_eq!(
+            CommitId {
+                peer: 7,
+                counter: 12
+            }
+            .to_string(),
+            "7:12"
+        );
+        for text in [
+            "",
+            ":",
+            "7",
+            "7:",
+            ":12",
+            "7:12:1",
+            "a:1",
+            "1:b",
+            "-1:2",
+            "1:-2",
+            "+1:2",
+            "1: 2",
+            "18446744073709551616:0",
+            "0:2147483648",
+        ] {
+            assert_eq!(text.parse::<CommitId>(), Err(MalformedCommitId), "{text:?}");
+        }
+        assert_eq!(
+            MalformedCommitId.to_string(),
+            "not a commit ID: expected <peer>:<counter>"
+        );
+    }
+
+    #[test]
+    fn a_commit_is_named_by_its_peer_and_its_last_operations_counter() {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(5).unwrap();
+        commit(&doc, "a", Some("one op"));
+        doc.get_map("m").insert("b", 1).unwrap();
+        doc.get_map("m").insert("c", 1).unwrap();
+        doc.set_next_commit_message("two ops");
+        doc.commit();
+        let ids: Vec<CommitId> = History::of(&doc).commits.iter().map(|c| c.id).collect();
+        assert_eq!(
+            ids,
+            [
+                CommitId {
+                    peer: 5,
+                    counter: 0
+                },
+                CommitId {
+                    peer: 5,
+                    counter: 2
+                }
+            ]
+        );
+        assert_eq!(ids[1].id(), ID::new(5, 2));
     }
 
     #[test]

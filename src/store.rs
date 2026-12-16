@@ -7,7 +7,10 @@ mod index;
 #[cfg(test)]
 mod merge_props;
 mod migrate;
+mod revert;
 mod sync;
+
+pub use revert::RevertReport;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -252,6 +255,55 @@ impl Store {
         let ids = put_in_all(&tx, &self.schema, self.committer(), changes)?;
         tx.commit()?;
         Ok(ids)
+    }
+
+    /// Sets items back to what they were in `past` (design §4.5): each item in `ids`, or every item when `None`, gets
+    /// one commit, `revert to <commit>`, that makes it what it was, merging with other replicas' changes like any edit.
+    /// An item created since `past` gets the tombstone; one this store lacks is imported as it was; one a newer
+    /// application wrote is left alone. A past item at a lower version is compared in today's shape, after the
+    /// migration's steps. All of it is one transaction.
+    ///
+    /// # Errors
+    /// - [`Error::MigrationStep`] or [`Error::MigrationWrite`] for a step's change on a past item: nothing is written;
+    /// - [`Error::ReadOnly`] or [`Error::NewerLoro`] for a store this one may not write;
+    /// - [`Error::Sqlite`] or [`Error::Loro`] when the file can't be read or written.
+    pub fn revert_to(
+        &mut self,
+        past: &crate::PastState,
+        ids: Option<&[ItemId]>,
+    ) -> Result<RevertReport> {
+        self.writable()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let targets = revert::targets(&tx, past, ids)?;
+        let message = format!("revert to {}", past.commit());
+        let report = revert::revert(&tx, &self.schema, self.committer(), targets, &message)?;
+        tx.commit()?;
+        Ok(report)
+    }
+
+    /// Sets the item back to what it was right after `commit`, one of its [history](Store::history)'s commits, as
+    /// [`Store::revert_to`] does for a past state: one commit, `revert to <peer>:<counter>`. It undoes every later
+    /// commit, a concurrent one another replica made included. It needs no transport.
+    ///
+    /// # Errors
+    /// - [`Error::ItemNotFound`] for an item this replica doesn't have;
+    /// - [`Error::UnknownCommit`] for a commit its document doesn't hold, never there or dropped by a trim;
+    /// - as [`Store::revert_to`] otherwise.
+    pub fn revert_item(&mut self, id: ItemId, commit: crate::CommitId) -> Result<RevertReport> {
+        self.writable()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let doc = db::load(&tx, id)?.ok_or(Error::ItemNotFound(id))?;
+        let past = revert::past_of(&doc, id, commit)?;
+        let message = format!("revert to {commit}");
+        let report = revert::revert(
+            &tx,
+            &self.schema,
+            self.committer(),
+            vec![(id, Some(&past))],
+            &message,
+        )?;
+        tx.commit()?;
+        Ok(report)
     }
 
     /// The item's derived fields (design §2.5): those its kind declares with [`KindSchema::derived`], as the
@@ -521,6 +573,8 @@ fn check(
             FieldOp::Set(..)
             | FieldOp::Unset(_)
             | FieldOp::Push(..)
+            | FieldOp::ListInsert(..)
+            | FieldOp::ListDelete(..)
             | FieldOp::Increment(..)
             | FieldOp::Delete
             | FieldOp::Restore => {}
@@ -546,6 +600,12 @@ fn apply(doc: &LoroDoc, op: FieldOp) -> Result<()> {
         FieldOp::Push(field, value) => doc
             .get_list(format!("{LIST_PREFIX}{field}"))
             .push(LoroValue::from(value))?,
+        FieldOp::ListInsert(field, index, value) => doc
+            .get_list(format!("{LIST_PREFIX}{field}"))
+            .insert(index, LoroValue::from(value))?,
+        FieldOp::ListDelete(field, index) => doc
+            .get_list(format!("{LIST_PREFIX}{field}"))
+            .delete(index, 1)?,
         FieldOp::Increment(field, by) => doc
             .get_counter(format!("{COUNTER_PREFIX}{field}"))
             .increment(by)?,

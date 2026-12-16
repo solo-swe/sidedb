@@ -27,6 +27,12 @@ pub enum Error {
     UnknownLink { item: ItemId, link: LinkId },
     #[error("no item {0}")]
     ItemNotFound(ItemId),
+    /// A [`CommitId`](crate::CommitId) the item's document doesn't hold: never there, or dropped by a trim (design §4.2).
+    #[error("item {item} has no commit {commit} (a trim may have dropped it)")]
+    UnknownCommit {
+        item: ItemId,
+        commit: crate::CommitId,
+    },
     /// A change to an item a newer application wrote, whose version only an application at `writable_from` or later
     /// may write (design §2.6): it's read, and synced, never written by this one.
     #[error(

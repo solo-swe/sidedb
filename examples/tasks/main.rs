@@ -13,7 +13,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use model::{Date, Due, Edit, NewTask, Project, Task, TaskFilter, TaskUpdate};
-use sidedb::{FolderTransport, GitTransport, ItemId, Store, SyncReport};
+use sidedb::{
+    CommitId, FolderTransport, GitRepository, GitTransport, ItemId, RefSource, RevertReport, Store,
+    SyncReport,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "tasks", about = "A task manager on sidedb")]
@@ -60,8 +63,17 @@ enum Command {
     },
     /// List the labels on open tasks
     Labels,
-    /// A task's history: every commit, from every replica
+    /// A task's history: every commit, from every replica, each with its ID for undo --to
     History { id: String },
+    /// Put a task back as it was before its last commit, or right after the commit --to names
+    Undo {
+        id: String,
+        /// A commit's ID, as history prints it
+        #[arg(long, value_name = "COMMIT")]
+        to: Option<CommitId>,
+    },
+    /// Set every task back to what it was at a commit or tag of the git ref: a new change, which the next sync pushes
+    Revert(RevertArgs),
     /// The tasks completed, newest first
     Log,
     /// Merge with another replica through a git ref or a shared folder
@@ -150,6 +162,22 @@ struct SyncArgs {
     folder: Option<PathBuf>,
 }
 
+#[derive(Debug, Args)]
+struct RevertArgs {
+    /// A clone of the git repository the tasks sync through
+    #[arg(long, value_name = "CLONE")]
+    git: PathBuf,
+    /// The remote of the clone, by name or URL
+    #[arg(long, default_value = "origin")]
+    remote: String,
+    /// The ref the tasks are kept in
+    #[arg(long = "ref", value_name = "REF", default_value = "refs/tasks/data")]
+    data_ref: String,
+    /// A commit of the ref (`sidedb log` lists them) or a tag
+    #[arg(long, value_name = "COMMIT_OR_TAG")]
+    to: String,
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let mut store = model::open(&cli.db)?;
@@ -227,6 +255,16 @@ fn run(store: &mut Store, command: Command) -> anyhow::Result<Vec<String>> {
             }
         }
         Command::History { id } => history_lines(store, &id)?,
+        Command::Undo { id, to } => {
+            let id = model::resolve(store, &id)?;
+            let to = match to {
+                Some(commit) => commit,
+                None => before_last(store, id)?,
+            };
+            store.revert_item(id, to)?;
+            vec![format!("{} is back as it was after {to}", short(id))]
+        }
+        Command::Revert(args) => revert_lines(&revert(store, &args)?, &args.to),
         Command::Log => log_lines(store)?,
         Command::Sync(args) => report_lines(&sync(store, args)?),
     })
@@ -290,12 +328,60 @@ fn history_lines(store: &Store, id: &str) -> anyhow::Result<Vec<String>> {
     let mut lines: Vec<String> = history
         .commits
         .iter()
-        .map(|c| commit_line(c.time, c.peer, c.message.as_deref(), c.operations))
+        .map(|c| commit_line(c.time, c.id, c.message.as_deref(), c.operations))
         .collect();
     if history.trimmed {
         lines.insert(0, "(earlier history trimmed)".to_owned());
     }
     Ok(lines)
+}
+
+/// The task's commit before its last, in history order: what `undo` goes back to.
+fn before_last(store: &Store, id: ItemId) -> anyhow::Result<CommitId> {
+    let commits = store
+        .history(id)?
+        .with_context(|| format!("no task {id}"))?
+        .commits;
+    match commits.len() {
+        0 | 1 => anyhow::bail!("nothing to undo: {} has one commit", model::short_id(id)),
+        n => Ok(commits[n - 2].id),
+    }
+}
+
+fn revert(store: &mut Store, args: &RevertArgs) -> anyhow::Result<RevertReport> {
+    let repository = GitRepository::new(&args.git, RefSource::Remote(args.remote.clone()));
+    let database = repository
+        .databases()?
+        .into_iter()
+        .find(|d| d.data_ref() == args.data_ref)
+        .with_context(|| format!("no tasks in {} on {}", args.data_ref, args.remote))?;
+    let past = repository.past_state(&repository.database_at(&database, &args.to)?)?;
+    Ok(store.revert_to(&past, None)?)
+}
+
+fn revert_lines(report: &RevertReport, to: &str) -> Vec<String> {
+    let mut lines = vec![format!(
+        "back to {to}: {} changed, {} removed (created since), {} as they were, {} brought in",
+        report.changed.len(),
+        report.deleted.len(),
+        report.unchanged.len(),
+        report.imported.len()
+    )];
+    for id in &report.newer {
+        lines.push(format!(
+            "left {}: a newer version of tasks wrote it",
+            model::short_id(*id)
+        ));
+    }
+    for refused in &report.refused {
+        lines.push(format!(
+            "refused {}: {:?}",
+            model::short_id(refused.item),
+            refused.reason
+        ));
+    }
+    lines.push("sync to share it".to_owned());
+    lines
 }
 
 fn log_lines(store: &Store) -> anyhow::Result<Vec<String>> {
@@ -457,7 +543,7 @@ fn details(
     lines
 }
 
-fn commit_line(time: Option<i64>, peer: u64, message: Option<&str>, operations: u32) -> String {
+fn commit_line(time: Option<i64>, id: CommitId, message: Option<&str>, operations: u32) -> String {
     let when = time.map_or_else(
         || "-".repeat(19),
         |ms| {
@@ -472,8 +558,7 @@ fn commit_line(time: Option<i64>, peer: u64, message: Option<&str>, operations: 
         },
     );
     format!(
-        "{when}  peer {:08x}  {}  ({operations} op{})",
-        peer & 0xffff_ffff,
+        "{when}  {id}  {}  ({operations} op{})",
         message.unwrap_or("-"),
         if operations == 1 { "" } else { "s" }
     )

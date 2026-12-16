@@ -160,6 +160,10 @@ pub(crate) fn load(conn: &Connection, id: ItemId) -> Result<Option<LoroDoc>> {
         return Ok(None);
     };
     let doc = LoroDoc::new();
+    // A write isn't folded into the commit before it (Loro folds a peer's commits with one message within 1,000 s by
+    // default), so an item can be set back past it (design §4.5). Loro's import still folds those with one message
+    // written in one second
+    doc.set_change_merge_interval(-1);
     doc.import(&snapshot)?;
     let mut stmt = conn.prepare_cached("SELECT bytes FROM updates WHERE item = ?1 ORDER BY seq")?;
     let updates = stmt.query_map([&key], |row| row.get::<_, Vec<u8>>(0))?;

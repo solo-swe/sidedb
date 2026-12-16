@@ -909,7 +909,8 @@ the old commits keep their old blobs: git's history is a backup Loro's trimming 
 names a point and keeps it alive (a forced rewrite of the remote ref would otherwise leave it to the server's gc).
 - *Granularity:* a push, not a write. Unpushed edits aren't in git. Within one item, Loro's own history has every
   write back to the last trim (`Store::history`), and one item can be set back to any of them (*One item, to one of
-  its commits*, below).
+  its commits*, below). Loro folds a peer's consecutive writes with one message made in one second into one commit
+  (as built, SDB-33).
 
 #### Reading a past state
 
@@ -1020,6 +1021,31 @@ they claim to be. A `rev` from the user reaches git after `--end-of-options`, re
 `git rev-parse --verify --end-of-options <rev>^{commit}`; a tag name is checked with `git check-ref-format` as
 `refs/tags/<name>`.
 
+*As built (SDB-33):*
+- **`RevertReport`** lists, in ID order: `changed`, `deleted` (created since), `unchanged`, `imported` (the store
+  lacked them), `newer` (above the floor), `unknown_kind`, `unknown_kept` (a field or link relation the schema doesn't
+  know differed, and was left; also in `changed` or `unchanged`) and `refused`.
+- **The past item is compared in today's shape:** the migration's steps run from its version on a *fork* of its
+  document, and the result is diffed against the current item, so the commit holds only the difference. (The plan
+  above ran the steps on the reverted item instead; on the fork, a contract step that moved a field moves the past
+  value too, where the reverted item no longer has the old field to move.) A step failing fails the revert, and
+  nothing is written.
+- **A text, list or counter the past item didn't have** reads empty after the revert (`""`, `[]`, 0), not absent: a
+  Loro container can't be removed.
+- **Lists:** the common start and end are kept, and the middle diffed by a longest common subsequence. Past 2^20
+  cells (the two middles' lengths multiplied), the middle is deleted and inserted whole: still the past list, with
+  fewer entries kept for a concurrent insert to sit beside. `Change` gained `ListInsert` and `ListDelete`, internal.
+- **A link** the past had under the same ID with other content is written again under that ID.
+- **`CommitId`** is `<peer>:<counter>` as text (`Display`, `FromStr`, `MalformedCommitId`). A counter inside a commit
+  Loro folded works too: `fork_at` goes by operation.
+- **Commits fold less:** Loro folds a peer's consecutive commits with one message, locally within 1,000 s by default.
+  sidedb turns that off on every document it loads, so a later write is a commit of its own and can be gone back past.
+  Loro's import still folds those with one message written in the same second; an application that wants each write
+  apart gives each its own message.
+- **`refused` past items** are left alone, never deleted as if created since.
+- **The task manager example:** `tasks undo <task> [--to <commit>]`, `tasks revert --git <clone> --to <commit or tag>`,
+  and `tasks history` prints each commit's ID.
+
 **Tests** (SDB-32, SDB-33): unit tests with the scripted git for `log`, `database_at` (a commit in the history, one
 outside it, a tag, a tag without `store.json`, a malformed `rev`) and `past_state`; `revert_to` for each value type,
 each case above, and a revert undone; `revert_item` to each commit of an item's history, to its first, to its last
@@ -1078,7 +1104,9 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
 - **Past states** (§4.5): `log`, `database_at` and `past_state` read old commits of the ref, and a tag the user names.
   The blobs get the same checks as a sync's; a `rev` reaches git after `--end-of-options`, and a tag name is checked
   as a ref name. A commit ID must be in the database's history. `revert_to` writes forward changes only: it never
-  moves or forces a ref.
+  moves or forces a ref. A past item the store lacks is imported through the same checked merge a sync uses; one
+  whose document claims another item or kind is refused (`Refusal::WrongItem`), and the migration's steps run on a
+  fork of a past item, never on the store's document, each step's change checked like any change (SDB-33).
 - **A document stored under another item's name** is refused: its `id` is read from the document alone before it's
   merged, since merged into ours it would be a concurrent write ours could win, unseen (found in S2).
 - **One bad item doesn't stop a sync:** it's refused and reported, the others merge, and it isn't pushed over, since
