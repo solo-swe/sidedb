@@ -2185,7 +2185,7 @@
       "description": "Show the migration mechanism in the task manager example (`examples/tasks/model.rs`), so users of the example see how a schema change is done.\n\n## Change\n- The task kind starts at version 1. Pick one real, small improvement for version 2 that needs a migration, and write its `migrate` step.\n- A unit test in the example: an item written at version 1 reads, migrates and lists correctly at version 2.\n- The example's README (SDB-26) gets a short \"Changing the schema\" part pointing at the step.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27d53-0daf-72e2-9752-3ddc02a22add",
         "01a27d37-f8bb-7372-9247-b95a0ee4f029"
@@ -2196,7 +2196,7 @@
         "examples/tasks/README.md"
       ],
       "created_at": "2026-12-16T05:28:44Z",
-      "updated_at": "2026-12-16T05:28:44Z",
+      "updated_at": "2026-12-16T09:58:15Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -2207,7 +2207,13 @@
       ],
       "sprint": "0.1",
       "review": "async",
-      "number": 31
+      "number": 31,
+      "started_at": "2026-12-16T09:58:15Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27d80-978e-7390-96d2-7cca37c45131",

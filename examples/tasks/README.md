@@ -23,6 +23,20 @@ cargo run --example tasks -- log
 `reopen`, `remove`, `restore`, `projects`, `project-add`, `labels`, `history`, `undo`, `revert`, `log` and `sync`.
 A task is named by the short ID `list` prints (its ID's last 8 characters), more of its end, or its whole ID.
 
+## Changing the schema
+
+A kind has a version, and an item records the one it was written at. When the shape of `task` changes, the example
+raises `TASK_VERSION` and writes a step in `Rules::migrate` (`model.rs`) that brings a task from the version before.
+sidedb runs the steps when a store opens and when a sync brings an older item, and runs a step again on a task an older
+build edited later, so a step reads the task as it is and returns `None` once it's in the new shape.
+
+Version 2 is the example: labels are kept in lower case, so `@Bills` and `@bills` are one label. The step lowercases
+a task's labels and merges the ones that become the same; a database made by an older build is migrated the first
+time this one opens it. `writable_from(0)` lets an older build go on writing tasks at version 2 (what it writes as
+typed is lowercased at the next open or merge); without it, an older build may not write a task a newer one
+migrated. The test `a_task_an_older_build_wrote_migrates_to_lower_case_labels_and_lists_by_them` in `tests.rs` walks
+through it.
+
 ## The web app
 
 `examples/tasks_web` serves the same database as a page, Sidelist, and a JSON API, on `127.0.0.1` only:

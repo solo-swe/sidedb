@@ -3,6 +3,7 @@
 
 use super::*;
 use model::{Date, Due, NewTask, TaskFilter, TaskUpdate};
+use sidedb::{Change, Scalar};
 
 fn store() -> Store {
     Store::in_memory(model::schema()).unwrap()
@@ -567,6 +568,93 @@ fn two_stores_sync_through_a_folder_and_report_what_both_changed() {
     let report = lines(&mut b, &["sync", "--folder", &path]);
     assert_eq!(report[0], "pulled 1, pushed 1");
     assert!(report[1].starts_with(&format!("both changed title of {short}: ours String(\"From b\"), theirs String(\"From a\"), kept ")), "{report:?}");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// What a build before version 2 wrote: labels as typed.
+fn add_as_typed(store: &mut Store, title: &str, labels: &[&str]) -> ItemId {
+    store
+        .put(
+            Change::create(model::TASK)
+                .set("title", title)
+                .set("priority", 4)
+                .set("done", false)
+                .set(
+                    "labels",
+                    Scalar::List(labels.iter().map(|l| Scalar::from(*l)).collect()),
+                ),
+        )
+        .unwrap()
+}
+
+fn labels_of(store: &Store, id: ItemId) -> Vec<String> {
+    model::get(store, id).unwrap().labels
+}
+
+#[test]
+fn a_task_an_older_build_wrote_migrates_to_lower_case_labels_and_lists_by_them() {
+    let folder = std::env::temp_dir().join(format!(
+        "sidedb-example-migrate-{}",
+        model::short_id(add(&mut store(), "x"))
+    ));
+    let path = folder.to_str().unwrap().to_owned();
+    let mut old = Store::in_memory(model::schema_at(0)).unwrap();
+    let mixed = add_as_typed(&mut old, "Pay the bills", &["Bills", "bills", "Home"]);
+    let lower = add_as_typed(&mut old, "Read", &["reading"]);
+    let none = add_as_typed(&mut old, "Rest", &[]);
+    assert_eq!(labels_of(&old, mixed), ["Bills", "bills", "Home"]);
+    lines(&mut old, &["sync", "--folder", &path]);
+
+    // The current build pulls them: each is migrated as the merge brings it
+    let mut new = store();
+    lines(&mut new, &["sync", "--folder", &path]);
+    assert_eq!(labels_of(&new, mixed), ["bills", "home"]);
+    assert_eq!(labels_of(&new, lower), ["reading"]);
+    assert!(labels_of(&new, none).is_empty());
+    for id in [mixed, lower, none] {
+        assert_eq!(
+            new.get(id).unwrap().unwrap().schema_version(),
+            model::TASK_VERSION
+        );
+    }
+    assert_eq!(
+        lines(&mut new, &["labels"]),
+        ["@bills  1", "@home  1", "@reading  1"]
+    );
+    let found = |store: &mut Store, label: &str| lines(store, &["list", "--label", label]).len();
+    assert_eq!(
+        found(&mut new, "Bills"),
+        1,
+        "a label is looked up as it's kept"
+    );
+    assert_eq!(found(&mut new, "@HOME"), 1);
+    // What the current build writes is in lower case from the start
+    let short = model::short_id(mixed);
+    lines(
+        &mut new,
+        &[
+            "update",
+            &short,
+            "--add-label",
+            "Urgent",
+            "--remove-label",
+            "HOME",
+        ],
+    );
+    assert_eq!(labels_of(&new, mixed), ["bills", "urgent"]);
+
+    // The older build may still write a task at version 2: what it writes as typed is lowercased at the next merge
+    lines(&mut new, &["sync", "--folder", &path]);
+    lines(&mut old, &["sync", "--folder", &path]);
+    assert_eq!(labels_of(&old, mixed), ["bills", "urgent"]);
+    old.put(Change::update(mixed).set(
+        "labels",
+        Scalar::List(vec![Scalar::from("bills"), Scalar::from("Later")]),
+    ))
+    .unwrap();
+    lines(&mut old, &["sync", "--folder", &path]);
+    lines(&mut new, &["sync", "--folder", &path]);
+    assert_eq!(labels_of(&new, mixed), ["bills", "later"]);
     std::fs::remove_dir_all(folder).unwrap();
 }
 

@@ -23,15 +23,29 @@ use sidedb::{
 pub const TASK: &str = "task";
 pub const PROJECT: &str = "project";
 pub const SUBTASK_OF: &str = "subtask_of";
+/// The shape of `task` this model writes. 1 is the shape it always had: the example recorded no version before, so
+/// its tasks read as version 0, and the step to 1 only records it. 2 keeps labels in lower case.
+pub const TASK_VERSION: u32 = 2;
 /// The lowest priority, a task's when none is given; 1 is the highest.
 pub const DEFAULT_PRIORITY: i64 = 4;
 
 /// The task manager's kinds and its hook.
 pub fn schema() -> Schema {
+    schema_at(TASK_VERSION)
+}
+
+/// The kinds as the build of the example that writes `task` at `version` has them: 0 for the builds before versions
+/// were recorded, whose tasks keep labels as typed.
+pub fn schema_at(version: u32) -> Schema {
     Schema::new()
         .kind(
             TASK,
+            // Version 2 keeps labels in lower case; `Rules::migrate` brings an older task there. An older build of
+            // the example may still write (`writable_from(0)`): a label it writes as typed is lowercased again when a
+            // version 2 store next opens the file or merges the item
             KindSchema::new()
+                .version(version)
+                .writable_from(0)
                 .field("title", FieldType::Scalar)
                 .search("title")
                 .field("description", FieldType::Text)
@@ -92,6 +106,18 @@ impl Hook for Rules {
             derived = derived.event(Event::new(at, "completed").what(text(item, "title")));
         }
         derived
+    }
+
+    /// Brings a task to version `to`. Version 1 is the shape tasks always had, so the step to it changes nothing; the
+    /// step to 2 lowercases and merges the labels. It returns `None` for a task already in that shape, so sidedb can
+    /// run it again on a task an older application edited since.
+    fn migrate(&self, item: &Item, to: u32) -> Option<Change> {
+        if item.kind().as_str() != TASK || to != 2 {
+            return None;
+        }
+        let labels = labels_of(item);
+        let clean = clean_labels(&labels);
+        (clean != labels).then(|| Change::update(item.id()).set("labels", label_list(&clean)))
     }
 }
 
@@ -242,16 +268,7 @@ impl Task {
         if item.kind().as_str() != TASK {
             return None;
         }
-        let labels = match scalar(item, "labels") {
-            Some(Scalar::List(labels)) => labels
-                .iter()
-                .filter_map(|l| match l {
-                    Scalar::String(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
+        let labels = labels_of(item);
         let project = match scalar(item, "project") {
             Some(Scalar::String(id)) => id.parse().ok(),
             _ => None,
@@ -358,11 +375,26 @@ fn label_list(labels: &[String]) -> Scalar {
     Scalar::List(labels.iter().map(|l| Scalar::from(l.as_str())).collect())
 }
 
-/// Labels without the leading `@` one may type, trimmed, empty ones dropped, each once.
+/// A task's labels as its item holds them.
+fn labels_of(item: &Item) -> Vec<String> {
+    match scalar(item, "labels") {
+        Some(Scalar::List(labels)) => labels
+            .iter()
+            .filter_map(|l| match l {
+                Scalar::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Labels as version 2 of `task` keeps them: without the leading `@` one may type, trimmed, in lower case, empty
+/// ones dropped, each once. Version 1 kept the case as typed, so `Bills` and `bills` were two labels.
 fn clean_labels(labels: &[String]) -> Vec<String> {
     let mut clean: Vec<String> = Vec::new();
     for label in labels {
-        let label = label.trim().trim_start_matches('@').to_owned();
+        let label = label.trim().trim_start_matches('@').to_lowercase();
         if !label.is_empty() && !clean.contains(&label) {
             clean.push(label);
         }
@@ -444,8 +476,11 @@ fn keeps(filter: &TaskFilter, task: &Task, today: Date) -> bool {
     if filter.inbox && task.project.is_some() {
         return false;
     }
+    // The label as it's kept: `@Bills` finds `bills`
     if let Some(label) = &filter.label
-        && !task.labels.contains(label)
+        && !clean_labels(std::slice::from_ref(label))
+            .iter()
+            .all(|l| task.labels.contains(l))
     {
         return false;
     }
