@@ -1,6 +1,7 @@
 //! Going back in time on real git (design §4.5): a replica sets the database back to a tag while another edits the
 //! same items; both sync and converge, and the revert is undone in turn.
 
+#[path = "common/git.rs"]
 mod common;
 
 use common::{DATA_REF, Scratch, git, transport};

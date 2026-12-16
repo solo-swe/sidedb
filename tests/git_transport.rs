@@ -1,6 +1,7 @@
 //! The git-ref transport on real git (S10): two clones of one bare repository converge, offline edits included; a
 //! remote ref deleted or rewritten is merged and pushed back; a push another replica beat is pulled and pushed again.
 
+#[path = "common/git.rs"]
 mod common;
 
 use common::{DATA_REF, Scratch, git, transport};

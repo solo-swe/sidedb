@@ -2,6 +2,7 @@
 //! trim held back by a replica that hasn't pushed since; a replica dropped after its time, whose edit from before the
 //! trim is refused as too far behind and kept, never lost silently.
 
+#[path = "common/git.rs"]
 mod common;
 
 use std::time::Duration;

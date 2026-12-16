@@ -2,6 +2,7 @@
 //! git objects a push adds), never in how long it takes, so the machine's speed can't fail it. The timings are
 //! measured by hand: `cargo bench --bench sync`.
 
+#[path = "common/git.rs"]
 mod common;
 
 use std::path::Path;

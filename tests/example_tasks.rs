@@ -1,32 +1,13 @@
 //! The task manager example (`examples/tasks`), end to end: its built binary through a whole session, as a person would
 //! run it, and a sync between two databases through a folder.
 
+#[path = "common/example.rs"]
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// The example's binary, built first (cargo doesn't build examples for `cargo test --test`), in the same profile and
-/// target folder as this test.
-fn example() -> PathBuf {
-    let deps = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let profile_dir = deps.parent().unwrap();
-    let mut build = Command::new(env!("CARGO"));
-    build.args(["build", "--quiet", "--example", "tasks"]);
-    if profile_dir
-        .file_name()
-        .is_some_and(|name| name == "release")
-    {
-        build.arg("--release");
-    }
-    let status = build.status().unwrap();
-    assert!(status.success(), "cargo build --example tasks: {status}");
-    profile_dir
-        .join("examples")
-        .join(format!("tasks{}", std::env::consts::EXE_SUFFIX))
-}
+use common::{example, scratch};
 
 struct Session {
     bin: PathBuf,
@@ -86,15 +67,6 @@ fn titles(listing: &str) -> Vec<String> {
         .collect()
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "sidedb-example-tasks-{name}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 fn session(bin: &Path, dir: &Path, name: &str) -> Session {
     Session {
@@ -105,8 +77,8 @@ fn session(bin: &Path, dir: &Path, name: &str) -> Session {
 
 #[test]
 fn a_whole_session_and_a_sync_through_a_folder() {
-    let bin = example();
-    let dir = scratch("session");
+    let bin = example("tasks");
+    let dir = scratch("example-tasks");
     let a = session(&bin, &dir, "a");
     let tasks = adds(&a);
     lists_and_finds(&a, &tasks);
