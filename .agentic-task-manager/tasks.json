@@ -654,14 +654,14 @@
       "description": "Run `cargo make check` on Windows locally, before CI does.\n\n## Change\n- A compose file in `ci/windows/` for a [dockur/windows](https://github.com/dockur/windows) container of this project's own: its own container name, ports and storage folder, set up from scratch (not copied from another project), so it never collides with another instance.\n- A script that copies the repository into the VM (the shared folder dockur offers) and runs `cargo make check` there, with the toolchain and git installed unattended.\n- AGENTS.md says how to start it, run the checks and stop it.\n\n## Limits\nThe machine is shared with other projects. The VM gets at most 4 CPUs, and it never runs while the macOS VM (SDB-18) or the compose tests (SDB-17) do. Stop it when the checks end.\n\n## Notes\nNeeds KVM and about 30 to 40 GB of disk. The first start downloads Windows from Microsoft and installs it unattended.\n\n## Done when\n`cargo make check` passes in the VM, or what fails on Windows is fixed.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [],
       "files": [
         "ci/windows/",
         "AGENTS.md"
       ],
       "created_at": "2026-12-16T00:30:43Z",
-      "updated_at": "2026-12-16T01:59:43Z",
+      "updated_at": "2026-12-16T04:07:46Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -700,6 +700,18 @@
           "kind": "review",
           "text": "CR-4: SDB-12: cargo make check on Windows in our own dockur/windows VM",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-16T04:07:40Z",
+          "kind": "note",
+          "text": "Approved: in CR-4 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-16T04:07:46Z",
+          "kind": "outcome",
+          "text": "Approved in CR-4. cargo make check on Windows 11 LTSC in our own dockur/windows VM, 4 CPUs, with ci/windows/vm.sh up, wait, check and down.",
+          "by": "claude:dfa9ff76"
         }
       ],
       "started_at": "2026-12-16T01:32:24Z",
@@ -715,7 +727,19 @@
         }
       ],
       "review_requested_at": "2026-12-16T01:59:43Z",
-      "review_state": "waiting"
+      "reviews": [
+        {
+          "from": "2026-12-16T01:59:43Z",
+          "to": "2026-12-16T04:07:40Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-16T04:07:46Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27c42-3574-7555-8048-91ab754ce69d",

@@ -2,12 +2,12 @@
 id = "01a27c93-aef3-73ba-824a-0f8cb24511a0"
 number = 4
 title = "SDB-12: cargo make check on Windows in our own dockur/windows VM"
-status = "open"
+status = "approved"
 tasks = ["SDB-12"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T01:59:43Z
-updated = 2026-12-16T01:59:50Z
+updated = 2026-12-16T04:07:40Z
 +++
 
 `cargo make check` passes on Windows, in this project's own dockur/windows VM.
