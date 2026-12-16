@@ -1877,7 +1877,7 @@
       "description": "Implement the second half of the migrations design: running the application's migrations.\n\n## Change\n- `Hook::migrate` as the design specifies, with a default that migrates nothing (an app without migrations only gets its version written).\n- **On open:** each local item below the version is migrated once, in a transaction with its index rows; the per-item record in the index skips items already migrated, so a second open does no work.\n- **In a merge:** each pulled item below the version is migrated in the merge's transaction, before the derive hook, and the result is what is pushed.\n- **An older copy's concurrent edit after a migration:** found and migrated again as the design says, so the edit lands in the new shape and is not lost.\n- **The concurrent-write report:** handles identical migration writes from two copies as the design decided.\n- A migration that returns an invalid change (an unknown field, a type mismatch) fails the open or the sync with an error naming the item and the step, and changes nothing.\n\n## Tests\nUnit tests with fakes, for each case: nothing to migrate; one step; several steps in a row; a step that changes nothing; a failing step rolls back; a second open does nothing; a pulled old item; a pulled newer item is left alone; the concurrent edit by an older copy; two copies migrating the same item.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27d53-0daf-72e2-9752-3ddb8e294d3c"
       ],
@@ -1889,7 +1889,7 @@
         "src/store/db.rs"
       ],
       "created_at": "2026-12-16T05:28:44Z",
-      "updated_at": "2026-12-16T05:28:44Z",
+      "updated_at": "2026-12-16T07:48:50Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1900,7 +1900,13 @@
       ],
       "sprint": "0.1",
       "review": "async",
-      "number": 29
+      "number": 29,
+      "started_at": "2026-12-16T07:48:50Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27d53-0daf-72e2-9752-3ddddacfb95c",
@@ -1982,7 +1988,7 @@
       "description": "Implement the reading half of [§4.5](docs/design.md#45-going-back-in-time), asked for in CR-12 c9.\n\n## Change\n- `GitRepository::log(&db, limit) -> Vec<DataCommit>`: commit ID, time, author, message and the item IDs each commit changed, newest first, from one `git log … -z --raw --no-renames <commit> -- items`.\n- `GitRepository::database_at(&db, rev) -> GitDatabase`:\n  - `rev` is a commit ID or a tag name, resolved with `git rev-parse --verify --end-of-options <rev>^{commit}`;\n  - a tag is fetched by name on stdin from the remote source, or resolved in the clone offline, and checked with `git check-ref-format` as `refs/tags/<name>`;\n  - a commit ID must be in the database's history (`git merge-base --is-ancestor`);\n  - the tree must hold `store.json`.\n- `GitRepository::past_state(&db) -> PastState`: every item of the database at that point, each checked as a sync checks it (§5). SDB-33's `revert_to` consumes it.\n- The command (`crates/sidedb-cli`): `sidedb log [--db] [--limit N]` (default 100) and `sidedb export --at <commit or tag>`. Both write nothing.\n- Docs: §4.5 \"as built\", the CLI's README.\n\n## Tests\n- Unit tests with `ScriptedGit` for every case: the log (empty, one, many, the limit, a commit changing many items, a malformed line); `database_at` (a commit in the history, one outside it, a tag remote and offline, a tag without `store.json`, a malformed or option-like `rev`, an unknown one); `past_state` (a refused blob named).\n- CLI unit tests for the new arguments.\n- Integration on real git (`crates/sidedb-cli/tests/command.rs`): three syncs, then `log` and `export --at` the first commit and a tag.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [
         "01a27d53-0daf-72e2-9752-3dda39b48329"
       ],
@@ -1997,7 +2003,7 @@
         "docs/design.md"
       ],
       "created_at": "2026-12-16T06:18:29Z",
-      "updated_at": "2026-12-16T07:48:44Z",
+      "updated_at": "2026-12-16T07:54:08Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -2023,15 +2029,39 @@
         }
       ],
       "review_requested_at": "2026-12-16T07:48:44Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-16T07:48:44Z",
           "kind": "review",
           "text": "CR-14: Going back in time: log, database_at, past_state, and the CLI",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-16T07:53:53Z",
+          "kind": "note",
+          "text": "Approved: in CR-14 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-16T07:54:08Z",
+          "kind": "outcome",
+          "text": "CR-14 approved: log, database_at, past_state, sidedb log and export --at",
+          "by": "claude:dfa9ff76"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-16T07:48:44Z",
+          "to": "2026-12-16T07:53:53Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-16T07:54:08Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27d80-978e-7390-96d2-7ccb8741ade6",

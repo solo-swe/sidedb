@@ -2,12 +2,12 @@
 id = "01a27dd3-392d-777a-bba5-f19991051d1e"
 number = 14
 title = "Going back in time: log, database_at, past_state, and the CLI"
-status = "open"
+status = "approved"
 tasks = ["SDB-32"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T07:48:44Z
-updated = 2026-12-16T07:48:44Z
+updated = 2026-12-16T07:53:53Z
 +++
 
 ## What changed
