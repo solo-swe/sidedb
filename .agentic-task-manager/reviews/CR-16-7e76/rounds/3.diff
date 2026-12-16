@@ -1,0 +1,28 @@
+diff --git a/docs/design.md b/docs/design.md
+index 0daf951..b29aecb 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -219,6 +219,12 @@ pub trait Hook {
+ - **The kind, the ID and the version keys** aren't a step's to change: `Change` can't express the first two, and the
+   third is sidedb's. A step returns `Change::update(item.id())`; a `Change::create`, or a change to another item, is
+   refused with `Error::MigrationWrite` too: a step migrates its item, nothing else.
++- **A step copies; only a contract step unsets** (found by SDB-30's property test): while any replica may still run
++  the older version, a step writes the new field from the old one and leaves the old field alone. A step that unsets
++  the old field races every older writer's edit to it made before that writer saw the migration: the edit and the
++  unset are concurrent, Loro keeps one by Lamport time, and when the unset wins, the edit is gone before any step can
++  read it. That holds with or without `writable_from`. Unsetting belongs in the contract version, once nobody runs
++  the older one (the README's *Changing the schema*).
+ - **Deleted items are migrated too,** so a restored item has the new shape.
+ - **An invalid step** (an unknown field, a mismatched type, a write it may not make) fails the open or the sync with an
+   error naming the item and the step. Nothing of that item's migration is written, and nothing else is either.
+@@ -551,6 +557,10 @@ pub struct SyncStatus {
+   malformed document, a store a later Loro wrote, a migration failing).
+ - **When a call returns early:** when the log has an entry after `since` (a refusal included), or when syncing starts
+   or stops failing (offline, back online), so a status line follows it. A sync with nothing new returns nothing early.
++- **A timeout with nothing changed** returns `Ok` all the same (CR-16 c5): no items, no refusals, the cursor as it was
++  (passing it again misses nothing), and the sync status as of now, so a status line stays current while nothing
++  else happens. `Changes::is_empty()` says there's nothing to redraw. Never an `Option`, never a wait without end: a
++  zero timeout returns at once, and a long one when it's up.
+ - `last_commit` is in the status, not the cursor: a page can show it, and link it to `sidedb log` or
+   `GitRepository::database_at` (§4.5).
+ 
