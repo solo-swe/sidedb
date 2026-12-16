@@ -2,12 +2,12 @@
 id = "01a27d1b-b79f-7331-9bca-eac368c3d09c"
 number = 10
 title = "The sidedb command reads databases from git refs: listdbs, --db, export of all or some items"
-status = "open"
+status = "approved"
 tasks = ["SDB-21"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T04:28:18Z
-updated = 2026-12-16T04:28:18Z
+updated = 2026-12-16T04:41:36Z
 +++
 
 From CR-1 c9, c10 and c13. The command runs in a clone and finds its data through the refs. The store-file argument is gone.
