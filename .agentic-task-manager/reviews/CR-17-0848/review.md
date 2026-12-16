@@ -2,12 +2,12 @@
 id = "01a27e07-a11a-70bc-8f9e-f4fae29f0848"
 number = 17
 title = "Migrations tested: property, integration, compose and fuzz"
-status = "open"
+status = "approved"
 tasks = ["SDB-30"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T08:45:58Z
-updated = 2026-12-16T08:45:58Z
+updated = 2026-12-16T09:01:02Z
 +++
 
 # SDB-30: migrations tested beyond the unit tests
