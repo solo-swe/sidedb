@@ -2,12 +2,12 @@
 id = "01a27e16-4925-70f7-bc34-a01e5ed6c5ab"
 number = 18
 title = "Going back in time: revert_to and revert_item"
-status = "open"
+status = "approved"
 tasks = ["SDB-33"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T09:01:59Z
-updated = 2026-12-16T09:01:59Z
+updated = 2026-12-16T09:08:21Z
 +++
 
 # SDB-33: going back in time

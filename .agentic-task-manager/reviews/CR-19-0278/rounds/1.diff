@@ -1,0 +1,713 @@
+diff --git a/docs/design.md b/docs/design.md
+index 487ab55..5a5b760 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -378,13 +378,28 @@ As built (SDB-30):
+   migration both reach the new shape; after the contract it reads the items and is refused writing them.
+ - **Fuzzing:** the fuzz schema's task is at version 2, writable from 1, with a step (`status` follows a string
+   `title`), so every fuzzed item below it, and every one bringing older commits, runs the step on hostile content.
+-- **A gap it found** (for the user to decide): an older application writing an item on the *same file* as a newer
+-  one (`writable_from` allows it) isn't migrated again: there is no merge, so no step sees the write. Nor does a later
+-  merge: it looks only at the commits it brings, and that one is already in the document. The new field stays out
+-  of step until someone writes the item again. Replicas elsewhere don't help either, unless one of them merges
+-  the commit before its own copy has it. A way to close it: the
+-  older writer marks the item's index row (`written_below = its version`), and the newer application's open, and its
+-  `changes`, migrate marked items again from that version.
++- **A gap it found,** closed by SDB-37 (below): an older application writing an item on the *same file* as a newer
++  one (`writable_from` allows it) wasn't migrated again. There's no merge, so no step saw the write, and a later
++  merge looks only at the commits it brings.
++
++*As built (SDB-37):*
++- **The older writer marks the item:** a write by an application whose kind's version is below the item's records
++  the item in the store file's `remigrate` table, with the lowest such version since (store format 3). It's a table
++  of its own, not an index column: the index is rebuilt from the documents at will, and no document says which of its
++  writes are still to migrate. The mark is local: it's never synced, since a merge from elsewhere already migrates by
++  the commits' stamps.
++- **The newer application's open migrates marked items again:** after the items below the kind's version,
++  `migrate_all` pages through the marks of each kind below its version, 256 a transaction, and runs the steps from the
++  marked version, one commit per item that changed; then it clears the mark. An item above the application's version
++  keeps its mark, for the newer application it's meant for. A step failing fails the open as any migration's does,
++  and its batch, marks included, is rolled back.
++- **`Store::changes`** (SDB-35) runs the same pass, so a long-running application needn't open the file again.
++- **Tests:** unit tests for the mark (set, kept at the lowest version, not set by a writer at the item's version), the
++  re-migration (one commit, the step called once, nothing on the next open), a mark left for a newer application, a
++  step failing, more marks than a batch, a store opened to read, and a format 1 or 2 file upgraded. The property test
++  gained the shared-file action: the old application writes through replica 1's file and replica 1 opens it again,
++  its `assignee` following at once (without the mark, it fails on that one action). `tests/migration.rs` runs it as
++  two processes.
+ 
+ ## 3. Sync
+ 
+@@ -748,9 +763,10 @@ fn text(value: Option<&Value>) -> String { /* a scalar string, or empty */ }
+ - **Writes** go through another `Store` on the same file, from the request or UI thread; the loop sees them like any
+   change, with the source `Write`.
+ 
+-**Upgrading a store file:** the three tables come with store format 3; opening a format 2 file creates them, empty,
+-and its first call is `complete: true` from `Since::Now`, as for a new file. A format 3 file is refused by an older
+-sidedb (`NewerStoreFormat`), as every format change is: an older one would write without logging.
++**Upgrading a store file:** the three tables come with store format 4 (3 added `remigrate`, SDB-37); opening a format
++2 or 3 file creates them, empty, and its first call is `complete: true` from `Since::Now`, as for a new file. A format
++4 file is refused by an older sidedb (`NewerStoreFormat`), as every format change is: an older one would write without
++logging.
+ 
+ **What stays with the application:** which transport, its credentials, whether to sync at all (no `sync_through`:
+ an offline mode), what to do with conflicts (the hook's `resolve`, §3.3, or the person), and which thread waits.
+diff --git a/proptest-regressions/store/merge_props.txt b/proptest-regressions/store/merge_props.txt
+index 72b29fb..cca89de 100644
+--- a/proptest-regressions/store/merge_props.txt
++++ b/proptest-regressions/store/merge_props.txt
+@@ -5,3 +5,4 @@
+ # It is recommended to check this file in to source control so that
+ # everyone who runs the test benefits from these saved cases.
+ cc 38c2bef43369f07d8f4df44290e62f6a80b4b69f57d8c7306fce9f8880667e1b # shrinks to (actions, writable) = ([Edit(0, Owner(2)), Edit(0, Priority(0)), Merge { into: 0, from: 0 }, Merge { into: 0, from: 1 }], false)
++cc 80a037418e939397821f21308078da1f8c3a9059c97a932353c54670d0883d10 # shrinks to (actions, writable) = ([SharedFile(1)], true)
+diff --git a/src/store.rs b/src/store.rs
+index 6b3a17d..ed76857 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -68,7 +68,8 @@ impl Store {
+     /// Opens the store at `path`, creating the file when there is none. The index is rebuilt from the documents when
+     /// it's missing, or was built for a schema with other indexed or searched fields. Items below their kind's
+     /// [`version`](KindSchema::version) are migrated through the hook's [`migrate`](crate::Hook::migrate) (design
+-    /// §2.6), 256 a transaction; a store already migrated does no work.
++    /// §2.6), 256 a transaction, and so are items an older application wrote in this file since, from its version;
++    /// a store already migrated does no work.
+     ///
+     /// # Errors
+     /// - [`Error::Sqlite`] when the file can't be opened or isn't a SQLite database;
+@@ -447,6 +448,13 @@ fn put_in(
+         });
+     }
+     check(tx, id, &kind, kind_schema, &doc, &change.ops)?;
++    // An older application writing a newer item, as its floor allows: a newer one runs its steps from this version
++    // again when it next opens the file, as a merge would for a write from elsewhere (design §2.6)
++    if let Some(item) = &current
++        && kind_schema.schema_version() < item.schema_version()
++    {
++        db::mark_written_below(tx, id, kind_schema.schema_version())?;
++    }
+     let loaded = matches!(change.target, ChangeTarget::Update(_)).then(|| doc.oplog_vv());
+ 
+     doc.set_peer_id(committer.peer)?;
+diff --git a/src/store/db.rs b/src/store/db.rs
+index 0c098fd..616a13e 100644
+--- a/src/store/db.rs
++++ b/src/store/db.rs
+@@ -4,6 +4,8 @@
+ //! - `items`: an item's last folded snapshot, its kind and its current version vector;
+ //! - `updates`: the updates written since that snapshot, in order: a write appends one instead of rewriting the
+ //!   snapshot, and every `FOLD_AT` of them are folded into a new snapshot;
++//! - `meta`: what the store keeps about itself (its replica's ID, the Loro that last wrote it);
++//! - `remigrate`: items an older application wrote, for the newer one's steps to run on again (design §2.6);
+ //! - the index's tables ([`index`](super::index)), derived from the documents and rebuilt from them at will.
+ 
+ use loro::{ExportMode, LoroDoc, VersionVector};
+@@ -14,8 +16,8 @@ use crate::encoding::{LORO_VERSION, is_newer_loro};
+ use crate::{Error, Item, ItemId, Kind, KindSchema, ReplicaId, Result};
+ 
+ /// The file's format, in SQLite's `user_version`; a later sidedb that changes it migrates from every earlier one.
+-/// 2 added `meta`, with the replica's ID.
+-pub(crate) const FORMAT: i64 = 2;
++/// 2 added `meta`, with the replica's ID; 3 added `remigrate`.
++pub(crate) const FORMAT: i64 = 3;
+ 
+ /// How many pending updates an item may have before a write folds them into its snapshot.
+ pub(crate) const FOLD_AT: i64 = 32;
+@@ -38,6 +40,16 @@ const SCHEMA: &str = "
+ /// Format 2's addition: what the store keeps about itself.
+ const META: &str = "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;";
+ 
++/// Format 3's addition: items an application below their version wrote in this file, each with the lowest version
++/// that wrote it since, so a newer application runs its steps from there again (design §2.6). Kept apart from the
++/// index, which is rebuilt at will: no document says which of its writes are still to migrate.
++const REMIGRATE: &str = "
++    CREATE TABLE remigrate (
++        item TEXT PRIMARY KEY REFERENCES items (id),
++        from_version INTEGER NOT NULL
++    ) STRICT;
++";
++
+ /// Opens the connection's database, creating the tables in an empty one.
+ pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
+     conn.busy_timeout(std::time::Duration::from_secs(5))?;
+@@ -52,8 +64,13 @@ pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
+         0 => {
+             tx.execute_batch(SCHEMA)?;
+             tx.execute_batch(META)?;
++            tx.execute_batch(REMIGRATE)?;
+         }
+-        1 => tx.execute_batch(META)?,
++        1 => {
++            tx.execute_batch(META)?;
++            tx.execute_batch(REMIGRATE)?;
++        }
++        2 => tx.execute_batch(REMIGRATE)?,
+         FORMAT => {}
+         newer => {
+             return Err(Error::NewerStoreFormat {
+@@ -135,6 +152,56 @@ pub(crate) fn newer_loro(conn: &Connection) -> Result<Option<String>> {
+     }
+ }
+ 
++/// Records that an application at `version`, below the item's, wrote it; the lowest such version is kept.
++pub(crate) fn mark_written_below(tx: &Transaction<'_>, id: ItemId, version: u32) -> Result<()> {
++    tx.execute(
++        "INSERT INTO remigrate (item, from_version) VALUES (?1, ?2)
++         ON CONFLICT (item) DO UPDATE SET from_version = min(from_version, excluded.from_version)",
++        params![id.to_string(), version],
++    )?;
++    Ok(())
++}
++
++/// Items of `kind` an application below `version` wrote, after `after`, in ID order, at most `limit`: each with the
++/// lowest version that wrote it.
++pub(crate) fn written_below(
++    conn: &Connection,
++    kind: &Kind,
++    version: u32,
++    after: Option<ItemId>,
++    limit: usize,
++) -> Result<Vec<(ItemId, u32)>> {
++    let mut stmt = conn.prepare_cached(
++        "SELECT r.item, r.from_version FROM remigrate r JOIN items i ON i.id = r.item
++         WHERE i.kind = ?1 AND r.from_version < ?2 AND r.item > ?3 ORDER BY r.item LIMIT ?4",
++    )?;
++    let after = after.map(|id| id.to_string()).unwrap_or_default();
++    let rows = stmt.query_map(
++        params![
++            kind.as_str(),
++            version,
++            after,
++            i64::try_from(limit).unwrap_or(i64::MAX)
++        ],
++        |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)),
++    )?;
++    let mut marked = Vec::new();
++    for row in rows {
++        let (id, from) = row?;
++        // Only sidedb writes the table, with IDs it formatted; one that doesn't parse is skipped, as the index does
++        if let Ok(id) = id.parse() {
++            marked.push((id, from));
++        }
++    }
++    Ok(marked)
++}
++
++/// Forgets the item's mark: its steps ran again from the version it named.
++pub(crate) fn clear_written_below(tx: &Transaction<'_>, id: ItemId) -> Result<()> {
++    tx.execute("DELETE FROM remigrate WHERE item = ?1", [id.to_string()])?;
++    Ok(())
++}
++
+ /// Replaces the item's stored document with `doc` whole, its pending updates folded in: how a trimmed document
+ /// replaces the full one (design §4.2). The index is unchanged: the item's state is the same.
+ pub(crate) fn replace_document(tx: &Transaction<'_>, id: ItemId, doc: &LoroDoc) -> Result<()> {
+diff --git a/src/store/merge_props.rs b/src/store/merge_props.rs
+index c7486e0..207fea1 100644
+--- a/src/store/merge_props.rs
++++ b/src/store/merge_props.rs
+@@ -425,18 +425,21 @@ fn versioned_edit() -> impl Strategy<Value = VersionedEdit> {
+     ]
+ }
+ 
+-/// What one replica does next: edit the item (0 is the old replica), or merge another's document into its own
++/// What one replica does next: edit the item (0 is the old replica), merge another's document into its own, or (for
++/// replica 1) let the old application write `owner` in its file, then open it again
+ #[derive(Debug, Clone)]
+ enum Action {
+     Edit(usize, VersionedEdit),
+     Merge { into: usize, from: usize },
++    SharedFile(usize),
+ }
+ 
+ /// Actions in any order, and whether version 2 is writable from 1
+ fn versions_case() -> impl Strategy<Value = (Vec<Action>, bool)> {
+     let action = prop_oneof![
+-        (0..3_usize, versioned_edit()).prop_map(|(n, edit)| Action::Edit(n, edit)),
+-        (0..3_usize, 0..3_usize).prop_map(|(into, from)| Action::Merge { into, from }),
++        4 => (0..3_usize, versioned_edit()).prop_map(|(n, edit)| Action::Edit(n, edit)),
++        4 => (0..3_usize, 0..3_usize).prop_map(|(into, from)| Action::Merge { into, from }),
++        1 => (0..OWNERS.len()).prop_map(Action::SharedFile),
+     ];
+     (prop::collection::vec(action, 0..16), any::<bool>())
+ }
+@@ -459,6 +462,27 @@ fn apply_versioned(store: &mut Store, n: usize, id: ItemId, edit: &VersionedEdit
+     }
+ }
+ 
++/// The old application writes `owner` in the shared file; then version 2 opens it again, and its steps run on what the
++/// old one wrote, before any merge. The store opened again, or `None` when the write was refused.
++fn written_in_shared_file(
++    shared: &str,
++    id: ItemId,
++    owner: &str,
++    writable: bool,
++) -> Result<Option<Store>, TestCaseError> {
++    let mut old_app = Store::open(shared, old_schema()).unwrap();
++    match old_app.put(Change::update(id).set("owner", owner)) {
++        Ok(_) => {}
++        Err(crate::Error::NewerItem { .. }) if !writable => return Ok(None),
++        Err(e) => panic!("{e}"),
++    }
++    drop(old_app);
++    let reopened = Store::open(shared, new_schema(writable)).unwrap();
++    let item = reopened.get(id).unwrap().unwrap();
++    prop_assert_eq!(item.field("assignee"), Some(&Value::Scalar(owner.into())));
++    Ok(Some(reopened))
++}
++
+ fn replicas_at_two_versions(actions: &[Action], writable: bool) -> Result<(), TestCaseError> {
+     let mut old = Store::in_memory(old_schema()).unwrap();
+     let id = old
+@@ -468,17 +492,35 @@ fn replicas_at_two_versions(actions: &[Action], writable: bool) -> Result<(), Te
+                 .set_text("description", "d"),
+         )
+         .unwrap();
++    // Replica 1's file is shared with the old application: SQLite's memory, shared by name within the process
++    let shared = format!(
++        "file:sidedb-props-{}?mode=memory&cache=shared",
++        ItemId::generate()
++    );
+     let mut stores = vec![old];
+-    for _ in 1..3 {
+-        let mut store = Store::in_memory(new_schema(writable)).unwrap();
++    for n in 1..3 {
++        let mut store = if n == 1 {
++            Store::open(&shared, new_schema(writable)).unwrap()
++        } else {
++            Store::in_memory(new_schema(writable)).unwrap()
++        };
+         store.merge(id, &stores[0].snapshot(id)).unwrap().unwrap();
+         stores.push(store);
+     }
+-    // What each property expects: the old replica's last owner, and replica 1's last priority
++    // What each property expects: the old replica's last owner, and replica 1's last priority. Once the old
++    // application also wrote in replica 1's file, two old writers' owners race by Lamport time: only that `assignee`
++    // follows whichever won is expected then
+     let mut owner = OWNERS[0];
++    let mut shared_writes = false;
+     let mut priority = None;
+     for action in actions {
+         match action {
++            Action::SharedFile(o) => {
++                if let Some(reopened) = written_in_shared_file(&shared, id, OWNERS[*o], writable)? {
++                    stores[1] = reopened;
++                    shared_writes = true;
++                }
++            }
+             Action::Edit(n, edit) => {
+                 if !apply_versioned(&mut stores[*n], *n, id, edit) {
+                     continue;
+@@ -535,8 +577,12 @@ fn replicas_at_two_versions(actions: &[Action], writable: bool) -> Result<(), Te
+         Some(Value::Scalar(scalar)) => Some(scalar.clone()),
+         _ => None,
+     };
+-    prop_assert_eq!(scalar("owner"), Some(Scalar::from(owner)));
+-    prop_assert_eq!(scalar("assignee"), Some(Scalar::from(owner)));
++    if shared_writes {
++        prop_assert_eq!(scalar("assignee"), scalar("owner"));
++    } else {
++        prop_assert_eq!(scalar("owner"), Some(Scalar::from(owner)));
++        prop_assert_eq!(scalar("assignee"), Some(Scalar::from(owner)));
++    }
+     // Every field a new replica wrote is still there, whatever the old one did
+     prop_assert_eq!(scalar("priority"), priority.map(Scalar::from));
+     // The old application writes the migrated item only when version 2 is writable from 1
+diff --git a/src/store/migrate.rs b/src/store/migrate.rs
+index 1137449..8b2232c 100644
+--- a/src/store/migrate.rs
++++ b/src/store/migrate.rs
+@@ -170,9 +170,10 @@ pub(crate) fn lowest_stamp(doc: &LoroDoc, before: Option<&VersionVector>) -> Opt
+     lowest
+ }
+ 
+-/// Migrates every item below its kind's version (design §2.6), found through the index, [`BATCH`] items a
+-/// transaction, each written with its index rows and derived again. A store already migrated reads one empty page per
+-/// kind at a version.
++/// Migrates every item below its kind's version (design §2.6), found through the index, then every item an older
++/// application wrote in this file since its migration, from the version that wrote it; [`BATCH`] items a transaction,
++/// each written with its index rows and derived again. A store already migrated reads two empty pages per kind at a
++/// version.
+ ///
+ /// # Errors
+ /// A step's error fails it: the batches before it stay migrated, its own is rolled back.
+@@ -189,30 +190,67 @@ pub(crate) fn migrate_all(conn: &Connection, schema: &Schema, committer: Committ
+                 break;
+             };
+             after = Some(*last);
+-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+-            let mut changed = BTreeSet::new();
+-            for id in due {
+-                // The index lists only items whose document is stored with it
+-                let doc = db::load(&tx, id)?.ok_or(Error::ItemNotFound(id))?;
+-                let loaded = doc.oplog_vv();
+-                let from = Item::read(id, &doc)?.schema_version();
+-                migrate(&tx, &doc, id, (schema, kind_schema), from, committer)?;
+-                let item = Item::read(id, &doc)?;
+-                changed.extend(db::write(
+-                    &tx,
+-                    &db::ItemRow {
+-                        item: &item,
+-                        doc: &doc,
+-                        loaded: Some(&loaded),
+-                        schema: Some(kind_schema),
+-                    },
+-                )?);
+-                changed.insert(id);
++            // From each item's own version
++            let due = due.into_iter().map(|id| (id, None)).collect();
++            migrate_batch(conn, (schema, kind_schema), due, committer)?;
++        }
++        let mut after = None;
++        loop {
++            let marked = db::written_below(conn, kind, version, after, BATCH)?;
++            let Some((last, _)) = marked.last() else {
++                break;
++            };
++            after = Some(*last);
++            let due = marked
++                .into_iter()
++                .map(|(id, from)| (id, Some(from)))
++                .collect();
++            migrate_batch(conn, (schema, kind_schema), due, committer)?;
++        }
++    }
++    Ok(())
++}
++
++/// Migrates the items in one transaction, each from the version given or else its own, written with its index rows
++/// and derived again. A marked item at or below the kind's version has its mark cleared; one above it keeps the mark
++/// for a newer application still.
++fn migrate_batch(
++    conn: &Connection,
++    (schema, kind_schema): (&Schema, &KindSchema),
++    due: Vec<(ItemId, Option<u32>)>,
++    committer: Committer,
++) -> Result<()> {
++    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
++    let mut changed = BTreeSet::new();
++    for (id, from) in due {
++        // The index and the marks list only items whose document is stored
++        let doc = db::load(&tx, id)?.ok_or(Error::ItemNotFound(id))?;
++        let loaded = doc.oplog_vv();
++        let own = Item::read(id, &doc)?.schema_version();
++        if from.is_some() {
++            if own > kind_schema.schema_version() {
++                continue;
+             }
+-            derive::refresh(&tx, schema, &changed)?;
+-            tx.commit()?;
++            db::clear_written_below(&tx, id)?;
++        }
++        let from = from.map_or(own, |from| from.min(own));
++        if !migrate(&tx, &doc, id, (schema, kind_schema), from, committer)? {
++            continue;
+         }
++        let item = Item::read(id, &doc)?;
++        changed.extend(db::write(
++            &tx,
++            &db::ItemRow {
++                item: &item,
++                doc: &doc,
++                loaded: Some(&loaded),
++                schema: Some(kind_schema),
++            },
++        )?);
++        changed.insert(id);
+     }
++    derive::refresh(&tx, schema, &changed)?;
++    tx.commit()?;
+     Ok(())
+ }
+ 
+diff --git a/src/store/migrate/tests.rs b/src/store/migrate/tests.rs
+index 197a3dc..a6d1d54 100644
+--- a/src/store/migrate/tests.rs
++++ b/src/store/migrate/tests.rs
+@@ -691,6 +691,178 @@ fn equal_concurrent_writes_are_agreement_and_different_ones_are_reported() {
+     assert_eq!(writes[0].theirs, Some("wontfix".into()));
+ }
+ 
++// An older application writing in the same file (design §2.6, SDB-37): no merge sees its write, so the newer
++// application's next open runs the steps again from the version that wrote it
++
++/// Step 2: `assignee` follows `owner`, which it copies (expand: version 1 may still be writing `owner`)
++fn copy_owner(item: &Item, to: u32) -> Option<Change> {
++    let owner = scalar_of(item, "owner")?;
++    (to == 2 && scalar_of(item, "assignee").as_ref() != Some(&owner))
++        .then(|| Change::update(item.id()).set("assignee", owner))
++}
++
++/// Steps 2 and 3 called on every item: they write nothing, so only their calls count
++#[allow(clippy::unnecessary_wraps, reason = "a `Step`")]
++fn counted(_: &Item, _: u32) -> Option<Change> {
++    None
++}
++
++/// The task's owner, written by an application at `version`, writable from `floor`, with no steps
++fn write_owner(path: &Path, id: ItemId, version: u32, floor: Option<u32>, owner: &str) {
++    let (schema, _) = new(version, floor, no_step);
++    let mut store = Store::open(path, schema).unwrap();
++    store.put(Change::update(id).set("owner", owner)).unwrap();
++}
++
++fn marks(path: &Path) -> Vec<(String, i64)> {
++    let conn = Connection::open(path).unwrap();
++    let mut statement = conn
++        .prepare("SELECT item, from_version FROM remigrate ORDER BY item")
++        .unwrap();
++    statement
++        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
++        .unwrap()
++        .collect::<rusqlite::Result<_>>()
++        .unwrap()
++}
++
++#[test]
++fn an_older_apps_write_in_the_same_file_is_migrated_again_at_the_next_open() {
++    let dir = tempdir();
++    let path = dir.join("items.sqlite");
++    let id = old_task(&path, "ada");
++    let (schema, count) = new(2, Some(1), copy_owner);
++    drop(Store::open(&path, schema).unwrap());
++    assert_eq!(calls(&count), 1);
++
++    write_owner(&path, id, 1, None, "bob");
++    assert_eq!(marks(&path), [(id.to_string(), 1)]);
++    // Opened to read: nothing migrated, the mark kept
++    drop(Store::open_read_only(&path).unwrap());
++    assert_eq!(marks(&path).len(), 1);
++
++    let (schema, count) = new(2, Some(1), copy_owner);
++    let store = Store::open(&path, schema).unwrap();
++    assert_eq!(calls(&count), 1);
++    assert_eq!(field(&store, id, "assignee"), Some("bob".into()));
++    assert_eq!(field(&store, id, "owner"), Some("bob".into()));
++    let last = commits(&store, id).pop().unwrap();
++    assert_eq!(last, (2, Some("migrate task to 2".to_owned())));
++    drop(store);
++    assert_eq!(marks(&path), []);
++
++    // Done: the next open calls nothing
++    let (schema, count) = new(2, Some(1), copy_owner);
++    drop(Store::open(&path, schema).unwrap());
++    assert_eq!(calls(&count), 0);
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn a_write_at_the_items_version_marks_nothing() {
++    let dir = tempdir();
++    let path = dir.join("items.sqlite");
++    let id = old_task(&path, "ada");
++    let (schema, _) = new(2, Some(1), copy_owner);
++    drop(Store::open(&path, schema).unwrap());
++    write_owner(&path, id, 2, Some(1), "bob");
++    assert_eq!(marks(&path), []);
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn the_lowest_older_version_is_kept_and_the_steps_run_from_it() {
++    let dir = tempdir();
++    let path = dir.join("items.sqlite");
++    let id = old_task(&path, "ada");
++    let (schema, _) = new(3, Some(1), counted);
++    drop(Store::open(&path, schema).unwrap());
++    write_owner(&path, id, 2, Some(1), "bob");
++    assert_eq!(marks(&path), [(id.to_string(), 2)]);
++    write_owner(&path, id, 1, None, "cy");
++    write_owner(&path, id, 2, Some(1), "di");
++    assert_eq!(marks(&path), [(id.to_string(), 1)]);
++
++    let (schema, count) = new(3, Some(1), counted);
++    drop(Store::open(&path, schema).unwrap());
++    assert_eq!(calls(&count), 2, "steps 2 and 3");
++    assert_eq!(marks(&path), []);
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn a_mark_is_left_for_the_newer_application_it_was_made_for() {
++    let dir = tempdir();
++    let path = dir.join("items.sqlite");
++    let id = old_task(&path, "ada");
++    let (schema, _) = new(3, Some(1), counted);
++    drop(Store::open(&path, schema).unwrap());
++    write_owner(&path, id, 1, None, "bob");
++
++    // Version 2 is below the item's 3: it neither migrates the item nor takes the mark
++    let (schema, count) = new(2, Some(1), counted);
++    drop(Store::open(&path, schema).unwrap());
++    assert_eq!(calls(&count), 0);
++    assert_eq!(marks(&path), [(id.to_string(), 1)]);
++
++    let (schema, count) = new(3, Some(1), counted);
++    drop(Store::open(&path, schema).unwrap());
++    assert_eq!(calls(&count), 2);
++    assert_eq!(marks(&path), []);
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn a_step_failing_on_a_marked_item_fails_the_open_and_keeps_the_mark() {
++    let dir = tempdir();
++    let path = dir.join("items.sqlite");
++    let id = old_task(&path, "ada");
++    let (schema, _) = new(2, Some(1), copy_owner);
++    drop(Store::open(&path, schema).unwrap());
++    write_owner(&path, id, 1, None, "bob");
++
++    let (schema, _) = new(2, Some(1), unknown_field);
++    let err = Store::open(&path, schema).unwrap_err();
++    assert!(matches!(err, Error::MigrationStep { step: 2, .. }), "{err}");
++    assert_eq!(marks(&path), [(id.to_string(), 1)]);
++
++    let (schema, _) = new(2, Some(1), copy_owner);
++    let store = Store::open(&path, schema).unwrap();
++    assert_eq!(field(&store, id, "assignee"), Some("bob".into()));
++    drop(store);
++    assert_eq!(marks(&path), []);
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn many_marked_items_are_migrated_a_batch_at_a_time() {
++    let dir = tempdir();
++    let path = dir.join("items.sqlite");
++    // Created at version 2 already, so no open has anything to migrate before the old application writes
++    let ids: Vec<ItemId> = {
++        let (schema, _) = new(2, Some(1), copy_owner);
++        let mut store = Store::open(&path, schema).unwrap();
++        let changes = (0..=super::BATCH).map(|_| Change::create("task"));
++        store.put_all(changes).unwrap()
++    };
++    {
++        let mut store = Store::open(&path, old()).unwrap();
++        let changes = ids.iter().map(|id| Change::update(*id).set("owner", "new"));
++        store.put_all(changes).unwrap();
++    }
++    assert_eq!(marks(&path).len(), super::BATCH + 1);
++
++    let (schema, count) = new(2, Some(1), copy_owner);
++    let store = Store::open(&path, schema).unwrap();
++    assert_eq!(calls(&count), super::BATCH + 1);
++    for id in &ids {
++        assert_eq!(field(&store, *id, "assignee"), Some("new".into()));
++    }
++    drop(store);
++    assert_eq!(marks(&path), []);
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
+ #[test]
+ fn the_lowest_stamp_is_read_from_the_commits_an_import_brought() {
+     let doc = LoroDoc::new();
+diff --git a/src/store/tests.rs b/src/store/tests.rs
+index 84e0579..3680040 100644
+--- a/src/store/tests.rs
++++ b/src/store/tests.rs
+@@ -377,30 +377,46 @@ fn a_store_keeps_its_replica_across_opens_and_each_file_has_its_own() {
+ }
+ 
+ #[test]
+-fn a_store_of_format_1_is_migrated() {
+-    let dir = tempdir();
+-    let path = dir.join("items.sqlite");
+-    let id = {
+-        let mut store = Store::open(&path, schema()).unwrap();
+-        task(&mut store, "Sign-in page", "From format 1.")
+-    };
+-    // What format 1 was: no meta table
+-    let conn = Connection::open(&path).unwrap();
+-    conn.execute_batch("DROP TABLE meta; PRAGMA user_version = 1;")
+-        .unwrap();
+-    drop(conn);
+-    let store = Store::open(&path, schema()).unwrap();
+-    assert_eq!(field(&store, id, "description"), text("From format 1."));
+-    let replica = store.replica();
+-    drop(store);
+-    let conn = Connection::open(&path).unwrap();
+-    let format: i64 = conn
+-        .pragma_query_value(None, "user_version", |r| r.get(0))
+-        .unwrap();
+-    assert_eq!(format, db::FORMAT);
+-    drop(conn);
+-    assert_eq!(Store::open(&path, schema()).unwrap().replica(), replica);
+-    std::fs::remove_dir_all(dir).unwrap();
++fn a_store_of_an_earlier_format_is_migrated() {
++    // What each format lacked: 1 had no meta table, 2 no remigrate table
++    let earlier = [
++        (
++            1,
++            "DROP TABLE remigrate; DROP TABLE meta; PRAGMA user_version = 1;",
++        ),
++        (2, "DROP TABLE remigrate; PRAGMA user_version = 2;"),
++    ];
++    for (format, undo) in earlier {
++        let dir = tempdir();
++        let path = dir.join("items.sqlite");
++        let id = {
++            let mut store = Store::open(&path, schema()).unwrap();
++            task(&mut store, "Sign-in page", "From an earlier format.")
++        };
++        let conn = Connection::open(&path).unwrap();
++        conn.execute_batch(undo).unwrap();
++        drop(conn);
++        let store = Store::open(&path, schema()).unwrap();
++        assert_eq!(
++            field(&store, id, "description"),
++            text("From an earlier format."),
++            "format {format}"
++        );
++        let replica = store.replica();
++        drop(store);
++        let conn = Connection::open(&path).unwrap();
++        let found: i64 = conn
++            .pragma_query_value(None, "user_version", |r| r.get(0))
++            .unwrap();
++        assert_eq!(found, db::FORMAT, "format {format}");
++        let marks: i64 = conn
++            .query_row("SELECT count(*) FROM remigrate", [], |r| r.get(0))
++            .unwrap();
++        assert_eq!(marks, 0, "format {format}");
++        drop(conn);
++        assert_eq!(Store::open(&path, schema()).unwrap().replica(), replica);
++        std::fs::remove_dir_all(dir).unwrap();
++    }
+ }
+ 
+ fn set_loro_marker(path: &std::path::Path, version: &str) {
+diff --git a/tests/migration.rs b/tests/migration.rs
+index cdd3910..71dedf5 100644
+--- a/tests/migration.rs
++++ b/tests/migration.rs
+@@ -181,12 +181,18 @@ fn two_processes_at_two_versions_share_one_file() {
+         let store = Store::open(&path, schema).unwrap();
+         let printed = run_version_1(&path, id);
+         let item = store.get(id).unwrap().unwrap();
++        drop(store);
+         if writable {
+             assert!(printed.contains("written"), "{printed}");
+             assert_eq!(item.field("owner"), Some(&Value::Scalar("cy".into())));
+-            // Not migrated again: a write on the same file is no merge, so no step sees it, and a later merge only
+-            // reads the commits it brings (design §2.6, SDB-30's gap, for the user to decide)
++            // A write on the same file is no merge: the open store's steps don't see it yet
+             assert_eq!(item.field("assignee"), Some(&Value::Scalar("ada".into())));
++            // Version 2's next open runs them again from version 1, which wrote it (design §2.6, SDB-37)
++            let (schema, calls) = version_2(writable);
++            let store = Store::open(&path, schema).unwrap();
++            assert_eq!(calls.load(Ordering::SeqCst), 1);
++            let item = store.get(id).unwrap().unwrap();
++            assert_eq!(item.field("assignee"), Some(&Value::Scalar("cy".into())));
+         } else {
+             assert!(
+                 printed.contains(&format!(
+@@ -196,7 +202,6 @@ fn two_processes_at_two_versions_share_one_file() {
+             );
+             assert_eq!(item.field("owner"), Some(&Value::Scalar("ada".into())));
+         }
+-        drop(store);
+         std::fs::remove_dir_all(dir).unwrap();
+     }
+ }

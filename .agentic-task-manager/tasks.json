@@ -2165,7 +2165,7 @@
       "description": "Implement the writing half of [§4.5](docs/design.md#45-going-back-in-time), asked for in CR-12 c9: the whole database back to a point in the ref's history, and one item back to one of its own commits (added at the user's request).\n\n## Change\n- `Store::revert_to(&PastState, ids: Option<&[ItemId]>) -> RevertReport`, one transaction, one commit per item changed (`revert to <commit>`), as §4.5 says for each part:\n  - scalars set or unset;\n  - text through `LoroText::update`;\n  - lists by a diff of values (an internal list delete op);\n  - counters by the difference;\n  - links removed or added back under their IDs;\n  - the tombstone, including tombstones for items created since;\n  - the migration's steps run from the past item's version;\n  - unknown fields kept;\n  - items above the floor left alone;\n  - items the store lacks imported as they were.\n- `Store::revert_item(id, CommitId) -> RevertReport`: the past item from `LoroDoc::fork_at` the commit's frontier, compared and written by the same code. `Commit::id` (peer, last counter) in `Store::history`. `Error::UnknownCommit` for a commit the document doesn't hold (trimmed, or never there).\n- The derive hook on every item changed; the next sync pushes it.\n- The task manager example:\n  - `tasks revert --git <clone> [--remote] [--ref] --to <commit or tag>`, printing the report;\n  - `tasks undo <task> [--to <commit>]`, which goes back to the commit before the last, or to the commit named;\n  - `tasks history` prints each commit's ID.\n- Docs: §4.5 \"as built\", the README's lines.\n\n## Tests\n- Unit tests for each value type and each case above: an item unchanged; one created since; a revert undone by another revert; a past item at a lower version migrated; an item newer than the floor; unknown fields kept; `ids` given.\n- `revert_item`:\n  - to each commit of an item's history, its first, and its last (nothing changes);\n  - to a commit a trim dropped, which is refused;\n  - past a concurrent commit;\n  - on a store with no git (folder transport).\n- Integration on real git: replica A reverts to a tag while replica B edits the same items; both sync and converge, B's edits merged as any concurrent edit; A's revert then undone.\n- Property test (beside the merge's): a revert to any past point, or of an item to any of its commits, with concurrent edits, converges on every replica.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [
         "01a27d80-978e-7390-96d2-7cca37c45131",
         "01a27d53-0daf-72e2-9752-3ddc02a22add"
@@ -2183,9 +2183,9 @@
         "src/history.rs"
       ],
       "created_at": "2026-12-16T06:18:29Z",
-      "updated_at": "2026-12-16T09:08:21Z",
+      "updated_at": "2026-12-16T09:08:49Z",
       "created_by": "claude:dfa9ff76",
-      "updated_by": "Hakan Serce",
+      "updated_by": "claude:dfa9ff76",
       "sprint_history": [
         {
           "sprint": "0.1",
@@ -2209,7 +2209,6 @@
         }
       ],
       "review_requested_at": "2026-12-16T09:01:59Z",
-      "review_state": "approved",
       "notes": [
         {
           "at": "2026-12-16T09:01:59Z",
@@ -2222,9 +2221,27 @@
           "kind": "note",
           "text": "Approved: in CR-18 (round 1)",
           "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-16T09:08:49Z",
+          "kind": "outcome",
+          "text": "CR-18 approved: Store::revert_to and Store::revert_item, CommitId, and the undo and revert commands in the example",
+          "by": "claude:dfa9ff76"
         }
       ],
-      "reviewed_at": "2026-12-16T09:08:21Z"
+      "reviews": [
+        {
+          "from": "2026-12-16T09:01:59Z",
+          "to": "2026-12-16T09:08:21Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-16T09:08:49Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27ddc-804f-755b-a4f4-fb8dd7c0c999",
@@ -2310,7 +2327,7 @@
       "labels": [
         "sync"
       ],
-      "description": "Build the first half of [§3.5](docs/design.md#35-what-changed-and-when-to-sync) (approved in CR-16): everything except waiting.\n\n## Change\n- `SyncPolicy` (defaults, builder, limits; `Error::InvalidPolicy`) and `Store::sync_through(transport, policy)`. The policy's state goes in `sync_state`, and a sync is taken by compare-and-set, so two processes make one sync. Jitter is derived from the replica ID and the attempt number.\n- Store format 3: `change_log` (with `version`) and `change_conflicts`, written in `db::write` with each change's source. Trimmed past 10,000 rows. Format 2 files are upgraded on open.\n- `Since::Now` / `Since::After(Cursor)` (opaque: replica ID + sequence, `Display`/`FromStr`), `Changes` (+ `is_empty`), `ItemChange` (+ `schema_version`), `ChangeSource`, `SyncStatus`.\n- `Store::changes(since, Duration::ZERO)`: syncs when due (a pending local write is due at once, backoff still applies) and returns what changed since `since`. `complete: false` for a cursor older than the log or from another file. A `TransportError` goes in `SyncStatus`; only the store's own errors are `Err`.\n- `Store::sync_if_due()` for a short command.\n- **A migration step failing in a sync refuses that item** (`Refusal::Migration { step, error }`, in the report and `Changes::refused`) instead of failing the sync. That's §3.5's *With migrations* point, approved with CR-16. The open still fails.\n- The `tasks` example CLI calls `sync_if_due` after each command when a remote is configured.\n- Crate docs.\n\n## Tests\nUnit tests with a fake `Clock` and a fake transport, no sleeps: each due rule, backoff and its cap, jitter's bounds, reset after a success; two stores on one file taking one sync; each `ChangeSource`; one entry per item; conflicts seen by a second store on the same file; `Since::Now`; a cursor past the log's bound or from another file; a failed sync leaving the state consistent; an invalid policy; a format 2 file upgraded; a failing step refusing its item while the others merge.\n",
+      "description": "Build the first half of [§3.5](docs/design.md#35-what-changed-and-when-to-sync) (approved in CR-16): everything except waiting.\n\n## Change\n- `SyncPolicy` (defaults, builder, limits; `Error::InvalidPolicy`) and `Store::sync_through(transport, policy)`. The policy's state goes in `sync_state`, and a sync is taken by compare-and-set, so two processes make one sync. Jitter is derived from the replica ID and the attempt number.\n- Store format 4 (SDB-37 took 3 for `remigrate`): `change_log` (with `version`), `change_conflicts` and `sync_state`, written in `db::write` with each change's source. Trimmed past 10,000 rows. Format 2 and 3 files are upgraded on open.\n- `changes` runs the open's pass over items an older application marked in this file (SDB-37, `migrate::migrate_all`'s marks), so a long-running application migrates them without opening the file again. Each one migrated is a change, with the source `Migration`.\n- `Since::Now` / `Since::After(Cursor)` (opaque: replica ID + sequence, `Display`/`FromStr`), `Changes` (+ `is_empty`), `ItemChange` (+ `schema_version`), `ChangeSource`, `SyncStatus`.\n- `Store::changes(since, Duration::ZERO)`: syncs when due (a pending local write is due at once, backoff still applies) and returns what changed since `since`. `complete: false` for a cursor older than the log or from another file. A `TransportError` goes in `SyncStatus`; only the store's own errors are `Err`.\n- `Store::sync_if_due()` for a short command.\n- **A migration step failing in a sync refuses that item** (`Refusal::Migration { step, error }`, in the report and `Changes::refused`) instead of failing the sync. That's §3.5's *With migrations* point, approved with CR-16. The open still fails.\n- The `tasks` example CLI calls `sync_if_due` after each command when a remote is configured.\n- Crate docs.\n\n## Tests\nUnit tests with a fake `Clock` and a fake transport, no sleeps: each due rule, backoff and its cap, jitter's bounds, reset after a success; two stores on one file taking one sync; each `ChangeSource`; one entry per item; conflicts seen by a second store on the same file; `Since::Now`; a cursor past the log's bound or from another file; a failed sync leaving the state consistent; an invalid policy; a format 2 file upgraded; a failing step refusing its item while the others merge.\n",
       "requirements": [],
       "use_cases": [],
       "status": "todo",
@@ -2325,7 +2342,7 @@
         "src/changes.rs"
       ],
       "created_at": "2026-12-16T07:58:52Z",
-      "updated_at": "2026-12-16T08:43:02Z",
+      "updated_at": "2026-12-16T09:08:50Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -2383,7 +2400,7 @@
       "description": "The gap SDB-30 found ([§2.6](docs/design.md#26-schema-versions), *As built (SDB-30)*; CR-17 c1 asked for this task).\n\nAn older application writing an item in the **same file** as a newer one (allowed by `writable_from`) never gets the newer one's steps again. No merge happens, and a later merge only reads the commits it brings. So a field the steps keep in step (the expand pattern: `owner` copied into `assignee`) stays behind until someone writes the item again. A replica elsewhere that merges the commit fresh fixes it there, not here.\n\n## Change\n- **Mark the write:** a write by an application below the item's version marks the item in the index, with the lowest version that wrote it since its last migration (a `written_below` column; index format 4, rebuilt from the documents as any index change is).\n- **Migrate marked items again:** the newer application's open (`migrate_all`) and its `Store::changes` (SDB-35) run the steps from that version on each marked item, in one commit per item, then clear the mark. `migrate_all`'s keyset paging also takes marked items, not only those below the kind's version.\n- The mark is local to the file: it is never synced, and a merge from elsewhere already re-migrates by the commits' stamps.\n- Docs: §2.6 *as built*, replacing the gap's paragraph; the README's migration section if it mentions the gap.\n\n## Tests\n- Unit tests: an older app's write marks the item, and the next open at the newer version migrates it again, with one commit and the step called once; an item written by an app at its own version isn't marked; several older writes leave the lowest version; a step failing on re-migration fails as an open's migration does (its batch not written); a store opened read-only neither marks nor migrates; a format 3 index is rebuilt to format 4.\n- `tests/migration.rs`: `two_processes_at_two_versions_share_one_file` now expects `assignee` to follow the old process's `owner` once the newer process opens the file again (it now pins the gap).\n- `merge_props`: the two-version property gains a shared-file action (an old app writing through the new replica's file).",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [
         "01a27d53-0daf-72e2-9752-3ddddacfb95c"
       ],
@@ -2397,7 +2414,7 @@
         "docs/design.md"
       ],
       "created_at": "2026-12-16T09:01:01Z",
-      "updated_at": "2026-12-16T09:02:03Z",
+      "updated_at": "2026-12-16T09:09:37Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -2413,7 +2430,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "7719dd3a0ce288e6d4b0f233e86a531430c2e790",
+      "code_reviews": [
+        {
+          "id": "01a27e1d-472e-7409-afbb-0384f4f40278",
+          "ref": "CR-19"
+        }
+      ],
+      "review_requested_at": "2026-12-16T09:09:37Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-16T09:09:37Z",
+          "kind": "review",
+          "text": "CR-19: Re-migrate an item an older app wrote in the same file",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     }
   ]
 }
