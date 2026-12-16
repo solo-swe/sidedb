@@ -1880,7 +1880,7 @@
       "description": "Implement the second half of the migrations design: running the application's migrations.\n\n## Change\n- `Hook::migrate` as the design specifies, with a default that migrates nothing (an app without migrations only gets its version written).\n- **On open:** each local item below the version is migrated once, in a transaction with its index rows; the per-item record in the index skips items already migrated, so a second open does no work.\n- **In a merge:** each pulled item below the version is migrated in the merge's transaction, before the derive hook, and the result is what is pushed.\n- **An older copy's concurrent edit after a migration:** found and migrated again as the design says, so the edit lands in the new shape and is not lost.\n- **The concurrent-write report:** handles identical migration writes from two copies as the design decided.\n- A migration that returns an invalid change (an unknown field, a type mismatch) fails the open or the sync with an error naming the item and the step, and changes nothing.\n\n## Tests\nUnit tests with fakes, for each case: nothing to migrate; one step; several steps in a row; a step that changes nothing; a failing step rolls back; a second open does nothing; a pulled old item; a pulled newer item is left alone; the concurrent edit by an older copy; two copies migrating the same item.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [
         "01a27d53-0daf-72e2-9752-3ddb8e294d3c"
       ],
@@ -1892,7 +1892,7 @@
         "src/store/db.rs"
       ],
       "created_at": "2026-12-16T05:28:44Z",
-      "updated_at": "2026-12-16T08:15:26Z",
+      "updated_at": "2026-12-16T08:25:25Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1918,15 +1918,39 @@
         }
       ],
       "review_requested_at": "2026-12-16T08:15:26Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-16T08:15:26Z",
           "kind": "review",
           "text": "CR-15: The migrate hook, on open and in a merge",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-16T08:25:19Z",
+          "kind": "note",
+          "text": "Approved: in CR-15 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-16T08:25:25Z",
+          "kind": "outcome",
+          "text": "CR-15 approved: the migrate hook, on open and in a merge",
+          "by": "claude:dfa9ff76"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-16T08:15:26Z",
+          "to": "2026-12-16T08:25:19Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-16T08:25:25Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27d53-0daf-72e2-9752-3ddddacfb95c",

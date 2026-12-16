@@ -2,12 +2,12 @@
 id = "01a27deb-aaf2-74fa-8bf6-2e1916c91847"
 number = 15
 title = "The migrate hook, on open and in a merge"
-status = "open"
+status = "approved"
 tasks = ["SDB-29"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T08:15:26Z
-updated = 2026-12-16T08:15:26Z
+updated = 2026-12-16T08:25:19Z
 +++
 
 # SDB-29: the migrate hook, on open and in a merge
