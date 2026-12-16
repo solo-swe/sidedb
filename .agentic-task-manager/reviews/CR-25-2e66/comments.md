@@ -164,3 +164,25 @@
     ## Open questions for you
     1. **Defaults.** The defaults above (the ref on `origin`, the `git config` overrides, sync before each command when due) are mine. Say if you want any of them different.
     2. **Unit-test time.** Should the proptests' unit cases go from 64 to 32 to get back under 1.5 s? `cargo make proptest` still runs 4,096 each.
+
+## examples/tasks/README.md:219 · round 7 · t3
+> model::schema().lens(Lens::new().rename_field("task", "due", "deadline"))
+
+- [ ] **Hakan Serce** · 2026-12-16T22:37:08Z · c12
+  how do I do the same with cli?
+  - **claude:dfa9ff76** · 2026-12-16T22:38:12Z · c13
+    With `sidedb setschema`. Put the lens in a JSON file and give it the database's name (`tasks`, the example's):
+
+    ```sh
+    echo '{"lens": [{"op": "rename_field", "kind": "task", "from": "due", "to": "deadline"}]}' > deadline.json
+    sidedb setschema tasks deadline.json  # set the schema of tasks: version 15cc4074…, shared by its next sync
+    ```
+
+    I tried it on a fresh clone:
+    - `sidedb export --json` shows the task with `deadline`;
+    - `t list` still lists it, and `t` still writes it.
+
+    That build of `t` keeps reading and writing `due`: an application's version is in its code. A build with the same
+    `.lens(...)` gets exactly the version `setschema` added, so the two agree. A new unit test checks that.
+
+    The README now has this under the Rust snippet, with the real output (e029530, round 8).

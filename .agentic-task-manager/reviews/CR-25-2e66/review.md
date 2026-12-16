@@ -7,7 +7,7 @@ tasks = ["SDB-26"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T17:05:19Z
-updated = 2026-12-16T22:24:54Z
+updated = 2026-12-16T22:38:12Z
 +++
 
 ## What changed (round 7: step 3 of 4, ADR-004 built)
