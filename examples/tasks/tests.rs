@@ -59,7 +59,24 @@ fn dates_read_and_print_as_days_of_the_calendar() {
     assert_eq!(date("2026-12-31").plus_days(1).to_string(), "2027-01-01");
     assert_eq!(date("today"), Date::today());
     assert_eq!(date("tomorrow"), Date::today().plus_days(1));
+    for (text, days) in [
+        ("+0", 0),
+        ("+3", 3),
+        ("-2", -2),
+        ("+99999", 99_999),
+        ("-14", -14),
+    ] {
+        assert_eq!(date(text), Date::today().plus_days(days), "{text}");
+    }
     for wrong in [
+        "+",
+        "-",
+        "+x",
+        "++1",
+        "+-1",
+        "+1d",
+        "+100000",
+        "+ 1",
         "",
         "x",
         "2026-1-01",
@@ -669,6 +686,18 @@ fn the_arguments_parse_and_wrong_ones_are_refused() {
         (sync.remote.as_str(), sync.data_ref.as_str()),
         ("origin", "refs/tasks/data")
     );
+    // A due date before today starts with a hyphen, and is a value, not a flag
+    let cli = Cli::try_parse_from(["tasks", "add", "x", "--due", "-2"]).unwrap();
+    let Command::Add(add) = cli.command else {
+        panic!()
+    };
+    assert_eq!(add.due, Some(Date::today().plus_days(-2)));
+    for args in [
+        &["tasks", "list", "-d", "-1"][..],
+        &["tasks", "update", "abcd", "--due", "-3"],
+    ] {
+        assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+    }
     for wrong in [
         &["tasks"][..],
         &["tasks", "add"],

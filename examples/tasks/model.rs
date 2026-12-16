@@ -179,16 +179,28 @@ impl fmt::Display for Date {
 impl FromStr for Date {
     type Err = anyhow::Error;
 
-    /// `YYYY-MM-DD`, a day that exists; or `today`, `tomorrow`.
+    /// `YYYY-MM-DD`, a day that exists; `today`, `tomorrow`; or days from today, `+3` or `-2`.
     fn from_str(text: &str) -> anyhow::Result<Self> {
+        const FORMS: &str = "write YYYY-MM-DD, today, tomorrow, or days from today as +3 or -2";
         match text {
             "today" => return Ok(Self::today()),
             "tomorrow" => return Ok(Self::today().plus_days(1)),
             _ => {}
         }
+        if let Some((sign, days)) = text
+            .strip_prefix('+')
+            .map(|d| (1, d))
+            .or_else(|| text.strip_prefix('-').map(|d| (-1, d)))
+        {
+            let valid = (1..=5).contains(&days.len()) && days.bytes().all(|b| b.is_ascii_digit());
+            let Some(days) = valid.then(|| days.parse::<i64>().ok()).flatten() else {
+                bail!("{text:?} is no date: {FORMS}");
+            };
+            return Ok(Self::today().plus_days(sign * days));
+        }
         let parts: Vec<&str> = text.split('-').collect();
         let [year, month, day] = parts.as_slice() else {
-            bail!("{text:?} is no date: write YYYY-MM-DD, today or tomorrow");
+            bail!("{text:?} is no date: {FORMS}");
         };
         let number = |part: &str, len: usize| -> Option<i64> {
             (part.len() == len && part.bytes().all(|b| b.is_ascii_digit()))
@@ -197,7 +209,7 @@ impl FromStr for Date {
         };
         let (Some(y), Some(m), Some(d)) = (number(year, 4), number(month, 2), number(day, 2))
         else {
-            bail!("{text:?} is no date: write YYYY-MM-DD, today or tomorrow");
+            bail!("{text:?} is no date: {FORMS}");
         };
         let date = Self::from_civil(y, m, d);
         if !(1..=12).contains(&m) || date.civil() != (y, m, d) {

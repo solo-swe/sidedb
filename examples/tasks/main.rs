@@ -88,8 +88,8 @@ struct AddArgs {
     /// 1 (highest) to 4 (the default)
     #[arg(long, short = 'P')]
     priority: Option<i64>,
-    /// YYYY-MM-DD, today or tomorrow
-    #[arg(long, short)]
+    /// YYYY-MM-DD, today, tomorrow, or days from today: +3, -2
+    #[arg(long, short, allow_hyphen_values = true)]
     due: Option<Date>,
     #[arg(long = "label", short, value_name = "LABEL")]
     labels: Vec<String>,
@@ -111,8 +111,8 @@ struct ListArgs {
     label: Option<String>,
     #[arg(long, short = 'P')]
     priority: Option<i64>,
-    /// today, overdue, upcoming, or a date
-    #[arg(long, short, value_name = "WHEN")]
+    /// today, overdue, upcoming, or a date (as add takes it)
+    #[arg(long, short, value_name = "WHEN", allow_hyphen_values = true)]
     due: Option<String>,
     /// Completed tasks too
     #[arg(long, short)]
@@ -129,8 +129,8 @@ struct UpdateArgs {
     project: Option<String>,
     #[arg(long, short = 'P')]
     priority: Option<i64>,
-    /// A date, or none
-    #[arg(long, short)]
+    /// A date (as add takes it), or none
+    #[arg(long, short, allow_hyphen_values = true)]
     due: Option<String>,
     #[arg(long, value_name = "LABEL")]
     add_label: Vec<String>,
