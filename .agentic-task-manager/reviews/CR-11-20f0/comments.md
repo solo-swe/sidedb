@@ -18,7 +18,7 @@
 >                 .link(SUBTASK_OF, [TASK])
 >                 .derived("open_subtasks"),
 
-- [ ] **Hakan Serce** · 2026-12-16T05:23:00Z · c1
+- [x] **Hakan Serce** · 2026-12-16T05:23:00Z · c1
   what happens if schema changes in the next version of the app? Does sidedb provide any mechanism for schema evolution?
   - **claude:dfa9ff76** · 2026-12-16T05:23:43Z · c2
     Partly. sidedb handles the index side of a schema change on its own. Migrating the data itself is left to the application, and there is no helper for it yet.

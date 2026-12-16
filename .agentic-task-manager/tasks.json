@@ -1713,13 +1713,13 @@
       "description": "Write how sidedb versions an application's data and migrates it, before any code (asked in CR-11 c5). A new part of [the design](docs/design.md) §2.3, plus what it changes in §3 (merge), §4.3 (encoding), §5 (security) and §6 (the public API).\n\n## What to settle\n- **Where the version lives:** in the item's `item` map (beside `id`, `kind`, `deleted`), written by sidedb, never an application field. An item written by 0.1, with no version, reads as version 0.\n- **Per kind or per schema:** `KindSchema::version(n)` (each kind evolves on its own) or `Schema::version(n)`. Recommend one, with the reason.\n- **The hook:** `Hook::migrate(item, from) -> Option<Change>` (or one step at a time, `from` to `from + 1`), and what it may do: change fields and links, never the kind or the ID.\n- **When it runs:**\n  - on open, once per local item below the version; a per-item record in the index, so a copy already migrated pays nothing on later opens;\n  - in a merge, for each pulled item below the version, in the merge's transaction, before the derive hook;\n  - inside the same transaction as the write it belongs to, so a crash leaves no half-migrated item.\n- **An item above the version** (written by a newer app): it reads, `put` refuses it with a new error naming both versions, and a sync merges it and carries it through untouched.\n- **An older copy's concurrent edit after a migration:** the merge holds the new shape and the old copy's write to a retired field. Say how sidedb finds it (for example the version each commit was written at, recorded with the commit) and runs the migration step again for that write, so the edit isn't lost.\n- **The concurrent-write report:** two copies migrating the same item write the same values; say whether such writes are left out of the report.\n- **Index rebuild:** the version is part of the index's signature, like the hook's `version()`.\n- **Security (§5):** a version from a remote is untrusted: its type and range are checked on import, and an absurd one (negative, or past `u32`) is a refusal.\n\n## Done when\nThe design says all of the above with the alternatives considered, and the user approved it in its review. The next tasks implement it as written.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [],
       "files": [
         "docs/design.md"
       ],
       "created_at": "2026-12-16T05:28:44Z",
-      "updated_at": "2026-12-16T05:29:03Z",
+      "updated_at": "2026-12-16T05:33:03Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1736,7 +1736,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "7b8cef7d55688d39e3915e5afe263f09f6ee038f",
+      "code_reviews": [
+        {
+          "id": "01a27d57-0142-74ea-8091-e943d4278d70",
+          "ref": "CR-12"
+        }
+      ],
+      "review_requested_at": "2026-12-16T05:33:03Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-16T05:33:03Z",
+          "kind": "review",
+          "text": "CR-12: Design: schema versions and migrations",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     },
     {
       "id": "01a27d53-0daf-72e2-9752-3ddb8e294d3c",
