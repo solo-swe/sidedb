@@ -2,12 +2,12 @@
 id = "01a27c60-cca7-7392-95da-715b10a16a66"
 number = 3
 title = "SDB-13: merge property tests with proptest"
-status = "open"
+status = "approved"
 tasks = ["SDB-13"]
 author = "claude:dfa9ff76"
 reviewers = []
 created = 2026-12-16T01:04:08Z
-updated = 2026-12-16T01:04:15Z
+updated = 2026-12-16T04:07:25Z
 +++
 
 Property tests for the merge with proptest: any order of the same changes converges.
