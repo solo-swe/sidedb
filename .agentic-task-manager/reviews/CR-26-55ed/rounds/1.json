@@ -1,0 +1,102 @@
+{
+  "number": 1,
+  "kind": {
+    "kind": "range",
+    "base": "b1e6e155d96a0c9cf758c1b686f5bac83af05693",
+    "head": "30780eb84e754c243d6112cd0de956147343bfd3"
+  },
+  "files": [
+    {
+      "path": "README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "docs/design.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks/README.md",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks_web/api.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks_web/main.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks_web/page.html",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks_web/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "examples/tasks_web/watch.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/clock.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/lib.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/changes.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/changes/tests.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/db.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "src/store/watch.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "src/store/watch/tests.rs",
+      "status": "added",
+      "binary": false
+    },
+    {
+      "path": "tests/example_tasks_web.rs",
+      "status": "modified",
+      "binary": false
+    },
+    {
+      "path": "tests/watch.rs",
+      "status": "added",
+      "binary": false
+    }
+  ],
+  "by": "claude:dfa9ff76",
+  "at": "2026-12-16T17:21:55Z"
+}

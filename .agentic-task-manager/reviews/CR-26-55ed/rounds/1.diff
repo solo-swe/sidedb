@@ -1,0 +1,1962 @@
+diff --git a/README.md b/README.md
+index 27ad145..0e45a4c 100644
+--- a/README.md
++++ b/README.md
+@@ -84,8 +84,9 @@ store.watch(|update| {
+         Update::Reset => page.clear(), // first, and if it lost track: every item follows as Show
+         Update::Show { item, writable, from_elsewhere, conflicts } => page.put(item, writable, from_elsewhere, conflicts),
+         Update::Hide(id) => page.remove(id),
+-        Update::Status(status) => page.status(status), // last sync, offline since, writes not pushed yet
+-        Update::Notice(notice) => page.banner(&notice.to_string()), // "some tasks need a newer version to edit"
++        Update::Status { sync, .. } => page.status(sync), // last sync, offline since, writes not pushed yet
++        Update::Notice(notice) => page.banner(&notice.to_string()), // "2 items were changed by a newer version…"
++        _ => {}
+     }
+ })?;
+ ```
+@@ -94,13 +95,19 @@ store.watch(|update| {
+   newer version wrote arrives with `writable: false`; a field two replicas wrote differently is in `conflicts`.
+ - **Writes** go through a second `Store` on the same file, from the request or UI thread: the watching one sees them.
+ - **It runs until the store fails** (`Err`), or until a flag given to `store.watching().until(&stop)` is set, from
+-  any thread, when the application shuts down.
++  any thread, when the application shuts down. `watching()` also takes `kinds([...])`, a `timeout` for each wait (30 s),
++  and `from(cursor)`: each `Status` carries the cursor, for an application that keeps it to start where it left off.
++- **It's quiet when nothing happens:** another process's commit to the file is seen within 100 ms, a sync runs when
++  one is due, and a `Status` comes only when the status changed.
+ - **A short command** (a CLI) calls `store.sync_if_due()?` before it exits: it syncs if one is due, pushing a write
+   the command just made, and returns at once.
+ - **A failed sync isn't an error:** offline or rejected arrives as a `Status`, and the next try backs off.
+   `store.sync(&mut transport)` still syncs right now, for a "sync" button.
+ - **For more control,** `Store::changes(since, timeout)` is what `watch` is built on: it returns the changes after a
+-  cursor, as soon as there are any, and the loop is the application's.
++  cursor, as soon as there are any (or when syncing starts or stops failing), and at the timeout all the same; the
++  loop is the application's.
++
++The web app in [`examples/tasks`](examples/tasks/README.md) runs `watch` on its own thread to keep its page current.
+ 
+ The [design](docs/design.md#35-what-changed-and-when-to-sync) has the details: the cursor, the change log, the
+ policy and its limits, and the loop `watch` runs, written out.
+diff --git a/docs/design.md b/docs/design.md
+index 7939c3f..7bf4e54 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -670,8 +670,9 @@ store.watch(|update| match update {
+     Update::Show { item, writable, from_elsewhere, conflicts } => page.put(item, writable, from_elsewhere, conflicts),
+     Update::Hide(id) => page.remove(id),
+     Update::Reset => page.clear(), // every item comes again as Show after it
+-    Update::Status(status) => page.status(status),
++    Update::Status { sync, .. } => page.status(sync),
+     Update::Notice(notice) => page.banner(&notice.to_string()), // a sentence ready to show
++    _ => {} // non_exhaustive: a later sidedb may add an update
+ })?; // Err only for the store's own errors
+ ```
+ 
+@@ -689,13 +690,18 @@ store.watch(|update| match update {
+ - **`Update::Hide(id)`:** the item is deleted.
+ - **`Update::Reset`:** the first call, and after the log lost track (`complete: false`): clear, and every item the
+   store holds follows as `Show`. So an application never writes its own initial load either.
+-- **`Update::Status(&SyncStatus)`:** after every call to `changes`, when it differs from the last one shown.
++- **`Update::Status { sync: &SyncStatus, cursor: Cursor }`:** after a call to `changes`, when the status or the cursor
++  differs from the last one shown. (Built as a struct variant, SDB-36: the cursor had to come with something, and a
++  status line redraws rarely enough that a moved cursor showing it again costs nothing.)
+ - **`Update::Notice(Notice)`:** what a person should hear, with a `Display` sentence: `Notice::NewerVersion { items }`
+-  (items a newer version changed: "update to edit them"), `Notice::NotTaken { item, reason }` (a refusal, a failing
++  (items a newer version changed: "2 items were changed by a newer version of this application: update it to edit
++  them"), `Notice::NotTaken { item, reason }` ("item … wasn't taken from the remote: " and the refusal, a failing
+   migration step included).
+ - **Its options,** on a builder for those who need them: `store.watching().kinds(["task"]).timeout(..).from(cursor)`
+-  `.until(&stop).watch(...)`, and `Store::watch` uses the defaults (every kind, 30 s, from now with a `Reset` first). The cursor
+-  is in each `Status`, for an application that keeps it.
++  `.until(&stop).watch(...)`, and `Store::watch` uses the defaults (every kind, 30 s, from now with a `Reset` first). The
++  builder is `Watch`. A cursor the store lost track of starts with a `Reset` all the same. The reset reads the log's end
++  before it reads the items, so a change made while they are read comes again after it; it doesn't sync (a pending write
++  waits for its delay, as for any store that stays).
+ - **A short command** doesn't watch: `store.sync_if_due()?` is the one line it calls before it exits, sugar for
+   `changes(Since::Now, Duration::ZERO)` returning the `SyncStatus`.
+ 
+@@ -785,10 +791,19 @@ transport, waiting on what `changes` returns, never on time.
+ **Untrusted input (§5):** nothing new is read from a remote; the log records what the merge already checked.
+ 
+ **Built in SDB-35:** the log, the cursor, `changes`, `sync_through`, `sync_if_due`, the policy and its schedule, a
+-failing step's refusal, and `Transport::last_commit` (the git transport's; `None` for the folder's). `changes` doesn't
+-wait yet: with a timeout above zero it returns at once, the only difference being that a pending write waits for its
+-delay. The wait, `watch` and `watching`, `Update` and `Notice` are SDB-36's. `SyncFailure` is the failure's time and
+-the transport's message, without a kind.
++failing step's refusal, and `Transport::last_commit` (the git transport's; `None` for the folder's). `SyncFailure` is
++the failure's time and the transport's message, without a kind.
++
++**Built in SDB-36:** the wait, `watch`, `watching` and its `Watch` builder, `Update` and `Notice`.
++- **Each pass** of `changes` migrates what an older application marked, syncs when due, and reads the log. It returns
++  for a row after `since`, a lost cursor, or a change in whether syncing fails; otherwise it waits until the next due
++  sync or the timeout, whichever is first, looking at `data_version` (and the stop flag) every 100 ms, and passes again
++  when either has moved. A store that may not write never syncs, so only the timeout and other stores' commits wake it.
++- **A wake costs a read, not a lock:** the schedule is read first without the write lock, and the immediate transaction
++  is taken only when that read says a sync is due, so a store woken by every commit another process makes doesn't
++  contend with it.
++- **Tests:** the fake clock runs actions scheduled at a time (another store's write, the stop flag) when a sleep passes
++  it, so a test puts a write at 3.05 s into a wait and sees it at the 3.1 s look.
+ 
+ ## 4. Storage and keeping it small
+ 
+diff --git a/examples/tasks/README.md b/examples/tasks/README.md
+index 86f681b..c933893 100644
+--- a/examples/tasks/README.md
++++ b/examples/tasks/README.md
+@@ -100,8 +100,17 @@ labels. The bar at the top adds a task in the view you're in. Anywhere in its te
+ - `today`, `tomorrow` or `2026-12-31` sets the due date.
+ 
+ Clicking a task opens it to edit, with its subtasks; completing or deleting one offers an undo. `q` focuses the bar,
+-`/` the search, Esc closes the panel. The CLI may write the same file while the server runs: the page shows it when
+-it next loads a view.
++`/` the search, Esc closes the panel.
++
++The page stays current. The server runs sidedb's `Store::watch` on a thread of its own, with a second store on the
++file, and the page asks it every 2 seconds what it has seen: a task the CLI adds appears without a reload. With
++`--sync-folder <folder>` or `--sync-git <clone>`, that watch also syncs whenever a sync is due, and the line at the
++foot of the sidebar says how it goes ("Synced just now", "Changes waiting to sync", "Can't sync: … Changes are kept
++here."). Changes another replica pushes appear once the watch pulls them, about a minute later.
++
++```sh
++cargo run --example tasks_web -- --sync-folder shared
++```
+ 
+ ## Two replicas
+ 
+diff --git a/examples/tasks_web/api.rs b/examples/tasks_web/api.rs
+index f9e271e..768d68c 100644
+--- a/examples/tasks_web/api.rs
++++ b/examples/tasks_web/api.rs
+@@ -11,6 +11,7 @@ use sidedb::{ItemId, Store};
+ use crate::json::Json;
+ use crate::model::{self, Date, Due, Edit, NewTask, Task, TaskFilter, TaskUpdate};
+ use crate::quick;
++use crate::watch::WatchState;
+ 
+ /// The largest request body read; a longer one is refused with 413.
+ pub const MAX_BODY: usize = 64 * 1024;
+@@ -44,6 +45,11 @@ impl Response {
+     }
+ }
+ 
++/// `GET /api/live`: what the watch has seen, which the page asks for every few seconds.
++pub fn live(state: &WatchState) -> Response {
++    Response::json(200, &state.to_json())
++}
++
+ /// A refusal: its status, and the message for `{"error": …}`.
+ #[derive(Debug)]
+ struct Refusal {
+diff --git a/examples/tasks_web/main.rs b/examples/tasks_web/main.rs
+index ff355c2..a23b975 100644
+--- a/examples/tasks_web/main.rs
++++ b/examples/tasks_web/main.rs
+@@ -1,16 +1,20 @@
+ //! The task manager as a web app: `cargo run --example tasks_web -- [--db tasks.sqlite] [--port 8080]`, then open
+ //! the address it prints. It shares its model, and so its database, with the `tasks` CLI.
+ //!
+-//! It serves `127.0.0.1` only, and answers one request at a time from one store. Its JSON API is in `api.rs`.
++//! It serves `127.0.0.1` only, and answers one request at a time from one store. Its JSON API is in `api.rs`. A
++//! second store on the file watches it on its own thread (`watch.rs`): it syncs when due, through `--sync-folder` or
++//! `--sync-git`, and the page asks it what changed.
+ 
+ mod api;
+ mod json;
+ #[path = "../tasks/model.rs"]
+ mod model;
+ mod quick;
++mod watch;
+ 
+ use std::io::Write;
+ use std::path::PathBuf;
++use std::sync::{Arc, Mutex};
+ use std::time::{SystemTime, UNIX_EPOCH};
+ 
+ use anyhow::Context;
+@@ -26,11 +30,37 @@ struct Cli {
+     /// The port on 127.0.0.1; 0 picks a free one
+     #[arg(long, default_value_t = 8080)]
+     port: u16,
++    /// Sync through this shared folder whenever a sync is due
++    #[arg(long, value_name = "FOLDER", conflicts_with = "sync_git")]
++    sync_folder: Option<PathBuf>,
++    /// Sync through this clone's `origin` and `refs/tasks/data` whenever a sync is due
++    #[arg(long, value_name = "CLONE")]
++    sync_git: Option<PathBuf>,
+ }
+ 
+ fn main() -> anyhow::Result<()> {
+     let cli = Cli::parse();
+     let mut store = model::open(&cli.db)?;
++    let target = match (cli.sync_folder, cli.sync_git) {
++        (Some(folder), _) => Some(watch::SyncTarget::Folder(folder)),
++        (None, Some(clone)) => Some(watch::SyncTarget::Git(clone)),
++        (None, None) => None,
++    };
++    let state = Arc::new(Mutex::new(watch::WatchState {
++        syncing: target.is_some(),
++        ..watch::WatchState::default()
++    }));
++    {
++        let (db, state) = (cli.db.clone(), state.clone());
++        std::thread::spawn(move || {
++            if let Err(e) = watch::run(&db, target, &state) {
++                eprintln!("watching {}: {e:#}", db.display());
++                if let Ok(mut state) = state.lock() {
++                    state.stopped = Some(format!("{e:#}"));
++                }
++            }
++        });
++    }
+     let server = Server::http(("127.0.0.1", cli.port))
+         .map_err(|e| anyhow::anyhow!("{e}"))
+         .with_context(|| format!("listening on 127.0.0.1:{}", cli.port))?;
+@@ -42,7 +72,7 @@ fn main() -> anyhow::Result<()> {
+     println!("serving {} on http://127.0.0.1:{port}", cli.db.display());
+     std::io::stdout().flush()?;
+     for request in server.incoming_requests() {
+-        if let Err(e) = answer(&mut store, port, request) {
++        if let Err(e) = answer(&mut store, &state, port, request) {
+             eprintln!("answering a request: {e}");
+         }
+     }
+@@ -63,7 +93,12 @@ fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+         .map(|h| h.value.as_str())
+ }
+ 
+-fn answer(store: &mut sidedb::Store, port: u16, mut request: Request) -> std::io::Result<()> {
++fn answer(
++    store: &mut sidedb::Store,
++    state: &Mutex<watch::WatchState>,
++    port: u16,
++    mut request: Request,
++) -> std::io::Result<()> {
+     let method = request.method().to_string();
+     let checked = api::check_origin(
+         &method,
+@@ -75,6 +110,10 @@ fn answer(store: &mut sidedb::Store, port: u16, mut request: Request) -> std::io
+         Err(refusal) => refusal,
+         Ok(()) => match api::read_body(request.as_reader())? {
+             None => api::Response::error(413, &format!("the body is over {} bytes", api::MAX_BODY)),
++            Some(_) if method == "GET" && request.url() == "/api/live" => match state.lock() {
++                Ok(state) => api::live(&state),
++                Err(_) => api::Response::error(500, "the watch failed"),
++            },
+             Some(body) => api::handle(store, &method, request.url(), &body, now_millis()),
+         },
+     };
+diff --git a/examples/tasks_web/page.html b/examples/tasks_web/page.html
+index aa4f0a9..d69634c 100644
+--- a/examples/tasks_web/page.html
++++ b/examples/tasks_web/page.html
+@@ -46,6 +46,12 @@
+     padding: 18px 14px 24px;
+     overflow-y: auto;
+   }
++  .sync { display: flex; gap: 8px; align-items: baseline; margin: 26px 10px 0; font-size: 12.5px; color: var(--muted); line-height: 1.4; }
++  .sync-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); transform: translateY(-1px); }
++  .sync.ok .sync-dot { background: var(--accent); }
++  .sync.wait .sync-dot { background: var(--p2); }
++  .sync.bad { color: var(--p1); }
++  .sync.bad .sync-dot { background: var(--p1); }
+   .brand { display: flex; align-items: center; gap: 10px; padding: 4px 8px 16px; font-weight: 650; font-size: 17px; letter-spacing: -0.01em; }
+   .search {
+     display: flex; align-items: center; gap: 8px;
+@@ -220,6 +226,7 @@
+     <ul class="nav" id="projects"></ul>
+     <div class="section" id="labels-head">Labels</div>
+     <ul class="nav" id="labels"></ul>
++    <div class="sync off" id="sync" role="status" aria-live="polite"></div>
+   </aside>
+   <main class="main">
+     <div class="page">
+@@ -775,8 +782,62 @@ document.addEventListener("keydown", (e) => {
+ 
+ window.addEventListener("popstate", () => show(viewOfHash()));
+ 
++/* Live: the server watches the database on its own thread (sidedb's Store::watch), syncing when due. Every 2 s the
++   page asks what it has seen: the view reloads when anything changed (the CLI, another replica's sync), and the
++   status line says how syncing goes */
++
++const live = { changes: null, notice: null };
++
++function clockTime(ms) {
++  return new Date(ms).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
++}
++
++function ago(ms) {
++  const minutes = Math.round((Date.now() - ms) / 60000);
++  if (minutes < 1) return "just now";
++  if (minutes < 60) return `${minutes} min ago`;
++  return `at ${clockTime(ms)}`;
++}
++
++// The status line: its kind (ok, wait, bad, off) and its words
++function syncLine(json) {
++  if (json.stopped) return ["bad", `Not watching for changes: ${json.stopped}`];
++  if (!json.syncing) return ["off", "Kept on this computer; not syncing"];
++  const s = json.sync;
++  if (!s) return ["wait", "Syncing…"];
++  if (s.failures > 0) {
++    const retry = s.next_due ? `; trying again at ${clockTime(s.next_due)}` : "";
++    return ["bad", `Can't sync: ${s.failure || "the remote failed"}${retry}. Changes are kept here.`];
++  }
++  if (s.pending_writes) return ["wait", "Changes waiting to sync"];
++  if (s.last_success) return ["ok", `Synced ${ago(s.last_success)}`];
++  return ["wait", "Not synced yet"];
++}
++
++async function poll() {
++  try {
++    const json = await api("GET", "/api/live");
++    const [kind, words] = syncLine(json);
++    const line = $("sync");
++    line.className = `sync ${kind}`;
++    line.replaceChildren(el("span", { class: "sync-dot" }), el("span", { text: words }));
++    if (live.changes !== null && json.changes !== live.changes) {
++      await Promise.all([loadSidebar(), loadTasks()]);
++    }
++    live.changes = json.changes;
++    // A notice that came since the page loaded: shown once
++    const n = json.notice ? json.notice.n : 0;
++    if (live.notice !== null && n > live.notice) toast(json.notice.text, { error: true });
++    live.notice = n;
++  } catch {
++    // The server is away, or a reload failed: the next look tries again
++  }
++  setTimeout(poll, 2000);
++}
++
+ state.view = viewOfHash();
+ refresh();
++poll();
+ </script>
+ </body>
+ </html>
+diff --git a/examples/tasks_web/tests.rs b/examples/tasks_web/tests.rs
+index c494a2b..534c209 100644
+--- a/examples/tasks_web/tests.rs
++++ b/examples/tasks_web/tests.rs
+@@ -6,6 +6,7 @@ use sidedb::Store;
+ use crate::api::{self, Response};
+ use crate::json::Json;
+ use crate::model::{self, Date};
++use crate::watch::WatchState;
+ 
+ const NOW: i64 = 1_765_000_000_000;
+ 
+@@ -707,6 +708,71 @@ fn the_page_loads_nothing_from_elsewhere_and_shows_task_text_as_text() {
+     }
+ }
+ 
++#[test]
++fn the_live_view_counts_changes_keeps_the_last_status_and_numbers_its_notices() {
++    use sidedb::{Notice, Refusal, Since, SyncStatus, Update};
++
++    let mut store = store();
++    let id = model::add(
++        &mut store,
++        model::NewTask {
++            title: "Seen".into(),
++            ..model::NewTask::default()
++        },
++    )
++    .unwrap();
++    let item = store.get(id).unwrap().unwrap();
++    let cursor = store
++        .changes(Since::Now, std::time::Duration::ZERO)
++        .unwrap()
++        .cursor;
++    let live = |state: &WatchState| Json::parse(&api::live(state).body).unwrap();
++    let mut state = WatchState::default();
++    let empty = live(&state);
++    assert_eq!(empty.get("changes").and_then(Json::as_i64), Some(0));
++    assert_eq!(empty.get("syncing"), Some(&Json::Bool(false)));
++    for key in ["sync", "notice", "stopped"] {
++        assert_eq!(empty.get(key), Some(&Json::Null), "{key}");
++    }
++    // A reset, a shown item and a hidden one: three changes for the page to reload at
++    state.record(&Update::Reset);
++    state.record(&Update::Show {
++        item: &item,
++        writable: true,
++        from_elsewhere: false,
++        conflicts: &[],
++    });
++    state.record(&Update::Hide(id));
++    let mut sync = SyncStatus::default();
++    sync.last_success = Some(NOW);
++    sync.failures = 2;
++    sync.next_due = Some(NOW + 60_000);
++    sync.pending_writes = true;
++    state.record(&Update::Status {
++        sync: &sync,
++        cursor,
++    });
++    for reason in [Refusal::Corrupt, Refusal::WrongItem] {
++        state.record(&Update::Notice(Notice::NotTaken { item: id, reason }));
++    }
++    state.stopped = Some("the file is gone".into());
++    let json = live(&state);
++    assert_eq!(json.get("changes").and_then(Json::as_i64), Some(3));
++    let shown = json.get("sync").unwrap();
++    assert_eq!(shown.get("last_success").and_then(Json::as_i64), Some(NOW));
++    assert_eq!(shown.get("failures").and_then(Json::as_i64), Some(2));
++    assert_eq!(shown.get("failure"), Some(&Json::Null));
++    assert_eq!(
++        shown.get("next_due").and_then(Json::as_i64),
++        Some(NOW + 60_000)
++    );
++    assert_eq!(shown.get("pending_writes"), Some(&Json::Bool(true)));
++    let notice = json.get("notice").unwrap();
++    assert_eq!(notice.get("n").and_then(Json::as_i64), Some(2));
++    assert!(field(notice, "text").ends_with("its document holds another item"));
++    assert_eq!(field(&json, "stopped"), "the file is gone");
++}
++
+ #[test]
+ fn the_page_is_html_and_errors_are_json() {
+     let mut store = store();
+diff --git a/examples/tasks_web/watch.rs b/examples/tasks_web/watch.rs
+new file mode 100644
+index 0000000..9f5fb01
+--- /dev/null
++++ b/examples/tasks_web/watch.rs
+@@ -0,0 +1,113 @@
++//! The page's live view: a thread runs sidedb's `Store::watch` on its own store, which syncs when due, and records
++//! what the page asks for at `GET /api/live`: how many changes it has seen, the sync status, and the last notice.
++
++use std::path::{Path, PathBuf};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use sidedb::{FolderTransport, GitTransport, SyncPolicy, SyncStatus, Update};
++
++use crate::json::Json;
++use crate::model;
++
++/// Where the watch syncs, from the command line.
++#[derive(Debug, Clone)]
++pub enum SyncTarget {
++    Folder(PathBuf),
++    /// A clone: through its `origin`, at `refs/tasks/data`, as the CLI's `--sync-git` does
++    Git(PathBuf),
++}
++
++/// What the watch has seen, for the page.
++#[derive(Debug, Default, Clone, PartialEq)]
++pub struct WatchState {
++    /// Raised at every item shown or hidden, and at a reset: the page reloads its view when it moves.
++    pub changes: usize,
++    /// A remote is configured: without one, nothing syncs.
++    pub syncing: bool,
++    /// The last status the watch gave; none before its first.
++    pub sync: Option<SyncStatus>,
++    /// The last notice's sentence, and how many came: the page shows one it hasn't.
++    pub notice: Option<(usize, String)>,
++    /// Why the watch stopped, when it did: the page says so, and stops expecting news.
++    pub stopped: Option<String>,
++}
++
++impl WatchState {
++    pub fn record(&mut self, update: &Update<'_>) {
++        match update {
++            Update::Reset | Update::Show { .. } | Update::Hide(_) => self.changes += 1,
++            Update::Status { sync, .. } => self.sync = Some((*sync).clone()),
++            Update::Notice(notice) => {
++                let count = self.notice.as_ref().map_or(0, |(n, _)| *n) + 1;
++                self.notice = Some((count, notice.to_string()));
++            }
++            _ => {}
++        }
++    }
++
++    pub fn to_json(&self) -> Json {
++        let millis = |t: Option<i64>| t.map_or(Json::Null, Json::from);
++        let sync = self.sync.as_ref().map_or(Json::Null, |s| {
++            Json::object([
++                ("last_success", millis(s.last_success)),
++                (
++                    "failures",
++                    usize::try_from(s.failures).unwrap_or(usize::MAX).into(),
++                ),
++                (
++                    "failure",
++                    s.last_failure
++                        .as_ref()
++                        .map_or(Json::Null, |f| f.message.clone().into()),
++                ),
++                ("next_due", millis(s.next_due)),
++                ("pending_writes", s.pending_writes.into()),
++            ])
++        });
++        Json::object([
++            ("changes", self.changes.into()),
++            ("syncing", self.syncing.into()),
++            ("sync", sync),
++            (
++                "notice",
++                self.notice.as_ref().map_or(Json::Null, |(n, text)| {
++                    Json::object([("n", (*n).into()), ("text", text.clone().into())])
++                }),
++            ),
++            (
++                "stopped",
++                self.stopped.clone().map_or(Json::Null, Json::from),
++            ),
++        ])
++    }
++}
++
++/// Watches the database on this thread until the store fails, syncing through `target` when it's given.
++pub fn run(
++    db: &Path,
++    target: Option<SyncTarget>,
++    state: &Arc<Mutex<WatchState>>,
++) -> anyhow::Result<()> {
++    let mut store = model::open(db)?;
++    match target {
++        Some(SyncTarget::Folder(folder)) => {
++            store.sync_through(FolderTransport::new(folder), SyncPolicy::default())?;
++        }
++        Some(SyncTarget::Git(clone)) => store.sync_through(
++            GitTransport::new(&clone, "origin", "refs/tasks/data")?.with_message("tasks: sync"),
++            SyncPolicy::default(),
++        )?,
++        None => {}
++    }
++    // A sync that brings nothing doesn't end a wait, so the wait's length is how late the status line may be
++    store
++        .watching()
++        .timeout(Duration::from_secs(5))
++        .watch(|update| {
++            if let Ok(mut state) = state.lock() {
++                state.record(&update);
++            }
++        })?;
++    Ok(())
++}
+diff --git a/src/clock.rs b/src/clock.rs
+index 12f6282..04f0b8f 100644
+--- a/src/clock.rs
++++ b/src/clock.rs
+@@ -32,11 +32,26 @@ impl Clock for SystemClock {
+     }
+ }
+ 
+-/// A clock that stands still until it's moved; a sleep moves it on by the time slept, at once.
++/// What a test has happen at a time on a [`FakeClock`]: another store's write while one waits.
++#[cfg(test)]
++type ClockAction = Box<dyn FnOnce() + Send>;
++
++/// A clock that stands still until it's moved; a sleep moves it on by the time slept, at once, and runs what was
++/// scheduled up to then.
+ #[cfg(test)]
+-#[derive(Debug)]
+ pub(crate) struct FakeClock {
+     now: std::sync::Mutex<SystemTime>,
++    /// Actions by when they run, the earliest last
++    actions: std::sync::Mutex<Vec<(SystemTime, ClockAction)>>,
++}
++
++#[cfg(test)]
++impl Debug for FakeClock {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("FakeClock")
++            .field("now", &self.now())
++            .finish_non_exhaustive()
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -45,11 +60,41 @@ impl FakeClock {
+     pub(crate) fn at_millis(millis: u64) -> Self {
+         Self {
+             now: std::sync::Mutex::new(UNIX_EPOCH + Duration::from_millis(millis)),
++            actions: std::sync::Mutex::default(),
+         }
+     }
+ 
++    /// Moves the clock on, running each action scheduled up to the new time at its own time, in order.
+     pub(crate) fn advance(&self, by: Duration) {
+-        *self.now.lock().unwrap() += by;
++        let end = self.now() + by;
++        loop {
++            let next = {
++                let mut actions = self.actions.lock().unwrap();
++                match actions.last() {
++                    Some((when, _)) if *when <= end => actions.pop(),
++                    _ => None,
++                }
++            };
++            let Some((when, action)) = next else { break };
++            let mut now = self.now.lock().unwrap();
++            *now = (*now).max(when);
++            drop(now);
++            action();
++        }
++        let mut now = self.now.lock().unwrap();
++        *now = (*now).max(end);
++    }
++
++    /// Runs `action` once the clock reaches `after` from now: a sleep or an advance past it runs it.
++    pub(crate) fn schedule(&self, after: Duration, action: impl FnOnce() + Send + 'static) {
++        let when = self.now() + after;
++        let mut actions = self.actions.lock().unwrap();
++        // Before every action due at the same time or earlier: those run first
++        let at = actions
++            .iter()
++            .position(|(t, _)| *t <= when)
++            .unwrap_or(actions.len());
++        actions.insert(at, (when, Box::new(action)));
+     }
+ }
+ 
+@@ -76,10 +121,34 @@ mod tests {
+         assert_eq!(clock.now_millis(), 1_750);
+         let before_epoch = FakeClock {
+             now: std::sync::Mutex::new(UNIX_EPOCH - Duration::from_secs(1)),
++            actions: std::sync::Mutex::default(),
+         };
+         assert_eq!(before_epoch.now_millis(), 0);
+     }
+ 
++    #[test]
++    fn a_scheduled_action_runs_at_its_time_in_order_once() {
++        let clock = std::sync::Arc::new(FakeClock::at_millis(0));
++        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
++        for (at, name) in [(300, "late"), (100, "early"), (100, "early too")] {
++            let (seen, at_clock) = (seen.clone(), clock.clone());
++            clock.schedule(Duration::from_millis(at), move || {
++                seen.lock().unwrap().push((name, at_clock.now_millis()));
++            });
++        }
++        clock.sleep(Duration::from_millis(99));
++        assert!(seen.lock().unwrap().is_empty(), "not before its time");
++        clock.sleep(Duration::from_millis(250));
++        assert_eq!(
++            *seen.lock().unwrap(),
++            [("early", 100), ("early too", 100), ("late", 300)]
++        );
++        assert_eq!(clock.now_millis(), 349, "then on to the end of the sleep");
++        clock.sleep(Duration::from_secs(1));
++        assert_eq!(seen.lock().unwrap().len(), 3, "each once");
++        assert!(format!("{clock:?}").starts_with("FakeClock { now: "));
++    }
++
+     #[test]
+     fn the_system_clock_reads_the_time_and_sleeps() {
+         let clock = SystemClock;
+diff --git a/src/lib.rs b/src/lib.rs
+index d0c2419..fc96aa1 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -81,6 +81,36 @@
+ //! - A failed sync doesn't fail the call: [`SyncStatus::last_failure`] says what the transport said.
+ //! - A cursor from another file, or older than the log's last 10,000 rows, gives `complete: false`: read everything
+ //!   again.
++//! - With a timeout above zero, `changes` waits: it returns as soon as something changed (another store's commit to
++//!   the file is seen within 100 ms), when syncing starts or stops failing, or at the timeout, syncing whenever one is
++//!   due meanwhile. sidedb starts no threads: the caller's thread waits.
++//!
++//! [`Store::watch`] runs that loop for an application that stays open, on its own thread, handing a closure one
++//! [`Update`] at a time: a [`Update::Reset`] and every item first, then each item to show or hide as it changes, the
++//! sync status when it changes, and a [`Notice`] to tell a person. [`Store::watching`] takes options: the kinds, the
++//! wait, a cursor to start from, and a flag that stops it.
++//!
++//! ```
++//! use std::sync::atomic::AtomicBool;
++//! use sidedb::{Change, FieldType, KindSchema, Schema, Store, Update, Value};
++//!
++//! let schema = Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar));
++//! let mut store = Store::in_memory(schema)?;
++//! store.put(Change::create("task").set("title", "Sign-in page"))?;
++//! let stop = AtomicBool::new(false);
++//! let mut titles = Vec::new();
++//! store.watching().until(&stop).watch(|update| match update {
++//!     Update::Show { item, .. } => {
++//!         if let Some(Value::Scalar(title)) = item.field("title") {
++//!             titles.push(format!("{title:?}"));
++//!         }
++//!         stop.store(true, std::sync::atomic::Ordering::Relaxed); // an application watches for as long as it runs
++//!     }
++//!     _ => {}
++//! })?;
++//! assert_eq!(titles, [r#"String("Sign-in page")"#]);
++//! # Ok::<(), sidedb::Error>(())
++//! ```
+ //!
+ //! # Trimming
+ //!
+@@ -153,7 +183,7 @@ pub use history::{Commit, CommitId, History, MalformedCommitId};
+ pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
+ pub use query::{Direction, Edge, Query};
+ pub use schema::{FieldType, Kind, KindSchema, Schema};
+-pub use store::{RevertReport, Store};
++pub use store::{Notice, RevertReport, Store, Update, Watch};
+ pub use sync::{
+     ConcurrentWrite, DataCommit, FolderTransport, GitDatabase, GitRepository, GitTransport,
+     PastState, RefSource, Refusal, RefusedItem, RemoteItem, ReplicaRecord, RevisionRefusal,
+diff --git a/src/store.rs b/src/store.rs
+index f32067c..2a61aad 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -12,8 +12,10 @@ mod merge_props;
+ mod migrate;
+ mod revert;
+ mod sync;
++mod watch;
+ 
+ pub use revert::RevertReport;
++pub use watch::{Notice, Update, Watch};
+ 
+ use std::collections::{BTreeMap, BTreeSet};
+ use std::path::Path;
+diff --git a/src/store/changes.rs b/src/store/changes.rs
+index 871cc53..d3537d7 100644
+--- a/src/store/changes.rs
++++ b/src/store/changes.rs
+@@ -2,6 +2,7 @@
+ 
+ use std::collections::HashMap;
+ use std::fmt;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::time::Duration;
+ 
+ use rusqlite::{Transaction, TransactionBehavior};
+@@ -12,6 +13,13 @@ use crate::changes::{
+ };
+ use crate::{Error, ItemId, RefusedItem, Result, SyncLimits, SyncReport, Transport};
+ 
++/// How often a waiting store looks for another connection's commit and for its stop flag (design §3.5).
++pub(crate) const POLL: Duration = Duration::from_millis(100);
++
++pub(crate) fn stopped(stop: Option<&AtomicBool>) -> bool {
++    stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
++}
++
+ /// The remote a store syncs with, and when: what [`Store::sync_through`] attached.
+ pub(crate) struct SyncTarget {
+     transport: Box<dyn Transport + Send>,
+@@ -48,25 +56,74 @@ impl Store {
+         Ok(())
+     }
+ 
+-    /// The items changed after `since`, each once, syncing first when a sync is due; and how syncing goes.
++    /// The items changed after `since`, each once, and how syncing goes: as soon as something changed, or when
++    /// `timeout` has passed. While it waits it syncs whenever a sync is due, and sees another store's writes to the
++    /// file, checking every 100 ms.
++    ///
++    /// It returns early for a change after `since` (a refusal included), for `since` older than the log keeps, and when
++    /// syncing starts or stops failing; a sync that brings nothing doesn't end the wait. At the timeout it returns all
++    /// the same: no items, the cursor as it was, the status as of now.
+     ///
+     /// With a zero `timeout` it returns at once, and a write this file has that no sync pushed is due at once (still
+-    /// after a backoff): a short command calls it, or [`Store::sync_if_due`], before it exits. It first migrates what
+-    /// an older application wrote in this file since the open (design §2.6). A failed sync doesn't fail the call:
++    /// after a backoff): a short command calls it, or [`Store::sync_if_due`], before it exits. Each pass first migrates
++    /// what an older application wrote in this file (design §2.6). A failed sync doesn't fail the call:
+     /// [`SyncStatus::last_failure`] says what the transport said.
+     ///
+-    /// Waiting for a change, with a timeout above zero, is SDB-36's: until then it returns at once too.
+-    ///
+     /// # Errors
+     /// The store's own errors: [`Error::Sqlite`], [`Error::Loro`], [`Error::MalformedDocument`], and a migration step's
+     /// ([`Error::MigrationStep`], [`Error::MigrationWrite`]) on the open's pass.
+     pub fn changes(&mut self, since: Since, timeout: Duration) -> Result<Changes> {
++        self.changes_until(since, timeout, None)
++    }
++
++    /// [`Store::changes`], returning as well once `stop` is set.
++    pub(crate) fn changes_until(
++        &mut self,
++        since: Since,
++        timeout: Duration,
++        stop: Option<&AtomicBool>,
++    ) -> Result<Changes> {
+         let (start, _) = db::log_bounds(&self.conn)?;
+-        if self.read_only.is_none() {
+-            migrate::migrate_all(&self.conn, &self.schema, self.committer())?;
+-            self.sync_when_due(timeout.is_zero())?;
++        let millis = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
++        let deadline = self.clock.now_millis().saturating_add(millis);
++        let failing = db::schedule(&self.conn)?.failures > 0;
++        loop {
++            if self.read_only.is_none() {
++                migrate::migrate_all(&self.conn, &self.schema, self.committer())?;
++                self.sync_when_due(timeout.is_zero())?;
++            }
++            let changes = self.changes_after(since, start)?;
++            let now = self.clock.now_millis();
++            if timeout.is_zero()
++                || !changes.is_empty()
++                || !changes.complete
++                || (changes.sync.failures > 0) != failing
++                || now >= deadline
++                || stopped(stop)
++            {
++                return Ok(changes);
++            }
++            // A store that may not write never syncs: only the deadline and other stores' writes wake it
++            let due = changes.sync.next_due.filter(|_| self.read_only.is_none());
++            self.wait(due.map_or(deadline, |due| due.min(deadline)), stop)?;
++        }
++    }
++
++    /// Waits until `until` (milliseconds since the epoch), another connection's commit to the file, or `stop`, looking
++    /// every [`POLL`].
++    fn wait(&self, until: i64, stop: Option<&AtomicBool>) -> Result<()> {
++        let version = db::data_version(&self.conn)?;
++        loop {
++            let now = self.clock.now_millis();
++            if now >= until || stopped(stop) {
++                return Ok(());
++            }
++            let left = u64::try_from(until - now).unwrap_or(u64::MAX);
++            self.clock.sleep(POLL.min(Duration::from_millis(left)));
++            if db::data_version(&self.conn)? != version {
++                return Ok(());
++            }
+         }
+-        self.changes_after(since, start)
+     }
+ 
+     /// Syncs when one is due, and returns how syncing goes: the one call a short command makes before it exits. Sugar
+@@ -89,6 +146,11 @@ impl Store {
+ 
+     fn sync_when_scheduled(&mut self, remote: &mut SyncTarget, immediate: bool) -> Result<()> {
+         let now = self.clock.now_millis();
++        // Read first without the write lock: a waiting store passes here at every other store's commit
++        let unlocked = db::schedule(&self.conn)?;
++        if now < changes::next_due(&remote.policy, &unlocked, self.replica, immediate) {
++            return Ok(());
++        }
+         // Taken under the write lock: two processes finding it due at once make one sync
+         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+         let schedule = db::schedule(&tx)?;
+diff --git a/src/store/changes/tests.rs b/src/store/changes/tests.rs
+index a628315..ceffe90 100644
+--- a/src/store/changes/tests.rs
++++ b/src/store/changes/tests.rs
+@@ -5,7 +5,7 @@ use std::time::Duration;
+ use rusqlite::Connection;
+ 
+ use crate::changes::{ChangeSource, Since, SyncPolicy};
+-use crate::clock::FakeClock;
++use crate::clock::{Clock, FakeClock};
+ use crate::store::memory_transport_tests::SharedTransport;
+ use crate::{
+     Change, ConcurrentWrite, DerivedData, Error, FieldType, Hook, Item, KindSchema, Neighbor,
+@@ -16,7 +16,7 @@ const START: u64 = 1_765_000_000_000;
+ /// The clock's start, as the status gives a time
+ const T0: i64 = 1_765_000_000_000;
+ const NOW: Duration = Duration::ZERO;
+-/// A timeout above zero: a store that stays open (it doesn't wait yet: SDB-36)
++/// A timeout above zero: a store that stays open, and waits
+ const STAYS: Duration = Duration::from_secs(30);
+ 
+ fn schema() -> Schema {
+@@ -188,39 +188,42 @@ fn a_sync_is_taken_by_each_due_rule_and_not_otherwise() {
+     let clock = clock();
+     let remote = SharedTransport::default();
+     let mut store = attached(&clock, &remote);
+-    // Never synced: due at once
+-    let first = store.changes(Since::Now, STAYS).unwrap();
++    let second = Duration::from_secs(1);
++    // Never synced: due at once. A sync that brings nothing doesn't end the wait
++    let first = store.changes(Since::Now, second).unwrap();
+     assert_eq!(lists(&remote), 1);
+     assert_eq!(first.sync.last_success, Some(T0));
+     assert!(first.sync.next_due.unwrap() >= T0 + 60_000);
+-    store.changes(Since::Now, STAYS).unwrap();
++    assert_eq!(clock.now_millis(), T0 + 1_000, "it waited out its timeout");
++    store.changes(Since::Now, second).unwrap();
+     assert_eq!(lists(&remote), 1, "nothing due");
+-    // A write, in a store that stays: due 5 s after it
++    // A write, in a store that stays: due 5 s after it (at 2 s), so not within a second
+     add(&mut store, "One");
+     assert!(
+         store
+-            .changes(Since::Now, STAYS)
++            .changes(Since::Now, second)
+             .unwrap()
+             .sync
+             .pending_writes
+     );
+     assert_eq!(lists(&remote), 1);
+-    clock.advance(Duration::from_secs(5));
++    // Waiting longer: pushed at 7 s, and the wait goes on to its end, the push being no change
+     let pushed = store.changes(Since::Now, STAYS).unwrap();
+     assert_eq!(lists(&remote), 2);
+-    assert!(!pushed.sync.pending_writes);
++    assert!(pushed.is_empty() && !pushed.sync.pending_writes);
++    assert_eq!(pushed.sync.last_success, Some(T0 + 7_000));
++    assert_eq!(clock.now_millis(), T0 + 33_000);
+     assert_eq!(remote.with(|t| t.items.len()), 1);
+     // A write in a short command: due at once
+     add(&mut store, "Two");
+     store.sync_if_due().unwrap();
+     assert_eq!(lists(&remote), 3);
+-    // The interval, lengthened by up to 10%
+-    clock.advance(Duration::from_secs(59));
+-    store.changes(Since::Now, STAYS).unwrap();
++    // The interval from that attempt at 33 s, lengthened by up to 10%: due between 93 s and 99 s
++    store.changes(Since::Now, Duration::from_secs(59)).unwrap();
+     assert_eq!(lists(&remote), 3);
+-    clock.advance(Duration::from_secs(7));
+-    store.changes(Since::Now, STAYS).unwrap();
++    store.changes(Since::Now, Duration::from_secs(7)).unwrap();
+     assert_eq!(lists(&remote), 4);
++    assert_eq!(clock.now_millis(), T0 + 99_000);
+ }
+ 
+ #[test]
+@@ -644,3 +647,152 @@ fn a_store_opened_read_only_reports_changes_and_never_syncs() {
+     drop(conn);
+     std::fs::remove_dir_all(dir).unwrap();
+ }
++
++/// The time since the clock's start, in milliseconds
++fn elapsed(clock: &FakeClock) -> i64 {
++    clock.now_millis() - T0
++}
++
++#[test]
++fn a_wait_with_nothing_changed_ends_at_its_timeout_with_the_cursor_as_it_was() {
++    let clock = clock();
++    let mut store = store_at(&clock);
++    add(&mut store, "Before");
++    let cursor = store.changes(Since::Now, NOW).unwrap().cursor;
++    let waited = store.changes(Since::After(cursor), STAYS).unwrap();
++    assert!(waited.is_empty() && waited.complete);
++    assert_eq!(waited.cursor, cursor);
++    assert_eq!(elapsed(&clock), 30_000);
++    // From now, too
++    assert!(store.changes(Since::Now, STAYS).unwrap().is_empty());
++    assert_eq!(elapsed(&clock), 60_000);
++    // A timeout too long to add to the time waits as long as it can, and the stop flag ends it
++    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
++    let flag = stop.clone();
++    clock.schedule(Duration::from_secs(1), move || {
++        flag.store(true, std::sync::atomic::Ordering::Relaxed);
++    });
++    store
++        .changes_until(Since::Now, Duration::MAX, Some(&stop))
++        .unwrap();
++    assert_eq!(elapsed(&clock), 61_000);
++}
++
++#[test]
++fn a_change_already_after_the_cursor_or_a_lost_cursor_returns_at_once() {
++    let clock = clock();
++    let mut store = store_at(&clock);
++    let cursor = store.changes(Since::Now, NOW).unwrap().cursor;
++    let id = add(&mut store, "Mine");
++    let changes = store.changes(Since::After(cursor), STAYS).unwrap();
++    assert_eq!(changes.items[0].id, id);
++    assert_eq!(elapsed(&clock), 0);
++    let lost = crate::Cursor {
++        replica: crate::ReplicaId::generate(),
++        seq: 1,
++    };
++    assert!(!store.changes(Since::After(lost), STAYS).unwrap().complete);
++    assert_eq!(elapsed(&clock), 0);
++}
++
++#[test]
++fn a_wait_is_woken_by_another_stores_write_to_the_file_within_a_poll() {
++    let dir = tempdir();
++    let path = dir.join("items.sqlite");
++    let clock = clock();
++    let open = || {
++        Store::open(&path, schema())
++            .unwrap()
++            .with_clock(clock.clone())
++    };
++    let mut waiting = open();
++    let mut author = open();
++    let mut reader = Store::open_read_only(&path)
++        .unwrap()
++        .with_clock(clock.clone());
++    let written = Arc::new(std::sync::Mutex::new(None));
++    let id = written.clone();
++    // At 3.05 s: between two of the waiting store's looks
++    clock.schedule(Duration::from_millis(3_050), move || {
++        *id.lock().unwrap() = Some(add(&mut author, "From the other store"));
++    });
++    let changes = waiting.changes(Since::Now, STAYS).unwrap();
++    assert_eq!(elapsed(&clock), 3_100, "seen at the next look");
++    let id = written.lock().unwrap().unwrap();
++    assert_eq!(changes.items[0].id, id);
++    assert_eq!(changes.items[0].sources, [ChangeSource::Write]);
++    // A store that may not write waits too, and only for other stores' writes
++    let since = reader.changes(Since::Now, NOW).unwrap().cursor;
++    let mut author = open();
++    clock.schedule(Duration::from_secs(2), move || {
++        add(&mut author, "Another");
++    });
++    let seen = reader.changes(Since::After(since), STAYS).unwrap();
++    assert_eq!(seen.items.len(), 1);
++    assert_eq!(elapsed(&clock), 5_100);
++    drop((waiting, reader));
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn a_wait_syncs_when_due_and_returns_with_what_the_pull_brought() {
++    let clock = clock();
++    let remote = SharedTransport::default();
++    let mut waiting = attached(&clock, &remote);
++    let mut other = attached(&clock, &remote);
++    let since = waiting.changes(Since::Now, NOW).unwrap().cursor;
++    let id = add(&mut other, "From elsewhere");
++    other.sync_if_due().unwrap();
++    // Synced at 0: due again between 60 s and 66 s, when the pull brings it
++    let changes = waiting
++        .changes(Since::After(since), Duration::from_secs(600))
++        .unwrap();
++    assert_eq!(changes.items[0].id, id);
++    assert_eq!(changes.items[0].sources, [ChangeSource::Pull]);
++    assert!(
++        (60_000..66_000).contains(&elapsed(&clock)),
++        "{}",
++        elapsed(&clock)
++    );
++    assert_eq!(lists(&remote), 3);
++}
++
++#[test]
++fn a_wait_returns_when_syncing_starts_failing_and_when_it_stops() {
++    let clock = clock();
++    let remote = SharedTransport::default();
++    remote.with(|t| t.failing = true);
++    let mut store = attached(&clock, &remote);
++    let long = Duration::from_secs(3_600);
++    // Never synced, so due at once: it fails, and that ends the wait
++    let offline = store.changes(Since::Now, long).unwrap();
++    assert_eq!(offline.sync.failures, 1);
++    assert_eq!(elapsed(&clock), 0);
++    // Failing still: another failure isn't news, and the wait goes on to its end
++    let still = store.changes(Since::Now, Duration::from_secs(300)).unwrap();
++    assert!(still.sync.failures > 1, "{:?}", still.sync);
++    assert_eq!(elapsed(&clock), 300_000);
++    // Back online: the next attempt works, and that ends the wait
++    remote.with(|t| t.failing = false);
++    let online = store.changes(Since::Now, long).unwrap();
++    assert_eq!(online.sync.failures, 0);
++    assert!(elapsed(&clock) < 300_000 + 3_600_000);
++    assert_eq!(online.sync.last_success, Some(clock.now_millis()));
++}
++
++#[test]
++fn a_stop_flag_ends_a_wait_at_the_next_look() {
++    let clock = clock();
++    let mut store = store_at(&clock);
++    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
++    let flag = stop.clone();
++    clock.schedule(Duration::from_millis(2_030), move || {
++        flag.store(true, std::sync::atomic::Ordering::Relaxed);
++    });
++    let changes = store.changes_until(Since::Now, STAYS, Some(&stop)).unwrap();
++    assert!(changes.is_empty());
++    assert_eq!(elapsed(&clock), 2_100);
++    // Set before the call: it returns at once
++    store.changes_until(Since::Now, STAYS, Some(&stop)).unwrap();
++    assert_eq!(elapsed(&clock), 2_100);
++}
+diff --git a/src/store/db.rs b/src/store/db.rs
+index 6801343..f742425 100644
+--- a/src/store/db.rs
++++ b/src/store/db.rs
+@@ -457,6 +457,12 @@ pub(crate) fn log_bounds(conn: &Connection) -> Result<(i64, Option<i64>)> {
+     )
+ }
+ 
++/// A number SQLite changes when another connection commits to the file, and never for this one's own commits: how a
++/// waiting store learns of another process's write (design §3.5).
++pub(crate) fn data_version(conn: &Connection) -> Result<i64> {
++    Ok(conn.pragma_query_value(None, "data_version", |r| r.get(0))?)
++}
++
+ /// The one row a query returns.
+ fn one<T>(
+     conn: &Connection,
+diff --git a/src/store/watch.rs b/src/store/watch.rs
+new file mode 100644
+index 0000000..3e2bb54
+--- /dev/null
++++ b/src/store/watch.rs
+@@ -0,0 +1,257 @@
++//! [`Store::watch`]: the loop over [`Store::changes`] most applications need, written once (design §3.5).
++
++use std::collections::BTreeSet;
++use std::fmt;
++use std::sync::atomic::AtomicBool;
++use std::time::Duration;
++
++use super::Store;
++use super::changes::stopped;
++use crate::changes::{ChangeSource, Cursor, ItemChange, Since, SyncStatus};
++use crate::{ConcurrentWrite, Item, ItemId, Kind, KindSchema, Query, Refusal, Result};
++
++/// One thing for a watching application to do, handed to [`Store::watch`]'s closure.
++#[derive(Debug, Clone)]
++#[non_exhaustive]
++pub enum Update<'a> {
++    /// Clear what is shown: every item the store holds follows as [`Update::Show`]. First, and again after the store
++    /// lost track of what changed (away longer than its log keeps).
++    Reset,
++    /// An item to show, new, changed or migrated, already read; never a deleted one.
++    Show {
++        item: &'a Item,
++        /// `false` for an item a newer version of the application wrote and this one may not write (design §2.6), and
++        /// in a store that may not write.
++        writable: bool,
++        /// A pull changed it: someone else's edit, not this file's own or a migration alone.
++        from_elsewhere: bool,
++        /// What two replicas wrote differently, found by the merges since it was last shown (design §3.3).
++        conflicts: &'a [ConcurrentWrite],
++    },
++    /// The item was deleted.
++    Hide(ItemId),
++    /// How syncing goes, and where the watch is: after a call to [`Store::changes`] when either differs from the last
++    /// one shown. An application that keeps `cursor` passes it to [`Watch::from`] when it watches again.
++    Status {
++        sync: &'a SyncStatus,
++        cursor: Cursor,
++    },
++    /// Something a person should hear, with a sentence for it (`Display`).
++    Notice(Notice),
++}
++
++/// What a person should hear about while watching.
++#[derive(Debug, Clone, PartialEq)]
++#[non_exhaustive]
++pub enum Notice {
++    /// Items a newer version of the application changed: shown, maybe not writable.
++    NewerVersion { items: Vec<ItemId> },
++    /// What a sync didn't take from the remote, and why (a migration step failing included).
++    NotTaken { item: ItemId, reason: Refusal },
++}
++
++impl fmt::Display for Notice {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::NewerVersion { items } if items.len() == 1 => f.write_str(
++                "1 item was changed by a newer version of this application: update it to edit the item",
++            ),
++            Self::NewerVersion { items } => write!(
++                f,
++                "{} items were changed by a newer version of this application: update it to edit them",
++                items.len()
++            ),
++            Self::NotTaken { item, reason } => {
++                write!(f, "item {item} wasn't taken from the remote: {reason}")
++            }
++        }
++    }
++}
++
++/// How [`Store::watching`] watches: which kinds, how long each wait, from where, until when.
++#[derive(Debug)]
++#[must_use = "a Watch does nothing until its watch method runs"]
++pub struct Watch<'a> {
++    store: &'a mut Store,
++    kinds: Option<BTreeSet<Kind>>,
++    timeout: Duration,
++    from: Option<Cursor>,
++    stop: Option<&'a AtomicBool>,
++}
++
++impl Store {
++    /// Watches the store on this thread, handing `update` one thing to do at a time: a [`Update::Reset`] and every
++    /// item first, then each change as it happens, the sync status when it changes, and notices. It syncs whenever a
++    /// sync is due, as [`Store::changes`] does, and runs until the store fails; [`Store::watching`] has a way to stop it
++    /// and the other options.
++    ///
++    /// # Errors
++    /// As [`Store::changes`]: only the store's own errors. A failed sync is in [`Update::Status`].
++    pub fn watch(&mut self, update: impl FnMut(Update<'_>)) -> Result<()> {
++        self.watching().watch(update)
++    }
++
++    /// [`Store::watch`] with options: every kind, 30 s waits, from now with a reset first, and no way to stop, until
++    /// changed.
++    pub fn watching(&mut self) -> Watch<'_> {
++        Watch {
++            store: self,
++            kinds: None,
++            timeout: Duration::from_secs(30),
++            from: None,
++            stop: None,
++        }
++    }
++}
++
++impl<'a> Watch<'a> {
++    /// Only items of these kinds.
++    pub fn kinds<K: Into<Kind>>(mut self, kinds: impl IntoIterator<Item = K>) -> Self {
++        self.kinds = Some(kinds.into_iter().map(Into::into).collect());
++        self
++    }
++
++    /// The longest each wait inside lasts: a status line gets an [`Update::Status`] at least this often when the
++    /// status changes. 30 s by default.
++    pub fn timeout(mut self, timeout: Duration) -> Self {
++        self.timeout = timeout;
++        self
++    }
++
++    /// From a cursor an [`Update::Status`] gave, without the first reset: what changed since comes as updates. A
++    /// cursor the store lost track of (from another file, or older than its log keeps) starts with a reset all the
++    /// same.
++    pub fn from(mut self, cursor: Cursor) -> Self {
++        self.from = Some(cursor);
++        self
++    }
++
++    /// Until `stop` is set, from any thread: checked between updates and on every 100 ms of waiting, after which
++    /// [`Watch::watch`] returns `Ok`.
++    pub fn until(mut self, stop: &'a AtomicBool) -> Self {
++        self.stop = Some(stop);
++        self
++    }
++
++    /// Watches, as [`Store::watch`] says, with these options.
++    ///
++    /// # Errors
++    /// As [`Store::watch`].
++    pub fn watch(self, mut update: impl FnMut(Update<'_>)) -> Result<()> {
++        let Self {
++            store,
++            kinds,
++            timeout,
++            from,
++            stop,
++        } = self;
++        let mut since = from.map(Since::After);
++        let mut shown: Option<(SyncStatus, Cursor)> = None;
++        loop {
++            if stopped(stop) {
++                return Ok(());
++            }
++            let Some(after) = since else {
++                // The cursor first: what changes while every item is read comes after it, again. Read without a sync:
++                // the policy's, for a store that stays, comes with the first wait
++                let cursor = store.cursor()?;
++                update(Update::Reset);
++                for id in store.query(&Query::all())? {
++                    if let Some(item) = store.get(id)?
++                        && kinds.as_ref().is_none_or(|k| k.contains(item.kind()))
++                    {
++                        let writable = store.may_write(&item);
++                        update(Update::Show {
++                            item: &item,
++                            writable,
++                            from_elsewhere: false,
++                            conflicts: &[],
++                        });
++                    }
++                }
++                since = Some(Since::After(cursor));
++                continue;
++            };
++            let changes = store.changes_until(after, timeout, stop)?;
++            since = changes.complete.then_some(Since::After(changes.cursor));
++            if changes.complete {
++                let watched: Vec<&ItemChange> = changes
++                    .items
++                    .iter()
++                    .filter(|c| kinds.as_ref().is_none_or(|k| k.contains(&c.kind)))
++                    .collect();
++                for change in &watched {
++                    store.show(change, &mut update)?;
++                }
++                let newer: Vec<ItemId> = watched
++                    .iter()
++                    .filter(|c| store.newer_than_mine(c))
++                    .map(|c| c.id)
++                    .collect();
++                if !newer.is_empty() {
++                    update(Update::Notice(Notice::NewerVersion { items: newer }));
++                }
++                for refused in changes.refused {
++                    update(Update::Notice(Notice::NotTaken {
++                        item: refused.item,
++                        reason: refused.reason,
++                    }));
++                }
++            }
++            let now = (changes.sync, changes.cursor);
++            if shown.as_ref() != Some(&now) {
++                update(Update::Status {
++                    sync: &now.0,
++                    cursor: now.1,
++                });
++                shown = Some(now);
++            }
++        }
++    }
++}
++
++impl Store {
++    /// Where the log ends now, as a cursor.
++    fn cursor(&self) -> Result<Cursor> {
++        Ok(Cursor {
++            replica: self.replica,
++            seq: super::db::log_bounds(&self.conn)?.0,
++        })
++    }
++
++    /// The change as an update: the item read as it is now, or its removal.
++    fn show(&self, change: &ItemChange, update: &mut impl FnMut(Update<'_>)) -> Result<()> {
++        match self.get(change.id)? {
++            Some(item) if !item.is_deleted() => update(Update::Show {
++                item: &item,
++                writable: self.may_write(&item),
++                from_elsewhere: change.sources.contains(&ChangeSource::Pull),
++                conflicts: &change.concurrent_writes,
++            }),
++            _ => update(Update::Hide(change.id)),
++        }
++        Ok(())
++    }
++
++    /// Whether this store may write the item: it may write at all, and the item's floor isn't above the application's
++    /// version of its kind (design §2.6).
++    fn may_write(&self, item: &Item) -> bool {
++        self.read_only.is_none()
++            && item.writable_from()
++                <= self
++                    .schema
++                    .get(item.kind())
++                    .map_or(0, KindSchema::schema_version)
++    }
++
++    /// Whether a newer version of the application than this one wrote the change: its kind is the application's, at a
++    /// lower version.
++    fn newer_than_mine(&self, change: &ItemChange) -> bool {
++        self.schema
++            .get(&change.kind)
++            .is_some_and(|kind| change.schema_version > kind.schema_version())
++    }
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/src/store/watch/tests.rs b/src/store/watch/tests.rs
+new file mode 100644
+index 0000000..c077bc4
+--- /dev/null
++++ b/src/store/watch/tests.rs
+@@ -0,0 +1,426 @@
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use crate::changes::{Since, SyncPolicy};
++use crate::clock::FakeClock;
++use crate::store::memory_transport_tests::SharedTransport;
++use crate::{
++    Change, Cursor, FieldType, ItemId, KindSchema, Notice, Refusal, ReplicaId, Scalar, Schema,
++    Store, Update, Value,
++};
++
++const START: u64 = 1_765_000_000_000;
++
++fn schema(task_version: u32) -> Schema {
++    Schema::new()
++        .kind(
++            "task",
++            KindSchema::new()
++                .version(task_version)
++                .field("title", FieldType::Scalar),
++        )
++        .kind("note", KindSchema::new().field("title", FieldType::Scalar))
++}
++
++fn clock() -> Arc<FakeClock> {
++    Arc::new(FakeClock::at_millis(START))
++}
++
++fn attached(clock: &Arc<FakeClock>, remote: &SharedTransport, task_version: u32) -> Store {
++    let mut store = Store::in_memory(schema(task_version))
++        .unwrap()
++        .with_clock(clock.clone());
++    store
++        .sync_through(remote.clone(), SyncPolicy::default())
++        .unwrap();
++    store
++}
++
++fn add(store: &mut Store, kind: &str, title: &str) -> ItemId {
++    store.put(Change::create(kind).set("title", title)).unwrap()
++}
++
++/// A flag the clock sets at `after` from now
++fn stop_at(clock: &FakeClock, after: Duration) -> Arc<AtomicBool> {
++    let stop = Arc::new(AtomicBool::new(false));
++    let flag = stop.clone();
++    clock.schedule(after, move || flag.store(true, Ordering::Relaxed));
++    stop
++}
++
++/// Each update as a line: `show <name> <w or r><e or -><conflicts>`, `hide <name>`, `reset`, `status`, or a notice's
++/// sentence. An item is named by `names`, else by its title.
++fn line(update: &Update<'_>, names: &HashMap<ItemId, &str>) -> String {
++    let name = |id: ItemId, title: Option<&Value>| match (names.get(&id), title) {
++        (Some(name), _) => (*name).to_owned(),
++        (None, Some(Value::Scalar(Scalar::String(title)))) => title.clone(),
++        _ => id.to_string(),
++    };
++    match update {
++        Update::Reset => "reset".to_owned(),
++        Update::Show {
++            item,
++            writable,
++            from_elsewhere,
++            conflicts,
++        } => format!(
++            "show {} {}{}{}",
++            name(item.id(), item.field("title")),
++            if *writable { 'w' } else { 'r' },
++            if *from_elsewhere { 'e' } else { '-' },
++            conflicts.len()
++        ),
++        Update::Hide(id) => format!("hide {}", name(*id, None)),
++        Update::Status { .. } => "status".to_owned(),
++        Update::Notice(notice) => notice.to_string(),
++    }
++}
++
++#[test]
++fn a_watch_resets_shows_every_item_then_each_change_as_it_comes_and_the_status_when_it_changes() {
++    let clock = clock();
++    let remote = SharedTransport::default();
++    let mut watcher = attached(&clock, &remote, 0);
++    add(&mut watcher, "task", "One");
++    add(&mut watcher, "note", "Two");
++    let gone = add(&mut watcher, "task", "Gone");
++    watcher.put(Change::update(gone).delete()).unwrap();
++    let other = Arc::new(Mutex::new(attached(&clock, &remote, 0)));
++    let three = Arc::new(Mutex::new(None));
++    let (writer, id) = (other.clone(), three.clone());
++    // At 10 s another replica adds a task and pushes it: the watcher pulls it when due, between 60 s and 66 s
++    clock.schedule(Duration::from_secs(10), move || {
++        let mut store = writer.lock().unwrap();
++        *id.lock().unwrap() = Some(add(&mut store, "task", "Three"));
++        store.sync_if_due().unwrap();
++    });
++    let (writer, id) = (other.clone(), three.clone());
++    // At 70 s it deletes it: pulled at the next due sync, about a minute after the last
++    clock.schedule(Duration::from_secs(70), move || {
++        let mut store = writer.lock().unwrap();
++        let three = id.lock().unwrap().unwrap();
++        store.put(Change::update(three).delete()).unwrap();
++        store.sync_if_due().unwrap();
++    });
++    let stop = stop_at(&clock, Duration::from_secs(200));
++    let mut lines = Vec::new();
++    let mut statuses = Vec::new();
++    watcher
++        .watching()
++        .until(&stop)
++        .watch(|update| {
++            if let Update::Status { sync, cursor } = &update {
++                statuses.push((crate::SyncStatus::clone(sync), *cursor));
++            }
++            lines.push(line(&update, &HashMap::new()));
++        })
++        .unwrap();
++    let three = three.lock().unwrap().unwrap();
++    assert_eq!(
++        lines,
++        [
++            "reset",
++            "show One w-0",
++            "show Two w-0",
++            "status",
++            "show Three we0",
++            "status",
++            &format!("hide {three}"),
++            "status",
++            // A sync that brought nothing, between 180 s and 198 s: only its time changed
++            "status",
++        ]
++    );
++    // Each status differs from the one before; the last has the cursor past every change
++    assert!(statuses.windows(2).all(|pair| pair[0] != pair[1]));
++    let (last_sync, last_cursor) = statuses.last().unwrap();
++    assert!(last_sync.last_success.is_some() && last_sync.failures == 0);
++    let after = watcher
++        .changes(Since::After(*last_cursor), Duration::ZERO)
++        .unwrap();
++    assert!(after.is_empty() && after.complete);
++}
++
++#[test]
++fn a_watch_from_a_cursor_shows_what_changed_since_of_its_kinds_with_conflicts_and_newer_items() {
++    let clock = clock();
++    let remote = SharedTransport::default();
++    let mut watcher = attached(&clock, &remote, 1);
++    let mut other = attached(&clock, &remote, 1);
++    let cursor = watcher.changes(Since::Now, Duration::ZERO).unwrap().cursor;
++    // A newer version's task, written before the shared one exists: a newer replica that pulled it would migrate it
++    // to its version, and the watcher could no longer write it
++    let mut newer = attached(&clock, &remote, 2);
++    let future = add(&mut newer, "task", "From the future");
++    newer.sync_if_due().unwrap();
++    let shared = add(&mut watcher, "task", "Shared");
++    watcher.sync_if_due().unwrap();
++    other.sync_if_due().unwrap();
++    // Both write the title before either syncs, and a note comes too
++    other
++        .put(Change::update(shared).set("title", "Theirs"))
++        .unwrap();
++    add(&mut other, "note", "A note");
++    other.sync_if_due().unwrap();
++    watcher
++        .put(Change::update(shared).set("title", "Ours"))
++        .unwrap();
++    let stop = stop_at(&clock, Duration::from_secs(20));
++    let names = HashMap::from([(shared, "Shared"), (future, "Future")]);
++    let mut lines = Vec::new();
++    watcher
++        .watching()
++        .kinds(["task"])
++        .timeout(Duration::from_secs(10))
++        .from(cursor)
++        .until(&stop)
++        .watch(|update| lines.push(line(&update, &names)))
++        .unwrap();
++    assert_eq!(
++        lines,
++        [
++            // No reset: from the cursor, what changed since, by its latest change; the note isn't watched
++            "show Future re0",
++            "show Shared w-0",
++            "1 item was changed by a newer version of this application: update it to edit the item",
++            "status",
++            // Its write is pushed 5 s after it, and that sync pulls the other's: both wrote the title
++            "show Shared we1",
++            "status",
++        ]
++    );
++}
++
++#[test]
++fn a_watch_tells_what_a_sync_didnt_take() {
++    let clock = clock();
++    let remote = SharedTransport::default();
++    let mut watcher = attached(&clock, &remote, 0);
++    let broken = ItemId::generate();
++    let planted = remote.clone();
++    clock.schedule(Duration::from_secs(10), move || {
++        planted.with(|t| t.plant(broken, b"not a document".to_vec()));
++    });
++    let stop = stop_at(&clock, Duration::from_secs(100));
++    let mut lines = Vec::new();
++    watcher
++        .watching()
++        .until(&stop)
++        .watch(|update| lines.push(line(&update, &HashMap::new())))
++        .unwrap();
++    assert_eq!(
++        lines,
++        [
++            "reset",
++            "status",
++            &format!("item {broken} wasn't taken from the remote: its document is corrupt"),
++            "status"
++        ]
++    );
++}
++
++#[test]
++fn a_cursor_the_store_lost_track_of_starts_with_a_reset() {
++    let clock = clock();
++    let mut store = Store::in_memory(schema(0))
++        .unwrap()
++        .with_clock(clock.clone());
++    add(&mut store, "task", "Kept");
++    let lost = Cursor {
++        replica: ReplicaId::generate(),
++        seq: 1,
++    };
++    let stop = stop_at(&clock, Duration::from_secs(1));
++    let mut lines = Vec::new();
++    store
++        .watching()
++        .from(lost)
++        .until(&stop)
++        .watch(|update| lines.push(line(&update, &HashMap::new())))
++        .unwrap();
++    // The status the first call gave is still the status: not shown twice
++    assert_eq!(lines, ["status", "reset", "show Kept w-0"]);
++}
++
++#[test]
++fn a_reset_shows_only_the_watched_kinds() {
++    let clock = clock();
++    let mut store = Store::in_memory(schema(0))
++        .unwrap()
++        .with_clock(clock.clone());
++    add(&mut store, "note", "Not watched");
++    add(&mut store, "task", "Watched");
++    let stop = stop_at(&clock, Duration::from_secs(1));
++    let mut lines = Vec::new();
++    store
++        .watching()
++        .kinds(["task"])
++        .until(&stop)
++        .watch(|update| lines.push(line(&update, &HashMap::new())))
++        .unwrap();
++    assert_eq!(lines, ["reset", "show Watched w-0", "status"]);
++}
++
++#[test]
++fn a_store_that_may_not_write_shows_its_items_read_only() {
++    let dir = std::env::temp_dir().join(format!("sidedb-watch-{}", ItemId::generate()));
++    std::fs::create_dir_all(&dir).unwrap();
++    let path = dir.join("items.sqlite");
++    {
++        let mut store = Store::open(&path, schema(0)).unwrap();
++        add(&mut store, "task", "Read me");
++    }
++    let clock = clock();
++    let mut reader = Store::open_read_only(&path)
++        .unwrap()
++        .with_clock(clock.clone());
++    let stop = stop_at(&clock, Duration::from_secs(1));
++    let mut lines = Vec::new();
++    reader
++        .watching()
++        .until(&stop)
++        .watch(|update| lines.push(line(&update, &HashMap::new())))
++        .unwrap();
++    assert_eq!(lines, ["reset", "show Read me r-0", "status"]);
++    drop(reader);
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn a_flag_set_before_ends_a_watch_before_its_first_update() {
++    let mut store = Store::in_memory(schema(0)).unwrap();
++    let stop = AtomicBool::new(true);
++    let mut updates = 0;
++    store
++        .watching()
++        .until(&stop)
++        .watch(|_| updates += 1)
++        .unwrap();
++    assert_eq!(updates, 0);
++    let watch = format!("{:?}", store.watching().kinds(["task"]));
++    assert!(watch.starts_with("Watch {"), "{watch}");
++}
++
++/// A hook whose answer to concurrent writes is a change the schema refuses, and whose step to version 1 marks a task's
++/// title
++#[derive(Debug)]
++struct Rules;
++
++impl crate::Hook for Rules {
++    fn version(&self) -> &'static str {
++        "rules"
++    }
++
++    fn derive(&self, _: &crate::Item, _: &[crate::Neighbor]) -> crate::DerivedData {
++        crate::DerivedData::default()
++    }
++
++    fn resolve(&self, writes: &[crate::ConcurrentWrite]) -> Vec<Change> {
++        writes
++            .iter()
++            .map(|w| Change::update(w.item).set("nowhere", 1))
++            .collect()
++    }
++
++    fn migrate(&self, item: &crate::Item, _: u32) -> Option<Change> {
++        match item.field("title") {
++            Some(Value::Scalar(Scalar::String(title))) if !title.ends_with(" (v1)") => {
++                Some(Change::update(item.id()).set("title", format!("{title} (v1)")))
++            }
++            _ => None,
++        }
++    }
++}
++
++fn ruled(clock: &Arc<FakeClock>, remote: &SharedTransport) -> Store {
++    let mut store = Store::in_memory(schema(1).hook(Rules))
++        .unwrap()
++        .with_clock(clock.clone());
++    store
++        .sync_through(remote.clone(), SyncPolicy::default())
++        .unwrap();
++    store
++}
++
++#[test]
++fn an_item_a_merge_migrated_is_shown_once_in_its_new_shape() {
++    let clock = clock();
++    let remote = SharedTransport::default();
++    let mut watcher = ruled(&clock, &remote);
++    let older = Arc::new(Mutex::new(attached(&clock, &remote, 0)));
++    let writer = older.clone();
++    clock.schedule(Duration::from_secs(10), move || {
++        let mut store = writer.lock().unwrap();
++        add(&mut store, "task", "Old");
++        store.sync_if_due().unwrap();
++    });
++    let stop = stop_at(&clock, Duration::from_secs(70));
++    let mut lines = Vec::new();
++    watcher
++        .watching()
++        .until(&stop)
++        .watch(|update| lines.push(line(&update, &HashMap::new())))
++        .unwrap();
++    assert_eq!(lines, ["reset", "status", "show Old (v1) we0", "status"]);
++}
++
++#[test]
++fn only_the_stores_own_error_ends_a_watch_without_a_flag() {
++    let clock = clock();
++    let remote = SharedTransport::default();
++    let mut elsewhere = attached(&clock, &remote, 1);
++    let id = add(&mut elsewhere, "task", "Shared (v1)");
++    elsewhere.sync_if_due().unwrap();
++    let mut watcher = ruled(&clock, &remote);
++    watcher.sync_if_due().unwrap();
++    // Both write the title; the watcher's hook answers with a change the schema refuses
++    elsewhere
++        .put(Change::update(id).set("title", "Theirs (v1)"))
++        .unwrap();
++    elsewhere.sync_if_due().unwrap();
++    watcher
++        .put(Change::update(id).set("title", "Ours (v1)"))
++        .unwrap();
++    let mut lines = Vec::new();
++    let error = watcher
++        .watch(|update| lines.push(line(&update, &HashMap::new())))
++        .unwrap_err();
++    assert!(
++        matches!(error, crate::Error::UnknownField { .. }),
++        "{error:?}"
++    );
++    assert_eq!(lines, ["reset", "show Ours (v1) w-0"]);
++}
++
++#[test]
++fn a_notice_reads_as_a_sentence() {
++    let id: ItemId = "0190f0e0-1111-7000-8000-0000aaaa0001".parse().unwrap();
++    let cases = [
++        (
++            Notice::NewerVersion { items: vec![id] },
++            "1 item was changed by a newer version of this application: update it to edit the item",
++        ),
++        (
++            Notice::NewerVersion {
++                items: vec![id, id, id],
++            },
++            "3 items were changed by a newer version of this application: update it to edit them",
++        ),
++        (
++            Notice::NotTaken {
++                item: id,
++                reason: Refusal::Migration {
++                    step: 2,
++                    error: "no title".into(),
++                },
++            },
++            "item 0190f0e0-1111-7000-8000-0000aaaa0001 wasn't taken from the remote: the migration to version 2 \
++             failed: no title",
++        ),
++    ];
++    for (notice, sentence) in cases {
++        assert_eq!(notice.to_string(), sentence);
++    }
++}
+diff --git a/tests/example_tasks_web.rs b/tests/example_tasks_web.rs
+index f6d9475..3365b74 100644
+--- a/tests/example_tasks_web.rs
++++ b/tests/example_tasks_web.rs
+@@ -18,11 +18,14 @@ struct Server {
+ }
+ 
+ impl Server {
+-    fn start(db: &Path) -> Self {
++    /// The server on `db`, syncing through `folder`
++    fn start(db: &Path, folder: &Path) -> Self {
+         let mut child = Command::new(example("tasks_web"))
+             .arg("--db")
+             .arg(db)
+             .args(["--port", "0"])
++            .arg("--sync-folder")
++            .arg(folder)
+             .stdout(Stdio::piped())
+             .spawn()
+             .unwrap();
+@@ -83,6 +86,20 @@ impl Server {
+         self.send("GET", path, &[&self.host()], b"")
+     }
+ 
++    /// `GET /api/live` until its body passes `done`: the server's watch runs on its own thread. Asked every 20 ms; the
++    /// limit only keeps a broken build from hanging
++    fn live_until(&self, done: impl Fn(&str) -> bool) -> String {
++        for _ in 0..1_500 {
++            let (status, body) = self.get("/api/live");
++            assert_eq!(status, 200, "{body}");
++            if done(&body) {
++                return body;
++            }
++            std::thread::sleep(std::time::Duration::from_millis(20));
++        }
++        panic!("the live view never got there: {}", self.get("/api/live").1);
++    }
++
+     fn json(&self, method: &str, path: &str, body: &str) -> (u16, String) {
+         self.send(
+             method,
+@@ -115,7 +132,7 @@ fn string_field(body: &str, key: &str) -> String {
+ fn every_endpoint_answers_over_http_and_refuses_what_it_should() {
+     let dir = scratch("example-tasks-web");
+     let db = dir.join("tasks.sqlite");
+-    let server = Server::start(&db);
++    let server = Server::start(&db, &dir.join("shared"));
+ 
+     // The page, which may load nothing from elsewhere nor be framed
+     let (head, page) = server.exchange("GET", "/", &[&server.host()], b"");
+@@ -211,11 +228,33 @@ fn every_endpoint_answers_over_http_and_refuses_what_it_should() {
+     assert!(cli.status.success(), "{cli:?}");
+     assert!(server.get("/api/tasks").1.contains("Added from the CLI"));
+ 
++    watches(&server, &db);
+     refuses(&server);
+     drop(server);
+     std::fs::remove_dir_all(dir).unwrap();
+ }
+ 
++/// The watch on its own thread: it synced through the folder, and counts the changes it sees, the CLI's included
++fn watches(server: &Server, db: &Path) {
++    let synced = server.live_until(|body| body.contains("\"last_success\":1"));
++    assert!(synced.contains("\"syncing\":true"), "{synced}");
++    assert!(synced.contains("\"stopped\":null"), "{synced}");
++    let changes = |body: &str| -> i64 {
++        let start = body.find("\"changes\":").unwrap() + 10;
++        let end = start + body[start..].find(',').unwrap();
++        body[start..end].parse().unwrap()
++    };
++    let seen = changes(&synced);
++    let cli = Command::new(example("tasks"))
++        .arg("--db")
++        .arg(db)
++        .args(["add", "Seen by the watch"])
++        .output()
++        .unwrap();
++    assert!(cli.status.success(), "{cli:?}");
++    server.live_until(|body| changes(body) > seen);
++}
++
+ /// Refusals over HTTP, each with its status; nothing refused is written
+ fn refuses(server: &Server) {
+     let host = server.host();
+diff --git a/tests/watch.rs b/tests/watch.rs
+new file mode 100644
+index 0000000..92eea42
+--- /dev/null
++++ b/tests/watch.rs
+@@ -0,0 +1,95 @@
++//! `Store::watch` across threads, as a server runs it: one store on a file watches on its own thread, syncing through a
++//! folder; another store on the same file writes. The test waits on what the watch hands over, never on time: a
++//! receive's limit only keeps a broken build from hanging.
++
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::mpsc;
++use std::time::Duration;
++
++use sidedb::{
++    Change, FieldType, FolderTransport, ItemId, KindSchema, Scalar, Schema, Store, SyncPolicy,
++    Update, Value,
++};
++
++fn schema() -> Schema {
++    Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar))
++}
++
++/// What the watching thread hands over: a reset, a shown item's title, a hidden item, or anything else
++#[derive(Debug, PartialEq)]
++enum Handover {
++    Reset,
++    Show(String),
++    Hide(ItemId),
++    Status,
++}
++
++const GUARD: Duration = Duration::from_secs(60);
++
++fn next_show(seen: &mpsc::Receiver<Handover>) -> String {
++    loop {
++        match seen
++            .recv_timeout(GUARD)
++            .expect("the watch handed nothing over")
++        {
++            Handover::Show(title) => return title,
++            Handover::Status | Handover::Reset | Handover::Hide(_) => {}
++        }
++    }
++}
++
++#[test]
++fn a_store_watching_on_its_own_thread_sees_another_stores_writes_and_stops_when_told() {
++    let dir = std::env::temp_dir().join(format!("sidedb-watch-{}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&dir);
++    std::fs::create_dir_all(&dir).unwrap();
++    let path = dir.join("items.sqlite");
++    let mut writer = Store::open(&path, schema()).unwrap();
++    let first = writer
++        .put(Change::create("task").set("title", "Before the watch"))
++        .unwrap();
++    let stop = Arc::new(AtomicBool::new(false));
++    let (send, seen) = mpsc::channel();
++    let watcher = {
++        let (path, folder, stop) = (path.clone(), dir.join("shared"), stop.clone());
++        std::thread::spawn(move || -> sidedb::Result<()> {
++            let mut store = Store::open(&path, schema())?;
++            store.sync_through(FolderTransport::new(folder), SyncPolicy::default())?;
++            store.watching().until(&stop).watch(|update| {
++                let seen = match update {
++                    Update::Reset => Handover::Reset,
++                    Update::Show { item, .. } => match item.field("title") {
++                        Some(Value::Scalar(Scalar::String(title))) => Handover::Show(title.clone()),
++                        _ => Handover::Show(String::new()),
++                    },
++                    Update::Hide(id) => Handover::Hide(id),
++                    _ => Handover::Status,
++                };
++                // The test may have stopped listening: it then sets the flag
++                let _ = send.send(seen);
++            })
++        })
++    };
++    assert_eq!(seen.recv_timeout(GUARD).unwrap(), Handover::Reset);
++    assert_eq!(next_show(&seen), "Before the watch");
++    // Each write on the other store is seen by the watching one, in order
++    for title in ["One", "Two", "Three"] {
++        writer
++            .put(Change::create("task").set("title", title))
++            .unwrap();
++        assert_eq!(next_show(&seen), title);
++    }
++    writer.put(Change::update(first).delete()).unwrap();
++    loop {
++        match seen.recv_timeout(GUARD).unwrap() {
++            Handover::Hide(id) => break assert_eq!(id, first),
++            Handover::Status => {}
++            other => panic!("{other:?}"),
++        }
++    }
++    stop.store(true, Ordering::Relaxed);
++    watcher.join().unwrap().unwrap();
++    drop(writer);
++    std::fs::remove_dir_all(dir).unwrap();
++}
