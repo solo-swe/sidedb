@@ -1,0 +1,178 @@
+diff --git a/README.md b/README.md
+index 00a96be..968faf3 100644
+--- a/README.md
++++ b/README.md
+@@ -66,45 +66,42 @@ prints their items as JSON (`sidedb export --json`), writing nothing.
+ 
+ ## Syncing, and knowing what changed
+ 
+-One call does both, for every application: `Store::changes` syncs whenever the policy says one is due, and returns
+-as soon as something changed (a write here, one another process made to the same file, or one a sync pulled), or
+-when its timeout passes. sidedb starts no threads: the application decides which thread waits.
++sidedb syncs on a schedule and tells the application what changed: a write here, one another process made to the
++same file, or one a sync pulled. It starts no threads: the application decides which thread waits.
+ 
+ ```rust
+-use std::time::Duration;
+-use sidedb::{GitTransport, Since, Store, SyncPolicy};
++use std::ops::ControlFlow;
++use sidedb::{GitTransport, Store, SyncPolicy, Update};
+ 
+ let mut store = Store::open("items.sqlite", schema)?;
+ // Every minute, 5 s after a write, backing off while offline: the defaults
+ store.sync_through(GitTransport::new(".", "origin", "refs/sidedb/items")?, SyncPolicy::default())?;
+ 
+-let mut since = Since::Now;
+-loop {
+-    let changes = store.changes(since, Duration::from_secs(30))?; // returns early when anything changes
+-    if !changes.complete {
+-        reload_everything(&store)?; // away longer than the change log keeps
++// A long-running application (a server, an editor), on a thread of its own: this is the whole loop
++store.watch(|update| {
++    match update {
++        Update::Reset => page.clear(), // first, and if it lost track: every item follows as Show
++        Update::Show { item, writable, from_elsewhere, conflicts } => page.put(item, writable, from_elsewhere, conflicts),
++        Update::Hide(id) => page.remove(id),
++        Update::Status(status) => page.status(status), // last sync, offline since, writes not pushed yet
++        Update::Notice(notice) => page.banner(&notice.to_string()), // "some tasks need a newer version to edit"
+     }
+-    for item in &changes.items {
+-        redraw(item.id, store.get(item.id)?); // IDs, not contents: read what you show
+-        for conflict in &item.concurrent_writes {
+-            flag(conflict); // a field two replicas wrote differently
+-        }
+-    }
+-    show_status(&changes.sync); // last sync, offline since, writes not pushed yet
+-    since = Since::After(changes.cursor);
+-}
++    ControlFlow::Continue(())
++})?;
+ ```
+ 
+-- **A long-running application** (a server, an editor) runs this loop on a thread of its own, with a second `Store` on
+-  the same file for its writes: the waiting one sees them.
+-- **A short command** (a CLI) calls `store.changes(Since::Now, Duration::ZERO)` before it exits: it syncs if one is
+-  due, pushing a write the command just made, and returns at once. A command that keeps the cursor (it reads and
+-  writes as text) can say what changed since it last ran.
+-- **A failed sync isn't an error:** offline or rejected shows in `changes.sync`, and the next call tries again, backing
+-  off. `store.sync(&mut transport)` still syncs right now, for a "sync" button.
++- **Items come already read and checked:** a migrated item arrives in the shape this application knows; an item a
++  newer version wrote arrives with `writable: false`; a field two replicas wrote differently is in `conflicts`.
++- **Writes** go through a second `Store` on the same file, from the request or UI thread: the watching one sees them.
++- **A short command** (a CLI) calls `store.sync_if_due()?` before it exits: it syncs if one is due, pushing a write
++  the command just made, and returns at once.
++- **A failed sync isn't an error:** offline or rejected arrives as a `Status`, and the next try backs off.
++  `store.sync(&mut transport)` still syncs right now, for a "sync" button.
++- **For more control,** `Store::changes(since, timeout)` is what `watch` is built on: it returns the changes after a
++  cursor, as soon as there are any, and the loop is the application's.
+ 
+ The [design](docs/design.md#35-what-changed-and-when-to-sync) has the details: the cursor, the change log, the
+-policy and its limits.
++policy and its limits, and the loop `watch` runs, written out.
+ 
+ ## Changing the schema
+ 
+@@ -165,6 +162,9 @@ The rules a step keeps:
+   nothing left to move. It reads nothing but the item: no clock, no randomness.
+ - **It writes scalars, links and the tombstone,** never text, lists or counters: two replicas migrating one item would
+   both insert the text, and the merge would keep it twice.
++- **It copies the old field, and never unsets it, while anyone may still run the older version.** An older replica's
++  edit made before it saw the migration is concurrent with the unset, and the merge keeps only one of the two: when
++  the unset wins, the edit is gone before the step can move it. Unset old fields in the contract step.
+ - **New data goes into new fields,** never inside a value an older version rewrites whole (a list or an object held
+   in one scalar): an older version's write replaces that value, and drops what the newer version put inside. A version
+   that does so isn't `writable_from` the older one.
+diff --git a/docs/design.md b/docs/design.md
+index 589dbe2..ffa3b93 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -361,6 +361,31 @@ as a field; version 2 adds a link `in_project`, keeps the field in step, and is
+ - **Over git** (`cargo make compose-test`): three replicas, one staying at version 1, converge.
+ - **Fuzzing:** the import's targets with seeds holding versions and stamped messages.
+ 
++As built (SDB-30):
++- **Property** (`merge_props.rs`, `replicas_at_two_versions_converge_and_lose_no_edit`): an old replica (version 1,
++  writing `owner`) and two new ones (version 2, a step copying `owner` into `assignee`, writable from 1 or not) edit
++  and merge in any interleaving, then exchange until every replica holds the same changes (at most five rounds). They
++  converge; the old replica's last `owner` is the `assignee` everywhere; the new replica's `priority` is never lost;
++  the old application's write is refused exactly when version 2 isn't writable from 1. 4,096 cases in `cargo make
++  proptest`. The same test with a step that unsets `owner` fails in a few cases: the rule *A step copies; only a
++  contract step unsets* (above) comes from it, and its minimal case is kept in `proptest-regressions/`.
++- **Integration** (`tests/migration.rs`): 300 items a version 1 application wrote, opened by version 2, each migrated
++  once and found through the new index, and a second open calling no step; a version 1 process writing a migrated
++  item in a file a version 2 process holds open, refused without `writable_from(1)` with the message to upgrade,
++  written with it.
++- **Over git** (`tests/compose.rs`, `replicas_at_three_versions_converge_and_the_old_ones_edits_survive`): one replica
++  stays at 1 while two expand to 2 and later contract to 3. The old one's concurrent edit and its edit after the
++  migration both reach the new shape; after the contract it reads the items and is refused writing them.
++- **Fuzzing:** the fuzz schema's task is at version 2, writable from 1, with a step (`status` follows a string
++  `title`), so every fuzzed item below it, and every one bringing older commits, runs the step on hostile content.
++- **A gap it found** (for the user to decide): an older application writing an item on the *same file* as a newer
++  one (`writable_from` allows it) isn't migrated again: there is no merge, so no step sees the write. Nor does a later
++  merge: it looks only at the commits it brings, and that one is already in the document. The new field stays out
++  of step until someone writes the item again. Replicas elsewhere don't help either, unless one of them merges
++  the commit before its own copy has it. A way to close it: the
++  older writer marks the item's index row (`written_below = its version`), and the newer application's open, and its
++  `changes`, migrate marked items again from that version.
++
+ ## 3. Sync
+ 
+ ### 3.1 Push, pull, merge
+@@ -615,7 +640,45 @@ SyncPolicy::default()                    // every 60 s; 5 s after a write; backo
+   on a failing step: nothing there is from elsewhere, and going on would leave the file half migrated without a way
+   to report it.
+ 
+-**A whole loop, migrations included** (CR-16 c7). A task list's page, kept current from its own thread; the
++**The easy way: `Store::watch`** (CR-16 c9). The loop below is what most applications need, and too much to ask each
++to write without a mistake, so sidedb writes it once. `watch` runs it on the caller's thread and hands a closure one
++plain event at a time; `changes` stays public underneath for anyone who wants more.
++
++```rust
++use std::ops::ControlFlow;
++use sidedb::Update;
++
++store.watch(|update| {
++    match update {
++        Update::Show { item, writable, from_elsewhere, conflicts } => page.put(item, writable, from_elsewhere, conflicts),
++        Update::Hide(id) => page.remove(id),
++        Update::Reset => page.clear(), // every item comes again as Show after it
++        Update::Status(status) => page.status(status),
++        Update::Notice(notice) => page.banner(&notice.to_string()), // a sentence ready to show
++    }
++    ControlFlow::Continue(()) // Break(()) ends `watch`, which returns Ok
++})?; // Err only for the store's own errors
++```
++
++- **`Update::Show { item: &Item, writable: bool, from_elsewhere: bool, conflicts: &[ConcurrentWrite] }`:** an item
++  to show, new, changed or migrated, already read. `writable` is false for an item a newer application wrote and
++  this one may not write (its floor above the application's version, §2.6). `from_elsewhere` is true when a pull
++  changed it, not a migration alone.
++- **`Update::Hide(id)`:** the item is deleted.
++- **`Update::Reset`:** the first call, and after the log lost track (`complete: false`): clear, and every item the
++  store holds follows as `Show`. So an application never writes its own initial load either.
++- **`Update::Status(&SyncStatus)`:** after every call to `changes`, when it differs from the last one shown.
++- **`Update::Notice(Notice)`:** what a person should hear, with a `Display` sentence: `Notice::NewerVersion { items }`
++  (items a newer version changed: "update to edit them"), `Notice::NotTaken { item, reason }` (a refusal, a failing
++  migration step included).
++- **Its options,** on a builder for those who need them: `store.watching().kinds(["task"]).timeout(..).from(cursor)`
++  `.watch(...)`, and `Store::watch` uses the defaults (every kind, 30 s, from now with a `Reset` first). The cursor
++  is in each `Status`, for an application that keeps it.
++- **A short command** doesn't watch: `store.sync_if_due()?` is the one line it calls before it exits, sugar for
++  `changes(Since::Now, Duration::ZERO)` returning the `SyncStatus`.
++
++**A whole loop, migrations included** (CR-16 c7). What `watch` does, written out, for an application that wants to
++do it differently. A task list's page, kept current from its own thread; the
+ application's version of `task` is 2. What migrations add is one `if` and one refusal: a migrated item is a change like
+ any other, redrawn in its new shape.
+ 
+@@ -1033,8 +1096,8 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
+   (SDB-28, SDB-29) `KindSchema::version` and `writable_from`, `Hook::migrate`, `Item::schema_version`, `Commit::schema_version`, and the
+   errors `NewerItem` and `MigrationWrite` (§2.6). And (SDB-32, SDB-33) `GitRepository::log`, `database_at` and
+   `past_state`, `Store::revert_to` and `revert_item`, and `Commit::id` (§4.5). And (SDB-35, SDB-36)
+-  `Store::changes`, `sync_through`, `SyncPolicy`, `Since`, `Cursor`, `Changes`, `ItemChange`, `ChangeSource` and
+-  `SyncStatus` (§3.5).
++  `Store::watch`, `watching`, `sync_if_due`, `Update` and `Notice`, over `Store::changes`, `sync_through`,
++  `SyncPolicy`, `Since`, `Cursor`, `Changes`, `ItemChange`, `ChangeSource` and `SyncStatus` (§3.5).
+ - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
+ 
+ ## 7. Implementation, in order

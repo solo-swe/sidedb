@@ -7,7 +7,7 @@
     Note that the README now describes an API SDB-35 and SDB-36 will build, so it will be true before the 0.1 release, not before.
 
 ## (the review) · round 1 · t2
-- [ ] **Hakan Serce** · 2026-12-16T08:26:47Z · c2
+- [x] **Hakan Serce** · 2026-12-16T08:26:47Z · c2
   Is this something we should think together with the migrate hook, at all? or not?
   - **claude:dfa9ff76** · 2026-12-16T08:28:32Z · c4
     Yes, in four places. I added them to §3.5 as *With migrations* (de993e5):
@@ -39,3 +39,37 @@
     Yes. On timeout it returns `Ok(Changes)` with no items and no refusals, the cursor unchanged (passing it again misses nothing), and the sync status as of now, so a status line stays current. It never returns an `Option` and never waits without end: a zero timeout returns at once, a long one when it's up. `Changes::is_empty()` tells the loop there's nothing to redraw. Added to §3.5 in 31e66d2.
 
     That commit also picked up SDB-30's §2.6 bullet, *A step copies; only a contract step unsets*, which was uncommitted in the same file. It belongs to SDB-30, and its review will list it.
+
+## docs/design.md:629 · round 4 · t4
+>     let mut since = Since::Now;
+
+- [ ] **Hakan Serce** · 2026-12-16T08:36:53Z · c9
+  This is a lot of code to expect all clients to write error free. Can we provide an facade doing this so it is much easier for most users, and the underlying api is still open for anyone who wants to do more?
+  - **claude:dfa9ff76** · 2026-12-16T08:38:00Z · c10
+    Agreed. Added `Store::watch` to §3.5 (*The easy way*), and the README now shows it as *the* way. `changes` stays public underneath.
+
+    ```rust
+    store.watch(|update| {
+        match update {
+            Update::Reset => page.clear(),
+            Update::Show { item, writable, from_elsewhere, conflicts } => page.put(item, writable, from_elsewhere, conflicts),
+            Update::Hide(id) => page.remove(id),
+            Update::Status(status) => page.status(status),
+            Update::Notice(notice) => page.banner(&notice.to_string()),
+        }
+        ControlFlow::Continue(())
+    })?;
+    ```
+
+    What `watch` takes off the client:
+    - **The initial load and reloads:** `Reset` first (and again after `complete: false`), then every item as `Show`.
+    - **Reading each item**, and working out `writable` (floor vs the app's version) and `from_elsewhere` (a pull, not just a migration).
+    - **Deletions** as `Hide`.
+    - **The cursor.** It's carried internally, and is in each `Status` for an app that wants to keep it.
+    - **Migrations and refusals** as `Notice`s, with a ready `Display` sentence ("update to edit them", "task X couldn't be moved to version 2…").
+    - **Status updates** only when the status changes.
+    - **Stopping:** `ControlFlow::Break` returns `Ok`, and `Err` comes only from the store's own errors.
+
+    Options go on a builder (`store.watching().kinds(["task"]).timeout(..).from(cursor).watch(...)`). A CLI's one line is `store.sync_if_due()?`. Still no threads in sidedb: `watch` blocks the caller's thread.
+
+    Building it falls to SDB-36 (it's the loop), and I'll update that task once you're happy with the shape. Note that this commit (8th on the review) also carries SDB-30's two doc lines that were uncommitted in the same files: the README rule *It copies the old field…* and §2.6's *As built (SDB-30)*. SDB-30's review will list them.
