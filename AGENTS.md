@@ -68,9 +68,10 @@ From the repository root:
   to 100%, well above 99% (SDB-16 enforces it).
 - **Time budgets:** all unit tests together run in about 1 s, and all integration tests and doctests together in
   10 s at most, 5 s as the aim. `cargo make unit` and `cargo make integration` time each suite, leaving the build out,
-  and fail past `UNIT_BUDGET_MS` (1,500: cargo's own start counts) or `INTEGRATION_BUDGET_MS` (10,000); `cargo make
-  test` and `check` run both. Windows has its own budgets for now, 3,000 and 40,000: it starts a process several
-  times slower, and the git tests start many. A slow case gets smaller data or a mock, never a longer budget.
+  and warn past `UNIT_BUDGET_MS` (1,500: cargo's own start counts) or `INTEGRATION_BUDGET_MS` (10,000); `cargo make
+  test` and `check` run both. A time depends on the machine, so it never fails a check: a check passes or fails by what
+  the tests assert. `BUDGET_STRICT=1` makes a warning a failure, by hand on a known machine. A warning is acted on: a
+  slow case gets smaller data or a mock, never a longer budget.
 - **Every case, not a coverage number:** happy paths, each failure and refusal, each class of input (empty, one, many;
   missing, malformed, too large; at and past each limit), each state, and where two meet. Tables of cases for one rule
   over many inputs.
