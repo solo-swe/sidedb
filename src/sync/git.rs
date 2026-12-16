@@ -49,7 +49,7 @@ pub(crate) struct GitOutput {
 mod command_line;
 mod repository;
 
-pub use repository::{GitDatabase, GitRepository, RefSource};
+pub use repository::{DataCommit, GitDatabase, GitRepository, PastState, RefSource};
 
 /// One ref of a remote, through a clone.
 #[derive(Debug)]

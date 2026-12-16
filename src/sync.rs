@@ -15,8 +15,7 @@ use loro::{LoroDoc, VersionVector};
 use crate::{Item, ItemId, ReplicaId, Scalar};
 
 pub use folder::FolderTransport;
-pub use git::{GitDatabase, GitRepository, GitTransport, RefSource};
-
+pub use git::{DataCommit, GitDatabase, GitRepository, GitTransport, PastState, RefSource};
 /// The document `bytes` hold, read on its own, and its item: every document from a transport is checked so before it's
 /// merged or read (design §5). Its size is checked first, by the caller, against [`SyncLimits::document_bytes`].
 pub(crate) fn checked_document(id: ItemId, bytes: &[u8]) -> Result<(LoroDoc, Item), Refusal> {
@@ -163,6 +162,30 @@ pub enum TransportError {
     /// A git command failed: its arguments and what it printed on stderr, never item text.
     #[error("git {command}: {stderr}")]
     Git { command: String, stderr: String },
+    /// A revision [`GitRepository::database_at`] doesn't read the database at: the one asked for, and why.
+    #[error("{rev}: {reason}")]
+    Revision {
+        rev: String,
+        reason: RevisionRefusal,
+    },
+}
+
+/// Why [`GitRepository::database_at`] refused a revision (design §4.5).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RevisionRefusal {
+    /// Neither hex digits, as a commit ID is, nor a name git accepts under `refs/tags/`: it never reaches git.
+    #[error("neither a commit ID nor a valid tag name")]
+    Malformed,
+    /// No commit has that ID, or the source has no tag of that name.
+    #[error("no such commit or tag")]
+    Unknown,
+    /// A commit outside the database's history: another ref's data, read only through a tag naming it.
+    #[error("the commit isn't in {data_ref}'s history")]
+    OutsideHistory { data_ref: String },
+    /// A commit whose tree has no `store.json` at its root, so isn't a database.
+    #[error("its tree holds no sidedb store (store.json)")]
+    NoStore,
 }
 
 /// How much a sync takes in from a transport before it refuses (design §5), and when it trims history (§4.2).

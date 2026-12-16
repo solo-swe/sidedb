@@ -613,6 +613,19 @@ names a point and keeps it alive (a forced rewrite of the remote ref would other
 - The command: `sidedb log [--db <ref>] [--limit N]`, and `sidedb export --at <commit or tag>`. Both write nothing,
   like the rest of the command.
 
+*As built (SDB-32):*
+- **`DataCommit`** has `id`, `time` (milliseconds, from the commit time), `author`, `email`, `message` and `items`.
+- **`log`'s `git log`** passes `--root`, `--no-renames`, `--no-relative`, `--no-follow` and `--no-show-signature`, so
+  no configuration changes what it prints. Each field is cut at its NUL, so a message's bytes can't pass for a field.
+- **A `rev` of 4 to 64 hex digits is a commit ID.** Anything else is a tag name, which reaches git only as
+  `refs/tags/<rev>`.
+- **A remote's tag** is found with `git ls-remote --tags`, which gives the peeled commit for an annotated tag, then
+  fetched by name.
+- **Refusals** are `TransportError::Revision` with a `RevisionRefusal`: `Malformed`, `Unknown`, `OutsideHistory` or
+  `NoStore`.
+- **`PastState`** holds the checked documents and the refused ones, and shares `export`'s batched reading and checks.
+- **`sidedb log`** prints a line per commit and escapes the remote's control characters.
+
 #### Setting the database back
 
 Moving the ref back (`git push --force` of an old commit) doesn't work: every replica still holds the newer changes,
@@ -722,6 +735,13 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   as a sync checks it (its size, its header, the item it claims to be), and one that fails is left out and named.
   Blobs are read 16 at a time, at most 256 MiB with every one at the document limit; as in a sync, a blob is read
   whole before its size is checked. The command writes nothing: no ref, no store file, no push.
+- **A database's history** (SDB-32, §4.5): `git log`'s commits are the remote's, and anyone who can push wrote them.
+  Their author, email and message are read as data, each field cut at its NUL. `sidedb log` prints them with control
+  characters escaped, so a message can't drive the terminal. A past commit's blobs get a sync's checks, in
+  `export --at` and in `past_state`. The `rev` a person gives reaches git only as hex digits or as
+  `refs/tags/<rev>` that `git check-ref-format` accepted, after `--end-of-options` (or as a pattern after `--`). A
+  commit ID must be in the database's history, so `--at` can't read another ref's data. A tag may name any commit, but
+  its tree must hold `store.json`. A remote's tag is fetched by name on stdin, with no destination ref.
 - **The folder transport** (S5): a folder replicas share, written by anyone who can write to it. Its documents and
   version files get the same checks as the ref's; a file not named after an item ID is ignored.
 - **Malformed input:** a corrupt or hostile document must fail to import with an error, never crash the application or

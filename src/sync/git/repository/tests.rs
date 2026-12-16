@@ -544,3 +544,544 @@ fn an_object_id_is_forty_or_sixty_four_hex_digits() {
         assert_eq!(is_object_id(&text), want, "{text}");
     }
 }
+
+// The log (design §4.5)
+
+fn log_args(commit: &str, limit: usize) -> Vec<String> {
+    [
+        "log",
+        "--format=%H%x00%ct%x00%an%x00%ae%x00%B",
+        "-z",
+        "--raw",
+        "--root",
+        "--no-renames",
+        "--no-relative",
+        "--no-follow",
+        "--no-show-signature",
+        &format!("--max-count={limit}"),
+        "--end-of-options",
+        commit,
+        "--",
+        "items",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+fn expect_log(git: &ScriptedGit, commit: &str, limit: usize, answer: Answer) {
+    let args = log_args(commit, limit);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    git.expect(&args, answer);
+}
+
+/// One commit as `git log -z --raw` prints it with [`GitRepository::log`]'s format: its fields, then the files it
+/// changed. A commit without files (a merge) has no newline after its message.
+fn logged(id: &str, seconds: i64, message: &str, paths: &[String]) -> Vec<u8> {
+    let mut out =
+        format!("{id}\0{seconds}\0Ada Lovelace\0ada@example.com\0{message}\n\0").into_bytes();
+    if !paths.is_empty() {
+        out.push(b'\n');
+    }
+    for path in paths {
+        out.extend(format!(":100644 100644 {C1} {C2} M\0{path}\0").bytes());
+    }
+    out
+}
+
+fn path(id: ItemId) -> String {
+    super::super::path_of_item(id)
+}
+
+#[test]
+fn a_log_lists_each_commit_newest_first_with_the_items_it_changed() {
+    let git = ScriptedGit::default();
+    let database = one_database(&git, &[]);
+    let (a, b, c) = (ItemId::generate(), ItemId::generate(), ItemId::generate());
+    let mut sorted = [a, b, c];
+    sorted.sort();
+    let mut out = logged(
+        C3,
+        1_800_000_002,
+        "sync from laptop",
+        // Many items, one twice (a removal and an addition), and files that aren't items
+        &[
+            path(c),
+            path(a),
+            "items/README".into(),
+            path(b),
+            path(a),
+            "items/ab/not-an-id.loro".into(),
+        ],
+    );
+    // A merge commit, with no files, then the first commit
+    out.extend(logged(C2, 1_800_000_001, "merge", &[]));
+    out.extend(logged(
+        C1,
+        1_800_000_000,
+        "first\n\nwith a body",
+        &[path(a)],
+    ));
+    expect_log(&git, C1, 100, Answer::Prints(out));
+    let commits = remote(&git).log(&database, 100).unwrap();
+    git.assert_done();
+    let summary: Vec<(&str, i64, &str, Vec<ItemId>)> = commits
+        .iter()
+        .map(|c| (c.id.as_str(), c.time, c.message.as_str(), c.items.clone()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (C3, 1_800_000_002_000, "sync from laptop", sorted.to_vec()),
+            (C2, 1_800_000_001_000, "merge", vec![]),
+            (C1, 1_800_000_000_000, "first\n\nwith a body", vec![a]),
+        ]
+    );
+    assert_eq!(
+        (commits[0].author.as_str(), commits[0].email.as_str()),
+        ("Ada Lovelace", "ada@example.com")
+    );
+}
+
+#[test]
+fn a_log_of_no_commits_is_empty_and_the_limit_goes_to_git() {
+    for limit in [0, 1, 100] {
+        let git = ScriptedGit::default();
+        let database = one_database(&git, &[]);
+        expect_log(&git, C1, limit, prints(""));
+        assert_eq!(remote(&git).log(&database, limit).unwrap(), []);
+        git.assert_done();
+    }
+}
+
+#[test]
+fn a_message_is_read_up_to_its_nul_whatever_it_holds() {
+    let git = ScriptedGit::default();
+    let database = one_database(&git, &[]);
+    let id = ItemId::generate();
+    // Bytes that look like the log's own: a raw entry's colon, a newline, an object ID; and text that isn't UTF-8
+    let message = format!("\n:100644 x\n{C2}\u{1b}[31m");
+    let mut out = logged(C1, 0, &message, &[path(id)]);
+    out.extend(b"c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2\0-5\0\xff\0e\0m\n\0");
+    expect_log(&git, C1, 10, Answer::Prints(out));
+    let commits = remote(&git).log(&database, 10).unwrap();
+    assert_eq!(commits[0].message, message.trim_end_matches('\n'));
+    assert_eq!(commits[0].items, [id]);
+    assert_eq!(
+        (commits[1].time, commits[1].author.as_str()),
+        (-5_000, "\u{fffd}")
+    );
+}
+
+#[test]
+fn a_log_that_doesnt_read_fails_with_what_it_lacks() {
+    let cases: [(&[u8], &str); 6] = [
+        (b"c1c1", "no end to a commit ID"),
+        (b"zz\0", "\"zz\" isn't a commit ID"),
+        (
+            b"c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1\0soon\0",
+            "a time that isn't a number",
+        ),
+        (
+            b"c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1\x001\0a\0e\0m",
+            "no end to a message",
+        ),
+        (
+            b"c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1\x001\0a\0e\0m\0\n:100644",
+            "no end to a raw entry",
+        ),
+        (
+            b"c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1\x001\0a\0e\0m\0\n:100644\0items/x",
+            "no end to a path",
+        ),
+    ];
+    for (out, why) in cases {
+        let git = ScriptedGit::default();
+        let database = one_database(&git, &[]);
+        expect_log(&git, C1, 1, Answer::Prints(out.to_vec()));
+        let error = remote(&git).log(&database, 1).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("git log: unreadable output: {why}")
+        );
+    }
+    let git = ScriptedGit::default();
+    let database = one_database(&git, &[]);
+    expect_log(&git, C1, 1, Answer::Fails("fatal: bad object"));
+    assert_eq!(
+        remote(&git).log(&database, 1).unwrap_err().to_string(),
+        "git log: fatal: bad object"
+    );
+}
+
+// A database at a commit or a tag (design §4.5)
+
+fn expect_commit_of(git: &ScriptedGit, rev: &str, answer: Answer) {
+    let peeled = format!("{rev}^{{commit}}");
+    git.expect(
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &peeled,
+        ],
+        answer,
+    );
+}
+
+fn expect_is_ancestor(git: &ScriptedGit, commit: &str, head: &str, answer: Answer) {
+    git.expect(&["merge-base", "--is-ancestor", commit, head], answer);
+}
+
+fn expect_tag_name(git: &ScriptedGit, name: &str, answer: Answer) {
+    git.expect(&["check-ref-format", &format!("refs/tags/{name}")], answer);
+}
+
+fn refusal(result: Result<GitDatabase, TransportError>) -> RevisionRefusal {
+    match result {
+        Err(TransportError::Revision { reason, .. }) => reason,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_commit_in_the_history_reads_the_database_as_it_was_there() {
+    // A full ID and an abbreviated one, resolved by git
+    for rev in [C1, "c1c1c1c"] {
+        let git = ScriptedGit::default();
+        let stored = items(3);
+        // Now at C3; at C1 it held the first two items, and was written by another Loro
+        git.expect(
+            &["ls-remote", "--", "origin"],
+            prints(&format!("{C3}\trefs/app/data\n")),
+        );
+        fetch(&git);
+        expect_tree(&git, C3, &stored, STORE_JSON);
+        git.expect(&["cat-file", "--batch"], Answer::Objects);
+        let now = remote(&git).databases().unwrap().pop().unwrap();
+        expect_commit_of(&git, rev, prints(&format!("{C1}\n")));
+        expect_is_ancestor(&git, C1, C3, prints(""));
+        expect_tree(
+            &git,
+            C1,
+            &stored[..2],
+            "{\"format\":1,\"fan_out\":2,\"loro\":\"1.20.0\"}",
+        );
+        git.expect(&["cat-file", "--batch"], Answer::Objects);
+        let then = remote(&git).database_at(&now, rev).unwrap();
+        assert_eq!(
+            (then.data_ref(), then.commit(), then.items(), then.loro()),
+            ("refs/app/data", C1, 2, Some("1.20.0"))
+        );
+        // And it exports as any database does
+        git.expect(&["cat-file", "--batch"], Answer::Objects);
+        let (result, json) = export(&git, &then, &[]);
+        assert_eq!(result.unwrap(), []);
+        let mut want: Vec<ItemId> = stored[..2].iter().map(|(id, _)| *id).collect();
+        want.sort();
+        assert_eq!(exported(&json), want);
+        git.assert_done();
+    }
+}
+
+#[test]
+fn a_commit_outside_the_history_or_unknown_is_refused() {
+    let git = ScriptedGit::default();
+    let database = one_database(&git, &[]);
+    expect_commit_of(&git, C2, prints(&format!("{C2}\n")));
+    expect_is_ancestor(&git, C2, C1, Answer::Fails(""));
+    let result = remote(&git).database_at(&database, C2);
+    assert_eq!(
+        result.as_ref().unwrap_err().to_string(),
+        format!("{C2}: the commit isn't in refs/app/data's history")
+    );
+    assert_eq!(
+        refusal(result),
+        RevisionRefusal::OutsideHistory {
+            data_ref: "refs/app/data".into()
+        }
+    );
+    // git knows no such commit, or answers what isn't one
+    for answer in [Answer::Fails(""), prints("not an id\n")] {
+        expect_commit_of(&git, "abcd", answer);
+        let result = remote(&git).database_at(&database, "abcd");
+        assert_eq!(
+            result.as_ref().unwrap_err().to_string(),
+            "abcd: no such commit or tag"
+        );
+        assert_eq!(refusal(result), RevisionRefusal::Unknown);
+    }
+    git.assert_done();
+}
+
+#[test]
+fn a_git_that_fails_to_tell_ancestry_fails_with_its_message() {
+    let git = ScriptedGit::default();
+    let database = one_database(&git, &[]);
+    expect_commit_of(&git, C2, prints(&format!("{C2}\n")));
+    expect_is_ancestor(&git, C2, C1, Answer::Fails("fatal: not a valid commit"));
+    expect_is_ancestor(&git, C2, C1, Answer::Fails("fatal: not a valid commit"));
+    let error = remote(&git).database_at(&database, C2).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "git merge-base: fatal: not a valid commit"
+    );
+    git.assert_done();
+}
+
+#[test]
+fn a_tag_on_the_remote_is_fetched_by_name_and_peeled_to_its_commit() {
+    // An annotated tag (the remote lists it peeled too, in either order), and a lightweight one
+    let listings = [
+        format!("{C3}\trefs/tags/v1\n{C2}\trefs/tags/v1^{{}}\n"),
+        format!("{C2}\trefs/tags/v1^{{}}\n{C3}\trefs/tags/v1\n"),
+        format!("{C2}\trefs/tags/v1\n"),
+    ];
+    for listing in listings {
+        let git = ScriptedGit::default();
+        let stored = items(1);
+        let database = one_database(&git, &stored);
+        expect_tag_name(&git, "v1", prints(""));
+        git.expect(
+            &["ls-remote", "--tags", "--", "origin", "refs/tags/v1"],
+            // Other tags a pattern matches, and a line that isn't the remote's
+            prints(&format!(
+                "{C1}\trefs/tags/x/refs/tags/v1\nzz\trefs/tags/v1\n{listing}"
+            )),
+        );
+        fetch(&git);
+        expect_commit_of(&git, C2, prints(&format!("{C2}\n")));
+        expect_tree(&git, C2, &stored, STORE_JSON);
+        git.expect(&["cat-file", "--batch"], Answer::Objects);
+        let at = remote(&git).database_at(&database, "v1").unwrap();
+        git.assert_done();
+        assert_eq!((at.commit(), at.items()), (C2, 1));
+        assert_eq!(
+            git.last("fetch").input.as_deref(),
+            Some(&b"refs/tags/v1\n"[..]),
+            "the tag is named on stdin, with no destination ref"
+        );
+    }
+}
+
+#[test]
+fn a_tag_the_remote_lacks_is_unknown_and_nothing_is_fetched() {
+    let git = ScriptedGit::default();
+    let database = one_database(&git, &[]);
+    expect_tag_name(&git, "v9", prints(""));
+    git.expect(
+        &["ls-remote", "--tags", "--", "origin", "refs/tags/v9"],
+        prints(&format!("{C1}\trefs/tags/v90\nno tab here\n")),
+    );
+    let result = remote(&git).database_at(&database, "v9");
+    assert_eq!(refusal(result), RevisionRefusal::Unknown);
+    git.assert_done();
+}
+
+#[test]
+fn a_tag_offline_is_read_in_the_clone_without_the_network() {
+    let git = ScriptedGit::default();
+    let stored = items(1);
+    let database = one_database(&git, &stored);
+    let offline = repository(&git, RefSource::LastSync("origin".into()));
+    expect_tag_name(&git, "release/1.0", prints(""));
+    expect_commit_of(&git, "refs/tags/release/1.0", prints(&format!("{C2}\n")));
+    expect_tree(&git, C2, &stored, STORE_JSON);
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    let at = offline.database_at(&database, "release/1.0").unwrap();
+    assert_eq!(at.commit(), C2);
+    // A tag the clone lacks
+    expect_tag_name(&git, "v9", prints(""));
+    expect_commit_of(&git, "refs/tags/v9", Answer::Fails(""));
+    assert_eq!(
+        refusal(offline.database_at(&database, "v9")),
+        RevisionRefusal::Unknown
+    );
+    git.assert_done();
+}
+
+#[test]
+fn a_commit_whose_tree_holds_no_store_isnt_a_database() {
+    let git = ScriptedGit::default();
+    let database = one_database(&git, &[]);
+    let offline = repository(&git, RefSource::LastSync("origin".into()));
+    expect_tag_name(&git, "main-snapshot", prints(""));
+    expect_commit_of(&git, "refs/tags/main-snapshot", prints(&format!("{C2}\n")));
+    git.expect(&ls_tree(C2), tree(&[("items/README", C3)]));
+    let result = offline.database_at(&database, "main-snapshot");
+    assert_eq!(
+        result.as_ref().unwrap_err().to_string(),
+        "main-snapshot: its tree holds no sidedb store (store.json)"
+    );
+    assert_eq!(refusal(result), RevisionRefusal::NoStore);
+    git.assert_done();
+}
+
+#[test]
+fn a_revision_that_is_neither_an_id_nor_a_tag_name_is_refused() {
+    let git = ScriptedGit::default();
+    let database = one_database(&git, &[]);
+    // Refused before git: empty, or longer than any tag sidedb reads
+    for rev in [String::new(), "v".repeat(201)] {
+        assert_eq!(
+            refusal(remote(&git).database_at(&database, &rev)),
+            RevisionRefusal::Malformed
+        );
+    }
+    // Refused by git's own rule for ref names (option-like text reaches git only after `refs/tags/`, a valid name)
+    for rev in ["v1^{tree}", "a b", "v1:x", "HEAD~1", "v..1"] {
+        expect_tag_name(&git, rev, Answer::Fails(""));
+        let result = remote(&git).database_at(&database, rev);
+        assert_eq!(
+            result.as_ref().unwrap_err().to_string(),
+            format!("{rev}: neither a commit ID nor a valid tag name")
+        );
+        assert_eq!(refusal(result), RevisionRefusal::Malformed);
+    }
+    git.assert_done();
+    // The longest accepted
+    expect_tag_name(&git, &"v".repeat(200), Answer::Fails(""));
+    let _ = remote(&git).database_at(&database, &"v".repeat(200));
+    git.assert_done();
+}
+
+#[test]
+fn a_git_that_fails_or_cant_start_fails_reading_at_a_revision() {
+    let git = ScriptedGit::default();
+    let database = one_database(&git, &[]);
+    expect_tag_name(&git, "v1", Answer::Unstartable);
+    assert!(matches!(
+        remote(&git).database_at(&database, "v1"),
+        Err(TransportError::Io(_))
+    ));
+    expect_commit_of(&git, C2, Answer::Unstartable);
+    assert!(matches!(
+        remote(&git).database_at(&database, C2),
+        Err(TransportError::Io(_))
+    ));
+    expect_tag_name(&git, "v1", prints(""));
+    git.expect(
+        &["ls-remote", "--tags", "--", "origin", "refs/tags/v1"],
+        Answer::Fails("fatal: unable to access"),
+    );
+    assert_eq!(
+        remote(&git)
+            .database_at(&database, "v1")
+            .unwrap_err()
+            .to_string(),
+        "git ls-remote: fatal: unable to access"
+    );
+    expect_tag_name(&git, "v1", prints(""));
+    git.expect(
+        &["ls-remote", "--tags", "--", "origin", "refs/tags/v1"],
+        prints(&format!("{C2}\trefs/tags/v1\n")),
+    );
+    git.expect(
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--stdin",
+            "--",
+            "origin",
+        ],
+        Answer::Fails("fatal: couldn't find remote ref"),
+    );
+    assert_eq!(
+        remote(&git)
+            .database_at(&database, "v1")
+            .unwrap_err()
+            .to_string(),
+        "git fetch: fatal: couldn't find remote ref"
+    );
+    expect_commit_of(&git, C2, prints(&format!("{C2}\n")));
+    expect_is_ancestor(&git, C2, C1, prints(""));
+    git.expect(&ls_tree(C2), Answer::Fails("fatal: not a tree object"));
+    assert_eq!(
+        remote(&git)
+            .database_at(&database, C2)
+            .unwrap_err()
+            .to_string(),
+        "git ls-tree: fatal: not a tree object"
+    );
+    git.assert_done();
+}
+
+#[test]
+fn a_commit_id_is_four_to_sixty_four_hex_digits() {
+    let cases = [
+        ("abcd", true),
+        ("ABCDEF0123", true),
+        (C1, true),
+        ("abc", false),
+        ("v1.0", false),
+        ("cafe-1", false),
+        ("", false),
+    ];
+    for (rev, want) in cases {
+        assert_eq!(is_commit_id(rev), want, "{rev}");
+    }
+    assert!(is_commit_id(&"a".repeat(64)));
+    assert!(!is_commit_id(&"a".repeat(65)));
+}
+
+// The past state (design §4.5)
+
+#[test]
+fn a_past_state_holds_every_item_that_passes_a_syncs_checks() {
+    let git = ScriptedGit::default();
+    let mut stored = items(3);
+    stored[1].1 = b"not loro".to_vec();
+    let database = one_database(&git, &stored);
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    let past = remote(&git).past_state(&database).unwrap();
+    git.assert_done();
+    assert_eq!((past.data_ref(), past.commit()), ("refs/app/data", C1));
+    let mut want = vec![stored[0].0, stored[2].0];
+    want.sort();
+    let held: Vec<ItemId> = past.items().map(Item::id).collect();
+    assert_eq!(held, want);
+    assert_eq!(
+        past.refused(),
+        [RefusedItem {
+            item: stored[1].0,
+            reason: Refusal::Corrupt
+        }]
+    );
+    let title = past.items().next().unwrap().field("title").cloned();
+    assert!(matches!(title, Some(crate::Value::Scalar(_))));
+}
+
+#[test]
+fn an_empty_database_has_an_empty_past_state_and_a_later_format_none() {
+    let git = ScriptedGit::default();
+    let database = one_database(&git, &[]);
+    let past = remote(&git).past_state(&database).unwrap();
+    assert_eq!((past.items().count(), past.refused().len()), (0, 0));
+    let later = GitDatabase {
+        store: StoreJson::parse(b"{\"format\":2}"),
+        ..database
+    };
+    assert!(matches!(
+        remote(&git).past_state(&later),
+        Err(Error::Transport(TransportError::UnsupportedStore {
+            found: 2,
+            ..
+        }))
+    ));
+    // A blob the clone lacks fails it
+    let missing = GitDatabase {
+        items: vec![(ItemId::generate(), "0".repeat(40))],
+        ..later
+    };
+    let missing = GitDatabase {
+        store: StoreJson::parse(b"{}"),
+        ..missing
+    };
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    assert!(matches!(
+        remote(&git).past_state(&missing),
+        Err(Error::Transport(TransportError::Git { .. }))
+    ));
+    git.assert_done();
+}

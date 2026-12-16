@@ -123,9 +123,9 @@ pub use query::{Direction, Edge, Query};
 pub use schema::{FieldType, Kind, KindSchema, Schema};
 pub use store::Store;
 pub use sync::{
-    ConcurrentWrite, FolderTransport, GitDatabase, GitRepository, GitTransport, RefSource, Refusal,
-    RefusedItem, RemoteItem, ReplicaRecord, SyncLimits, SyncReport, Transport, TransportError,
-    Version,
+    ConcurrentWrite, DataCommit, FolderTransport, GitDatabase, GitRepository, GitTransport,
+    PastState, RefSource, Refusal, RefusedItem, RemoteItem, ReplicaRecord, RevisionRefusal,
+    SyncLimits, SyncReport, Transport, TransportError, Version,
 };
 pub use value::{Scalar, Value};
 

@@ -3,9 +3,15 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 
-use super::{Git, GitOutput, StoreJson, TreeListing, cat_blobs, checked, fnv1a, text};
-use crate::sync::{Refusal, RefusedItem, SyncLimits, TransportError, checked_document};
-use crate::{Error, History, ItemId, Result};
+use loro::LoroDoc;
+
+use super::{
+    Git, GitOutput, StoreJson, TreeListing, cat_blobs, checked, fnv1a, item_of_path, text,
+};
+use crate::sync::{
+    Refusal, RefusedItem, RevisionRefusal, SyncLimits, TransportError, checked_document,
+};
+use crate::{Error, History, Item, ItemId, Result};
 
 /// How many blobs an export reads at once: with each at [`SyncLimits::document_bytes`], 256 MiB, a sync's pull limit.
 const EXPORT_BATCH: usize = 16;
@@ -60,6 +66,59 @@ impl GitDatabase {
     #[must_use]
     pub fn loro(&self) -> Option<&str> {
         self.store.loro.as_deref()
+    }
+}
+
+/// One commit of a database's ref (design §4.5): one push. Everything in it is the remote's, unchecked: shown, never
+/// acted on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DataCommit {
+    pub id: String,
+    /// When it was committed, in milliseconds since the Unix epoch, to the second.
+    pub time: i64,
+    pub author: String,
+    pub email: String,
+    /// The application's message ([`GitTransport::with_message`](crate::GitTransport::with_message)), never item
+    /// text, without its trailing newlines.
+    pub message: String,
+    /// The items whose documents it added, changed or removed, in ID order.
+    pub items: Vec<ItemId>,
+}
+
+/// Every item of a database at one commit (design §4.5), each checked as a sync checks it (§5): what
+/// [`GitRepository::past_state`] reads, for setting a store back to it.
+#[derive(Debug)]
+pub struct PastState {
+    data_ref: String,
+    commit: String,
+    /// The documents that passed the checks, in ID order.
+    pub(crate) items: Vec<(ItemId, LoroDoc, Item)>,
+    refused: Vec<RefusedItem>,
+}
+
+impl PastState {
+    /// The database's ref.
+    #[must_use]
+    pub fn data_ref(&self) -> &str {
+        &self.data_ref
+    }
+
+    /// The commit it was read at.
+    #[must_use]
+    pub fn commit(&self) -> &str {
+        &self.commit
+    }
+
+    /// The items it holds, in ID order, as they were.
+    pub fn items(&self) -> impl Iterator<Item = &Item> {
+        self.items.iter().map(|(_, _, item)| item)
+    }
+
+    /// The documents that failed a check, each with why: left out, so a revert leaves those items as they are.
+    #[must_use]
+    pub fn refused(&self) -> &[RefusedItem] {
+        &self.refused
     }
 }
 
@@ -207,10 +266,26 @@ impl GitRepository {
             }
             selected
         };
-        let limit = SyncLimits::default().document_bytes;
-        let mut refused = Vec::new();
         let mut first = true;
         crate::export::write_header(out)?;
+        let refused = self.read_checked(&selected, &mut |doc, item| {
+            crate::export::write_item(out, &item, &History::of(&doc), first)?;
+            first = false;
+            Ok(())
+        })?;
+        crate::export::write_footer(out)?;
+        Ok(refused)
+    }
+
+    /// Reads the items' blobs a batch at a time, checks each as a sync does (design §5), and hands `each` those that
+    /// pass, in order; returns those that don't, with why.
+    fn read_checked(
+        &self,
+        selected: &[&(ItemId, String)],
+        each: &mut dyn FnMut(LoroDoc, Item) -> Result<()>,
+    ) -> Result<Vec<RefusedItem>> {
+        let limit = SyncLimits::default().document_bytes;
+        let mut refused = Vec::new();
         for batch in selected.chunks(EXPORT_BATCH) {
             let oids: Vec<&str> = batch.iter().map(|(_, oid)| oid.as_str()).collect();
             let blobs: HashMap<String, Vec<u8>> =
@@ -231,17 +306,259 @@ impl GitRepository {
                     continue;
                 }
                 match checked_document(*id, bytes) {
-                    Ok((doc, item)) => {
-                        crate::export::write_item(out, &item, &History::of(&doc), first)?;
-                        first = false;
-                    }
+                    Ok((doc, item)) => each(doc, item)?,
                     Err(reason) => refused.push(RefusedItem { item: *id, reason }),
                 }
             }
         }
-        crate::export::write_footer(out)?;
         Ok(refused)
     }
+
+    /// The database's ref's commits that changed items, newest first, at most `limit` of them (design §4.5): one
+    /// `git log`. A merge commit lists no items. Configuration that would change what `git log` prints (signatures,
+    /// following renames, relative paths, hiding the first commit's files) is overridden.
+    ///
+    /// # Errors
+    /// [`TransportError::Git`] when git fails, or prints what doesn't read as its log.
+    pub fn log(
+        &self,
+        database: &GitDatabase,
+        limit: usize,
+    ) -> Result<Vec<DataCommit>, TransportError> {
+        let max_count = format!("--max-count={limit}");
+        let listed = self.git(&[
+            "log",
+            "--format=%H%x00%ct%x00%an%x00%ae%x00%B",
+            "-z",
+            "--raw",
+            "--root",
+            "--no-renames",
+            "--no-relative",
+            "--no-follow",
+            "--no-show-signature",
+            &max_count,
+            "--end-of-options",
+            database.commit(),
+            "--",
+            "items",
+        ])?;
+        parse_log(&listed.stdout)
+    }
+
+    /// The database as it was at `rev`, a commit ID (hex digits, abbreviated or not) or a tag's name (design §4.5).
+    /// A commit must be in the database's history; a tag may name any commit, as long as its tree is a database. A tag
+    /// is read where the refs are ([`RefSource`]): from the remote, fetching it and writing no ref, or from the clone.
+    /// The result exports as any database does.
+    ///
+    /// # Errors
+    /// [`TransportError::Revision`] for a `rev` that isn't a commit ID or a tag name, names nothing, names a commit
+    /// outside the history, or names a tree without `store.json`; [`TransportError::Git`] when git fails.
+    pub fn database_at(
+        &self,
+        database: &GitDatabase,
+        rev: &str,
+    ) -> Result<GitDatabase, TransportError> {
+        let refuse = |reason| TransportError::Revision {
+            rev: rev.to_owned(),
+            reason,
+        };
+        let commit = if is_commit_id(rev) {
+            let commit = self
+                .commit_of(rev)?
+                .ok_or(refuse(RevisionRefusal::Unknown))?;
+            if !self.is_ancestor(&commit, database.commit())? {
+                return Err(refuse(RevisionRefusal::OutsideHistory {
+                    data_ref: database.data_ref.clone(),
+                }));
+            }
+            commit
+        } else {
+            let tag = format!("refs/tags/{rev}");
+            if rev.is_empty()
+                || rev.len() > 200
+                || !self
+                    .git
+                    .run(&["check-ref-format", &tag], None, &[])?
+                    .success
+            {
+                return Err(refuse(RevisionRefusal::Malformed));
+            }
+            let target = match &self.source {
+                RefSource::Remote(remote) => self
+                    .fetch_tag(remote, &tag)?
+                    .ok_or(refuse(RevisionRefusal::Unknown))?,
+                RefSource::LastSync(_) => tag,
+            };
+            self.commit_of(&target)?
+                .ok_or(refuse(RevisionRefusal::Unknown))?
+        };
+        let tree = self.git(&["ls-tree", "-r", "-z", &commit, "--", "items", "store.json"])?;
+        let mut listing = TreeListing::parse(&tree.stdout);
+        let store_json = listing.store_json.ok_or(refuse(RevisionRefusal::NoStore))?;
+        let bytes = cat_blobs(&*self.git, &[&store_json])?
+            .pop()
+            .map(|(_, bytes)| bytes)
+            .unwrap_or_default();
+        listing.items.sort();
+        Ok(GitDatabase {
+            data_ref: database.data_ref.clone(),
+            commit,
+            store: StoreJson::parse(&bytes),
+            items: listing.items,
+        })
+    }
+
+    /// Every item of the database, each checked as a sync checks it (design §5); a document that fails is left out,
+    /// and listed with why.
+    ///
+    /// # Errors
+    /// [`Error::Transport`] for a store of a format this sidedb doesn't read, or when git fails.
+    pub fn past_state(&self, database: &GitDatabase) -> Result<PastState> {
+        database.store.check()?;
+        let selected: Vec<&(ItemId, String)> = database.items.iter().collect();
+        let mut items = Vec::with_capacity(selected.len());
+        let refused = self.read_checked(&selected, &mut |doc, item| {
+            items.push((item.id(), doc, item));
+            Ok(())
+        })?;
+        Ok(PastState {
+            data_ref: database.data_ref.clone(),
+            commit: database.commit.clone(),
+            items,
+            refused,
+        })
+    }
+
+    /// The commit `rev` names in the clone, peeling a tag; `None` when it names none.
+    fn commit_of(&self, rev: &str) -> Result<Option<String>, TransportError> {
+        let peeled = format!("{rev}^{{commit}}");
+        let output = self.git.run(
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &peeled,
+            ],
+            None,
+            &[],
+        )?;
+        let commit = text(&output);
+        Ok((output.success && is_object_id(&commit)).then_some(commit))
+    }
+
+    /// Whether `commit` is `head` or one of its ancestors. Git says no by failing silently; failing with a message is
+    /// an error.
+    fn is_ancestor(&self, commit: &str, head: &str) -> Result<bool, TransportError> {
+        let args = ["merge-base", "--is-ancestor", commit, head];
+        let output = self.git.run(&args, None, &[])?;
+        if output.success || output.stderr.is_empty() {
+            return Ok(output.success);
+        }
+        checked(&*self.git, &args, None, &[]).map(|_| true)
+    }
+
+    /// The commit the remote's tag `tag` (`refs/tags/<name>`) names, its objects fetched into the clone, writing no
+    /// ref; `None` when the remote has no such tag. An annotated tag is peeled to its commit by the remote.
+    fn fetch_tag(&self, remote: &str, tag: &str) -> Result<Option<String>, TransportError> {
+        let listed = self.git(&["ls-remote", "--tags", "--", remote, tag])?;
+        let peeled_name = format!("{tag}^{{}}");
+        let (mut peeled, mut direct) = (None, None);
+        for line in text(&listed).lines() {
+            let Some((oid, name)) = line.split_once('\t') else {
+                continue;
+            };
+            if !is_object_id(oid) {
+                continue;
+            }
+            if name == peeled_name {
+                peeled = Some(oid.to_owned());
+            } else if name == tag {
+                direct = Some(oid.to_owned());
+            }
+        }
+        // An annotated tag's own object peels to its commit too; the remote's peeled line saves resolving it
+        let Some(oid) = peeled.or(direct) else {
+            return Ok(None);
+        };
+        let request = format!("{tag}\n");
+        checked(
+            &*self.git,
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--stdin",
+                "--",
+                remote,
+            ],
+            Some(request.as_bytes()),
+            &[],
+        )?;
+        Ok(Some(oid))
+    }
+}
+
+/// `git log`'s output for [`GitRepository::log`]: per commit, its ID, commit time, author's name and email and message,
+/// each ended by a NUL; then, after a newline, a raw entry per file it changed, `:<modes, blobs, status>` and the path,
+/// each ended by a NUL. Every field is cut at its NUL, so no byte of a message can be read as a field of its own.
+fn parse_log(stdout: &[u8]) -> Result<Vec<DataCommit>, TransportError> {
+    let mut rest = stdout;
+    let mut commits = Vec::new();
+    while !rest.is_empty() {
+        let id = log_field(&mut rest, "commit ID")?;
+        if !is_object_id(&id) {
+            return Err(unreadable_log(&format!("{id:?} isn't a commit ID")));
+        }
+        let time: i64 = log_field(&mut rest, "time")?
+            .parse()
+            .map_err(|_| unreadable_log("a time that isn't a number"))?;
+        let author = log_field(&mut rest, "author")?;
+        let email = log_field(&mut rest, "email")?;
+        let message = log_field(&mut rest, "message")?
+            .trim_end_matches('\n')
+            .to_owned();
+        rest = rest.strip_prefix(b"\n").unwrap_or(rest);
+        let mut items = BTreeSet::new();
+        while rest.first() == Some(&b':') {
+            log_field(&mut rest, "raw entry")?;
+            if let Some(item) = item_of_path(&log_field(&mut rest, "path")?) {
+                items.insert(item);
+            }
+        }
+        commits.push(DataCommit {
+            id,
+            time: time.saturating_mul(1000),
+            author,
+            email,
+            message,
+            items: items.into_iter().collect(),
+        });
+    }
+    Ok(commits)
+}
+
+/// The text up to the next NUL, which it moves `rest` past.
+fn log_field(rest: &mut &[u8], what: &str) -> Result<String, TransportError> {
+    let end = rest
+        .iter()
+        .position(|b| *b == 0)
+        .ok_or_else(|| unreadable_log(&format!("no end to a {what}")))?;
+    let value = String::from_utf8_lossy(&rest[..end]).into_owned();
+    *rest = &rest[end + 1..];
+    Ok(value)
+}
+
+fn unreadable_log(what: &str) -> TransportError {
+    TransportError::Git {
+        command: "log".into(),
+        stderr: format!("unreadable output: {what}"),
+    }
+}
+
+/// Whether `rev` is a commit ID as a person types one: 4 to 64 hex digits.
+fn is_commit_id(rev: &str) -> bool {
+    (4..=64).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// An object ID as git prints it: 40 hex digits (SHA-1), or 64 (SHA-256).

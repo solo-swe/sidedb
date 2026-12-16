@@ -306,6 +306,220 @@ fn another_folder_and_another_remote_are_named_by_argument() {
     );
 }
 
+/// The title each exported item has, in the export's order.
+fn titles(json: &str) -> Vec<String> {
+    json.lines()
+        .filter_map(|line| {
+            let rest = &line[line.find("\"title\":\"")? + 9..];
+            Some(rest[..rest.find('"')?].to_owned())
+        })
+        .collect()
+}
+
+/// A database three syncs wrote, and a clone that never synced to read it from.
+struct SyncedHistory {
+    scratch: Scratch,
+    writer: PathBuf,
+    reader: PathBuf,
+    /// The ref's commits, newest first.
+    commits: Vec<String>,
+    /// The titles of the second sync's items, in ID order.
+    at_second: Vec<&'static str>,
+}
+
+const IDENTITY: [&str; 4] = ["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+
+/// Three syncs: an item, A1; a second, B1, and the first renamed A2; the second renamed B2.
+fn synced_history(name: &str) -> SyncedHistory {
+    let scratch = Scratch::new(name);
+    let writer = scratch.clone_dir("writer");
+    let schema = Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar));
+    let mut store = Store::in_memory(schema).unwrap();
+    let sync = |store: &mut Store, message: &str| {
+        let mut transport = GitTransport::new(&writer, "origin", DATA_REF)
+            .unwrap()
+            .with_author("Ada", "ada@example.com")
+            .with_message(message);
+        store.sync(&mut transport).unwrap();
+    };
+    let a = store
+        .put(Change::create("task").set("title", "A1"))
+        .unwrap();
+    sync(&mut store, "first sync");
+    let b = store
+        .put(Change::create("task").set("title", "B1"))
+        .unwrap();
+    store.put(Change::update(a).set("title", "A2")).unwrap();
+    sync(&mut store, "second sync");
+    store.put(Change::update(b).set("title", "B2")).unwrap();
+    sync(&mut store, "third sync");
+    let commits: Vec<String> = git(&scratch.remote(), &["rev-list", DATA_REF])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(commits.len(), 3, "a commit per sync");
+    let mut at_second = [(a, "A2"), (b, "B1")];
+    at_second.sort();
+    let reader = scratch.clone_dir("reader");
+    SyncedHistory {
+        scratch,
+        writer,
+        reader,
+        commits,
+        at_second: at_second.iter().map(|(_, title)| *title).collect(),
+    }
+}
+
+#[test]
+fn the_log_lists_each_sync_newest_first() {
+    // `_scratch` keeps the folders until the test ends
+    let SyncedHistory {
+        scratch: _scratch,
+        reader,
+        commits,
+        ..
+    } = synced_history("log");
+    let (first, second) = (commits[2].as_str(), commits[1].as_str());
+    let log = sidedb(&reader, &["log"]);
+    assert!(log.status.success(), "{}", stderr(&log));
+    let lines: Vec<Vec<String>> = stdout(&log)
+        .lines()
+        .map(|line| line.split('\t').map(str::to_owned).collect())
+        .collect();
+    let summary: Vec<(&str, &str, &str, &str)> = lines
+        .iter()
+        .map(|l| (l[0].as_str(), l[2].as_str(), l[3].as_str(), l[4].as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (
+                commits[0].as_str(),
+                "Ada <ada@example.com>",
+                "1 item",
+                "third sync"
+            ),
+            (second, "Ada <ada@example.com>", "2 items", "second sync"),
+            (first, "Ada <ada@example.com>", "1 item", "first sync"),
+        ]
+    );
+    assert!(lines[0][1].ends_with(" UTC"), "{:?}", lines[0]);
+    let limited = sidedb(&reader, &["log", "--db", DATA_REF, "--limit", "1"]);
+    assert_eq!(stdout(&limited).lines().count(), 1);
+}
+
+#[test]
+fn export_at_reads_a_commit_or_a_tag_as_it_was() {
+    let SyncedHistory {
+        scratch,
+        writer,
+        reader,
+        commits,
+        at_second: want_second,
+    } = synced_history("export-at");
+    let (first, second) = (commits[2].as_str(), commits[1].as_str());
+    // At a commit, by its full ID and abbreviated: the items as they were then
+    for (rev, want) in [(first, vec!["A1"]), (&second[..10], want_second.clone())] {
+        let output = sidedb(&reader, &["export", "--json", "--at", rev]);
+        assert!(output.status.success(), "{rev}: {}", stderr(&output));
+        assert_eq!(titles(&stdout(&output)), want, "{rev}");
+    }
+
+    // At a tag on the remote, lightweight and annotated, fetched without writing a ref
+    git(&scratch.remote(), &["tag", "v1", first]);
+    git(
+        &scratch.remote(),
+        &[
+            &IDENTITY[..],
+            &["tag", "-a", "-m", "before the rename", "v2", second],
+        ]
+        .concat(),
+    );
+    for (tag, want) in [("v1", vec!["A1"]), ("v2", want_second.clone())] {
+        let output = sidedb(&reader, &["export", "--json", "--at", tag]);
+        assert!(output.status.success(), "{tag}: {}", stderr(&output));
+        assert_eq!(titles(&stdout(&output)), want, "{tag}");
+    }
+    assert_eq!(git(&reader, &["for-each-ref"]), "", "no ref written");
+
+    // Offline, a tag in the clone
+    git(&writer, &["tag", "local-v1", first]);
+    let output = sidedb(
+        &writer,
+        &["--offline", "export", "--json", "--at", "local-v1"],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(titles(&stdout(&output)), ["A1"]);
+}
+
+#[test]
+fn export_at_refuses_what_isnt_the_databases_past() {
+    let SyncedHistory {
+        scratch: _scratch,
+        writer,
+        reader,
+        ..
+    } = synced_history("export-at-refused");
+    // An unknown tag or commit, a commit outside the history, a tag on a tree that isn't a database, and a name git
+    // refuses
+    let empty_tree = git(&writer, &["hash-object", "-t", "tree", "-w", "--stdin"]);
+    let not_a_database = git(
+        &writer,
+        &[
+            &IDENTITY[..],
+            &["commit-tree", "-m", "no store", &empty_tree],
+        ]
+        .concat(),
+    );
+    git(
+        &writer,
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("{not_a_database}:refs/tags/no-store"),
+        ],
+    );
+    let cases = [
+        ("v9", "v9: no such commit or tag".to_owned()),
+        ("abcdef12", "abcdef12: no such commit or tag".to_owned()),
+        // Not in the reader's clone yet: unknown
+        (
+            not_a_database.as_str(),
+            format!("{not_a_database}: no such commit or tag"),
+        ),
+        (
+            "no-store",
+            "no-store: its tree holds no sidedb store (store.json)".to_owned(),
+        ),
+        // Fetched with the tag: known, and outside the database's history
+        (
+            not_a_database.as_str(),
+            format!("{not_a_database}: the commit isn't in refs/app/data's history"),
+        ),
+        (
+            "v1^{tree}",
+            "v1^{tree}: neither a commit ID nor a valid tag name".to_owned(),
+        ),
+        // A valid tag name to git, which only ever sees it as `refs/tags/--upload-pack=x`, never as an option
+        (
+            "--upload-pack=x",
+            "--upload-pack=x: no such commit or tag".to_owned(),
+        ),
+    ];
+    for (rev, why) in cases {
+        // `--at=`, so a value that starts with `--` is the value
+        let output = sidedb(&reader, &["export", "--json", &format!("--at={rev}")]);
+        assert_eq!(output.status.code(), Some(1), "{rev}");
+        assert_eq!(
+            stderr(&output),
+            format!("Error: reading refs/app/data: {why}\n"),
+            "{rev}"
+        );
+        assert_eq!(stdout(&output), "", "{rev}");
+    }
+}
+
 #[test]
 fn a_folder_that_isnt_a_clone_or_a_remote_that_isnt_there_fails_with_gits_message() {
     let scratch = Scratch::new("fails");
@@ -374,7 +588,18 @@ fn help_and_version_are_printed() {
     ] {
         assert!(help.contains(flag), "{flag}: {help}");
     }
-    assert!(stdout(&sidedb(Path::new("."), &["--help"])).contains("listdbs"));
+    let main_help = stdout(&sidedb(Path::new("."), &["--help"]));
+    assert!(
+        main_help.contains("listdbs") && main_help.contains("log"),
+        "{main_help}"
+    );
+    let export_help = stdout(&sidedb(Path::new("."), &["export", "--help"]));
+    assert!(
+        export_help.contains("--at <COMMIT or TAG>"),
+        "{export_help}"
+    );
+    let log_help = stdout(&sidedb(Path::new("."), &["log", "--help"]));
+    assert!(log_help.contains("--limit <N>"), "{log_help}");
     let version = sidedb(Path::new("."), &["--version"]);
     assert!(version.status.success());
     assert_eq!(
