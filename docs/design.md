@@ -196,7 +196,10 @@ next one picks up.
     a local ref.
   - `git push <remote> <commit>:<ref>`, never forced, is the compare-and-set: a rejection, from another replica or from
     another sync in the same clone, means pull and push again (three attempts a sync; then the items wait for the next
-    one). No lock is needed.
+    one). No lock is needed. A push loses either before it starts (git refuses it as not a fast-forward) or during
+    it, when another push lands first at the server (`incorrect old value provided`, `cannot lock ref`); both are
+    this rejection. Any other refusal, such as a server hook's, fails the sync. The compose tests (`tests/compose/`)
+    run three replicas pushing at once through a git server.
   - `store.json` is written on every push. One of a later format or another fan-out is neither read nor written:
     the sync fails, saying to upgrade.
 - **Who:** a commit's author is the person the application runs for (`with_author`), and its message is the

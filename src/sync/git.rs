@@ -483,6 +483,22 @@ fn lowest(a: &loro::VersionVector, b: &loro::VersionVector) -> loro::VersionVect
     low
 }
 
+/// Whether a failed `git push` lost to another replica's push, so the sync pulls again and retries: what git says
+/// when the ref moved before the push started (`[rejected]`, client side) and when it moved during the push, at the
+/// server (`incorrect old value provided`, `cannot lock ref`: two pushes racing). Anything else, such as a hook's
+/// refusal, fails the sync.
+fn push_lost_a_race(said: &str) -> bool {
+    [
+        "[rejected]",
+        "non-fast-forward",
+        "fetch first",
+        "(incorrect old value provided)",
+        "cannot lock ref",
+    ]
+    .iter()
+    .any(|sign| said.contains(sign))
+}
+
 /// The `replicas` file: a line per replica, `<replica ID> <commit> <time>`. It's read from the remote, so a line that
 /// doesn't parse is left out, as is a commit that isn't a hex object ID.
 fn parse_replicas(bytes: &[u8]) -> BTreeMap<ReplicaId, ReplicaLine> {
@@ -611,10 +627,7 @@ impl GitTransport {
                 String::from_utf8_lossy(&push.stdout),
                 String::from_utf8_lossy(&push.stderr)
             );
-            if said.contains("[rejected]")
-                || said.contains("non-fast-forward")
-                || said.contains("fetch first")
-            {
+            if push_lost_a_race(&said) {
                 return Err(TransportError::Conflict);
             }
             return Err(TransportError::Git {
@@ -815,6 +828,31 @@ fn from_hex(hex: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_push_lost_a_race_when_the_ref_moved_before_or_during_it() {
+        let lost = [
+            // The ref moved before: git refuses on the client
+            "!\tabc:refs/x\t[rejected] (fetch first)",
+            "!\tabc:refs/x\t[rejected] (non-fast-forward)",
+            // During: the server saw another push land first (git 2.53, from the compose tests)
+            "!\tabc:refs/x\t[remote rejected] (incorrect old value provided)\nremote: error: cannot lock ref \
+             'refs/x': is at c755 but expected ce3e",
+            "remote: error: cannot lock ref 'refs/x': Unable to create 'refs/x.lock': File exists.",
+        ];
+        for said in lost {
+            assert!(push_lost_a_race(said), "{said}");
+        }
+        let failed = [
+            "",
+            "!\tabc:refs/x\t[remote rejected] (pre-receive hook declined)\nremote: refused by the test server",
+            "fatal: unable to connect to git:\nConnection refused",
+            "fatal: the remote end hung up unexpectedly",
+        ];
+        for said in failed {
+            assert!(!push_lost_a_race(said), "{said}");
+        }
+    }
 
     #[test]
     fn an_item_path_round_trips_and_nothing_else_is_an_item() {

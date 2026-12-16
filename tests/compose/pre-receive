@@ -1,0 +1,13 @@
+#!/bin/sh
+# The tests' switches, files the driver creates in the server: `/srv/refuse` refuses every push while it exists;
+# `/srv/die` stops the server once, during a push, after its objects arrived and before its ref moved.
+if [ -e /srv/refuse ]; then
+    echo "refused by the test server" >&2
+    exit 1
+fi
+if [ -e /srv/die ]; then
+    rm /srv/die
+    kill 1
+    exit 1
+fi
+exit 0

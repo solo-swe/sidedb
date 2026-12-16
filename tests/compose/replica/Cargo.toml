@@ -1,0 +1,14 @@
+# The replica each client container of the compose tests runs (tests/compose/README.md). Its own workspace, like
+# fuzz/: never published, and not built by the root's `cargo build` or `cargo test`.
+[package]
+name = "sidedb-compose-replica"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+sidedb = { path = "../../.." }

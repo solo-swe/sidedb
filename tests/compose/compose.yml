@@ -1,0 +1,41 @@
+# The compose tests (tests/compose/README.md): a git server and three replicas on their own network, run by
+# tests/compose/run.sh. 1 CPU each, 4 in all: the machine is shared.
+name: sidedb-compose
+
+x-replica: &replica
+  build:
+    context: .
+    dockerfile: replica.Dockerfile
+  command: ["sleep", "infinity"]
+  init: true
+  cpus: 1
+  volumes:
+    # Built on the host by run.sh; the image is the host's Ubuntu, so the binary runs as it is
+    - ./replica/target/release/sidedb-compose-replica:/usr/local/bin/replica:ro
+  depends_on:
+    git:
+      condition: service_healthy
+
+services:
+  git:
+    build:
+      context: .
+      dockerfile: git.Dockerfile
+    container_name: sidedb-compose-git
+    init: true # so the hook's `kill 1` stops the server, as a crash would
+    cpus: 1
+    healthcheck:
+      test: ["CMD", "git", "ls-remote", "git://localhost/data.git"]
+      interval: 1s
+      start_interval: 1s
+      start_period: 30s
+      retries: 30
+  a:
+    <<: *replica
+    container_name: sidedb-compose-a
+  b:
+    <<: *replica
+    container_name: sidedb-compose-b
+  c:
+    <<: *replica
+    container_name: sidedb-compose-c
