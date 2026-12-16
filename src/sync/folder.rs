@@ -40,13 +40,14 @@ impl FolderTransport {
         self
     }
 
-    fn item_path(&self, id: ItemId, extension: &str) -> PathBuf {
+    /// The folder of the item's files: `items/<the ID's last two hex digits>`.
+    fn item_folder(&self, id: ItemId) -> PathBuf {
         let name = id.to_string();
-        let fan_out = &name[name.len() - 2..];
-        self.root
-            .join("items")
-            .join(fan_out)
-            .join(format!("{name}.{extension}"))
+        self.root.join("items").join(&name[name.len() - 2..])
+    }
+
+    fn item_path(&self, id: ItemId, extension: &str) -> PathBuf {
+        self.item_folder(id).join(format!("{id}.{extension}"))
     }
 
     fn lock(&self) -> Result<FolderLock, TransportError> {
@@ -167,9 +168,7 @@ impl Transport for FolderTransport {
         if read_version(&version_path)?.as_ref() != expected {
             return Err(TransportError::Conflict);
         }
-        if let Some(folder) = document_path.parent() {
-            fs::create_dir_all(folder)?;
-        }
+        fs::create_dir_all(self.item_folder(id))?;
         // The document first: a crash between the two leaves a version older than its document, which the next
         // sync pulls and pushes again, harmlessly
         replace(&document_path, document)?;
@@ -202,6 +201,28 @@ mod tests {
     #[test]
     fn a_folder_that_doesnt_exist_lists_nothing() {
         assert!(FolderTransport::new(folder()).list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_folder_it_cant_read_fails_the_list() {
+        // Where the items' folder goes, a file
+        let root = folder();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("items"), b"").unwrap();
+        assert!(matches!(
+            FolderTransport::new(&root).list(),
+            Err(TransportError::Io(_))
+        ));
+        fs::remove_dir_all(&root).unwrap();
+        // Where an item's version goes, a folder
+        let root = folder();
+        let transport = FolderTransport::new(&root);
+        fs::create_dir_all(transport.item_path(ItemId::generate(), "version")).unwrap();
+        assert!(matches!(
+            FolderTransport::new(&root).list(),
+            Err(TransportError::Io(_))
+        ));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

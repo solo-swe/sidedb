@@ -13,9 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use loro::LoroDoc;
 
@@ -48,61 +46,7 @@ pub(crate) struct GitOutput {
     pub(crate) stderr: Vec<u8>,
 }
 
-/// The `git` program, run in a clone.
-#[derive(Debug)]
-struct GitCommandLine {
-    repo: PathBuf,
-}
-
-impl Git for GitCommandLine {
-    fn run(
-        &self,
-        args: &[&str],
-        input: Option<&[u8]>,
-        env: &[(&str, &std::ffi::OsStr)],
-    ) -> std::io::Result<GitOutput> {
-        let mut command = Command::new("git");
-        command
-            .current_dir(&self.repo)
-            .env("LC_ALL", "C")
-            .args(args)
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for (key, value) in env {
-            command.env(key, value);
-        }
-        let mut child = command.spawn()?;
-        // Written from a thread: git may answer while it reads, and a full pipe both ways would stall
-        let writer = input.map(|input| {
-            let mut stdin = child
-                .stdin
-                .take()
-                .expect("stdin is piped when there is input");
-            let input = input.to_vec();
-            std::thread::spawn(move || stdin.write_all(&input))
-        });
-        let output = child.wait_with_output()?;
-        if let Some(writer) = writer {
-            let written = writer
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("writing to git's stdin panicked")));
-            // A git that failed may have stopped reading: its own error says more than the broken pipe
-            if output.status.success() {
-                written?;
-            }
-        }
-        Ok(GitOutput {
-            success: output.status.success(),
-            stdout: output.stdout,
-            stderr: output.stderr,
-        })
-    }
-}
+mod command_line;
 
 /// One ref of a remote, through a clone.
 #[derive(Debug)]
@@ -141,23 +85,6 @@ struct ReplicaLine {
 }
 
 impl GitTransport {
-    /// The ref `data_ref` (atm: `refs/atm/data`) of `remote` (a remote's name or URL), through the clone at `repo`.
-    ///
-    /// # Errors
-    /// [`TransportError::Git`] when `repo` isn't a git repository or `data_ref` isn't a valid ref outside
-    /// `refs/heads/` and `refs/tags/`.
-    pub fn new(
-        repo: impl Into<PathBuf>,
-        remote: impl Into<String>,
-        data_ref: impl Into<String>,
-    ) -> Result<Self, TransportError> {
-        Self::with_git(
-            Box::new(GitCommandLine { repo: repo.into() }),
-            remote.into(),
-            data_ref.into(),
-        )
-    }
-
     /// [`GitTransport::new`], running its commands through `git`.
     pub(crate) fn with_git(
         git: Box<dyn Git>,
@@ -298,9 +225,7 @@ impl GitTransport {
             }
         }
         let path = self.cache_path();
-        if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder)?;
-        }
+        std::fs::create_dir_all(self.git_dir.join("sidedb"))?;
         let temporary = path.with_file_name(unique("versions"));
         std::fs::write(&temporary, cache)?;
         std::fs::rename(&temporary, &path)?;

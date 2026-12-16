@@ -77,6 +77,32 @@ if greater_than ${took} ${INTEGRATION_BUDGET_MS}
 end
 '''
 
+# Unit-test coverage (AGENTS.md, Testing conventions): the unit tests only, so a line only an integration test runs is
+# uncovered. Left out: the tests themselves, and `sync/git/command_line.rs`, where the git transport starts git (no
+# unit test starts a process; the git integration tests run it). Fails below COVERAGE_MIN_LINES percent of lines.
+# Needs cargo-llvm-cov, a tool, not a crate dependency.
+[tasks.coverage]
+description = "Unit-test line coverage, failing below COVERAGE_MIN_LINES"
+clear = true # cargo-make's own coverage task runs tarpaulin or kcov
+install_crate = { crate_name = "cargo-llvm-cov", binary = "cargo", test_arg = ["llvm-cov", "--version"] }
+command = "cargo"
+args = [
+    "llvm-cov",
+    "--lib",
+    "--quiet",
+    "--ignore-filename-regex",
+    "(command_line|merge_props|plan_tests|transport_tests|tests)\\.rs$",
+    "--show-missing-lines",
+    "--fail-under-lines",
+    "${COVERAGE_MIN_LINES}",
+]
+
+# In `check`, on Linux only: the figure is the same on every platform, and the tool needs llvm-tools
+[tasks.coverage-gate]
+description = "Unit-test coverage, in check, on Linux"
+condition = { platforms = ["linux"] }
+run_task = "coverage"
+
 [tasks.deny]
 description = "Check dependencies' licenses, advisories, bans and sources (deny.toml)"
 install_crate = { crate_name = "cargo-deny", binary = "cargo-deny", test_arg = "--version" }
@@ -86,11 +112,11 @@ args = ["deny", "check"]
 [tasks.check]
 description = "Every check CI runs"
 clear = true # cargo-make's own check task would add a `cargo check`
-dependencies = ["fmt-check", "type-names", "lint", "test", "deny"]
+dependencies = ["fmt-check", "type-names", "lint", "test", "coverage-gate", "deny"]
 
 [tasks.dev]
 description = "Format, then every check"
-dependencies = ["fmt", "type-names", "lint", "test", "deny"]
+dependencies = ["fmt", "type-names", "lint", "test", "coverage-gate", "deny"]
 
 # Fuzzing (S9, design §5): needs a nightly toolchain and cargo-fuzz, on Linux or macOS. Each target runs for
 # FUZZ_SECONDS, 5 minutes by default; a longer run by hand stays under 15 minutes. A finding is saved under
@@ -101,6 +127,7 @@ FUZZ_SECONDS = { value = "300", condition = { env_not_set = ["FUZZ_SECONDS"] } }
 UNIT_BUDGET_MS = { value = "1500", condition = { env_not_set = ["UNIT_BUDGET_MS"] } }
 INTEGRATION_BUDGET_MS = { value = "10000", condition = { env_not_set = ["INTEGRATION_BUDGET_MS"] } }
 BUDGET_STRICT = { value = "0", condition = { env_not_set = ["BUDGET_STRICT"] } }
+COVERAGE_MIN_LINES = { value = "99", condition = { env_not_set = ["COVERAGE_MIN_LINES"] } }
 
 [tasks.fuzz-import-document]
 description = "Fuzz the import of one document, seeded with the encoding fixtures"

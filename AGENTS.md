@@ -65,7 +65,11 @@ From the repository root:
   beyond a folder of its own, a process, the network) is replaced by a fake behind a trait that names something real.
   A test through real git, a real SQLite file shared by processes, or timing is an integration test, in `tests/`.
 - **Coverage counts unit tests only:** a line only an integration test runs is uncovered. Unit coverage stays close
-  to 100%, well above 99% (SDB-16 enforces it).
+  to 100%: `cargo make coverage` (cargo-llvm-cov, and the toolchain's `llvm-tools`) lists the lines no unit test runs
+  and fails below `COVERAGE_MIN_LINES` (99) percent; `check` runs it on Linux. Left out: the tests, and
+  `src/sync/git/command_line.rs`, the one place the git transport starts a process. A line left uncovered is one no
+  unit test can reach without injecting a fault (a failed SQLite write in a transaction) or breaking an invariant
+  sidedb keeps; anything else gets a test.
 - **Time budgets:** all unit tests together run in about 1 s, and all integration tests and doctests together in
   10 s at most, 5 s as the aim. `cargo make unit` and `cargo make integration` time each suite, leaving the build out,
   and warn past `UNIT_BUDGET_MS` (1,500: cargo's own start counts) or `INTEGRATION_BUDGET_MS` (10,000); `cargo make

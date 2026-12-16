@@ -269,12 +269,81 @@ mod tests {
     }
 
     #[test]
-    fn a_link_with_a_bad_target_is_left_out() {
-        let value: LoroValue = Scalar::Map(BTreeMap::from([
-            ("rel".to_owned(), "depends_on".into()),
-            ("target".to_owned(), "nope".into()),
+    fn a_link_that_doesnt_read_is_left_out() {
+        let target = ItemId::generate().to_string();
+        let link = |entries: Vec<(&str, Scalar)>| -> LoroValue {
+            Scalar::Map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v))
+                    .collect(),
+            )
+            .into()
+        };
+        let cases: [(&str, LoroValue); 7] = [
+            ("not a map", Scalar::String("depends_on".into()).into()),
+            ("no rel", link(vec![("target", target.as_str().into())])),
+            (
+                "a rel that isn't text",
+                link(vec![
+                    ("rel", Scalar::Int(1)),
+                    ("target", target.as_str().into()),
+                ]),
+            ),
+            ("no target", link(vec![("rel", "depends_on".into())])),
+            (
+                "a target that isn't text",
+                link(vec![
+                    ("rel", "depends_on".into()),
+                    ("target", Scalar::Int(7)),
+                ]),
+            ),
+            (
+                "a target that isn't an ID",
+                link(vec![
+                    ("rel", "depends_on".into()),
+                    ("target", "nope".into()),
+                ]),
+            ),
+            (
+                "not a scalar",
+                LoroValue::Container(loro::ContainerID::new_root("x", loro::ContainerType::Map)),
+            ),
+        ];
+        for (case, value) in cases {
+            assert_eq!(read_link(&value), None, "{case}");
+        }
+        // Attributes that aren't a map are read as none
+        let read = read_link(&link(vec![
+            ("rel", "depends_on".into()),
+            ("target", target.as_str().into()),
+            ("attrs", Scalar::Int(3)),
         ]))
-        .into();
-        assert_eq!(read_link(&value), None);
+        .unwrap();
+        assert_eq!(read.attrs, BTreeMap::new());
+    }
+
+    #[test]
+    fn an_item_map_of_the_wrong_shape_is_malformed() {
+        let id = ItemId::generate();
+        // The item's root holds a list, not a map
+        let doc = LoroDoc::new();
+        doc.get_list(ITEM).push("x").unwrap();
+        assert!(matches!(
+            Item::read(id, &doc),
+            Err(Error::MalformedDocument(_))
+        ));
+        // Its ID, or its kind, isn't text
+        for (key, value) in [("id", LoroValue::I64(5)), ("kind", LoroValue::Bool(true))] {
+            let doc = LoroDoc::new();
+            let meta = doc.get_map(ITEM);
+            meta.insert("id", id.to_string()).unwrap();
+            meta.insert("kind", "task").unwrap();
+            meta.insert(key, value).unwrap();
+            assert!(
+                matches!(Item::read(id, &doc), Err(Error::MalformedDocument(_))),
+                "{key}"
+            );
+        }
     }
 }

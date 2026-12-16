@@ -102,6 +102,45 @@ fn conditions_on_indexed_fields_all_apply() {
 }
 
 #[test]
+fn text_and_lists_are_never_indexed_nor_numbers_searched() {
+    // A schema that asks for what can't be done: the store indexes and searches what it can, and nothing else
+    let schema = Schema::new().kind(
+        "note",
+        KindSchema::new()
+            .field("body", FieldType::Text)
+            .field("tags", FieldType::List)
+            .field("rank", FieldType::Scalar)
+            .field("votes", FieldType::Counter)
+            .index("body")
+            .index("tags")
+            .search("rank")
+            .search("votes"),
+    );
+    let mut store = Store::in_memory(schema).unwrap();
+    store
+        .put(
+            Change::create("note")
+                .set_text("body", "hello")
+                .push("tags", "a")
+                .set("rank", 42)
+                .increment("votes", 3.0),
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .query(&Query::kind("note").eq("body", "hello"))
+            .unwrap(),
+        []
+    );
+    assert_eq!(
+        store.query(&Query::kind("note").eq("tags", "a")).unwrap(),
+        []
+    );
+    assert_eq!(store.search("42").unwrap(), []);
+    assert_eq!(store.search("3").unwrap(), []);
+}
+
+#[test]
 fn a_condition_on_a_field_that_isnt_indexed_matches_nothing() {
     let mut store = store();
     store

@@ -1034,7 +1034,7 @@
       "description": "Coverage as an indicator of untested cases, not the goal. The rules are SDB-20's (CR-1, c7).\n\n## Change\n- `cargo make coverage`, with cargo-llvm-cov (a tool, not a crate dependency), on the **unit tests only**: a line covered only by an integration test counts as uncovered.\n- `cargo make check` fails when unit coverage falls below its threshold: close to 100%, well above 99%.\n- Each uncovered line is either tested (a case that was missed) or left with a reason (code that can't be reached, such as an error SQLite never returns there), written in the review.\n\n## Done when\nUnit coverage is above 99%, enforced, and every gap left has its reason.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a27c42-3574-7555-8048-91acc2c76c5d",
         "01a27c42-3574-7555-8048-91ad08165ea0",
@@ -1046,7 +1046,7 @@
         "tests/"
       ],
       "created_at": "2026-12-16T00:30:43Z",
-      "updated_at": "2026-12-16T00:43:45Z",
+      "updated_at": "2026-12-16T04:10:54Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1057,7 +1057,13 @@
       ],
       "sprint": "0.1",
       "review": "async",
-      "number": 16
+      "number": 16,
+      "started_at": "2026-12-16T04:10:54Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27c42-3574-7555-8048-91af6d9cfccd",

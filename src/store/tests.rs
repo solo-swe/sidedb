@@ -941,6 +941,38 @@ fn every_item_is_exported_with_its_fields_links_and_history() {
 }
 
 #[test]
+fn an_items_links_are_exported_in_order_separated_by_commas() {
+    let mut store = memory(schema());
+    let (a, b) = (task(&mut store, "A", ""), task(&mut store, "B", ""));
+    let id = store
+        .put(
+            Change::create("task")
+                .set("title", "C")
+                .link("depends_on", a)
+                .link("depends_on", b),
+        )
+        .unwrap();
+    let links: Vec<_> = store
+        .get(id)
+        .unwrap()
+        .unwrap()
+        .links()
+        .map(|(l, e)| (l, e.target))
+        .collect();
+    let mut out = Vec::new();
+    store.export(&mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    let expected = links
+        .iter()
+        .map(|(link, target)| {
+            format!("{{\"id\":\"{link}\",\"rel\":\"depends_on\",\"target\":\"{target}\",\"attrs\":{{}}}}")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(out.contains(&format!("\"links\":[{expected}]")), "{out}");
+}
+
+#[test]
 fn a_store_opened_read_only_reads_and_changes_nothing() {
     let dir = tempdir();
     let path = dir.join("items.sqlite");

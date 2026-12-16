@@ -423,6 +423,90 @@ fn a_rebuilt_index_derives_the_same() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A hook that derives a field of each scalar type for every item, and leaves concurrent writes to the application.
+#[derive(Debug)]
+struct EveryType;
+
+impl Hook for EveryType {
+    fn version(&self) -> &'static str {
+        "every-type-1"
+    }
+
+    fn derive(&self, item: &Item, _neighbors: &[Neighbor]) -> DerivedData {
+        DerivedData::new()
+            .field("score", 2.5)
+            .field("label", item.kind().as_str())
+            .field("nothing", Scalar::Null)
+            .field("flag", true)
+    }
+}
+
+fn every_type_schema() -> Schema {
+    Schema::new()
+        .kind(
+            "task",
+            KindSchema::new()
+                .field("status", FieldType::Scalar)
+                .derived("score")
+                .derived("label")
+                .derived("nothing")
+                .derived("flag"),
+        )
+        .hook(EveryType)
+}
+
+#[test]
+fn derived_fields_of_every_scalar_type_read_back() {
+    let mut store = Store::in_memory(every_type_schema()).unwrap();
+    let id = task(&mut store, "todo");
+    assert_eq!(
+        derived(&store, id),
+        BTreeMap::from([
+            ("score".to_owned(), Scalar::Float(2.5)),
+            ("label".to_owned(), Scalar::String("task".into())),
+            ("nothing".to_owned(), Scalar::Null),
+            // SQLite keeps a boolean as an integer
+            ("flag".to_owned(), Scalar::Int(1)),
+        ])
+    );
+}
+
+#[test]
+fn a_hook_without_a_resolve_leaves_concurrent_writes_to_the_application() {
+    let dir = tempdir();
+    let mut transport = FolderTransport::new(dir.join("shared"));
+    let schema = || every_type_schema();
+    let (mut a, mut b) = (
+        Store::in_memory(schema()).unwrap(),
+        Store::in_memory(schema()).unwrap(),
+    );
+    let id = task(&mut a, "todo");
+    a.sync(&mut transport).unwrap();
+    b.sync(&mut transport).unwrap();
+    a.put(Change::update(id).set("status", "done")).unwrap();
+    b.put(Change::update(id).set("status", "blocked")).unwrap();
+    a.sync(&mut transport).unwrap();
+    let before = b.history(id).unwrap().unwrap().commits.len();
+    let report = b.sync(&mut transport).unwrap();
+    assert_eq!(report.concurrent_writes.len(), 1);
+    // Nothing written of its own: the history holds the two replicas' writes only
+    assert_eq!(b.history(id).unwrap().unwrap().commits.len(), before + 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_item_of_a_kind_the_schema_lacks_has_no_derived_fields() {
+    // Another application's kind, merged in from a replica that knows it
+    let mut other = Store::in_memory(
+        Schema::new().kind("note", KindSchema::new().field("body", FieldType::Scalar)),
+    )
+    .unwrap();
+    let note = other.put(Change::create("note").set("body", "b")).unwrap();
+    let mut store = Store::in_memory(every_type_schema()).unwrap();
+    store.merge(note, &other.snapshot(note)).unwrap().unwrap();
+    assert_eq!(derived(&store, note), BTreeMap::new());
+}
+
 #[test]
 fn a_concurrent_write_is_resolved_by_the_hook_and_pushed() {
     let dir = tempdir();
