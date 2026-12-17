@@ -3172,7 +3172,7 @@
       "description": "A new command, `sidedb status [--db <name>]`, that shows how syncing goes for each database the clone holds, from the `SyncStatus` sidedb already keeps in the database's file (it runs no sync itself).\n\n## Why\nA failed sync (a credential git lacks, a remote that's down, a push refused) is recorded in `SyncStatus.last_failure`, but the command only warns about a sync that ran during that command. After the first warning, the wait before the next try doubles with each failure in a row, and later commands say nothing until then, while the user reads a copy that may be out of date. There is no command that shows the stored failure.\n\n## What it shows, a line per database\n- when the last sync succeeded (UTC), or that none has\n- the last failure, if it is later than the last success: when, and its message (escaped, as `log` escapes a remote's text: a message holds git's stderr)\n- failures in a row\n- when the next sync is due\n- whether there are local writes no sync has pushed\n\nThe user model holds: no remotes, refs or storage paths in the output (see the design's user model).\n\n## Tests\n- Unit tests for the line format: never synced, synced, failing after a success, failing with no success, pending writes; a message with control characters is escaped.\n- An integration test in `crates/sidedb-cli/tests/command.rs`: a clone whose remote is missing shows the failure and its message after a sync attempt.\n\n## Docs\nThe CLI README's command list and its description, and the design's section on the command.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [],
       "files": [
         "crates/sidedb-cli/src/main.rs",
@@ -3182,7 +3182,7 @@
         "docs/design.md"
       ],
       "created_at": "2026-12-17T08:41:38Z",
-      "updated_at": "2026-12-17T20:53:12Z",
+      "updated_at": "2026-12-17T20:57:20Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 40,
@@ -3198,7 +3198,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "bbc053955220b2ad15e7745db8914d36ddca30f0",
+      "code_reviews": [
+        {
+          "id": "01a285cb-9331-75eb-bb8b-a0a494bf26cc",
+          "ref": "CR-34"
+        }
+      ],
+      "review_requested_at": "2026-12-17T20:57:20Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-17T20:57:20Z",
+          "kind": "review",
+          "text": "CR-34: sidedb status: the sync state of each database, read without syncing",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     },
     {
       "id": "01a2832f-c54e-7306-97fb-49e2d9a25dfb",
@@ -3238,7 +3255,7 @@
       "description": "From SDB-IN-1 (atm's ATM-1108 spike): a first push of 10,000 items takes 57 s on Windows (1.1 s on Linux), because each document goes to a temporary file and `git hash-object -w --stdin-paths` stores it as a loose object (about 2 ms each), and `pack-objects` then reads them all back. The same blobs through one `git fast-import` took 0.17 s.\n\n## Change\n- Write a push's blobs (and trees) through one `git fast-import` process, fed from memory: one pack, no loose objects, no temporary files.\n- Trace a new clone's first pull of 10,000 items (7.5 s on Windows, 1.7 s on Linux), which may have a similar cause; fix it here if it does, or record what it is.\n\n## Tests\n- Unit: the transport's scripted git expects the fast-import stream (every case: one blob, many, none, git failing mid-stream).\n- Integration (`tests/git_*.rs`): a push and a pull round-trip byte for byte.\n- Measure before and after with `cargo bench --bench sync`, and on the Windows VM (`ci/windows/vm.sh`).",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [],
       "files": [
         "src/sync/git.rs",
@@ -3246,7 +3263,7 @@
         "benches/sync.rs"
       ],
       "created_at": "2026-12-17T19:54:54Z",
-      "updated_at": "2026-12-17T20:14:23Z",
+      "updated_at": "2026-12-17T20:57:22Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 42,
@@ -3259,7 +3276,13 @@
           "from": "2026-12-17T20:14:23Z"
         }
       ],
-      "sprint": "0.2"
+      "sprint": "0.2",
+      "started_at": "2026-12-17T20:57:22Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a28592-6a23-7671-9cd8-30a27eba34c6",

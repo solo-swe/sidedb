@@ -7,7 +7,7 @@ mod common;
 
 use common::{DATA_REF, Scratch, git, transport};
 use sidedb::{
-    Change, GitTransport, ItemId, Query, ReplicaRecord, Transport, TransportError, Value,
+    Change, GitTransport, ItemId, Query, ReplicaRecord, Transport, TransportError, Value, Version,
 };
 
 fn status(store: &sidedb::Store, id: sidedb::ItemId) -> Option<Value> {
@@ -97,6 +97,102 @@ fn documents_are_stored_byte_for_byte_whatever_the_clones_conversions() {
     assert_eq!(b.get(id).unwrap(), a.get(id).unwrap());
     let title = b.get(id).unwrap().unwrap().field("title").cloned();
     assert_eq!(title, Some(Value::Scalar("one\r\ntwo".into())));
+}
+
+/// What the objects of `clone`'s git folder number: `count` loose, `in-pack` packed, and `packs`.
+fn objects(clone: &std::path::Path) -> (String, String, String) {
+    let counted = git(clone, &["count-objects", "-v"]);
+    let value = |key: &str| {
+        counted
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    (value("count:"), value("in-pack:"), value("packs:"))
+}
+
+#[test]
+fn a_push_is_written_from_memory_as_one_pack_and_read_back_byte_for_byte() {
+    let scratch = Scratch::new("pack");
+    let bare = scratch.bare("remote.git");
+    let (clone_a, clone_b) = (scratch.clone_dir("a"), scratch.clone_dir("b"));
+    // a's git converts what it stores as text: nothing it pushes goes through that
+    git(&clone_a, &["config", "core.autocrlf", "true"]);
+    std::fs::write(clone_a.join(".git/info/attributes"), "* text\n").unwrap();
+    // Bytes framed by their length: ones that read as the stream's own commands, every byte value, none, line ends,
+    // one of a mebibyte; and enough more that git keeps them as a pack (fast-import unpacks fewer than 100 objects)
+    let mut documents: Vec<(ItemId, Vec<u8>)> = [
+        b"\ndone\ncommit refs/heads/main\nget-mark :1\ndata 3\n".to_vec(),
+        Vec::new(),
+        (0..=255).collect(),
+        b"one\r\ntwo\r\n".to_vec(),
+        vec![b'x'; 1 << 20],
+    ]
+    .into_iter()
+    .chain((0..150).map(|n| format!("document {n}").into_bytes()))
+    .enumerate()
+    .map(|(n, bytes)| {
+        let id: ItemId = format!("0190f0e0-1111-7000-8000-{n:012x}").parse().unwrap();
+        (id, bytes)
+    })
+    .collect();
+    // An empty version: these aren't documents, and the transport takes them as they are
+    let version = Version::from_bytes(&[0]).unwrap();
+    let record = ReplicaRecord {
+        replica: scratch.store("a").replica(),
+        time: 0,
+        merged_all: true,
+        forget_before: 0,
+    };
+    let mut to_a = transport(&clone_a, &bare);
+    assert_eq!(to_a.list().unwrap().len(), 0);
+    for (id, bytes) in &documents {
+        to_a.store(*id, bytes, &version, None).unwrap();
+    }
+    to_a.finish(&record).unwrap();
+    let first = git(&bare, &["rev-parse", DATA_REF]);
+
+    // One pack, no loose object, no ref of its own left, and no temporary file
+    let (loose, packed, packs) = objects(&clone_a);
+    assert_eq!((loose.as_str(), packs.as_str()), ("0", "1"));
+    assert!(
+        packed.parse::<usize>().unwrap() > documents.len(),
+        "{packed}"
+    );
+    assert_eq!(git(&clone_a, &["for-each-ref", "refs/sidedb/push"]), "");
+    if let Ok(entries) = std::fs::read_dir(clone_a.join(".git/sidedb")) {
+        for entry in entries {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(name.starts_with("versions-"), "{name}");
+        }
+    }
+
+    // Another clone reads each back byte for byte
+    let read_back = |documents: &[(ItemId, Vec<u8>)]| {
+        let mut to_b = transport(&clone_b, &bare);
+        let listed: Vec<ItemId> = to_b.list().unwrap().into_iter().map(|i| i.id).collect();
+        let mut ids: Vec<ItemId> = documents.iter().map(|(id, _)| *id).collect();
+        ids.sort();
+        assert_eq!(listed, ids);
+        for (id, bytes) in documents {
+            assert_eq!(&to_b.fetch(*id).unwrap(), bytes, "{id}");
+        }
+    };
+    read_back(&documents);
+
+    // A later push of one: on the first commit, the other documents kept as they were
+    let mut to_a = transport(&clone_a, &bare);
+    to_a.list().unwrap();
+    let (id, _) = documents[0];
+    to_a.store(id, b"changed", &version, Some(&version))
+        .unwrap();
+    to_a.finish(&record).unwrap();
+    assert_eq!(git(&bare, &["rev-parse", &format!("{DATA_REF}^")]), first);
+    documents[0].1 = b"changed".to_vec();
+    read_back(&documents);
+    assert_eq!(git(&clone_a, &["for-each-ref", "refs/sidedb/push"]), "");
 }
 
 #[test]

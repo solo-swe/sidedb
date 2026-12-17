@@ -217,19 +217,10 @@ fn a_git_that_fails_fails_the_listing_with_its_message() {
                 ],
                 _ => ls_tree(C1).to_vec(),
             };
-            git.expect(&args, clone(answer));
+            git.expect(&args, answer.clone());
         }
         let error = remote(&git).databases().unwrap_err();
         assert_eq!(error.to_string(), message);
-    }
-}
-
-fn clone(answer: &Answer) -> Answer {
-    match answer {
-        Answer::Prints(out) => Answer::Prints(out.clone()),
-        Answer::Fails(err) => Answer::Fails(err),
-        Answer::Unstartable => Answer::Unstartable,
-        Answer::Objects => Answer::Objects,
     }
 }
 

@@ -5,15 +5,15 @@
 //! - `list`: `git ls-remote` (the one remote query); a `git fetch` only when the ref moved; then `git ls-tree`. Each
 //!   blob's version is read from its header once and cached by blob ID, so only changed blobs are read.
 //! - `store`: buffered, checked against the listed tree.
-//! - `finish`: the blobs written in one `git hash-object`, the tree built in a temporary index, one commit on the
-//!   fetched one, a `git push` that is never forced (rejected: [`TransportError::Conflict`], and the sync pulls again),
-//!   then the tracking ref moved by compare-and-set.
+//! - `finish`: the blobs and one commit on the fetched one written by one `git fast-import`, fed from memory (no
+//!   temporary file, one pack); a `git push` that is never forced (rejected: [`TransportError::Conflict`], and the sync
+//!   pulls again), then the tracking ref moved by compare-and-set.
 //!
 //! It runs the `git` command line: no library, and the user's own git configuration and credentials.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use loro::LoroDoc;
 
@@ -429,11 +429,7 @@ impl Transport for GitTransport {
             return Ok(Vec::new());
         }
         let pending = std::mem::take(&mut self.pending);
-        let work = self.git_dir.join("sidedb").join(unique("work"));
-        std::fs::create_dir_all(&work)?;
-        let result = self.commit_and_push(&pending, &replicas, &work);
-        let _ = std::fs::remove_dir_all(&work);
-        match result {
+        match self.commit_and_push(&pending, &replicas) {
             Ok(()) => Ok(dropped),
             Err(_) if record_only => Ok(Vec::new()),
             Err(e) => Err(e),
@@ -582,85 +578,65 @@ fn format_replicas(replicas: &BTreeMap<ReplicaId, ReplicaLine>) -> String {
 }
 
 impl GitTransport {
+    /// Writes the push's commit through one `git fast-import` (SDB-42): its blobs fed from memory, byte for byte (no
+    /// filter or line-ending conversion applies), into one pack (or loose objects, below git's `fastimport.unpackLimit`),
+    /// the commit's tree the listed one with the stored items replaced; then pushes it. fast-import puts a commit on a
+    /// ref: one of its own, deleted at once, so nothing but the push and the tracking ref names the commit.
     fn commit_and_push(
         &mut self,
         pending: &[(ItemId, Vec<u8>)],
         replicas: &BTreeMap<ReplicaId, ReplicaLine>,
-        work: &Path,
     ) -> Result<(), TransportError> {
-        // Every blob in one process: their paths on stdin, their IDs back in order. `--no-filters`: a blob read from a
-        // path would otherwise go through the user's conversions (core.autocrlf, a global filter), and a document must
-        // be stored byte for byte
-        let mut oids: Vec<String> = Vec::new();
-        if !pending.is_empty() {
-            let mut paths = String::new();
-            for (n, (_, document)) in pending.iter().enumerate() {
-                let path = work.join(format!("{n}.loro"));
-                std::fs::write(&path, document)?;
-                let _ = writeln!(paths, "{}", path.display());
-            }
-            let hashed = self.git_with(
-                &["hash-object", "-w", "--no-filters", "--stdin-paths"],
-                Some(paths.as_bytes()),
-                &[],
-            )?;
-            oids = text(&hashed).lines().map(str::to_owned).collect();
-        }
-        // Our own blobs' versions, read from their headers here: the next list doesn't read them back
-        for ((_, document), oid) in pending.iter().zip(&oids) {
-            self.versions.insert(oid.clone(), version_of_blob(document));
-            self.versions_changed = true;
-        }
-        let store_json =
-            format!("{{\"format\":{STORE_FORMAT},\"fan_out\":2,\"loro\":\"{LORO_VERSION}\"}}\n");
-        let store_json_oid = text(&self.git_with(
-            &["hash-object", "-w", "--stdin"],
-            Some(store_json.as_bytes()),
-            &[],
-        )?);
-
-        // The tree, in an index of its own: the fetched tree, with the stored items replaced
-        let index = work.join("index");
-        let index_env = [("GIT_INDEX_FILE", index.as_os_str())];
-        match &self.listed_commit {
-            Some(commit) => self.git_with(&["read-tree", commit], None, &index_env)?,
-            None => self.git_with(&["read-tree", "--empty"], None, &index_env)?,
-        };
-        let replicas_oid = text(&self.git_with(
-            &["hash-object", "-w", "--stdin"],
-            Some(format_replicas(replicas).as_bytes()),
-            &[],
-        )?);
-        let mut entries =
-            format!("100644 {store_json_oid}\tstore.json\n100644 {replicas_oid}\treplicas\n");
-        for ((id, _), oid) in pending.iter().zip(&oids) {
-            let _ = writeln!(entries, "100644 {oid}\t{}", path_of_item(*id));
-        }
-        self.git_with(
-            &["update-index", "--index-info"],
-            Some(entries.as_bytes()),
-            &index_env,
-        )?;
-        let tree = text(&self.git_with(&["write-tree"], None, &index_env)?);
-
-        let mut commit_args = vec!["commit-tree", tree.as_str(), "-m", self.message.as_str()];
-        if let Some(parent) = &self.listed_commit {
-            commit_args.extend(["-p", parent.as_str()]);
-        }
         // Committed by sidedb, so a sync needs no git user; authored by the clone's git user when it has one, as its
         // writes to items are (without the email where the database is name-only), and by sidedb otherwise
         let (sidedb, sidedb_email) = DATA_COMMIT_IDENTITY;
-        let (author, author_email) = match clone_author(&*self.git, self.database.as_deref())? {
-            Some(author) => (author.name, author.email.unwrap_or_default()),
-            None => (sidedb.to_owned(), sidedb_email.to_owned()),
+        let author = match clone_author(&*self.git, self.database.as_deref())? {
+            Some(author) => identity(&author.name, author.email.as_deref().unwrap_or_default()),
+            None => identity(sidedb, sidedb_email),
         };
-        let identity: [(&str, &std::ffi::OsStr); 4] = [
-            ("GIT_AUTHOR_NAME", author.as_ref()),
-            ("GIT_AUTHOR_EMAIL", author_email.as_ref()),
-            ("GIT_COMMITTER_NAME", sidedb.as_ref()),
-            ("GIT_COMMITTER_EMAIL", sidedb_email.as_ref()),
-        ];
-        let commit = text(&self.git_with(&commit_args, None, &identity)?);
+        let store_json =
+            format!("{{\"format\":{STORE_FORMAT},\"fan_out\":2,\"loro\":\"{LORO_VERSION}\"}}\n");
+        let push_ref = format!("refs/sidedb/push/{}", unique("push"));
+        let stream = ImportStream {
+            documents: pending,
+            files: &[
+                ("store.json", store_json.as_bytes()),
+                ("replicas", format_replicas(replicas).as_bytes()),
+            ],
+            parent: self.listed_commit.as_deref(),
+            push_ref: &push_ref,
+            author: &author,
+            committer: &identity(sidedb, sidedb_email),
+            message: &self.message,
+        }
+        .bytes();
+        let imported = self.git_with(
+            &["fast-import", "--quiet", "--done", "--date-format=now"],
+            Some(&stream),
+            &[],
+        )?;
+        // A blob's ID per document, then the commit's
+        let oids: Vec<String> = text(&imported).lines().map(str::to_owned).collect();
+        let Some((commit, blobs)) = oids
+            .split_last()
+            .filter(|(_, blobs)| blobs.len() == pending.len())
+        else {
+            return Err(TransportError::Git {
+                command: "fast-import".into(),
+                stderr: format!(
+                    "{} object IDs for {} objects",
+                    oids.len(),
+                    pending.len() + 1
+                ),
+            });
+        };
+        let commit = commit.clone();
+        let _ = self.git(&["update-ref", "-d", &push_ref, &commit]);
+        // Our own blobs' versions, read from their headers here: the next list doesn't read them back
+        for ((_, document), oid) in pending.iter().zip(blobs) {
+            self.versions.insert(oid.clone(), version_of_blob(document));
+            self.versions_changed = true;
+        }
 
         // `--no-verify`: the clone's own hooks are for its branches; sidedb's data ref is internal to it
         let push = self.git.run(
@@ -698,6 +674,89 @@ impl GitTransport {
         let _ = self.git(&["update-ref", &self.tracking_ref, &commit, &old]);
         self.remote_commit = Some(commit);
         Ok(())
+    }
+}
+
+/// A push's commit as a `git fast-import` stream (SDB-42).
+struct ImportStream<'a> {
+    /// Each a blob, marked `:1` to `:n` in order, at its item's path.
+    documents: &'a [(ItemId, Vec<u8>)],
+    /// Files of the tree written inline: `store.json`, `replicas`.
+    files: &'a [(&'a str, &'a [u8])],
+    /// The listed commit, whose tree the commit's starts from; an empty tree without one.
+    parent: Option<&'a str>,
+    /// The ref fast-import puts the commit on.
+    push_ref: &'a str,
+    /// `Name <email>`, from [`identity`].
+    author: &'a str,
+    committer: &'a str,
+    message: &'a str,
+}
+
+impl ImportStream<'_> {
+    /// The stream: the blobs; the commit, marked `:n+1`, dated now; a `get-mark` for each mark in order, so git prints
+    /// their IDs a line each; and `done`, so a stream cut short fails (`--done`). Every piece of data is framed by its
+    /// length, so no byte of a document or the message is read as a command.
+    fn bytes(&self) -> Vec<u8> {
+        fn data(out: &mut Vec<u8>, bytes: &[u8]) {
+            out.extend(format!("data {}\n", bytes.len()).bytes());
+            out.extend(bytes);
+            out.push(b'\n');
+        }
+        let mut out = Vec::new();
+        for (n, (_, document)) in self.documents.iter().enumerate() {
+            out.extend(format!("blob\nmark :{}\n", n + 1).bytes());
+            data(&mut out, document);
+        }
+        let commit = self.documents.len() + 1;
+        out.extend(
+            format!(
+                "commit {}\nmark :{commit}\nauthor {} now\ncommitter {} now\n",
+                self.push_ref, self.author, self.committer
+            )
+            .bytes(),
+        );
+        // As `git commit-tree -m` writes it: a message ends its last line
+        let mut message = self.message.to_owned();
+        if !message.is_empty() && !message.ends_with('\n') {
+            message.push('\n');
+        }
+        data(&mut out, message.as_bytes());
+        if let Some(parent) = self.parent {
+            out.extend(format!("from {parent}\n").bytes());
+        }
+        for (path, bytes) in self.files {
+            out.extend(format!("M 100644 inline {path}\n").bytes());
+            data(&mut out, bytes);
+        }
+        for (n, (id, _)) in self.documents.iter().enumerate() {
+            out.extend(format!("M 100644 :{} {}\n", n + 1, path_of_item(*id)).bytes());
+        }
+        out.push(b'\n');
+        for mark in 1..=commit {
+            out.extend(format!("get-mark :{mark}\n").bytes());
+        }
+        out.extend(b"done\n");
+        out
+    }
+}
+
+/// A commit's `Name <email>` for fast-import, which takes it as written: the angle brackets and line breaks git leaves
+/// out of an identity left out here too, and the name left out when none is left.
+fn identity(name: &str, email: &str) -> String {
+    let clean = |text: &str| -> String {
+        text.chars()
+            .filter(|c| !matches!(c, '<' | '>' | '\n' | '\r' | '\0'))
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    };
+    let name = clean(name);
+    let email = clean(email);
+    if name.is_empty() {
+        format!("<{email}>")
+    } else {
+        format!("{name} <{email}>")
     }
 }
 

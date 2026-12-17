@@ -6,7 +6,11 @@ use std::sync::{Arc, Mutex};
 
 use super::{Git, GitOutput, fnv1a};
 
+/// An expected argument that matches any.
+pub(super) const ANY: &str = "*";
+
 /// What git answers one command.
+#[derive(Clone)]
 pub(super) enum Answer {
     /// Succeeds, printing this.
     Prints(Vec<u8>),
@@ -14,8 +18,127 @@ pub(super) enum Answer {
     Fails(&'static str),
     /// Doesn't start.
     Unstartable,
-    /// Answered from the objects: `hash-object` writes them, `cat-file` reads them.
+    /// Answered from the objects: `cat-file` reads them.
     Objects,
+    /// `fast-import` reads its stream: its blobs go in the objects, and `get-mark` prints a blob's ID, or this for the
+    /// commit.
+    Imports(&'static str),
+}
+
+/// A file of a commit in a fast-import stream: where its bytes come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum FileSource {
+    Mark(usize),
+    Inline(Vec<u8>),
+}
+
+/// What a `git fast-import` stream says, read as git reads it: every piece of data by its length.
+#[derive(Debug, Default)]
+pub(super) struct ImportedStream {
+    /// Each blob's mark and bytes, in order.
+    pub(super) blobs: Vec<(usize, Vec<u8>)>,
+    /// The commit's lines before its message (`commit <ref>`, `mark`, `author`, `committer`) and after it (`from`).
+    pub(super) commit: Vec<String>,
+    pub(super) message: Vec<u8>,
+    /// Its `M` lines' paths, each with its mode and bytes.
+    pub(super) files: Vec<(String, String, FileSource)>,
+    /// The marks asked for, in order.
+    pub(super) get_marks: Vec<usize>,
+    pub(super) done: bool,
+}
+
+impl ImportedStream {
+    /// Reads a stream; a command this scripted git doesn't know fails the test.
+    pub(super) fn read(stream: &[u8]) -> Self {
+        /// `data <n>`, its bytes and the newline after them
+        fn data(header: &str, rest: &mut &[u8]) -> Vec<u8> {
+            let size: usize = header.strip_prefix("data ").unwrap().parse().unwrap();
+            let bytes = rest[..size].to_vec();
+            assert_eq!(rest[size], b'\n', "data ends its line");
+            *rest = &rest[size + 1..];
+            bytes
+        }
+        fn next_line(rest: &mut &[u8]) -> String {
+            let end = rest.iter().position(|b| *b == b'\n').unwrap();
+            let text = String::from_utf8(rest[..end].to_vec()).unwrap();
+            *rest = &rest[end + 1..];
+            text
+        }
+        let mut read = Self::default();
+        let mut rest = stream;
+        while !rest.is_empty() {
+            let command = next_line(&mut rest);
+            if command == "blob" {
+                let mark: usize = next_line(&mut rest)
+                    .strip_prefix("mark :")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let header = next_line(&mut rest);
+                read.blobs.push((mark, data(&header, &mut rest)));
+            } else if command.starts_with("commit ") {
+                read.commit.push(command);
+                loop {
+                    let header = next_line(&mut rest);
+                    if header.starts_with("data ") {
+                        read.message = data(&header, &mut rest);
+                        break;
+                    }
+                    read.commit.push(header);
+                }
+                loop {
+                    let entry = next_line(&mut rest);
+                    if entry.is_empty() {
+                        break;
+                    }
+                    if entry.starts_with("from ") {
+                        read.commit.push(entry);
+                        continue;
+                    }
+                    let mut parts = entry.splitn(4, ' ');
+                    let (Some("M"), Some(mode), Some(source), Some(path)) =
+                        (parts.next(), parts.next(), parts.next(), parts.next())
+                    else {
+                        panic!("a file command this git doesn't know: {entry:?}");
+                    };
+                    let source = if source == "inline" {
+                        let header = next_line(&mut rest);
+                        FileSource::Inline(data(&header, &mut rest))
+                    } else {
+                        FileSource::Mark(source.strip_prefix(':').unwrap().parse().unwrap())
+                    };
+                    read.files.push((path.to_owned(), mode.to_owned(), source));
+                }
+            } else if let Some(mark) = command.strip_prefix("get-mark :") {
+                read.get_marks.push(mark.parse().unwrap());
+            } else if command == "done" {
+                read.done = true;
+            } else {
+                panic!("a command this git doesn't know: {command:?}");
+            }
+        }
+        read
+    }
+
+    /// The file at `path`: its mode and bytes, a marked blob's looked up.
+    pub(super) fn file(&self, path: &str) -> (String, Vec<u8>) {
+        let (_, mode, source) = self
+            .files
+            .iter()
+            .find(|(p, _, _)| p == path)
+            .unwrap_or_else(|| panic!("no file {path}"));
+        let bytes = match source {
+            FileSource::Inline(bytes) => bytes.clone(),
+            FileSource::Mark(mark) => self
+                .blobs
+                .iter()
+                .find(|(m, _)| m == mark)
+                .unwrap()
+                .1
+                .clone(),
+        };
+        (mode.clone(), bytes)
+    }
 }
 
 pub(super) fn prints(text: &str) -> Answer {
@@ -36,7 +159,6 @@ pub(super) fn tree(entries: &[(&str, &str)]) -> Answer {
 pub(super) struct Call {
     pub(super) args: Vec<String>,
     pub(super) input: Option<Vec<u8>>,
-    pub(super) env: Vec<(String, std::ffi::OsString)>,
 }
 
 #[derive(Default)]
@@ -105,19 +227,6 @@ impl ScriptedGit {
             .collect::<Vec<_>>()
             .as_slice()
         {
-            ["hash-object", "-w", "--no-filters", "--stdin-paths"] => {
-                for path in String::from_utf8_lossy(input).lines() {
-                    let bytes = std::fs::read(path).unwrap();
-                    let id = oid(&bytes);
-                    script.objects.insert(id.clone(), bytes);
-                    out.extend(format!("{id}\n").bytes());
-                }
-            }
-            ["hash-object", "-w", "--stdin"] => {
-                let id = oid(input);
-                script.objects.insert(id.clone(), input.to_vec());
-                out.extend(format!("{id}\n").bytes());
-            }
             ["cat-file", "--batch"] => {
                 for id in String::from_utf8_lossy(input).lines() {
                     match script.objects.get(id) {
@@ -135,6 +244,25 @@ impl ScriptedGit {
         }
         out
     }
+
+    /// `fast-import`'s answer: the stream's blobs stored, and a line per `get-mark`, `commit` for a mark no blob has.
+    fn import(script: &mut Script, input: Option<&[u8]>, commit: &str) -> Vec<u8> {
+        let stream = ImportedStream::read(input.expect("fast-import reads a stream"));
+        assert!(stream.done, "a stream ends with done");
+        let mut out = Vec::new();
+        for mark in stream.get_marks {
+            let id = match stream.blobs.iter().find(|(m, _)| *m == mark) {
+                Some((_, bytes)) => {
+                    let id = oid(bytes);
+                    script.objects.insert(id.clone(), bytes.clone());
+                    id
+                }
+                None => commit.to_owned(),
+            };
+            out.extend(format!("{id}\n").bytes());
+        }
+        out
+    }
 }
 
 impl Git for ScriptedGit {
@@ -142,23 +270,22 @@ impl Git for ScriptedGit {
         &self,
         args: &[&str],
         input: Option<&[u8]>,
-        env: &[(&str, &std::ffi::OsStr)],
+        _env: &[(&str, &std::ffi::OsStr)],
     ) -> std::io::Result<GitOutput> {
         let mut script = self.0.lock().unwrap();
         let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
         script.calls.push(Call {
             args: args.clone(),
             input: input.map(<[u8]>::to_vec),
-            env: env
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect(),
         });
         let (expected, answer) = script
             .expected
             .pop_front()
             .unwrap_or_else(|| panic!("unexpected git {args:?}"));
-        assert_eq!(args, expected, "git's arguments");
+        // `*` stands for an argument made unique per run, such as a temporary ref's name
+        let matches = args.len() == expected.len()
+            && args.iter().zip(&expected).all(|(a, e)| e == ANY || a == e);
+        assert!(matches, "git's arguments: {args:?}, expected {expected:?}");
         let succeeds = |stdout| GitOutput {
             success: true,
             stdout,
@@ -180,6 +307,7 @@ impl Git for ScriptedGit {
                 &args,
                 input,
             ))),
+            Answer::Imports(commit) => Ok(succeeds(Self::import(&mut script, input, commit))),
         }
     }
 }

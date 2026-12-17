@@ -352,9 +352,14 @@ fails (offline, rejected) leaves the replica as it was, and the next one picks u
     blob ID in the clone's git folder, so a listing reads only the blobs that changed since: this is the tree diff, done
     by blob ID, so it needs no last merged commit. The store then imports the items whose versions it lacks (§3.1).
 - **Pushing** (S10 built it simpler than first planned):
-  - The changed items' snapshots are written as blobs in one `git hash-object`, with `--no-filters`: byte for byte,
-    whatever conversions the clone's git config asks for (`core.autocrlf`, a filter in its attributes). The tree is
-    built in an index file of its own from the fetched tree, so files in the tree that aren't items are kept.
+  - The changed items' snapshots, `store.json`, the replicas file and the commit are written by one `git fast-import`
+    (SDB-42), fed from memory: no temporary file, and one pack (below git's `fastimport.unpackLimit`, 100 objects by
+    default, git unpacks a small push into loose objects instead). fast-import applies no filter, so blobs are byte for
+    byte whatever conversions the clone's git config asks for (`core.autocrlf`, a filter in its attributes). The
+    commit's tree is the fetched tree with the stored items replaced, so files in the tree that aren't items are kept.
+    fast-import puts a commit on a ref: one of its own under `refs/sidedb/push/`, deleted as soon as the commit is
+    written. Before SDB-42, each document went to a temporary file for `git hash-object --stdin-paths`, a loose object
+    each: a first push of 10,000 items took 57 s on Windows.
   - The commit has one parent: the fetched commit. The replica's unsynced changes are in its SQLite file (§4.1), not in
     a local ref.
   - `git push <remote> <commit>:<ref>`, never forced, is the compare-and-set: a rejection, from another replica or from
@@ -371,7 +376,7 @@ fails (offline, rejected) leaves the replica as it was, and the next one picks u
   sidedb's identity, which `sidedb log` shows as `unknown`. Who wrote an item stays the item's own record. Its message
   is the application's (`with_message`), never item text.
 - **The git command line,** not a library: no new dependency, and the user's own remotes and credentials. What a
-  clone's git config could change in sidedb's own work is pinned (§5): blobs are stored with `--no-filters`, the push
+  clone's git config could change in sidedb's own work is pinned (§5): blobs are stored unfiltered, the push
   runs none of the clone's hooks (`--no-verify`), and git never waits on anyone, at a terminal, in a dialog or in a
   console window (§5): a credential git lacks fails the sync, and a credential helper still answers from what it holds.
 
@@ -387,6 +392,18 @@ fails (offline, rejected) leaves the replica as it was, and the next one picks u
 
 The cost follows the change, not the store. A real remote adds its round trips: one for a sync with nothing new, and a
 fetch and a push otherwise.
+
+**A first sync of 10,000 items** (SDB-42; `cargo bench --bench sync`, "a first sync"), with a local bare remote:
+
+| | Linux | Windows (the project's VM) |
+|---|---|---|
+| First push, one `hash-object` of temporary files (before) | 1.05 s | 39 to 64 s |
+| First push, one `fast-import` from memory | 0.38 s | 0.9 to 1.1 s |
+| A new clone's first pull | 0.79 s | 3.1 to 3.4 s |
+
+The pull's git work is about 90 ms on Linux (fetch 54 ms, one `cat-file --batch` 31 ms); the rest is the store, which
+merges each pulled document in a SQLite transaction of its own, 10,000 of them, slower on Windows's file locking and
+writes.
 
 The tests check this on what a sync writes, never on its time (`tests/git_costs.rs`): a push of `k` changed items
 adds at most `2k + 4` objects to the ref (a blob per item, the trees on their paths, the commit and the replicas file)
@@ -1094,10 +1111,13 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   to the ref itself.
 - **git runs with fixed arguments,** never with item text: an item ID, a blob ID or a ref name the application gave
   (checked with `git check-ref-format`, and refused under `refs/heads/` or `refs/tags/`), always after `--` where git
-  takes one. Its errors carry git's stderr, never item text.
+  takes one. Its errors carry git's stderr, never item text. The push's `git fast-import` stream (SDB-42) carries the
+  documents and the application's message as data, each framed by its length, so no byte of them is read as a
+  command; its paths are made from item IDs, and its author is the clone's git user with the angle brackets and line
+  breaks git leaves out of an identity left out.
 - **The clone's git config doesn't reach sidedb's own work** (§3.2): data commits are committed by sidedb's fixed
   identity, so no git user is needed; the git user, when there is one, is only the author, as the clone's own commits
-  name it; blobs are stored byte for byte (`--no-filters`), whatever conversions or
+  name it; blobs are stored byte for byte (fast-import applies no filter), whatever conversions or
   filters the config asks for; the clone's hooks don't run on sidedb's push (`--no-verify`), so a hook can't refuse
   or slow a sync. Remotes and credentials stay the user's. The git integration tests run each with a hostile config,
   and every test runs git with no system or global config (`Makefile.toml`), as on a clean machine.

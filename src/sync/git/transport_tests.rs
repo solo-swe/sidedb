@@ -1,8 +1,11 @@
 //! [`GitTransport`] against a scripted git ([`super::scripted`]). Real git is in `tests/git_*.rs`.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
-use super::scripted::{Answer, Call, ScriptedGit, oid, prints, tree};
+use super::scripted::{
+    ANY, Answer, Call, FileSource, ImportedStream, ScriptedGit, oid, prints, tree,
+};
 use super::*;
 
 const REMOTE: &str = "origin";
@@ -146,50 +149,35 @@ fn record(replica: ReplicaId, merged_all: bool) -> ReplicaRecord {
 /// How a commit reads the clone's git user.
 const USER_NAME: [&str; 5] = ["config", "--get", "--default", "", "user.name"];
 
-/// The commands that build and push a commit on `parent`, ending at `commit`.
-fn expect_commit(
-    git: &ScriptedGit,
-    t: &GitTransport,
-    stores: bool,
-    parent: Option<&str>,
-    commit: &str,
-) {
+/// How a push writes its commit: one fast-import.
+const FAST_IMPORT: [&str; 4] = ["fast-import", "--quiet", "--done", "--date-format=now"];
+
+/// The commands that write a commit, ending at `commit`, and drop the ref fast-import put it on.
+fn expect_commit(git: &ScriptedGit, commit: &str) {
     // The clone's git user: none here, so sidedb authors the commit
-    expect_commit_by(git, t, stores, parent, commit, &[("user.name", "\n")]);
+    expect_commit_by(git, commit, &[("user.name", "\n")]);
 }
 
 /// [`expect_commit`], git's configuration answering each key's read with its text.
-fn expect_commit_by(
-    git: &ScriptedGit,
-    t: &GitTransport,
-    stores: bool,
-    parent: Option<&str>,
-    commit: &str,
-    config: &[(&str, &str)],
-) {
-    if stores {
-        // Byte for byte: no conversion from the user's git config (core.autocrlf, a global filter)
-        git.expect(
-            &["hash-object", "-w", "--no-filters", "--stdin-paths"],
-            Answer::Objects,
-        );
-    }
-    git.expect(&["hash-object", "-w", "--stdin"], Answer::Objects);
-    match parent {
-        Some(parent) => git.expect(&["read-tree", parent], prints("")),
-        None => git.expect(&["read-tree", "--empty"], prints("")),
-    }
-    git.expect(&["hash-object", "-w", "--stdin"], Answer::Objects);
-    git.expect(&["update-index", "--index-info"], prints(""));
-    git.expect(&["write-tree"], prints(&format!("{TREE}\n")));
+fn expect_commit_by(git: &ScriptedGit, commit: &str, config: &[(&str, &str)]) {
     for (key, answer) in config {
         git.expect(&["config", "--get", "--default", "", key], prints(answer));
     }
-    let mut args = vec!["commit-tree", TREE, "-m", t.message.as_str()];
-    if let Some(parent) = parent {
-        args.extend(["-p", parent]);
-    }
-    git.expect(&args, prints(&format!("{commit}\n")));
+    git.expect(&FAST_IMPORT, Answer::Imports(commit_static(commit)));
+    git.expect(&["update-ref", "-d", ANY, commit], prints(""));
+}
+
+/// The commit IDs the tests use, as fast-import's scripted answer takes them.
+fn commit_static(commit: &str) -> &'static str {
+    [C1, C2]
+        .into_iter()
+        .find(|c| *c == commit)
+        .expect("a commit the tests name")
+}
+
+/// The stream the last push wrote, as git reads it.
+fn imported(git: &ScriptedGit) -> ImportedStream {
+    ImportedStream::read(git.last("fast-import").input.as_deref().unwrap())
 }
 
 fn push_args(commit: &str) -> Vec<String> {
@@ -860,48 +848,78 @@ fn a_finish_commits_the_stores_on_the_listed_commit_and_pushes_without_force() {
     let id = ItemId::generate();
     let doc = document(1, 2);
     t.store(id, &doc, &version_of_blob(&doc), None).unwrap();
-    expect_commit(&git, &t, true, Some(C1), C2);
+    expect_commit(&git, C2);
     expect_push(&git, C2, prints(""));
     git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
     assert_eq!(t.finish(&record(replica, true)).unwrap(), NO_REPLICA);
     git.assert_done();
     assert_eq!(t.last_commit().as_deref(), Some(C2));
 
-    // The tree: this sidedb's store.json, the record of replicas with this sync, and the item
-    let entries = input_text(&git.last("update-index"));
-    let json = oid(&store_json(LORO_VERSION));
-    let replicas = oid(format!("{replica} {C1} 1000\n").as_bytes());
-    let item = format!("100644 {}\t{}", oid(&doc), path_of_item(id));
-    assert_eq!(
-        entries,
-        format!("100644 {json}\tstore.json\n100644 {replicas}\treplicas\n{item}\n")
-    );
-    // Built in an index of its own, in a work folder that's gone after
-    let index = git.last("update-index").env;
-    assert_eq!(index[0].0, "GIT_INDEX_FILE");
-    assert!(!Path::new(&index[0].1).exists());
-    // Committed by sidedb; with no git user, authored by sidedb too
-    let author: Vec<_> = git
-        .last("commit-tree")
-        .env
+    // One stream: the document as a blob, then the commit on the listed one, on a ref of its own, dropped once it's
+    // written; committed by sidedb and, with no git user, authored by sidedb too; dated by git
+    let stream = imported(&git);
+    assert_eq!(stream.blobs, [(1, doc.clone())]);
+    let push_ref = &git
+        .calls()
         .into_iter()
-        .map(|(k, v)| (k, v.into_string().unwrap()))
-        .collect();
+        .find(|call| call.args[..2] == ["update-ref", "-d"])
+        .unwrap()
+        .args[2];
+    assert!(push_ref.starts_with("refs/sidedb/push/"), "{push_ref}");
     assert_eq!(
-        author,
+        stream.commit,
         [
-            ("GIT_AUTHOR_NAME".to_owned(), "sidedb".to_owned()),
-            (
-                "GIT_AUTHOR_EMAIL".to_owned(),
-                "sidedb@sidedb.invalid".to_owned()
-            ),
-            ("GIT_COMMITTER_NAME".to_owned(), "sidedb".to_owned()),
-            (
-                "GIT_COMMITTER_EMAIL".to_owned(),
-                "sidedb@sidedb.invalid".to_owned()
-            ),
+            format!("commit {push_ref}"),
+            "mark :2".to_owned(),
+            "author sidedb <sidedb@sidedb.invalid> now".to_owned(),
+            "committer sidedb <sidedb@sidedb.invalid> now".to_owned(),
+            format!("from {C1}"),
         ]
     );
+    assert_eq!(stream.message, b"atm sync\n");
+    // The tree: this sidedb's store.json, the record of replicas with this sync, and the item, on the listed tree
+    assert_eq!(
+        stream.files,
+        [
+            (
+                "store.json".to_owned(),
+                "100644".to_owned(),
+                FileSource::Inline(store_json(LORO_VERSION))
+            ),
+            (
+                "replicas".to_owned(),
+                "100644".to_owned(),
+                FileSource::Inline(format!("{replica} {C1} 1000\n").into_bytes())
+            ),
+            (path_of_item(id), "100644".to_owned(), FileSource::Mark(1)),
+        ]
+    );
+    // Each object's ID asked for, the commit's last; and the stream ends so a cut one fails
+    assert_eq!(stream.get_marks, [1, 2]);
+    assert!(stream.done);
+    // No temporary file or folder: the stream is fed from memory
+    let left: Vec<_> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .flat_map(|entry| {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                std::fs::read_dir(path)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .collect()
+            } else {
+                vec![path]
+            }
+        })
+        .filter(|path| {
+            !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("versions-")
+        })
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
     // Its own blob's version is known without reading it back
     assert_eq!(t.versions[&oid(&doc)], version_of_blob(&doc));
     assert_eq!(t.pending.len(), 0);
@@ -917,7 +935,7 @@ fn a_first_push_to_an_empty_remote_starts_from_an_empty_tree() {
     let doc = document(1, 1);
     t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
         .unwrap();
-    expect_commit(&git, &t, true, None, C1);
+    expect_commit(&git, C1);
     expect_push(&git, C1, prints(""));
     git.expect(
         &["update-ref", &t.tracking_ref.clone(), C1, ZERO_OID],
@@ -926,31 +944,24 @@ fn a_first_push_to_an_empty_remote_starts_from_an_empty_tree() {
     let replica = ReplicaId::generate();
     t.finish(&record(replica, true)).unwrap();
     git.assert_done();
+    let stream = imported(&git);
+    // No parent: a root commit, from an empty tree
+    assert!(
+        !stream.commit.iter().any(|line| line.starts_with("from ")),
+        "{:?}",
+        stream.commit
+    );
     // On an empty remote the replica holds no commit yet
-    let replicas = git
-        .calls()
-        .into_iter()
-        .filter(|call| call.args[0] == "hash-object" && call.args[2] == "--stdin")
-        .nth(1)
-        .unwrap();
     assert_eq!(
-        input_text(&replicas),
-        format!("{replica} {ZERO_OID} 1000\n")
+        stream.file("replicas").1,
+        format!("{replica} {ZERO_OID} 1000\n").into_bytes()
     );
     // sidedb's own identity here too, the clone having no git user
-    let names: Vec<_> = git
-        .last("commit-tree")
-        .env
-        .into_iter()
-        .map(|(_, v)| v.into_string().unwrap())
-        .collect();
     assert_eq!(
-        names,
+        stream.commit[2..4],
         [
-            "sidedb",
-            "sidedb@sidedb.invalid",
-            "sidedb",
-            "sidedb@sidedb.invalid"
+            "author sidedb <sidedb@sidedb.invalid> now",
+            "committer sidedb <sidedb@sidedb.invalid> now"
         ]
     );
 }
@@ -963,7 +974,7 @@ fn a_replicas_first_sync_records_it_with_a_commit_of_its_own_and_lets_a_failed_o
     ] {
         let dir = GitDir::new();
         let (mut t, git) = listed(&dir, &[], None);
-        expect_commit(&git, &t, false, Some(C1), C2);
+        expect_commit(&git, C2);
         expect_push(&git, C2, push);
         if recorded {
             git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
@@ -971,6 +982,18 @@ fn a_replicas_first_sync_records_it_with_a_commit_of_its_own_and_lets_a_failed_o
         let finished = t.finish(&record(ReplicaId::generate(), true));
         assert_eq!(finished.unwrap(), NO_REPLICA);
         git.assert_done();
+        // A commit of the record alone: no blob, the commit the one mark
+        let stream = imported(&git);
+        assert_eq!(stream.blobs.len(), 0);
+        assert_eq!(stream.get_marks, [1]);
+        assert_eq!(
+            stream
+                .files
+                .iter()
+                .map(|(p, _, _)| p.as_str())
+                .collect::<Vec<_>>(),
+            ["store.json", "replicas"]
+        );
     }
 }
 
@@ -1003,7 +1026,7 @@ fn a_push_that_lost_a_race_is_a_conflict_and_any_other_refusal_an_error() {
         let doc = document(1, 1);
         t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
             .unwrap();
-        expect_commit(&git, &t, true, Some(C1), C2);
+        expect_commit(&git, C2);
         expect_push(&git, C2, answer);
         let finished = t.finish(&record(ReplicaId::generate(), true));
         git.assert_done();
@@ -1068,41 +1091,158 @@ fn a_commit_is_authored_by_the_clones_git_user_as_its_database_says() {
         let doc = document(1, 1);
         t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
             .unwrap();
-        expect_commit_by(&git, &t, true, Some(C1), C2, config);
+        expect_commit_by(&git, C2, config);
         expect_push(&git, C2, prints(""));
         git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
         t.finish(&record(ReplicaId::generate(), true)).unwrap();
         git.assert_done();
         // Committed by sidedb all the same
-        let identity: Vec<_> = git
-            .last("commit-tree")
-            .env
-            .into_iter()
-            .map(|(_, v)| v.into_string().unwrap())
-            .collect();
         assert_eq!(
-            identity,
-            [name, email, "sidedb", "sidedb@sidedb.invalid"],
+            imported(&git).commit[2..4],
+            [
+                format!("author {name} <{email}> now"),
+                "committer sidedb <sidedb@sidedb.invalid> now".to_owned()
+            ],
             "{config:?}"
         );
     }
 }
 
 #[test]
-fn each_git_command_failing_while_committing_fails_the_finish_and_pushes_nothing() {
-    let message = "sidedb sync";
-    let steps: [(&[&str], Answer); 8] = [
+fn an_identity_leaves_out_what_would_break_its_line() {
+    let cases = [
+        ("Ada", "ada@example.com", "Ada <ada@example.com>"),
+        ("Ada", "", "Ada <>"),
+        // The angle brackets and line breaks git leaves out of an identity
         (
-            &["hash-object", "-w", "--no-filters", "--stdin-paths"],
-            Answer::Objects,
+            "Ada <boss>\nLovelace",
+            "ada@ex<ample>.com\n",
+            "Ada bossLovelace <ada@example.com>",
         ),
-        (&["hash-object", "-w", "--stdin"], Answer::Objects),
-        (&["read-tree", C1], prints("")),
-        (&["hash-object", "-w", "--stdin"], Answer::Objects),
-        (&["update-index", "--index-info"], prints("")),
-        (&["write-tree"], prints(&format!("{TREE}\n"))),
+        ("  Ada  ", " ada@example.com ", "Ada <ada@example.com>"),
+        ("Ada\r\0", "a\0da@example.com\r", "Ada <ada@example.com>"),
+        // No name left: the email alone
+        ("<>", "ada@example.com", "<ada@example.com>"),
+        ("", "", "<>"),
+    ];
+    for (name, email, want) in cases {
+        assert_eq!(identity(name, email), want, "{name:?} {email:?}");
+    }
+}
+
+#[test]
+fn a_stream_frames_every_document_and_the_message_by_length() {
+    let (a, b, c) = (ItemId::generate(), ItemId::generate(), ItemId::generate());
+    // Documents that read like commands, an empty one, and one with no newline at all
+    let documents = [
+        (a, b"\ndone\ncommit refs/heads/main\n".to_vec()),
+        (b, Vec::new()),
+        (c, vec![0xff, 0, b'\n']),
+    ];
+    for (message, written) in [
+        ("sync", "sync\n"),
+        ("sync\n", "sync\n"),
+        ("", ""),
+        ("two\nlines", "two\nlines\n"),
+        ("data 999\nget-mark :1", "data 999\nget-mark :1\n"),
+    ] {
+        let stream = ImportStream {
+            documents: &documents,
+            files: &[("store.json", b"{}\n"), ("replicas", b"")],
+            parent: Some(C1),
+            push_ref: "refs/sidedb/push/x",
+            author: "Ada <ada@example.com>",
+            committer: "sidedb <sidedb@sidedb.invalid>",
+            message,
+        }
+        .bytes();
+        let read = ImportedStream::read(&stream);
+        assert_eq!(
+            read.blobs,
+            [
+                (1, documents[0].1.clone()),
+                (2, documents[1].1.clone()),
+                (3, documents[2].1.clone()),
+            ]
+        );
+        assert_eq!(read.message, written.as_bytes(), "{message:?}");
+        assert_eq!(
+            read.commit,
+            [
+                "commit refs/sidedb/push/x",
+                "mark :4",
+                "author Ada <ada@example.com> now",
+                "committer sidedb <sidedb@sidedb.invalid> now",
+                &format!("from {C1}"),
+            ]
+        );
+        assert_eq!(
+            read.file("store.json"),
+            ("100644".to_owned(), b"{}\n".to_vec())
+        );
+        assert_eq!(read.file("replicas"), ("100644".to_owned(), Vec::new()));
+        for (id, document) in &documents {
+            assert_eq!(
+                read.file(&path_of_item(*id)),
+                ("100644".to_owned(), document.clone())
+            );
+        }
+        assert_eq!(read.get_marks, [1, 2, 3, 4]);
+        assert!(read.done);
+    }
+}
+
+#[test]
+fn a_fast_import_that_answers_too_few_or_too_many_ids_fails_the_finish() {
+    for answer in ["", "only-one\n", "a\nb\nc\n"] {
+        let dir = GitDir::new();
+        let (mut t, git) = listed(&dir, &[], None);
+        let doc = document(1, 1);
+        t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
+            .unwrap();
+        git.expect(&USER_NAME, prints("\n"));
+        git.expect(&FAST_IMPORT, prints(answer));
+        let finished = t.finish(&record(ReplicaId::generate(), true));
+        let Err(TransportError::Git { command, stderr }) = finished else {
+            panic!("{answer:?}: {finished:?}");
+        };
+        assert_eq!(command, "fast-import");
+        assert_eq!(
+            stderr,
+            format!("{} object IDs for 2 objects", answer.lines().count())
+        );
+        // Nothing pushed, and nothing learned of the blob
+        git.assert_done();
+        assert!(t.versions.is_empty());
+    }
+}
+
+#[test]
+fn a_push_ref_that_cant_be_dropped_doesnt_stop_the_push() {
+    let dir = GitDir::new();
+    let (mut t, git) = listed(&dir, &[], None);
+    let doc = document(1, 1);
+    t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
+        .unwrap();
+    git.expect(&USER_NAME, prints("\n"));
+    git.expect(&FAST_IMPORT, Answer::Imports(C2));
+    git.expect(
+        &["update-ref", "-d", ANY, C2],
+        Answer::Fails("fatal: locked"),
+    );
+    expect_push(&git, C2, prints(""));
+    git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+    t.finish(&record(ReplicaId::generate(), true)).unwrap();
+    git.assert_done();
+    assert_eq!(t.last_commit().as_deref(), Some(C2));
+}
+
+#[test]
+fn each_git_command_failing_while_committing_fails_the_finish_and_pushes_nothing() {
+    // fast-import failing mid-stream (a full disk, a parent it lacks) writes no ref: nothing to drop
+    let steps: [(&[&str], Answer); 2] = [
         (&USER_NAME, prints("\n")),
-        (&["commit-tree", TREE, "-m", message, "-p", C1], prints(C2)),
+        (&FAST_IMPORT, Answer::Imports(C2)),
     ];
     for failing in 0..steps.len() {
         let dir = GitDir::new();
@@ -1111,12 +1251,7 @@ fn each_git_command_failing_while_committing_fails_the_finish_and_pushes_nothing
         t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
             .unwrap();
         for (args, answer) in &steps[..failing] {
-            let answer = match answer {
-                Answer::Objects => Answer::Objects,
-                Answer::Prints(out) => Answer::Prints(out.clone()),
-                _ => unreachable!(),
-            };
-            git.expect(args, answer);
+            git.expect(args, answer.clone());
         }
         let (args, _) = &steps[failing];
         git.expect(args, Answer::Fails("fatal: disk full"));
@@ -1127,20 +1262,21 @@ fn each_git_command_failing_while_committing_fails_the_finish_and_pushes_nothing
         assert_eq!(command, args[0]);
         assert_eq!(stderr, "fatal: disk full");
         git.assert_done();
-        // The work folder is cleaned up all the same
-        let work = std::fs::read_dir(dir.0.join("sidedb"))
-            .unwrap()
-            .filter(|entry| {
-                entry
-                    .as_ref()
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("work")
-            })
-            .count();
-        assert_eq!(work, 0, "{args:?}");
+        assert_eq!(t.pending.len(), 0);
     }
+    // git that doesn't start
+    let dir = GitDir::new();
+    let (mut t, git) = listed(&dir, &[], None);
+    git.expect(&USER_NAME, prints("\n"));
+    git.expect(&FAST_IMPORT, Answer::Unstartable);
+    let doc = document(1, 1);
+    t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
+        .unwrap();
+    assert!(matches!(
+        t.finish(&record(ReplicaId::generate(), true)),
+        Err(TransportError::Io(_))
+    ));
+    git.assert_done();
 }
 
 #[test]
@@ -1206,7 +1342,7 @@ fn replicas_unseen_since_forget_before_are_dropped_except_this_one() {
     let doc = document(1, 1);
     t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
         .unwrap();
-    expect_commit(&git, &t, true, Some(C1), C2);
+    expect_commit(&git, C2);
     expect_push(&git, C2, prints(""));
     git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
     let finished = t.finish(&ReplicaRecord {
@@ -1218,13 +1354,7 @@ fn replicas_unseen_since_forget_before_are_dropped_except_this_one() {
     git.assert_done();
     assert_eq!(finished.unwrap(), [old]);
     // A replica that merged only part keeps its last record
-    let written = git
-        .calls()
-        .into_iter()
-        .filter(|call| call.args[0] == "hash-object" && call.args[2] == "--stdin")
-        .nth(1)
-        .unwrap();
-    let kept = parse_replicas(input_text(&written).as_bytes());
+    let kept = parse_replicas(&imported(&git).file("replicas").1);
     assert_eq!(
         kept.keys().copied().collect::<BTreeSet<_>>(),
         BTreeSet::from([ours, recent])
