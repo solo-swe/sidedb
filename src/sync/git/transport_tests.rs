@@ -143,6 +143,9 @@ fn record(replica: ReplicaId, merged_all: bool) -> ReplicaRecord {
     }
 }
 
+/// How a commit reads the clone's git user.
+const USER_NAME: [&str; 5] = ["config", "--get", "--default", "", "user.name"];
+
 /// The commands that build and push a commit on `parent`, ending at `commit`.
 fn expect_commit(
     git: &ScriptedGit,
@@ -150,6 +153,19 @@ fn expect_commit(
     stores: bool,
     parent: Option<&str>,
     commit: &str,
+) {
+    // The clone's git user: none here, so sidedb authors the commit
+    expect_commit_by(git, t, stores, parent, commit, &[("user.name", "\n")]);
+}
+
+/// [`expect_commit`], git's configuration answering each key's read with its text.
+fn expect_commit_by(
+    git: &ScriptedGit,
+    t: &GitTransport,
+    stores: bool,
+    parent: Option<&str>,
+    commit: &str,
+    config: &[(&str, &str)],
 ) {
     if stores {
         // Byte for byte: no conversion from the user's git config (core.autocrlf, a global filter)
@@ -166,6 +182,9 @@ fn expect_commit(
     git.expect(&["hash-object", "-w", "--stdin"], Answer::Objects);
     git.expect(&["update-index", "--index-info"], prints(""));
     git.expect(&["write-tree"], prints(&format!("{TREE}\n")));
+    for (key, answer) in config {
+        git.expect(&["config", "--get", "--default", "", key], prints(answer));
+    }
     let mut args = vec!["commit-tree", TREE, "-m", t.message.as_str()];
     if let Some(parent) = parent {
         args.extend(["-p", parent]);
@@ -177,6 +196,8 @@ fn push_args(commit: &str) -> Vec<String> {
     [
         "push",
         "--porcelain",
+        // The clone's hooks don't run on sidedb's data ref
+        "--no-verify",
         "--",
         REMOTE,
         &format!("{commit}:{DATA_REF}"),
@@ -308,8 +329,12 @@ fn a_database_syncs_through_a_ref_named_after_it_with_the_remote_git_config_name
         let t = GitTransport::for_database_with_git(Box::new(git.clone()), "tasks").unwrap();
         git.assert_done();
         assert_eq!(
-            (t.remote.as_str(), t.data_ref.as_str()),
-            (remote, "refs/sidedb/db/tasks")
+            (
+                t.remote.as_str(),
+                t.data_ref.as_str(),
+                t.database.as_deref()
+            ),
+            (remote, "refs/sidedb/db/tasks", Some("tasks"))
         );
     }
     // A configuration git can't read, and a name that makes no ref, fail with git's message
@@ -393,8 +418,12 @@ fn a_database_syncs_on_schedule_or_manually_as_git_config_says_and_never_without
             panic!("{mode}");
         };
         assert_eq!(
-            (t.remote.as_str(), t.data_ref.as_str()),
-            ("origin", "refs/sidedb/db/tasks")
+            (
+                t.remote.as_str(),
+                t.data_ref.as_str(),
+                t.database.as_deref()
+            ),
+            ("origin", "refs/sidedb/db/tasks", Some("tasks"))
         );
     }
     assert!(matches!(
@@ -825,9 +854,7 @@ fn a_finish_commits_the_stores_on_the_listed_commit_and_pushes_without_force() {
     let replica = ReplicaId::generate();
     let line = format!("{replica} {C1} 500\n");
     let (t, git) = listed(&dir, &[], Some(&line));
-    let mut t = t
-        .with_author("Ada", "ada@example.com")
-        .with_message("atm sync");
+    let mut t = t.with_message("atm sync");
     // The remote's commit, as listed, then as pushed
     assert_eq!(t.last_commit().as_deref(), Some(C1));
     let id = ItemId::generate();
@@ -853,7 +880,7 @@ fn a_finish_commits_the_stores_on_the_listed_commit_and_pushes_without_force() {
     let index = git.last("update-index").env;
     assert_eq!(index[0].0, "GIT_INDEX_FILE");
     assert!(!Path::new(&index[0].1).exists());
-    // Written by the application's person
+    // Committed by sidedb; with no git user, authored by sidedb too
     let author: Vec<_> = git
         .last("commit-tree")
         .env
@@ -863,12 +890,15 @@ fn a_finish_commits_the_stores_on_the_listed_commit_and_pushes_without_force() {
     assert_eq!(
         author,
         [
-            ("GIT_AUTHOR_NAME".to_owned(), "Ada".to_owned()),
-            ("GIT_AUTHOR_EMAIL".to_owned(), "ada@example.com".to_owned()),
-            ("GIT_COMMITTER_NAME".to_owned(), "Ada".to_owned()),
+            ("GIT_AUTHOR_NAME".to_owned(), "sidedb".to_owned()),
+            (
+                "GIT_AUTHOR_EMAIL".to_owned(),
+                "sidedb@sidedb.invalid".to_owned()
+            ),
+            ("GIT_COMMITTER_NAME".to_owned(), "sidedb".to_owned()),
             (
                 "GIT_COMMITTER_EMAIL".to_owned(),
-                "ada@example.com".to_owned()
+                "sidedb@sidedb.invalid".to_owned()
             ),
         ]
     );
@@ -907,7 +937,22 @@ fn a_first_push_to_an_empty_remote_starts_from_an_empty_tree() {
         input_text(&replicas),
         format!("{replica} {ZERO_OID} 1000\n")
     );
-    assert_eq!(git.last("commit-tree").env.len(), 0);
+    // sidedb's own identity here too, the clone having no git user
+    let names: Vec<_> = git
+        .last("commit-tree")
+        .env
+        .into_iter()
+        .map(|(_, v)| v.into_string().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "sidedb",
+            "sidedb@sidedb.invalid",
+            "sidedb",
+            "sidedb@sidedb.invalid"
+        ]
+    );
 }
 
 #[test]
@@ -978,9 +1023,75 @@ fn a_push_that_lost_a_race_is_a_conflict_and_any_other_refusal_an_error() {
 }
 
 #[test]
+fn a_commit_is_authored_by_the_clones_git_user_as_its_database_says() {
+    type Case<'a> = (
+        Option<&'a str>,
+        &'a [(&'a str, &'a str)],
+        (&'a str, &'a str),
+    );
+    let cases: [Case; 4] = [
+        // A ref of its own: the name and the email
+        (
+            None,
+            &[("user.name", "Ada\n"), ("user.email", "ada@example.com\n")],
+            ("Ada", "ada@example.com"),
+        ),
+        // A name with no email
+        (
+            None,
+            &[("user.name", "Ada\n"), ("user.email", "\n")],
+            ("Ada", ""),
+        ),
+        // A database's, as its setting says: the email too, or the name alone
+        (
+            Some("tasks"),
+            &[
+                ("user.name", "Ada\n"),
+                ("sidedb.tasks.author", "\n"),
+                ("user.email", "ada@example.com\n"),
+            ],
+            ("Ada", "ada@example.com"),
+        ),
+        (
+            Some("tasks"),
+            &[
+                ("user.name", "Ada\n"),
+                ("sidedb.tasks.author", "name-only\n"),
+            ],
+            ("Ada", ""),
+        ),
+    ];
+    for (database, config, (name, email)) in cases {
+        let dir = GitDir::new();
+        let (mut t, git) = listed(&dir, &[], None);
+        t.database = database.map(str::to_owned);
+        let doc = document(1, 1);
+        t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
+            .unwrap();
+        expect_commit_by(&git, &t, true, Some(C1), C2, config);
+        expect_push(&git, C2, prints(""));
+        git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+        t.finish(&record(ReplicaId::generate(), true)).unwrap();
+        git.assert_done();
+        // Committed by sidedb all the same
+        let identity: Vec<_> = git
+            .last("commit-tree")
+            .env
+            .into_iter()
+            .map(|(_, v)| v.into_string().unwrap())
+            .collect();
+        assert_eq!(
+            identity,
+            [name, email, "sidedb", "sidedb@sidedb.invalid"],
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
 fn each_git_command_failing_while_committing_fails_the_finish_and_pushes_nothing() {
     let message = "sidedb sync";
-    let steps: [(&[&str], Answer); 7] = [
+    let steps: [(&[&str], Answer); 8] = [
         (
             &["hash-object", "-w", "--no-filters", "--stdin-paths"],
             Answer::Objects,
@@ -990,6 +1101,7 @@ fn each_git_command_failing_while_committing_fails_the_finish_and_pushes_nothing
         (&["hash-object", "-w", "--stdin"], Answer::Objects),
         (&["update-index", "--index-info"], prints("")),
         (&["write-tree"], prints(&format!("{TREE}\n"))),
+        (&USER_NAME, prints("\n")),
         (&["commit-tree", TREE, "-m", message, "-p", C1], prints(C2)),
     ];
     for failing in 0..steps.len() {

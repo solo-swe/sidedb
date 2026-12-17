@@ -142,28 +142,45 @@ fn log_lists_a_hundred_commits_unless_told_otherwise() {
 #[test]
 fn a_log_line_is_the_commit_its_time_author_items_and_subject() {
     let id = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+    let ada = Author::new("Ada");
     let cases = [
         (
-            (0, "Ada", "ada@example.com", 1, "sync"),
+            (0, Some(ada.clone().email("ada@example.com")), 1, "sync"),
             format!("{id}\t1970-01-01 00:00:00 UTC\tAda <ada@example.com>\t1 item\tsync"),
         ),
         (
             // Only the first line of a message; the millisecond part dropped
-            (1_781_609_045_999, "Ada", "a@b", 3, "sync\n\nbody"),
+            (
+                1_781_609_045_999,
+                Some(ada.clone().email("a@b")),
+                3,
+                "sync\n\nbody",
+            ),
             format!("{id}\t2026-06-16 11:24:05 UTC\tAda <a@b>\t3 items\tsync"),
         ),
         (
-            (0, "", "", 0, ""),
-            format!("{id}\t1970-01-01 00:00:00 UTC\t <>\t0 items\t"),
+            // A name with no email (a name-only database)
+            (0, Some(ada), 2, "sync"),
+            format!("{id}\t1970-01-01 00:00:00 UTC\tAda\t2 items\tsync"),
+        ),
+        (
+            // A sync from a clone with no git user
+            (0, None, 0, ""),
+            format!("{id}\t1970-01-01 00:00:00 UTC\tunknown\t0 items\t"),
         ),
         (
             // A remote's control characters can't reach the terminal as they are
-            (0, "A\u{1b}[2J", "a\tb", 2, "x\u{7}\ry"),
+            (
+                0,
+                Some(Author::new("A\u{1b}[2J").email("a\tb")),
+                2,
+                "x\u{7}\ry",
+            ),
             format!("{id}\t1970-01-01 00:00:00 UTC\tA\\u{{1b}}[2J <a\\tb>\t2 items\tx\\u{{7}}\\ry"),
         ),
     ];
-    for ((time, author, email, items, message), want) in cases {
-        assert_eq!(log_line(id, time, author, email, items, message), want);
+    for ((time, author, items, message), want) in cases {
+        assert_eq!(log_line(id, time, author.as_ref(), items, message), want);
     }
 }
 

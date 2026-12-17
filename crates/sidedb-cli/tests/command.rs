@@ -71,8 +71,8 @@ impl Scratch {
         path
     }
 
-    /// A repository with no remote, with an identity of its own: the command's sync commits as git's configuration
-    /// says, and a machine running the tests may have none.
+    /// A repository with no remote, with a git user of its own: the command records it as the author of each item it
+    /// writes.
     fn solo_dir(&self, name: &str) -> PathBuf {
         let path = self.0.join(name);
         std::fs::create_dir_all(&path).unwrap();
@@ -129,7 +129,6 @@ fn sync(clone: &Path, name: &str, message: &str) -> Store {
     let mut store = app(clone, name);
     let mut transport = GitTransport::for_database(clone, name)
         .unwrap()
-        .with_author("Ada", "ada@example.com")
         .with_message(message);
     store.sync(&mut transport).unwrap();
     store

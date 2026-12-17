@@ -65,6 +65,11 @@ From the repository root:
 - **Unit or integration.** A unit test tests its unit alone: what it integrates with (git, the clock, the file system
   beyond a folder of its own, a process, the network) is replaced by a fake behind a trait that names something real.
   A test through real git, a real SQLite file shared by processes, or timing is an integration test, in `tests/`.
+- **A clean machine, wherever the tests run:** `cargo make` runs every test with no system or global git config
+  (`GIT_CONFIG_NOSYSTEM`, and `GIT_CONFIG_GLOBAL` set to the empty `tests/global.gitconfig`): no git user, no
+  credential helper, no line-ending conversion. What a test needs (a git user for its own commit, a hostile setting)
+  it sets in its own repository, so a test never passes only on the developer's machine. The suites run with
+  `--no-fail-fast`, so one failure doesn't hide another.
 - **Coverage counts unit tests only:** a line only an integration test, a doctest, a property test or the fuzzer runs
   is uncovered. Unit coverage stays close
   to 100%: `cargo make coverage` (cargo-llvm-cov, and the toolchain's `llvm-tools`) lists the lines no unit test runs

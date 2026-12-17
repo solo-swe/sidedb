@@ -145,8 +145,7 @@ fn main() -> anyhow::Result<()> {
                 store.trim(id);
             }
             let data_ref = format!("refs/sidedb-compose/{}", cli.case);
-            let mut transport = GitTransport::new(&clone, &cli.remote, &data_ref)?
-                .with_author("sidedb compose", "compose@example.invalid");
+            let mut transport = GitTransport::new(&clone, &cli.remote, &data_ref)?;
             let limits = if no_ttl {
                 SyncLimits {
                     replica_ttl: Duration::ZERO,

@@ -100,6 +100,94 @@ fn documents_are_stored_byte_for_byte_whatever_the_clones_conversions() {
 }
 
 #[test]
+fn a_sync_runs_none_of_the_clones_hooks_and_is_committed_by_sidedb() {
+    let scratch = Scratch::new("hooks");
+    let bare = scratch.bare("remote.git");
+    let clone = scratch.clone_dir("a");
+    // A hook that refuses every push, as a project's may refuse pushes it doesn't expect
+    let hook = clone.join(".git/hooks/pre-push");
+    std::fs::write(&hook, "#!/bin/sh\necho refused by the hook >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut a = scratch.store("a");
+    let id = a.put(Change::create("task").set("title", "T")).unwrap();
+    assert_eq!(a.sync(&mut transport(&clone, &bare)).unwrap().pushed, [id]);
+    // The clone has no git user: committed by sidedb, and authored by it too
+    let by = |bare: &std::path::Path| {
+        git(
+            bare,
+            &["log", "-1", "--format=%an <%ae>|%cn <%ce>", DATA_REF],
+        )
+        .trim()
+        .to_owned()
+    };
+    assert_eq!(
+        by(&bare),
+        "sidedb <sidedb@sidedb.invalid>|sidedb <sidedb@sidedb.invalid>"
+    );
+    // Once it has one, authored by its git user, and still committed by sidedb
+    git(&clone, &["config", "user.name", "Ada"]);
+    git(&clone, &["config", "user.email", "ada@example.com"]);
+    a.put(Change::update(id).set("title", "T2")).unwrap();
+    a.sync(&mut transport(&clone, &bare)).unwrap();
+    assert_eq!(
+        by(&bare),
+        "Ada <ada@example.com>|sidedb <sidedb@sidedb.invalid>"
+    );
+    // The hook is there and runs for any other push: of the same commit, which the clone wrote
+    let commit = git(&bare, &["rev-parse", DATA_REF]);
+    let refused = std::process::Command::new("git")
+        .current_dir(&clone)
+        .args([
+            "push",
+            bare.to_str().unwrap(),
+            &format!("{}:refs/other", commit.trim()),
+        ])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && said.contains("refused by the hook"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_remote_asking_for_credentials_fails_the_sync_without_prompting() {
+    use std::io::{Read, Write};
+    // A server that asks every request for credentials
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"sidedb\"\r\n\
+                  Content-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    let scratch = Scratch::new("credentials");
+    let clone = scratch.clone_dir("a");
+    let mut a = scratch.store("a");
+    a.put(Change::create("task").set("title", "T")).unwrap();
+    let remote = format!("http://{address}/remote.git");
+    let mut transport = GitTransport::new(&clone, &remote, DATA_REF).unwrap();
+    // It fails at once, saying why, instead of waiting at the terminal for a user name
+    match a.sync(&mut transport) {
+        Err(sidedb::Error::Transport(TransportError::Git { stderr, .. })) => {
+            assert!(stderr.contains("terminal prompts disabled"), "{stderr}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn a_store_opened_in_a_repository_is_kept_out_of_the_working_tree_one_per_name() {
     let scratch = Scratch::new("in-repository");
     let clone = scratch.clone_dir("clone");
@@ -134,9 +222,20 @@ fn a_store_opened_in_a_repository_is_kept_out_of_the_working_tree_one_per_name()
     let again = sidedb::Store::open_in_repository(&deeper, "tasks", common::schema()).unwrap();
     assert!(again.get(id).unwrap().is_some());
     drop(again);
+    // The test's own commit, for the worktree: its git user given here, as the clone has none
     git(
         &clone,
-        &["commit", "--allow-empty", "--quiet", "-m", "first"],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "--allow-empty",
+            "--quiet",
+            "-m",
+            "first",
+        ],
     );
     let worktree = scratch.0.join("worktree");
     git(
@@ -172,9 +271,7 @@ fn a_database_syncs_by_its_name_through_origin_or_the_remote_git_config_names() 
         store
             .put(Change::create("task").set("title", "by name"))
             .unwrap();
-        let mut transport = GitTransport::for_database(clone, "tasks")
-            .unwrap()
-            .with_author("sidedb test", "test@example.invalid");
+        let mut transport = GitTransport::for_database(clone, "tasks").unwrap();
         store.sync(&mut transport).unwrap();
     };
     sync(&a);

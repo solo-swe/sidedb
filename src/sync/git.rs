@@ -51,6 +51,10 @@ mod repository;
 
 pub use repository::{DataCommit, GitDatabase, GitRepository, PastState, RefSource};
 
+/// sidedb's own identity (design §3.2): every data commit's committer, the same on every machine, so a sync needs no
+/// git user; and its author when the clone has no git user, which [`DataCommit::author`] reads back as none.
+pub(crate) const DATA_COMMIT_IDENTITY: (&str, &str) = ("sidedb", "sidedb@sidedb.invalid");
+
 /// One ref of a remote, through a clone.
 #[derive(Debug)]
 pub struct GitTransport {
@@ -59,7 +63,9 @@ pub struct GitTransport {
     data_ref: String,
     tracking_ref: String,
     git_dir: PathBuf,
-    author: Option<(String, String)>,
+    /// The database it syncs, when it was opened by the database's name: whose `sidedb.<name>.author` its commits'
+    /// author follows.
+    database: Option<String>,
     message: String,
     /// Blob ID → the version its document's header names.
     versions: HashMap<String, Version>,
@@ -126,7 +132,7 @@ impl GitTransport {
             data_ref,
             tracking_ref,
             git_dir,
-            author: None,
+            database: None,
             message: "sidedb sync".into(),
             versions: HashMap::new(),
             versions_changed: false,
@@ -150,14 +156,11 @@ impl GitTransport {
         name: &str,
     ) -> Result<Self, TransportError> {
         let remote = database_remote(&*git, name)?;
-        Self::with_git(git, remote, database_ref(name))
+        Ok(Self::with_git(git, remote, database_ref(name))?.of_database(name))
     }
 
-    /// The author and committer of its commits: the person the application runs for. Without it, git's own
-    /// configuration decides.
-    #[must_use]
-    pub fn with_author(mut self, name: impl Into<String>, email: impl Into<String>) -> Self {
-        self.author = Some((name.into(), email.into()));
+    fn of_database(mut self, name: &str) -> Self {
+        self.database = Some(name.to_owned());
         self
     }
 
@@ -644,21 +647,27 @@ impl GitTransport {
         if let Some(parent) = &self.listed_commit {
             commit_args.extend(["-p", parent.as_str()]);
         }
-        let author_env: Vec<(&str, &std::ffi::OsStr)> = match &self.author {
-            Some((name, email)) => vec![
-                ("GIT_AUTHOR_NAME", name.as_ref()),
-                ("GIT_AUTHOR_EMAIL", email.as_ref()),
-                ("GIT_COMMITTER_NAME", name.as_ref()),
-                ("GIT_COMMITTER_EMAIL", email.as_ref()),
-            ],
-            None => Vec::new(),
+        // Committed by sidedb, so a sync needs no git user; authored by the clone's git user when it has one, as its
+        // writes to items are (without the email where the database is name-only), and by sidedb otherwise
+        let (sidedb, sidedb_email) = DATA_COMMIT_IDENTITY;
+        let (author, author_email) = match clone_author(&*self.git, self.database.as_deref())? {
+            Some(author) => (author.name, author.email.unwrap_or_default()),
+            None => (sidedb.to_owned(), sidedb_email.to_owned()),
         };
-        let commit = text(&self.git_with(&commit_args, None, &author_env)?);
+        let identity: [(&str, &std::ffi::OsStr); 4] = [
+            ("GIT_AUTHOR_NAME", author.as_ref()),
+            ("GIT_AUTHOR_EMAIL", author_email.as_ref()),
+            ("GIT_COMMITTER_NAME", sidedb.as_ref()),
+            ("GIT_COMMITTER_EMAIL", sidedb_email.as_ref()),
+        ];
+        let commit = text(&self.git_with(&commit_args, None, &identity)?);
 
+        // `--no-verify`: the clone's own hooks are for its branches; sidedb's data ref is internal to it
         let push = self.git.run(
             &[
                 "push",
                 "--porcelain",
+                "--no-verify",
                 "--",
                 &self.remote,
                 &format!("{commit}:{}", self.data_ref),
@@ -745,7 +754,7 @@ impl DatabaseSync {
             None,
             &[],
         )?);
-        let transport = GitTransport::with_git(git, remote, database_ref(name))?;
+        let transport = GitTransport::with_git(git, remote, database_ref(name))?.of_database(name);
         Ok(if mode == "manual" {
             Self::Manual(transport)
         } else {
@@ -756,8 +765,13 @@ impl DatabaseSync {
 
 /// Who the clone's writes to the database `name` are by (SDB-39): git's `user.name` and `user.email`, as git's
 /// configuration gives them (the clone's, the user's, the system's); the name alone when `sidedb.<name>.author` is
-/// `name-only`. `None` without a name: git refuses to commit without one too.
+/// `name-only`. `None` without a name, as git takes no author without one.
 pub(crate) fn database_author(git: &dyn Git, name: &str) -> Result<Option<Author>, TransportError> {
+    clone_author(git, Some(name))
+}
+
+/// The clone's git user, as [`database_author`] reads it for `database`; with no database, the name and email both.
+fn clone_author(git: &dyn Git, database: Option<&str>) -> Result<Option<Author>, TransportError> {
     let read = |key: &str| -> Result<String, TransportError> {
         Ok(text(&checked(
             git,
@@ -771,7 +785,9 @@ pub(crate) fn database_author(git: &dyn Git, name: &str) -> Result<Option<Author
         return Ok(None);
     }
     let author = Author::new(user);
-    if read(&format!("sidedb.{name}.author"))? == "name-only" {
+    if let Some(name) = database
+        && read(&format!("sidedb.{name}.author"))? == "name-only"
+    {
         return Ok(Some(author));
     }
     Ok(Some(author.email(read("user.email")?)))

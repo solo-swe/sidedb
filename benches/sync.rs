@@ -41,9 +41,8 @@ fn replica(dir: &Path, name: &str, bare: &Path) -> (Store, GitTransport) {
     let clone = dir.join(name);
     git_init(&clone, false);
     let store = Store::open(dir.join(format!("store-{name}")), schema).unwrap();
-    let transport = GitTransport::new(&clone, bare.to_str().unwrap(), "refs/sidedb-bench/data")
-        .unwrap()
-        .with_author("sidedb bench", "bench@example.invalid");
+    let transport =
+        GitTransport::new(&clone, bare.to_str().unwrap(), "refs/sidedb-bench/data").unwrap();
     (store, transport)
 }
 

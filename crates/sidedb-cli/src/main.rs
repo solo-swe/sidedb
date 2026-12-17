@@ -215,8 +215,7 @@ fn run(folder: &Path, command: Command, out: &mut dyn Write) -> anyhow::Result<E
                 let line = log_line(
                     &commit.id,
                     commit.time,
-                    &commit.author,
-                    &commit.email,
+                    commit.author.as_ref(),
                     commit.items.len(),
                     &commit.message,
                 );
@@ -433,15 +432,17 @@ fn items(count: usize) -> String {
     format!("{count} item{}", if count == 1 { "" } else { "s" })
 }
 
-/// One line of `log`, separated by tabs: the commit's ID, its time in UTC, its author, how many items it changed and
-/// its message's first line. What the remote wrote is printed with its control characters escaped, so a message can't
-/// drive the terminal.
-fn log_line(id: &str, time: i64, author: &str, email: &str, items: usize, message: &str) -> String {
+/// One line of `log`, separated by tabs: the commit's ID, its time in UTC, its author (`unknown` for a sync from a clone
+/// with no git user), how many items it changed and its message's first line. What the remote wrote is printed with its
+/// control characters escaped, so a message can't drive the terminal.
+fn log_line(id: &str, time: i64, author: Option<&Author>, items: usize, message: &str) -> String {
     format!(
-        "{id}\t{}\t{} <{}>\t{items} item{}\t{}",
+        "{id}\t{}\t{}\t{items} item{}\t{}",
         utc(time),
-        escaped(author),
-        escaped(email),
+        author.map_or_else(
+            || "unknown".to_owned(),
+            |author| escaped(&author.to_string())
+        ),
         if items == 1 { "" } else { "s" },
         escaped(message.lines().next().unwrap_or_default())
     )

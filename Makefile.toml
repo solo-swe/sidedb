@@ -43,7 +43,16 @@ args = ["clippy", "--all-targets", "--", "-D", "warnings"]
 [tasks.test]
 description = "Run the unit and the integration tests, and report each suite's time against its budget"
 clear = true # cargo-make's own test task would run every test again
-dependencies = ["unit", "integration"]
+# Both suites run whatever the first one does, and the task fails after them: one failure never hides another
+dependencies = ["build-tests"]
+script_runner = "@duckscript"
+script = '''
+unit = exec --get-exit-code cargo make --no-workspace unit
+integration = exec --get-exit-code cargo make --no-workspace integration
+if not eq "${unit}${integration}" "00"
+    trigger_error "tests failed: the unit suite exited with ${unit}, the integration suite with ${integration}"
+end
+'''
 
 [tasks.build-tests]
 description = "Build every test, so the suites' times leave the build out"
@@ -56,7 +65,7 @@ dependencies = ["build-tests"]
 script_runner = "@duckscript"
 script = '''
 start = current_time
-exec --fail-on-error cargo test --workspace --lib --bins --examples --quiet
+exec --fail-on-error cargo test --workspace --lib --bins --examples --quiet --no-fail-fast
 end = current_time
 took = calc ${end} - ${start}
 echo "unit tests: ${took} ms of ${UNIT_BUDGET_MS}"
@@ -75,8 +84,8 @@ dependencies = ["build-tests"]
 script_runner = "@duckscript"
 script = '''
 start = current_time
-exec --fail-on-error cargo test --workspace --test * --quiet
-exec --fail-on-error cargo test --workspace --doc --quiet
+exec --fail-on-error cargo test --workspace --test * --quiet --no-fail-fast
+exec --fail-on-error cargo test --workspace --doc --quiet --no-fail-fast
 end = current_time
 took = calc ${end} - ${start}
 echo "integration tests: ${took} ms of ${INTEGRATION_BUDGET_MS}"
@@ -145,6 +154,11 @@ UNIT_BUDGET_MS = { value = "1500", condition = { env_not_set = ["UNIT_BUDGET_MS"
 INTEGRATION_BUDGET_MS = { value = "10000", condition = { env_not_set = ["INTEGRATION_BUDGET_MS"] } }
 BUDGET_STRICT = { value = "0", condition = { env_not_set = ["BUDGET_STRICT"] } }
 COVERAGE_MIN_LINES = { value = "99", condition = { env_not_set = ["COVERAGE_MIN_LINES"] } }
+# The tests run git as on a clean machine, wherever they run: no system or global git config, so no git user, no
+# credential helper and no line-ending conversion unless a test sets one in its own repository. A test that passes
+# only with the developer's own git config fails here, not first in CI
+GIT_CONFIG_NOSYSTEM = "1"
+GIT_CONFIG_GLOBAL = "${CARGO_MAKE_WORKING_DIRECTORY}/tests/global.gitconfig"
 
 [tasks.fuzz-import-document]
 description = "Fuzz the import of one document, seeded with the encoding fixtures"

@@ -360,9 +360,15 @@ fails (offline, rejected) leaves the replica as it was, and the next one picks u
     run three replicas pushing at once through a git server.
   - `store.json` is written on every push. One of a later format or another fan-out is neither read nor written:
     the sync fails, saying to upgrade.
-- **Who:** a commit's author is the person the application runs for (`with_author`), and its message is the
-  application's (`with_message`), never item text.
-- **The git command line,** not a library: no new dependency, and the user's own git configuration and credentials.
+- **Who:** every data commit's committer is sidedb's own identity, `sidedb <sidedb@sidedb.invalid>`, the same on
+  every machine, so a sync needs no git user. Its author is who synced: the clone's git user, read as each item's
+  author is (§2.1: the name alone where the database is `name-only`), read again at each commit; with no git user,
+  sidedb's identity, which `sidedb log` shows as `unknown`. Who wrote an item stays the item's own record. Its message
+  is the application's (`with_message`), never item text.
+- **The git command line,** not a library: no new dependency, and the user's own remotes and credentials. What a
+  clone's git config could change in sidedb's own work is pinned (§5): blobs are stored with `--no-filters`, the push
+  runs none of the clone's hooks (`--no-verify`), and git never asks at the terminal (`GIT_TERMINAL_PROMPT=0`): a
+  credential git lacks fails the sync, and a credential helper still answers.
 
 **Measured** (S10, on Linux with a local bare remote, 1,000 items; `cargo bench --bench sync` measures it again):
 
@@ -941,7 +947,9 @@ names a point and keeps it alive (a forced rewrite of the remote ref would other
   sync (§4.4). Both write nothing, like the rest of the command.
 
 *As built (SDB-32):*
-- **`DataCommit`** has `id`, `time` (milliseconds, from the commit time), `author`, `email`, `message` and `items`.
+- **`DataCommit`** has `id`, `time` (milliseconds, from the commit time), `author`, `message` and `items`. `author`
+  is an `Option<Author>`: `None` for a commit authored by sidedb's own identity (a clone with no git user, §3.2) or
+  by an empty name; an empty email is none. `sidedb log` prints `unknown` for `None`.
 - **`log`'s `git log`** passes `--root`, `--no-renames`, `--no-relative`, `--no-follow` and `--no-show-signature`, so
   no configuration changes what it prints. Each field is cut at its NUL, so a message's bytes can't pass for a field.
 - **A `rev` of 4 to 64 hex digits is a commit ID.** Anything else is a tag name, which reaches git only as
@@ -1076,6 +1084,13 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
 - **git runs with fixed arguments,** never with item text: an item ID, a blob ID or a ref name the application gave
   (checked with `git check-ref-format`, and refused under `refs/heads/` or `refs/tags/`), always after `--` where git
   takes one. Its errors carry git's stderr, never item text.
+- **The clone's git config doesn't reach sidedb's own work** (§3.2): data commits are committed by sidedb's fixed
+  identity, so no git user is needed; the git user, when there is one, is only the author, as the clone's own commits
+  name it; blobs are stored byte for byte (`--no-filters`), whatever conversions or
+  filters the config asks for; the clone's hooks don't run on sidedb's push (`--no-verify`), so a hook can't refuse
+  or slow a sync; and git never waits at the terminal (`GIT_TERMINAL_PROMPT=0`). Remotes and credentials stay the
+  user's. The git integration tests run each with a hostile config, and every test runs git with no system or global
+  config (`Makefile.toml`), as on a clean machine.
 - **The `sidedb` command** (SDB-21) reads the remote's refs, all of them, not only an application's own. A ref name
   from `git ls-remote` is the remote's: one that isn't under `refs/` with only letters, digits, `-`, `_`, `.` and `/`
   (no `..`, `//`, or trailing `/` or `.lock`) is ignored, and the names kept reach git on stdin, never as arguments.

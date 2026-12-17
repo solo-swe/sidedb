@@ -692,9 +692,42 @@ fn a_log_lists_each_commit_newest_first_with_the_items_it_changed() {
         ]
     );
     assert_eq!(
-        (commits[0].author.as_str(), commits[0].email.as_str()),
-        ("Ada Lovelace", "ada@example.com")
+        commits[0].author,
+        Some(Author::new("Ada Lovelace").email("ada@example.com"))
     );
+}
+
+#[test]
+fn a_commit_by_sidedbs_own_identity_or_by_no_one_has_no_author() {
+    let git = ScriptedGit::default();
+    let database = one_database(&git, &[]);
+    let commit = |id: &str, name: &str, email: &str| {
+        format!("{id}\0{}\0{name}\0{email}\0sync\n\0", 1_800_000_000).into_bytes()
+    };
+    let cases = [
+        // A clone with no git user: sidedb authored it
+        ("sidedb", "sidedb@sidedb.invalid", None),
+        // A name-only database: the name alone
+        ("Ada", "", Some(Author::new("Ada"))),
+        // sidedb's name with another email is someone's
+        (
+            "sidedb",
+            "ada@example.com",
+            Some(Author::new("sidedb").email("ada@example.com")),
+        ),
+        // A commit another tool wrote with no name names no one
+        ("", "ada@example.com", None),
+    ];
+    let mut out = Vec::new();
+    for (name, email, _) in &cases {
+        out.extend(commit(C1, name, email));
+    }
+    expect_log(&git, C1, 100, Answer::Prints(out));
+    let commits = remote(&git).log(&database, 100).unwrap();
+    git.assert_done();
+    let authors: Vec<_> = commits.into_iter().map(|c| c.author).collect();
+    let want: Vec<_> = cases.into_iter().map(|(_, _, author)| author).collect();
+    assert_eq!(authors, want);
 }
 
 #[test]
@@ -771,8 +804,8 @@ fn a_message_is_read_up_to_its_nul_whatever_it_holds() {
     assert_eq!(commits[0].message, message.trim_end_matches('\n'));
     assert_eq!(commits[0].items, [id]);
     assert_eq!(
-        (commits[1].time, commits[1].author.as_str()),
-        (-5_000, "\u{fffd}")
+        (commits[1].time, commits[1].author.clone()),
+        (-5_000, Some(Author::new("\u{fffd}").email("e")))
     );
 }
 

@@ -6,12 +6,13 @@ use std::io::Write;
 use loro::LoroDoc;
 
 use super::{
-    Git, GitOutput, StoreJson, TreeListing, cat_blobs, checked, fnv1a, item_of_path, text,
+    DATA_COMMIT_IDENTITY, Git, GitOutput, StoreJson, TreeListing, cat_blobs, checked, fnv1a,
+    item_of_path, text,
 };
 use crate::sync::{
     Refusal, RefusedItem, RevisionRefusal, SyncLimits, TransportError, checked_document,
 };
-use crate::{Error, History, Item, ItemId, Result};
+use crate::{Author, Error, History, Item, ItemId, Result};
 
 /// How many blobs an export reads at once: with each at [`SyncLimits::document_bytes`], 256 MiB, a sync's pull limit.
 const EXPORT_BATCH: usize = 16;
@@ -77,8 +78,9 @@ pub struct DataCommit {
     pub id: String,
     /// When it was committed, in milliseconds since the Unix epoch, to the second.
     pub time: i64,
-    pub author: String,
-    pub email: String,
+    /// Who synced it: the git user of the clone it came from, `None` when that clone had none (the commit's author is
+    /// then sidedb's own) or the commit names no one.
+    pub author: Option<Author>,
     /// The application's message ([`GitTransport::with_message`](crate::GitTransport::with_message)), never item
     /// text, without its trailing newlines.
     pub message: String,
@@ -554,8 +556,10 @@ fn parse_log(stdout: &[u8]) -> Result<Vec<DataCommit>, TransportError> {
         let time: i64 = log_field(&mut rest, "time")?
             .parse()
             .map_err(|_| unreadable_log("a time that isn't a number"))?;
-        let author = log_field(&mut rest, "author")?;
+        let name = log_field(&mut rest, "author")?;
         let email = log_field(&mut rest, "email")?;
+        let author = (!name.is_empty() && (name.as_str(), email.as_str()) != DATA_COMMIT_IDENTITY)
+            .then(|| Author::new(name).email(email));
         let message = log_field(&mut rest, "message")?
             .trim_end_matches('\n')
             .to_owned();
@@ -573,7 +577,6 @@ fn parse_log(stdout: &[u8]) -> Result<Vec<DataCommit>, TransportError> {
             id,
             time: time.saturating_mul(1000),
             author,
-            email,
             message,
             items: items.into_iter().collect(),
         });

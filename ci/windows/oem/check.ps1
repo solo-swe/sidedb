@@ -22,8 +22,5 @@ foreach ($tool in @(@('cargo-make', 'cargo-make'), @('cargo-deny', 'cargo-deny')
         if ($LASTEXITCODE -ne 0) { throw "installing $($tool[0]) failed" }
     }
 }
-git config --global user.name 'sidedb windows check'
-git config --global user.email 'windows@example.invalid'
-
 cargo make check
 exit $LASTEXITCODE

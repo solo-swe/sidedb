@@ -26,6 +26,9 @@ impl Git for GitCommandLine {
         command
             .current_dir(&self.repo)
             .env("LC_ALL", "C")
+            // A credential git lacks fails the command, never asks: a sync may run with no one at the terminal. A
+            // credential helper still answers
+            .env("GIT_TERMINAL_PROMPT", "0")
             .args(args)
             .stdin(if input.is_some() {
                 Stdio::piped()

@@ -58,13 +58,11 @@ impl Scratch {
         path
     }
 
-    /// A repository with a git user of its own: a test commits in it, and a machine such as a CI runner may have none
+    /// A repository with no git user, as on a machine that has none: a sync needs none
     pub fn clone_dir(&self, name: &str) -> PathBuf {
         let path = self.0.join(name);
         std::fs::create_dir_all(&path).unwrap();
         git(&path, &["init", "--quiet"]);
-        git(&path, &["config", "user.name", "Ada"]);
-        git(&path, &["config", "user.email", "ada@example.com"]);
         path
     }
 
@@ -80,7 +78,5 @@ impl Drop for Scratch {
 }
 
 pub fn transport(clone: &Path, remote: &Path) -> GitTransport {
-    GitTransport::new(clone, remote.to_str().unwrap(), DATA_REF)
-        .unwrap()
-        .with_author("sidedb test", "test@example.invalid")
+    GitTransport::new(clone, remote.to_str().unwrap(), DATA_REF).unwrap()
 }

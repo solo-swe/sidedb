@@ -1,0 +1,2 @@
+# The global git config the tests run under (Makefile.toml's GIT_CONFIG_GLOBAL): empty, as on a clean machine.
+# Whatever a test needs, it sets in its own repository.

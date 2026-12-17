@@ -96,8 +96,9 @@ file's forms, and examples).
 
   A field it can't tell, because the database trimmed the history before that change, is `?`.
 - `sidedb log [--db <name>] [--limit N]` lists the commits the database's syncs shared, newest first (100 by
-  default), as the clone's last sync left them: a line per push, with its commit ID, its time in UTC, its author, how
-  many items it changed and its message's first line. Other replicas wrote it, so control characters are printed
+  default), as the clone's last sync left them: a line per push, with its commit ID, its time in UTC, its author (the
+  git user of the clone that synced, or `unknown` when it had none), how many items it changed and its message's
+  first line. Other replicas wrote it, so control characters are printed
   escaped.
 - `sidedb export --json --at <commit or tag>` prints the items as they were at one of those commits. A commit ID (hex
   digits, abbreviated or not) must be in the database's shared history. A tag in the clone may name any commit whose
