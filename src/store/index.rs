@@ -22,8 +22,9 @@ use crate::{
 };
 
 /// The index's own format: a change to its tables or to what it stores bumps it, and every index is rebuilt.
-/// 5 added `item_index.version`; 6, who created each item and who last updated it, and when (SDB-39).
-const INDEX_FORMAT: u32 = 6;
+/// 5 added `item_index.version`; 6, who created each item and who last updated it, and when (SDB-39); 7, an event's
+/// group, and `what` renamed `subject` (SDB-47).
+const INDEX_FORMAT: u32 = 7;
 
 const TABLES: &str = "
     CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -70,12 +71,14 @@ const TABLES: &str = "
         time INTEGER NOT NULL,
         kind TEXT NOT NULL,
         actor TEXT,
-        what TEXT NOT NULL
+        subject TEXT NOT NULL,
+        group_name TEXT
     ) STRICT;
     CREATE INDEX events_time ON events (time);
     CREATE INDEX events_item ON events (item, time);
     CREATE INDEX events_kind ON events (kind, time);
     CREATE INDEX events_actor ON events (actor, time);
+    CREATE INDEX events_group ON events (group_name, time);
 ";
 
 const DROP: &str = "
@@ -303,7 +306,7 @@ pub(crate) fn write_derived(
         }
     }
     let mut insert = tx.prepare_cached(
-        "INSERT INTO events (item, time, kind, actor, what) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO events (item, time, kind, actor, subject, group_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     for event in &derived.events {
         insert.execute(params![
@@ -311,7 +314,8 @@ pub(crate) fn write_derived(
             event.time,
             event.kind,
             event.actor,
-            event.what
+            event.subject,
+            event.group
         ])?;
     }
     Ok(())
@@ -370,6 +374,10 @@ fn event_conditions(query: &EventQuery) -> (String, Vec<SqlValue>) {
         wheres.push("actor = ?".to_owned());
         args.push(SqlValue::Text(actor.clone()));
     }
+    if let Some(group) = &query.group {
+        wheres.push("group_name = ?".to_owned());
+        args.push(SqlValue::Text(group.clone()));
+    }
     let sql = if wheres.is_empty() {
         String::new()
     } else {
@@ -381,7 +389,7 @@ fn event_conditions(query: &EventQuery) -> (String, Vec<SqlValue>) {
 fn events_statement(query: &EventQuery) -> (String, Vec<SqlValue>) {
     let (wheres, args) = event_conditions(query);
     let sql = format!(
-        "SELECT item, time, kind, actor, what FROM events{wheres} ORDER BY time, item, seq"
+        "SELECT item, time, kind, actor, subject, group_name FROM events{wheres} ORDER BY time, item, seq"
     );
     (sql, args)
 }
@@ -396,7 +404,8 @@ pub(crate) fn events(conn: &Connection, query: &EventQuery) -> Result<Vec<(ItemI
                 time: r.get(1)?,
                 kind: r.get(2)?,
                 actor: r.get(3)?,
-                what: r.get(4)?,
+                subject: r.get(4)?,
+                group: r.get(5)?,
             },
         ))
     })?;
@@ -410,18 +419,28 @@ pub(crate) fn events(conn: &Connection, query: &EventQuery) -> Result<Vec<(ItemI
     Ok(events)
 }
 
+/// The start of a time's bucket, the multiple of the width ?1 at or below it, for negative times too. Nothing in it
+/// overflows where that start is an `i64`: a remainder is never added to the width. A bucket that would start before
+/// the earliest `i64` (a time near it, a width past half the range) starts there: SQLite's overflow gives a REAL, which
+/// `CAST` brings back to the earliest integer.
+const BUCKET: &str =
+    "CAST(CASE WHEN time % ?1 < 0 THEN time - time % ?1 - ?1 ELSE time - time % ?1 END AS INTEGER)";
+
+/// The width [`BUCKET`] reads, ahead of the conditions' arguments. SQLite numbers each bare `?` of the conditions one
+/// past the largest before it, so they are ?2, ?3, …
+fn with_bucket_args(width: i64, mut args: Vec<SqlValue>) -> Vec<SqlValue> {
+    args.insert(0, SqlValue::Integer(width));
+    args
+}
+
 /// How many events fall in each bucket of `width`: buckets start at multiples of `width`, and only those with events
 /// are given, in time order.
 fn event_counts_statement(query: &EventQuery, width: i64) -> (String, Vec<SqlValue>) {
-    let (wheres, mut args) = event_conditions(query);
-    // The start of a time's bucket, rounded down for negative times too. ?1 is the width: SQLite numbers each bare ?
-    // of the conditions one past the largest before it, so they are ?2, ?3, …
+    let (wheres, args) = event_conditions(query);
     let sql = format!(
-        "SELECT time - (((time % ?1) + ?1) % ?1) AS bucket, count(*) FROM events{wheres}
-         GROUP BY bucket ORDER BY bucket"
+        "SELECT {BUCKET} AS bucket, count(*) FROM events{wheres} GROUP BY bucket ORDER BY bucket"
     );
-    args.insert(0, SqlValue::Integer(width));
-    (sql, args)
+    (sql, with_bucket_args(width, args))
 }
 
 pub(crate) fn event_counts(
@@ -438,6 +457,44 @@ pub(crate) fn event_counts(
     for row in rows {
         let (bucket, count) = row?;
         counts.push((bucket, u64::try_from(count).unwrap_or(0)));
+    }
+    Ok(counts)
+}
+
+/// [`event_counts_statement`] for each group: the events with none are left out, and the rows are in group order,
+/// then time order.
+fn event_counts_by_group_statement(query: &EventQuery, width: i64) -> (String, Vec<SqlValue>) {
+    let (wheres, args) = event_conditions(query);
+    let grouped = if wheres.is_empty() {
+        " WHERE group_name IS NOT NULL".to_owned()
+    } else {
+        format!("{wheres} AND group_name IS NOT NULL")
+    };
+    let sql = format!(
+        "SELECT group_name, {BUCKET} AS bucket, count(*) FROM events{grouped}
+         GROUP BY group_name, bucket ORDER BY group_name, bucket"
+    );
+    (sql, with_bucket_args(width, args))
+}
+
+pub(crate) fn event_counts_by_group(
+    conn: &Connection,
+    query: &EventQuery,
+    width: i64,
+) -> Result<Vec<(String, i64, u64)>> {
+    let (sql, args) = event_counts_by_group_statement(query, width);
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut counts = Vec::new();
+    for row in rows {
+        let (group, bucket, count) = row?;
+        counts.push((group, bucket, u64::try_from(count).unwrap_or(0)));
     }
     Ok(counts)
 }

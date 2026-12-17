@@ -154,8 +154,8 @@ pub struct KindSchema {
 }
 
 /// An event sidedb derives for an item (ADR-005): when `when`, a CEL expression, is true, an event at `time`, an
-/// integer expression, with `what` and `actor` when they give strings. The [derived data guide] says what an
-/// expression reads, and has every function it may call.
+/// integer expression, with `subject`, `group` and `actor` when they give strings. The [derived data guide] says what
+/// an expression reads, and has every function it may call.
 ///
 /// [derived data guide]: https://github.com/solo-swe/sidedb/blob/main/docs/SideDBDerivedDataGuide.md
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,7 +164,9 @@ pub struct EventRule {
     pub(crate) when: String,
     pub(crate) time: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) what: Option<String>,
+    pub(crate) subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) actor: Option<String>,
 }
@@ -175,15 +177,23 @@ impl EventRule {
         Self {
             when: when.into(),
             time: time.into(),
-            what: None,
+            subject: None,
+            group: None,
             actor: None,
         }
     }
 
-    /// What happened, as the event's text.
+    /// The event's text, as a timeline shows it (the item's title).
     #[must_use]
-    pub fn what(mut self, what: impl Into<String>) -> Self {
-        self.what = Some(what.into());
+    pub fn subject(mut self, subject: impl Into<String>) -> Self {
+        self.subject = Some(subject.into());
+        self
+    }
+
+    /// What the event is counted and filtered by (`item.fields.sprint`).
+    #[must_use]
+    pub fn group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
         self
     }
 
@@ -199,7 +209,8 @@ impl EventRule {
         [
             ("when", Some(&self.when)),
             ("time", Some(&self.time)),
-            ("what", self.what.as_ref()),
+            ("subject", self.subject.as_ref()),
+            ("group", self.group.as_ref()),
             ("actor", self.actor.as_ref()),
         ]
         .into_iter()

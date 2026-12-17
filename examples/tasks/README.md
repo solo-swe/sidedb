@@ -295,7 +295,7 @@ pub const COMPLETED: &str =
 Lens::new()
     .underive(TASK, "open_subtasks")
     .derive_as(TASK, "open_subtasks", OPEN_SUBTASKS)
-    .add_event(TASK, "completed", EventRule::new(COMPLETED, "item.fields.completed_at").what("item.fields.title"))
+    .add_event(TASK, "completed", EventRule::new(COMPLETED, "item.fields.completed_at").subject("item.fields.title"))
 ```
 
 An expression reads `item` (its `id`, `kind`, `deleted` and `fields`) and `neighbors`, the items one link away, each
@@ -345,7 +345,7 @@ application running. After `t complete` on the first of two subtasks of "Move ho
 $ sidedb export --json --derived 01a281c5-f85a-7655-960f-babe12e503bb 01a281c6-0a64-70ab-8ff2-b794bc97fa43
 {"sidedb_export":1,"items":[
 {"id":"01a281c5-…","kind":"task", … "title":"Move house"}, … "derived":{"fields":{"open_subtasks":1},"events":[]}},
-{"id":"01a281c6-…","kind":"task", … "title":"Book the van"}, … "derived":{"fields":{"open_subtasks":0},"events":[{"event":"completed","time":1797473573072,"what":"Book the van","actor":null}]}}
+{"id":"01a281c6-…","kind":"task", … "title":"Book the van"}, … "derived":{"fields":{"open_subtasks":0},"events":[{"event":"completed","time":1797473573072,"subject":"Book the van","group":null,"actor":null}]}}
 ]}
 ```
 

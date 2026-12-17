@@ -293,15 +293,23 @@ fn a_kinds_rules_leave_out_what_doesnt_compile_and_derive_the_rest() {
         .event(
             "planned",
             EventRule::new("!item.fields.done", "42")
-                .what("item.fields.title")
+                .subject("item.fields.title")
+                .group("'Sprint ' + string(size(item.fields.tags))")
                 .actor("'ann'"),
         )
         .event("never", EventRule::new("item.fields.done", "1"))
         .event("not_bool", EventRule::new("1", "1"))
         .event("no_time", EventRule::new("true", "'soon'"))
-        .event("odd_text", EventRule::new("true", "7").what("1").actor("2"))
+        .event(
+            "odd_text",
+            EventRule::new("true", "7")
+                .subject("1")
+                .group("item.fields.missing")
+                .actor("2"),
+        )
         .event("broken", EventRule::new("(", "1"))
-        .event("broken_what", EventRule::new("true", "1").what("("));
+        .event("broken_subject", EventRule::new("true", "1").subject("("))
+        .event("broken_group", EventRule::new("true", "1").group("("));
     let rules = KindRules::compile(&kind);
     assert!(!rules.is_empty());
     assert!(KindRules::compile(&KindSchema::new()).is_empty());
@@ -321,7 +329,10 @@ fn a_kinds_rules_leave_out_what_doesnt_compile_and_derive_the_rest() {
         derived.events,
         [
             Event::new(7, "odd_text"),
-            Event::new(42, "planned").what("Plan the trip").actor("ann"),
+            Event::new(42, "planned")
+                .subject("Plan the trip")
+                .group("Sprint 2")
+                .actor("ann"),
         ]
     );
     drop(store);
@@ -364,13 +375,14 @@ fn a_kinds_rules_read_neighbors_when_any_of_its_expressions_does() {
     assert!(!reads(
         KindSchema::new()
             .derived_as("n", "size(item.fields.tags)")
-            .event("e", EventRule::new("true", "1").what("'w'").actor("'a'"))
+            .event("e", EventRule::new("true", "1").subject("'w'").actor("'a'"))
     ));
     assert!(reads(KindSchema::new().derived_as("n", "size(neighbors)")));
     for rule in [
         EventRule::new("size(neighbors) > 0", "1"),
         EventRule::new("true", "size(neighbors)"),
-        EventRule::new("true", "1").what("string(size(neighbors))"),
+        EventRule::new("true", "1").subject("string(size(neighbors))"),
+        EventRule::new("true", "1").group("string(size(neighbors))"),
         EventRule::new("true", "1").actor("string(size(neighbors))"),
     ] {
         assert!(

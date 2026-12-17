@@ -122,7 +122,9 @@ pub(crate) enum LensOp {
         when: String,
         time: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        what: Option<String>,
+        subject: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<String>,
     },
@@ -313,7 +315,8 @@ impl Lens {
             event: event.into(),
             when: rule.when,
             time: rule.time,
-            what: rule.what,
+            subject: rule.subject,
+            group: rule.group,
             actor: rule.actor,
         })
     }
@@ -342,10 +345,11 @@ impl Lens {
                     event,
                     when,
                     time,
-                    what,
+                    subject,
+                    group,
                     actor,
                     ..
-                } => event_rule(when, time, what.as_ref(), actor.as_ref())
+                } => event_rule(when, time, subject.as_ref(), group.as_ref(), actor.as_ref())
                     .check()
                     .map_err(|reason| (at, format!("{event}: {reason}")))?,
                 _ => {}
@@ -534,12 +538,13 @@ impl VersionKinds {
                 event,
                 when,
                 time,
-                what,
+                subject,
+                group,
                 actor,
             } => self.add_event(
                 kind,
                 event,
-                event_rule(when, time, what.as_ref(), actor.as_ref()),
+                event_rule(when, time, subject.as_ref(), group.as_ref(), actor.as_ref()),
             )?,
             LensOp::DropEvent { kind, event } => {
                 if self.kind_mut(kind)?.events.remove(event).is_none() {
@@ -713,11 +718,19 @@ fn set_of<'a>(schema: &'a mut KindSchema, op: &LensOp) -> &'a mut BTreeSet<Strin
     }
 }
 
-fn event_rule(when: &str, time: &str, what: Option<&String>, actor: Option<&String>) -> EventRule {
+/// An `add_event`'s rule, from its parts.
+fn event_rule(
+    when: &str,
+    time: &str,
+    subject: Option<&String>,
+    group: Option<&String>,
+    actor: Option<&String>,
+) -> EventRule {
     EventRule {
         when: when.to_owned(),
         time: time.to_owned(),
-        what: what.cloned(),
+        subject: subject.cloned(),
+        group: group.cloned(),
         actor: actor.cloned(),
     }
 }

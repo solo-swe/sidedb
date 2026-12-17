@@ -813,7 +813,9 @@ fn every_operation_in_the_guides_table_reads_as_its_rust_builds_it() {
         Lens::new().add_event(
             "task",
             "estimated",
-            EventRule::new("has(item.fields.estimate)", "0").what("item.fields.title"),
+            EventRule::new("has(item.fields.estimate)", "0")
+                .subject("item.fields.title")
+                .group("item.fields.sprint"),
         ),
         Lens::new().drop_event("task", "estimated"),
     ];
@@ -1025,6 +1027,26 @@ fn a_store_at_the_databases_own_schema_opens_at_the_head_that_resolves() {
 }
 
 #[test]
+fn a_version_an_earlier_sidedb_wrote_with_an_events_what_doesnt_read() {
+    // Before 0.2, `subject` was `what` (SDB-47): such a version, under its own name, is unreadable, in a first
+    // version's kinds and in a lens, and so is every version after it
+    let base = first();
+    let mut versions = stored(&base);
+    let parent = base.version().unwrap().to_string();
+    for json in [
+        r#"{"kinds":{"task":{"events":{"e":{"when":"true","time":"1","what":"'w'"}}}}}"#.to_owned(),
+        format!(
+            r#"{{"parent":"{parent}","lens":[{{"op":"add_event","kind":"task","event":"e","when":"true","time":"1","what":"'w'"}}]}}"#
+        ),
+    ] {
+        versions.push((VersionId::of(json.as_bytes()).to_string(), json));
+    }
+    let chain = chain_of(&versions);
+    assert_eq!((chain.entries.len(), chain.unreadable), (1, 2));
+    assert_eq!(chain.heads(), [base.version().unwrap().clone()]);
+}
+
+#[test]
 fn derived_fields_and_events_change_by_lens_and_each_op_is_refused_for_what_it_cant_be() {
     let with = first().lens(
         Lens::new()
@@ -1096,6 +1118,14 @@ fn derived_fields_and_events_change_by_lens_and_each_op_is_refused_for_what_it_c
             Lens::new().add_event("task", "e", EventRule::new("true", "1").actor("who")),
             "e: actor: who isn't known",
         ),
+        (
+            Lens::new().add_event("task", "e", EventRule::new("true", "1").subject("(")),
+            "e: subject: ",
+        ),
+        (
+            Lens::new().add_event("task", "e", EventRule::new("true", "1").group("sprint")),
+            "e: group: sprint isn't known",
+        ),
     ] {
         let refused = after(with.clone(), lens).unwrap_err();
         assert!(
@@ -1112,15 +1142,23 @@ fn a_kinds_expressions_go_into_its_versions_json_and_back() {
         task()
             .derived("hooked")
             .derived_as("tagged", "size(item.fields.tags)")
-            .event("seen", EventRule::new("true", "1").what("'w'").actor("'a'")),
+            .event(
+                "seen",
+                EventRule::new("true", "1")
+                    .subject("'w'")
+                    .group("'g'")
+                    .actor("'a'"),
+            )
+            .event("bare", EventRule::new("false", "2")),
     );
     let (_, entry) = &declared.entries().unwrap()[0];
     let json = entry.json();
+    // A part not set isn't written
     assert!(
         json.contains(r#""derived":["hooked","summary"]"#)
             && json.contains(r#""derive":{"tagged":"size(item.fields.tags)"}"#)
             && json.contains(
-                r#""events":{"seen":{"when":"true","time":"1","what":"'w'","actor":"'a'"}}"#
+                r#""events":{"bare":{"when":"false","time":"2"},"seen":{"when":"true","time":"1","subject":"'w'","group":"'g'","actor":"'a'"}}"#
             ),
         "{json}"
     );
@@ -1139,13 +1177,18 @@ fn a_kinds_expressions_go_into_its_versions_json_and_back() {
     // A version with none of them is named as before: its JSON has neither key
     let json = first().entries().unwrap()[0].1.json();
     assert!(!json.contains(r#""derive""#) && !json.contains(r#""events""#));
-    // A part an event doesn't know is refused
-    assert!(matches!(
-        SchemaChange::from_json(
-            r#"{"kinds":{"task":{"events":{"e":{"when":"true","time":"1","why":"x"}}}}}"#
-        ),
-        Err(Error::MalformedSchema(_))
-    ));
+    // A part an event doesn't know is refused: `what` too, `subject`'s name before 0.2, with no alias
+    for part in ["why", "what"] {
+        assert!(
+            matches!(
+                SchemaChange::from_json(&format!(
+                    r#"{{"kinds":{{"task":{{"events":{{"e":{{"when":"true","time":"1","{part}":"x"}}}}}}}}}}"#
+                )),
+                Err(Error::MalformedSchema(_))
+            ),
+            "{part}"
+        );
+    }
     // An expression a forged version holds that doesn't compile derives nothing: the rest of the kind's do
     let forged = KindDecl::of(
         &KindSchema::new()

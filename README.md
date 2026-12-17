@@ -202,14 +202,14 @@ let schema = Schema::new().kind(
         .event(
             "completed",
             EventRule::new("has(item.fields.done) && item.fields.done", "item.fields.completed_at")
-                .what("item.fields.title"),
+                .subject("item.fields.title"),
         ),
 );
 let store = Store::open_in_repository(".", "myapp", schema)?;
 
 let open = store.derived(parent)?;                                 // {"open_subtasks": Int(1)}
 let finished = store.query(&Query::kind("task").eq("open_subtasks", 0))?;
-let timeline = store.events(&EventQuery::new().kind("completed"))?;  // (task, Event { time, what, … })
+let timeline = store.events(&EventQuery::new().kind("completed"))?;  // (task, Event { time, subject, … })
 ```
 
 - **What an expression reads:** `item` (its `id`, `kind`, `deleted` and `fields`, by the schema's names) and

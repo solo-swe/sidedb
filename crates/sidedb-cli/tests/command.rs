@@ -602,7 +602,7 @@ fn setschema_adds_derived_fields_that_every_store_derives_and_refuses_a_bad_expr
     let file = scratch.0.join("derive.json");
     let lens = r#"{"lens": [
         {"op": "derive", "kind": "task", "field": "length", "expression": "size(item.fields.title)"},
-        {"op": "add_event", "kind": "task", "event": "named", "when": "true", "time": "size(item.fields.title)", "what": "item.fields.title"}
+        {"op": "add_event", "kind": "task", "event": "named", "when": "true", "time": "size(item.fields.title)", "subject": "item.fields.title"}
     ]}"#;
     std::fs::write(&file, lens).unwrap();
 
@@ -645,7 +645,7 @@ fn setschema_adds_derived_fields_that_every_store_derives_and_refuses_a_bad_expr
         .add_event(
             "task",
             "named",
-            EventRule::new("true", "size(item.fields.title)").what("item.fields.title"),
+            EventRule::new("true", "size(item.fields.title)").subject("item.fields.title"),
         );
     let with_lens = Store::open_in_repository(&b, NAME, task_schema().lens(same)).unwrap();
     assert_eq!(with_lens.schema_version(), stored.schema_version());
@@ -667,7 +667,7 @@ fn setschema_adds_derived_fields_that_every_store_derives_and_refuses_a_bad_expr
     assert!(exported.status.success(), "{}", stderr(&exported));
     assert!(
         stdout(&exported).contains(
-            r#""derived":{"fields":{"length":3},"events":[{"event":"named","time":3,"what":"one","actor":null}]}"#
+            r#""derived":{"fields":{"length":3},"events":[{"event":"named","time":3,"subject":"one","group":null,"actor":null}]}"#
         ),
         "{}",
         stdout(&exported)

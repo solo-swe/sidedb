@@ -94,5 +94,6 @@ From the repository root:
 
 ## Commits and releases
 - Small commits, each green. No `/` needed in messages; a message says what changed and why.
-- The crate's version follows semver; until 1.0, a minor release may break the API. The encoding policy (§4.3) is
-  stricter than the API's: data written by a release stays readable by every later one.
+- The crate's version follows semver; until 1.0, a minor release may break the API. The encoding policy (§4.3): data
+  written before 1.0 may not be readable by a later release (a wrong name is fixed in place, with no alias and no
+  lens; the release notes name the break); from 1.0 on, data written by a release stays readable by every later one.

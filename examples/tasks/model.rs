@@ -47,7 +47,7 @@ pub fn schema() -> Schema {
             .add_event(
                 TASK,
                 "completed",
-                EventRule::new(COMPLETED, "item.fields.completed_at").what("item.fields.title"),
+                EventRule::new(COMPLETED, "item.fields.completed_at").subject("item.fields.title"),
             ),
     )
 }
@@ -658,7 +658,7 @@ pub fn completions(store: &Store) -> anyhow::Result<Vec<(ItemId, i64, String)>> 
     let mut found: Vec<(ItemId, i64, String)> = store
         .events(&EventQuery::new().kind("completed"))?
         .into_iter()
-        .map(|(id, event)| (id, event.time, event.what))
+        .map(|(id, event)| (id, event.time, event.subject))
         .collect();
     found.sort_by_key(|(id, time, _)| (std::cmp::Reverse(*time), *id));
     Ok(found)

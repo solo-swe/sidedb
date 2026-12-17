@@ -383,7 +383,8 @@ pub(crate) struct KindRules {
 struct EventExpressions {
     when: Expression,
     time: Expression,
-    what: Option<Expression>,
+    subject: Option<Expression>,
+    group: Option<Expression>,
     actor: Option<Expression>,
 }
 
@@ -448,7 +449,8 @@ impl EventExpressions {
         Some(Self {
             when: Expression::compile(&rule.when).ok()?,
             time: Expression::compile(&rule.time).ok()?,
-            what: optional(&rule.what)?,
+            subject: optional(&rule.subject)?,
+            group: optional(&rule.group)?,
             actor: optional(&rule.actor)?,
         })
     }
@@ -457,14 +459,15 @@ impl EventExpressions {
         [
             Some(&self.when),
             Some(&self.time),
-            self.what.as_ref(),
+            self.subject.as_ref(),
+            self.group.as_ref(),
             self.actor.as_ref(),
         ]
         .into_iter()
         .flatten()
     }
 
-    /// The event, when `when` is true and `time` an integer; `what` and `actor` when they are strings.
+    /// The event, when `when` is true and `time` an integer; `subject`, `group` and `actor` when they are strings.
     fn eval(&self, name: &str, input: &Input) -> Option<Event> {
         if !matches!(self.when.eval(input), Ok(Cel::Bool(true))) {
             return None;
@@ -479,7 +482,8 @@ impl EventExpressions {
             Some(Some(Scalar::String(s))) => Some(s),
             _ => None,
         };
-        let mut event = Event::new(time, name).what(string(&self.what).unwrap_or_default());
+        let mut event = Event::new(time, name).subject(string(&self.subject).unwrap_or_default());
+        event.group = string(&self.group);
         event.actor = string(&self.actor);
         Some(event)
     }

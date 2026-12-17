@@ -68,19 +68,20 @@ let schema = Schema::new().kind(
             "completed",
             EventRule::new("has(item.fields.done) && item.fields.done && has(item.fields.completed_at)",
                            "item.fields.completed_at")
-                .what("item.fields.title")
+                .subject("item.fields.title")
                 .actor("has(item.fields.owner) ? item.fields.owner : 'nobody'"),
         ),
 );
 ```
 
-An event has up to four expressions:
+An event has up to five expressions:
 
 | Part | Required | What it gives |
 |---|---|---|
 | `when` | yes | `true` when the item has the event |
 | `time` | yes | the event's time, an integer: milliseconds since the epoch, by convention |
-| `what` | no | its text, a string |
+| `subject` | no | its text, as a timeline shows it (the item's title), a string |
+| `group` | no | what it is counted and filtered by (a sprint, a project), a string; indexed |
 | `actor` | no | who did it, a string |
 
 A kind has as many derived fields and events as it likes: call `derived_as` and `event` once for each.
@@ -99,7 +100,7 @@ value: a boolean, a number or a string (a list gives no value, [What it gives](#
   "events": {"completed": {
     "when": "has(item.fields.done) && item.fields.done && has(item.fields.completed_at)",
     "time": "item.fields.completed_at",
-    "what": "item.fields.title",
+    "subject": "item.fields.title",
     "actor": "has(item.fields.owner) ? item.fields.owner : 'nobody'"}}
 }}}
 ```
@@ -111,14 +112,20 @@ value: a boolean, a number or a string (a list gives no value, [What it gives](#
 {"lens": [
   {"op": "derive", "kind": "task", "field": "unowned", "expression": "!has(item.fields.owner)"},
   {"op": "add_event", "kind": "task", "event": "estimated", "when": "has(item.fields.estimate)",
-   "time": "0", "what": "string(item.fields.estimate)"}
+   "time": "0", "subject": "string(item.fields.estimate)", "group": "item.fields.sprint"}
 ]}
 ```
 
 ```rust
 let lens = Lens::new()
     .derive_as("task", "unowned", "!has(item.fields.owner)")
-    .add_event("task", "estimated", EventRule::new("has(item.fields.estimate)", "0").what("string(item.fields.estimate)"));
+    .add_event(
+        "task",
+        "estimated",
+        EventRule::new("has(item.fields.estimate)", "0")
+            .subject("string(item.fields.estimate)")
+            .group("item.fields.sprint"),
+    );
 ```
 
 **To change one,** take it away and add it again in the same lens:
@@ -143,13 +150,18 @@ use sidedb::{EventQuery, Query, Scalar};
 let fields = store.derived(task)?;                                  // {"open_subtasks": Int(1)}
 let ready = store.query(&Query::kind("task").eq("open_subtasks", 0))?;
 let done = store.events(&EventQuery::new().kind("completed").from(start).until(end))?;
-let buckets = store.event_counts(&EventQuery::new().kind("completed"), NonZeroU64::new(86_400_000).unwrap())?;
+let day = NonZeroU64::new(86_400_000).unwrap();
+let buckets = store.event_counts(&EventQuery::new().kind("completed"), day)?;
+let sprint = store.event_counts(&EventQuery::new().kind("completed").group("Sprint 4"), day)?;
+let sprints = store.event_counts_by_group(&EventQuery::new().kind("completed"), day)?; // (group, bucket, count)
 ```
 
 - `Store::derived(id)` gives the item's derived fields, as the index holds them: a boolean as `0` or `1`.
 - `Store::query` filters on a derived field as on an indexed one.
-- `Store::events` gives `(item, Event)` pairs; an `EventQuery` narrows them by kind, item, actor and time.
-- `Store::event_counts` counts them in fixed-width time buckets.
+- `Store::events` gives `(item, Event)` pairs; an `EventQuery` narrows them by kind, item, actor, group and time.
+- `Store::event_counts` counts them in fixed-width time buckets; `Store::event_counts_by_group` counts every group's at
+  once, by group, then time, and leaves out events with no group. A group is indexed, so a sprint's counts are one
+  query, whatever the project's size.
 
 ## What an expression reads
 
@@ -190,7 +202,7 @@ link to it with `subtask_of`. A unit test (`src/expression/tests.rs`) runs every
 
 ## What it gives
 
-| Result | A derived field | An event's `when` | `time` | `what`, `actor` |
+| Result | A derived field | An event's `when` | `time` | `subject`, `group`, `actor` |
 |---|---|---|---|---|
 | a boolean | kept (read back as `0` or `1`) | `true` derives the event | no event | not set |
 | an integer | kept | no event | the time | not set |
@@ -495,16 +507,20 @@ item.fields.title + ': ' + string(size(neighbors.filter(n, n.edge.to == item.id 
 
 On the sample: `'Plan the trip: 1 open'`.
 
-**Events.** A completion, by whoever owns the task, and a task started, at the time a field records:
+**Events.** A completion, by whoever owns the task, in its sprint, and a task started, at the time a field records:
 
 ```json
 {"lens": [
   {"op": "add_event", "kind": "task", "event": "done", "when": "has(item.fields.done) && item.fields.done && has(item.fields.completed_at)",
-   "time": "item.fields.completed_at", "what": "item.fields.title", "actor": "has(item.fields.owner) ? item.fields.owner : 'nobody'"},
+   "time": "item.fields.completed_at", "subject": "item.fields.title", "group": "item.fields.sprint",
+   "actor": "has(item.fields.owner) ? item.fields.owner : 'nobody'"},
   {"op": "add_event", "kind": "task", "event": "started", "when": "has(item.fields.started_at)",
    "time": "item.fields.started_at"}
 ]}
 ```
+
+A task with no sprint gets a `done` event with no group (`item.fields.sprint` gives no string): `Store::events` still
+gives it, and `Store::event_counts_by_group` leaves it out.
 
 An event follows the item: when `when` stops being true (the task reopened), the event leaves the index at the next
 write. To keep a history of every time a task was done, keep the times in a list field, and derive from the item what

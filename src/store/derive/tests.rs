@@ -49,11 +49,14 @@ impl Hook for Rules {
                 else {
                     continue;
                 };
-                derived = derived.event(
-                    Event::new(time.parse().unwrap(), status)
-                        .actor(actor)
-                        .what("status"),
-                );
+                // A fourth part, when there is one, is the event's group
+                let mut event = Event::new(time.parse().unwrap(), status)
+                    .actor(actor)
+                    .subject("status");
+                if let Some(group) = parts.next() {
+                    event = event.group(group);
+                }
+                derived = derived.event(event);
             }
         }
         derived
@@ -286,7 +289,7 @@ fn events_come_from_the_items_data_and_are_queried() {
     );
     assert_eq!(
         all[4].1,
-        Event::new(9000, "done").actor("bob").what("status")
+        Event::new(9000, "done").actor("bob").subject("status")
     );
 
     let cases: [(EventQuery, usize); 8] = [
@@ -303,6 +306,62 @@ fn events_come_from_the_items_data_and_are_queried() {
         assert_eq!(store.events(&query).unwrap().len(), count, "{query:?}");
     }
     assert_eq!(store.events(&EventQuery::new().kind("none")).unwrap(), []);
+    // None of them has a group
+    assert!(all.iter().all(|(_, event)| event.group.is_none()));
+    assert_eq!(store.events(&EventQuery::new().group("")).unwrap(), []);
+}
+
+#[test]
+fn events_of_a_group_are_queried_alone_and_with_every_other_condition() {
+    let mut store = store();
+    let (a, b) = (task(&mut store, "todo"), task(&mut store, "todo"));
+    transitions(
+        &mut store,
+        a,
+        &[
+            "1000 todo ann S1",
+            "5000 started ann S1",
+            "9000 done bob S2",
+            "9500 note bob",
+        ],
+    );
+    transitions(&mut store, b, &["2000 todo bob S1", "6000 started bob S2"]);
+    let all = store.events(&EventQuery::new()).unwrap();
+    assert_eq!(
+        all[0].1,
+        Event::new(1000, "todo")
+            .actor("ann")
+            .subject("status")
+            .group("S1")
+    );
+    assert_eq!(all[5].1.group, None);
+
+    let at = |query: EventQuery| -> Vec<(ItemId, i64)> {
+        store
+            .events(&query)
+            .unwrap()
+            .into_iter()
+            .map(|(item, event)| (item, event.time))
+            .collect()
+    };
+    let s1 = || EventQuery::new().group("S1");
+    let cases: [(EventQuery, Vec<(ItemId, i64)>); 9] = [
+        (s1(), vec![(a, 1000), (b, 2000), (a, 5000)]),
+        (EventQuery::new().group("S2"), vec![(b, 6000), (a, 9000)]),
+        // With each other condition
+        (s1().kind("started"), vec![(a, 5000)]),
+        (s1().item(b), vec![(b, 2000)]),
+        (s1().actor("ann"), vec![(a, 1000), (a, 5000)]),
+        (s1().from(2000), vec![(b, 2000), (a, 5000)]),
+        (s1().until(2000), vec![(a, 1000)]),
+        // None matches: another group, a group's name in another case, and a condition the group's events miss
+        (EventQuery::new().group("S3"), vec![]),
+        (EventQuery::new().group("s1"), vec![]),
+    ];
+    for (query, want) in cases {
+        assert_eq!(at(query.clone()), want, "{query:?}");
+    }
+    assert_eq!(at(s1().kind("done")), []);
 }
 
 #[test]
@@ -341,6 +400,129 @@ fn events_are_counted_in_buckets() {
             .event_counts(&EventQuery::new().kind("none"), width)
             .unwrap(),
         []
+    );
+    // No group: none counted by group
+    assert_eq!(
+        store
+            .event_counts_by_group(&EventQuery::new(), width)
+            .unwrap(),
+        []
+    );
+}
+
+#[test]
+fn a_bucket_is_counted_at_each_end_of_time_and_at_the_widest_width() {
+    let mut store = store();
+    let id = task(&mut store, "todo");
+    let (min, max) = (i64::MIN, i64::MAX);
+    let times = [min, min + 1, -1, 0, max];
+    let entries: Vec<String> = times.iter().map(|t| format!("{t} a x S")).collect();
+    let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
+    transitions(&mut store, id, &entries);
+    let counts = |width: u64| {
+        let width = NonZeroU64::new(width).unwrap();
+        let counts = store.event_counts(&EventQuery::new(), width).unwrap();
+        // By group, the same buckets
+        let by_group: Vec<(i64, u64)> = store
+            .event_counts_by_group(&EventQuery::new(), width)
+            .unwrap()
+            .into_iter()
+            .map(|(group, bucket, count)| {
+                assert_eq!(group, "S");
+                (bucket, count)
+            })
+            .collect();
+        assert_eq!(by_group, counts, "{width}");
+        counts
+    };
+    // A bucket that would start before the earliest time starts there: min + 1 is one too
+    assert_eq!(
+        counts(1000),
+        [(min, 2), (-1000, 1), (0, 1), (max - max % 1000, 1)]
+    );
+    // As wide as a time can be, i64::MAX (a wider u64 counts as it): min would start below the range; -1 and min + 1
+    // start at -max, min + 1
+    for width in [u64::MAX, max.unsigned_abs()] {
+        assert_eq!(
+            counts(width),
+            [(min, 1), (min + 1, 2), (0, 1), (max, 1)],
+            "{width}"
+        );
+    }
+    // 2^62, just past half the range: min is a multiple, and min + 1 is in its bucket
+    let half = 1_i64 << 62;
+    assert_eq!(
+        counts(half.unsigned_abs()),
+        [(min, 2), (-half, 1), (0, 1), (half, 1)]
+    );
+    // One, the narrowest: a bucket per time
+    assert_eq!(counts(1), times.iter().map(|t| (*t, 1)).collect::<Vec<_>>());
+}
+
+#[test]
+fn events_are_counted_by_group_in_buckets() {
+    let mut store = store();
+    let (a, b) = (task(&mut store, "todo"), task(&mut store, "todo"));
+    transitions(
+        &mut store,
+        a,
+        &[
+            "-1 a x S2",
+            "0 a x S2",
+            "999 b x S2",
+            "1000 a x S1",
+            "1500 a y",
+            "3500 a x S10",
+        ],
+    );
+    transitions(&mut store, b, &["1200 a y S1", "1999 b y S1"]);
+    let width = NonZeroU64::new(1000).unwrap();
+    let counts = |query: EventQuery| store.event_counts_by_group(&query, width).unwrap();
+    let rows = |rows: &[(&str, i64, u64)]| -> Vec<(String, i64, u64)> {
+        rows.iter()
+            .map(|(group, bucket, count)| ((*group).to_owned(), *bucket, *count))
+            .collect()
+    };
+    // Every group, in its name's order, its buckets in time order; the event without a group isn't counted
+    assert_eq!(
+        counts(EventQuery::new()),
+        rows(&[
+            ("S1", 1000, 3),
+            ("S10", 3000, 1),
+            ("S2", -1000, 1),
+            ("S2", 0, 2)
+        ])
+    );
+    // Narrowed by the query's conditions, the group's own too
+    assert_eq!(
+        counts(EventQuery::new().kind("a")),
+        rows(&[
+            ("S1", 1000, 2),
+            ("S10", 3000, 1),
+            ("S2", -1000, 1),
+            ("S2", 0, 1)
+        ])
+    );
+    assert_eq!(
+        counts(EventQuery::new().actor("y").from(0)),
+        rows(&[("S1", 1000, 2)])
+    );
+    assert_eq!(
+        counts(EventQuery::new().group("S2").item(a)),
+        rows(&[("S2", -1000, 1), ("S2", 0, 2)])
+    );
+    assert_eq!(counts(EventQuery::new().group("S3")), rows(&[]));
+    // One group, one bucket
+    assert_eq!(
+        counts(EventQuery::new().group("S10")),
+        rows(&[("S10", 3000, 1)])
+    );
+    // One bucket as wide as can be: every group's events in the bucket at 0 or below it
+    assert_eq!(
+        store
+            .event_counts_by_group(&EventQuery::new().group("S1"), NonZeroU64::MAX)
+            .unwrap(),
+        rows(&[("S1", 0, 3)])
     );
 }
 
@@ -518,7 +700,7 @@ fn completed() -> EventRule {
         "!item.deleted && has(item.fields.done) && item.fields.done && has(item.fields.completed_at)",
         "item.fields.completed_at",
     )
-    .what("item.fields.title")
+    .subject("item.fields.title")
 }
 
 fn expression_kind() -> KindSchema {
@@ -585,7 +767,7 @@ fn the_schemas_expressions_derive_without_a_hook_after_writes_to_the_item_and_it
         store.events(&EventQuery::new().kind("completed")).unwrap(),
         [(
             parent,
-            Event::new(1_797_460_644_000, "completed").what("Trip")
+            Event::new(1_797_460_644_000, "completed").subject("Trip")
         )]
     );
     store.put(Change::update(parent).delete()).unwrap();
@@ -600,7 +782,10 @@ fn an_expressions_field_takes_the_place_of_the_hooks_and_the_hooks_others_stay()
             "task",
             kind()
                 .derived_as("ready", "item.fields.status == 'todo'")
-                .event("seen", EventRule::new("true", "5").what("'by the schema'")),
+                .event(
+                    "seen",
+                    EventRule::new("true", "5").subject("'by the schema'"),
+                ),
         )
         .hook(Rules { version: "1" });
     let mut store = Store::in_memory(schema).unwrap();
@@ -741,12 +926,21 @@ fn an_application_schema_with_a_refused_expression_doesnt_open() {
         "task",
         KindSchema::new().event(
             "e",
-            EventRule::new("true", "1").what("((((((((((1))))))))))"),
+            EventRule::new("true", "1").subject("((((((((((1))))))))))"),
         ),
     );
     let refused = Store::in_memory(bad_event).unwrap_err();
     assert!(
-        matches!(&refused, Error::ExpressionRefused { name, reason, .. } if name == "e" && reason.starts_with("what: ")),
+        matches!(&refused, Error::ExpressionRefused { name, reason, .. } if name == "e" && reason.starts_with("subject: ")),
+        "{refused}"
+    );
+    let bad_group = Schema::new().kind(
+        "task",
+        KindSchema::new().event("g", EventRule::new("true", "1").group("(")),
+    );
+    let refused = Store::in_memory(bad_group).unwrap_err();
+    assert!(
+        matches!(&refused, Error::ExpressionRefused { name, reason, .. } if name == "g" && reason.starts_with("group: ")),
         "{refused}"
     );
     // In a lens, by the operation's position; the lenses after it aren't applied
@@ -791,7 +985,7 @@ fn setschema_refuses_an_expression_and_writes_nothing() {
         "{refused}"
     );
     let first = SchemaChange::from_json(
-        r#"{"kinds":{"task":{"fields":{"title":"scalar"},"derive":{"n":"size(item.fields.title)"},"events":{"made":{"when":"true","time":"1","what":"item.fields.title"}}}}}"#,
+        r#"{"kinds":{"task":{"fields":{"title":"scalar"},"derive":{"n":"size(item.fields.title)"},"events":{"made":{"when":"true","time":"1","subject":"item.fields.title"}}}}}"#,
     )
     .unwrap();
     store.set_schema(&first).unwrap();
@@ -816,7 +1010,7 @@ fn setschema_refuses_an_expression_and_writes_nothing() {
     );
     assert_eq!(
         store.events(&EventQuery::new()).unwrap(),
-        [(id, Event::new(1, "made").what("four"))]
+        [(id, Event::new(1, "made").subject("four"))]
     );
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
@@ -864,7 +1058,7 @@ fn the_readmes_derived_data_example_derives_what_it_says() {
                     "has(item.fields.done) && item.fields.done",
                     "item.fields.completed_at",
                 )
-                .what("item.fields.title"),
+                .subject("item.fields.title"),
             ),
     );
     let mut store = Store::in_memory(schema).unwrap();
@@ -895,7 +1089,7 @@ fn the_readmes_derived_data_example_derives_what_it_says() {
     assert_eq!(timeline.len(), 1);
     assert_eq!(timeline[0].0, van);
     assert_eq!(
-        (timeline[0].1.time, timeline[0].1.what.as_str()),
+        (timeline[0].1.time, timeline[0].1.subject.as_str()),
         (1_797_465_600, "sub")
     );
 }
@@ -937,7 +1131,7 @@ fn a_derived_export_gives_what_the_hook_and_the_expressions_derive_from_the_docu
     // The hook's declared fields (not its undeclared one), the expression's, and the hook's events with their actor
     assert!(
         export_line(&json, b).ends_with(
-            r#""derived":{"fields":{"blocked":false,"dependents":1,"ready":true,"waiting_on":0},"events":[{"event":"doing","time":5,"what":"status","actor":"ada"}]}},"#
+            r#""derived":{"fields":{"blocked":false,"dependents":1,"ready":true,"waiting_on":0},"events":[{"event":"doing","time":5,"subject":"status","group":null,"actor":"ada"}]}},"#
         ),
         "{json}"
     );

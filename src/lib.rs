@@ -184,7 +184,7 @@
 //!   isn't.
 //! - [`Store::export_items_derived`] (`sidedb export --json --derived`) adds to each item, after `history`, what the
 //!   schema derives for it, from the documents:
-//!   `"derived":{"fields":{"open_subtasks":1},"events":[{"event":"completed","time":1765843260000,"what":"…","actor":null}]}`.
+//!   `"derived":{"fields":{"open_subtasks":1},"events":[{"event":"completed","time":1765843260000,"subject":"…","group":null,"actor":null}]}`.
 //!
 //! The command syncs too, with no application running ([`Store::sync_in_repository`],
 //! [`Store::sync_if_due_in_repository`]): `sidedb sync [name]` now, and every other command first when a sync is due.

@@ -89,7 +89,7 @@ file's forms, and examples).
   it, before anything is printed.
 - `sidedb export --json --derived` adds to each item what its schema's expressions derive for it
   ([the derived data guide](https://github.com/solo-swe/sidedb/blob/main/docs/SideDBDerivedDataGuide.md)):
-  `"derived": {"fields": {"open_subtasks": 1}, "events": [{"event": "completed", "time": …, "what": …, "actor": …}]}`.
+  `"derived": {"fields": {"open_subtasks": 1}, "events": [{"event": "completed", "time": …, "subject": …, "group": …, "actor": …}]}`.
   What an application derives with its own code isn't there.
 - Each item says who created it and who last updated it, and when: `"created_by": {"name": …, "email": …}`,
   `"created_at"`, `"last_updated_by"` and `"last_updated_at"` (UTC milliseconds). A clone writes as its git

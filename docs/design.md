@@ -145,11 +145,18 @@ must never conflict. There are three levels:
 
 1. **An item's derived fields** (atm: a task's ready or blocked, from its dependencies' statuses through links; a
    review's open comments).
-2. **Events,** one row each in the index's `events` table: `(time, item, kind, actor, what)`, the facts timelines and
-   statistics are built from (atm: a task created, started, done; a review opened, decided). The hook emits them from
-   what changed.
+2. **Events,** one row each in the index's `events` table: `(time, item, kind, actor, subject, group)`, the facts
+   timelines and statistics are built from (atm: a task created, started, done; a review opened, decided). The hook
+   emits them from what changed, or the schema's event rules derive them (ADR-005). `subject` is the text a timeline
+   shows (the item's title); `group` is what they are counted and filtered by (atm: the task's sprint), a name taken
+   from analytics tools (Segment's and Amplitude's group; Activity Streams and xAPI call it context). Before 0.2,
+   `subject` was `what`, and atm put the sprint there, then read every event of a kind to group them itself (SDB-47).
 3. **Aggregates over many items,** kept up to date as events arrive, or queried from the events table with its
-   indexes (by time, item, actor, kind) (atm: throughput, cycle times, burndown, the project and agent timelines).
+   indexes (by time, item, actor, kind, group) (atm: throughput, cycle times, burndown, the project and agent
+   timelines). `Store::event_counts` counts the events a query matches in time buckets; `event_counts_by_group`
+   counts every group's at once, so a sprint's counts and its burndown are one indexed query each. Measured on Linux
+   (`cargo bench --bench index`, "events"), 10,000 tasks in ten sprints, 5,000 of them done: one sprint's done a day,
+   84 µs; every sprint's at once, 1.1 ms; one sprint's read whole and grouped by the caller, as before, 1.7 ms.
 
 **Events come from the data, not from Loro's history.** Loro's history is trimmed (§4.2), and an index is rebuilt
 from the documents whenever it's missing. A timeline read from the change log would lose its past at the first trim,
@@ -850,6 +857,12 @@ Loro's docs state no promise that 1.x stays able to read what an earlier 1.x wro
   CI checks it.
 - **Recorded:** `store.json` records the Loro version that wrote the store. A sidedb that finds a newer one refuses to
   write, says to upgrade, and still reads.
+- **Before 1.0, sidedb's own formats may break:** data written by a 0.x release may not be readable by a later one,
+  when keeping it readable would take an alias or a lens for a name that was wrong (the maintainer's decision, at
+  SDB-IN-6's triage). The release notes name each break. From 1.0 on, data a release writes stays readable by every
+  later one. The Loro rule above holds either way: what Loro wrote is never left unreadable by an upgrade. The first
+  break: 0.2 renamed an event rule's `what` to `subject` (SDB-47), so a schema version that names `what` doesn't read,
+  and its database opens read-only, as one a later sidedb wrote.
 
 **As built (S8):**
 - **Fixtures:** `tests/fixtures/loro-<version>/` holds, for each pinned Loro:
@@ -922,7 +935,7 @@ one takes `--db <name>`; without it the clone's only database is read, and none 
   store (`Store::open_read_only_in_repository`, then `Store::export_items`), writes not yet synced included. An ID the
   database doesn't hold fails, naming it, before anything is printed.
 - `export --derived` adds to each item what the database's schema derives for it (§2.5), `"derived": {"fields":
-  {...}, "events": [{"event", "time", "what", "actor"}]}`, through `Store::export_items_derived`: computed from the
+  {...}, "events": [{"event", "time", "subject", "group", "actor"}]}`, through `Store::export_items_derived`: computed from the
   documents, never the index, which the command's own sync leaves behind them. The hook's fields are the
   application's, so not there. Not with `--at`.
 - `sidedb history [--db <name>] <ID>` (SDB-39) prints an item's commits from the clone's store, oldest first, a line

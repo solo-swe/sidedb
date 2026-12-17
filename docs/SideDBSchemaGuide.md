@@ -181,7 +181,7 @@ earlier operation of the same lens left it.
 | Derive a field by an expression | `derive_as("task", "late", "item.fields.status == 'late'")` | `{"op": "derive", "kind": "task", "field": "late", "expression": "item.fields.status == 'late'"}` |
 | Derive a field by the hook | `derive("task", "overdue")` | `{"op": "derive", "kind": "task", "field": "overdue"}` |
 | Stop deriving it | `underive("task", "overdue")` | `{"op": "underive", "kind": "task", "field": "overdue"}` |
-| Derive an event | `add_event("task", "estimated", EventRule::new("has(item.fields.estimate)", "0").what("item.fields.title"))` | `{"op": "add_event", "kind": "task", "event": "estimated", "when": "has(item.fields.estimate)", "time": "0", "what": "item.fields.title"}` |
+| Derive an event | `add_event("task", "estimated", EventRule::new("has(item.fields.estimate)", "0").subject("item.fields.title").group("item.fields.sprint"))` | `{"op": "add_event", "kind": "task", "event": "estimated", "when": "has(item.fields.estimate)", "time": "0", "subject": "item.fields.title", "group": "item.fields.sprint"}` |
 | Stop deriving it | `drop_event("task", "estimated")` | `{"op": "drop_event", "kind": "task", "event": "estimated"}` |
 
 What each one does, and when it is refused:
@@ -217,7 +217,8 @@ What each one does, and when it is refused:
   - `derive` with an `expression` is refused when the expression is (see
     [Derived fields and events](#derived-fields-and-events)). To change an expression, `underive` the field and
     `derive` it again in the same lens.
-- **`add_event`** derives an event: `when`, `time`, and optionally `what` and `actor`, each an expression.
+- **`add_event`** derives an event: `when`, `time`, and optionally `subject`, `group` and `actor`, each an
+  expression.
   - Refused when the kind has an event of that name, or one of its expressions is refused. To change one, `drop_event`
     it and add it again in the same lens.
 - **`drop_event`:** sidedb no longer derives the event, and the events of it already derived leave the index.
@@ -297,7 +298,7 @@ let schema = Schema::new().kind(
             "completed",
             EventRule::new("!item.deleted && has(item.fields.done) && item.fields.done && has(item.fields.completed_at)",
                            "item.fields.completed_at")
-                .what("item.fields.title"),
+                .subject("item.fields.title"),
         ),
 );
 ```
@@ -310,7 +311,7 @@ let schema = Schema::new().kind(
   "events": {"completed": {
     "when": "!item.deleted && has(item.fields.done) && item.fields.done && has(item.fields.completed_at)",
     "time": "item.fields.completed_at",
-    "what": "item.fields.title"}}
+    "subject": "item.fields.title"}}
 }}}
 ```
 

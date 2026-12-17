@@ -3,9 +3,13 @@
 //! query plan (`src/store/index/plan_tests.rs`), which no machine's speed changes.
 
 use std::hint::black_box;
+use std::num::NonZeroU64;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use sidedb::{Change, Direction, FieldType, ItemId, KindSchema, Query, Scalar, Schema, Store};
+use sidedb::{
+    Change, Direction, EventQuery, EventRule, FieldType, ItemId, KindSchema, Query, Scalar, Schema,
+    Store,
+};
 
 const ITEMS: usize = 10_000;
 const STATUSES: [&str; 8] = [
@@ -157,5 +161,62 @@ fn writes(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, queries, writes);
+const DAY: i64 = 86_400_000;
+
+/// 10,000 tasks in ten sprints, each done one with a `done` event at its day, grouped by its sprint (SDB-47)
+fn events(c: &mut Criterion) {
+    let schema = Schema::new().kind(
+        "task",
+        KindSchema::new()
+            .field("status", FieldType::Scalar)
+            .field("sprint", FieldType::Scalar)
+            .field("done_at", FieldType::Scalar)
+            .event(
+                "done",
+                EventRule::new("item.fields.status == 'done'", "item.fields.done_at")
+                    .group("item.fields.sprint"),
+            ),
+    );
+    let mut store = Store::in_memory(schema).unwrap();
+    for chunk in 0..ITEMS / 1_000 {
+        let changes = (0..1_000).map(|i| {
+            let n = chunk * 1_000 + i;
+            let day = i64::try_from(n % 100).unwrap();
+            Change::create("task")
+                .set("status", STATUSES[n % STATUSES.len()])
+                .set("sprint", format!("S{}", n % 10))
+                .set("done_at", day * DAY)
+        });
+        store.put_all(changes).unwrap();
+    }
+    let day = NonZeroU64::new(DAY.unsigned_abs()).unwrap();
+    c.bench_function("events: one sprint's done a day, of 5,000 in ten", |b| {
+        let query = EventQuery::new().kind("done").group("S3");
+        b.iter(|| black_box(store.event_counts(&query, day).unwrap().len()));
+    });
+    c.bench_function("events: every sprint's done a day, of 5,000", |b| {
+        let query = EventQuery::new().kind("done");
+        b.iter(|| black_box(store.event_counts_by_group(&query, day).unwrap().len()));
+    });
+    // What an application did without a group: every event of the kind, grouped by itself
+    c.bench_function(
+        "events: one sprint's, read whole and grouped by the caller",
+        |b| {
+            let query = EventQuery::new().kind("done");
+            b.iter(|| {
+                let mut days = std::collections::BTreeMap::<i64, u64>::new();
+                for (_, event) in store.events(&query).unwrap() {
+                    if event.group.as_deref() == Some("S3") {
+                        *days
+                            .entry(event.time - event.time.rem_euclid(DAY))
+                            .or_default() += 1;
+                    }
+                }
+                black_box(days.len())
+            });
+        },
+    );
+}
+
+criterion_group!(benches, queries, writes, events);
 criterion_main!(benches);

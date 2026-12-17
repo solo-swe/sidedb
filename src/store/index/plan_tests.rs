@@ -6,7 +6,8 @@ use rusqlite::params_from_iter;
 use rusqlite::types::Value as SqlValue;
 
 use super::{
-    event_counts_statement, events_statement, links_statement, query_statement, search_statement,
+    event_counts_by_group_statement, event_counts_statement, events_statement, links_statement,
+    query_statement, search_statement,
 };
 use crate::{Direction, EventQuery, FieldType, ItemId, KindSchema, Query, Scalar, Schema, Store};
 
@@ -180,6 +181,26 @@ fn a_search_and_every_events_query_shape_are_answered_from_an_index() {
         (
             "event counts of a kind in a window",
             event_counts_statement(&EventQuery::new().kind("done").from(0).until(100), 10),
+            "events_",
+        ),
+        (
+            "events of a group",
+            events_statement(&EventQuery::new().group("S4")),
+            "events_group",
+        ),
+        (
+            "event counts of a group's kind",
+            event_counts_statement(&EventQuery::new().group("S4").kind("done"), 10),
+            "events_",
+        ),
+        (
+            "event counts of every group",
+            event_counts_by_group_statement(&EventQuery::new(), 10),
+            "events_group",
+        ),
+        (
+            "event counts of every group, of a kind",
+            event_counts_by_group_statement(&EventQuery::new().kind("done"), 10),
             "events_",
         ),
     ]);

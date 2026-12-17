@@ -8,7 +8,8 @@ machine. Publishing can't be undone: a version can only be yanked.
 ## A release
 
 1. **Bump the version** in `Cargo.toml`'s `[workspace.package]`, and the `sidedb` dependency's `version` in
-   `crates/sidedb-cli/Cargo.toml` with it. Both crates always share one version.
+   `crates/sidedb-cli/Cargo.toml` with it. Both crates always share one version. `CHANGELOG.md`'s *Unreleased*
+   section takes the version's name and date: it names every break, in the API and in data (the design's §4.3).
 2. **Check it** with `cargo make check` and `cargo publish --workspace --dry-run`. Commit, and push `main`; wait for CI.
 3. **Tag it** on `main` and push the tag:
    ```

@@ -121,12 +121,14 @@ fn write_derived(out: &mut dyn Write, derived: &DerivedData) -> io::Result<()> {
         }
         out.write_all(b"{\"event\":")?;
         string(out, &event.kind)?;
-        write!(out, ",\"time\":{},\"what\":", event.time)?;
-        string(out, &event.what)?;
-        out.write_all(b",\"actor\":")?;
-        match &event.actor {
-            Some(actor) => string(out, actor)?,
-            None => out.write_all(b"null")?,
+        write!(out, ",\"time\":{},\"subject\":", event.time)?;
+        string(out, &event.subject)?;
+        for (key, value) in [("group", &event.group), ("actor", &event.actor)] {
+            write!(out, ",\"{key}\":")?;
+            match value {
+                Some(value) => string(out, value)?,
+                None => out.write_all(b"null")?,
+            }
         }
         out.write_all(b"}")?;
     }
@@ -238,11 +240,15 @@ mod tests {
         let derived = DerivedData::new()
             .field("ready", true)
             .field("count", 2_i64)
-            .event(crate::Event::new(7, "done").what("a \"quoted\" title"))
-            .event(crate::Event::new(-1, "started").actor("ada"));
+            .event(crate::Event::new(7, "done").subject("a \"quoted\" title"))
+            .event(
+                crate::Event::new(-1, "started")
+                    .actor("ada")
+                    .group("Sprint \"4\""),
+            );
         assert_eq!(
             json(|out| write_derived(out, &derived)),
-            r#","derived":{"fields":{"count":2,"ready":true},"events":[{"event":"done","time":7,"what":"a \"quoted\" title","actor":null},{"event":"started","time":-1,"what":"","actor":"ada"}]}"#
+            r#","derived":{"fields":{"count":2,"ready":true},"events":[{"event":"done","time":7,"subject":"a \"quoted\" title","group":null,"actor":null},{"event":"started","time":-1,"subject":"","group":"Sprint \"4\"","actor":"ada"}]}"#
         );
     }
 

@@ -83,7 +83,11 @@ pub struct Event {
     pub time: i64,
     pub kind: String,
     pub actor: Option<String>,
-    pub what: String,
+    /// The text a timeline shows for it (the item's title); empty when none is set.
+    pub subject: String,
+    /// What it is counted and filtered by (atm: the task's sprint), indexed: [`EventQuery::group`] and
+    /// [`Store::event_counts_by_group`](crate::Store::event_counts_by_group).
+    pub group: Option<String>,
 }
 
 impl Event {
@@ -93,7 +97,8 @@ impl Event {
             time,
             kind: kind.into(),
             actor: None,
-            what: String::new(),
+            subject: String::new(),
+            group: None,
         }
     }
 
@@ -104,8 +109,14 @@ impl Event {
     }
 
     #[must_use]
-    pub fn what(mut self, what: impl Into<String>) -> Self {
-        self.what = what.into();
+    pub fn subject(mut self, subject: impl Into<String>) -> Self {
+        self.subject = subject.into();
+        self
+    }
+
+    #[must_use]
+    pub fn group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
         self
     }
 }
@@ -119,6 +130,7 @@ pub struct EventQuery {
     pub(crate) kinds: Vec<String>,
     pub(crate) item: Option<ItemId>,
     pub(crate) actor: Option<String>,
+    pub(crate) group: Option<String>,
 }
 
 impl EventQuery {
@@ -157,6 +169,13 @@ impl EventQuery {
     #[must_use]
     pub fn actor(mut self, actor: impl Into<String>) -> Self {
         self.actor = Some(actor.into());
+        self
+    }
+
+    /// Events of this group, read from the index's own index on it.
+    #[must_use]
+    pub fn group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
         self
     }
 }

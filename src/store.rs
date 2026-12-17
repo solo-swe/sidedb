@@ -619,6 +619,20 @@ impl Store {
         index::event_counts(&self.conn, query, width)
     }
 
+    /// [`Store::event_counts`] for every group at once (atm: each sprint's burndown): `(group, bucket, count)`, by
+    /// group, then time. Events without a group aren't counted.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`] when the store can't be read.
+    pub fn event_counts_by_group(
+        &self,
+        query: &crate::EventQuery,
+        width: std::num::NonZeroU64,
+    ) -> Result<Vec<(String, i64, u64)>> {
+        let width = i64::try_from(width.get()).unwrap_or(i64::MAX);
+        index::event_counts_by_group(&self.conn, query, width)
+    }
+
     /// The items the query matches, in ID order.
     ///
     /// # Errors

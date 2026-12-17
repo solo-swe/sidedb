@@ -3461,7 +3461,7 @@
       "description": "From SDB-IN-2 (atm's ATM-1108 spike, 10,000 items): a push of one change takes 0.8 s on Windows (0.07 s on Linux), and the sync right after a first push 2.7 s. A push starts about 30 git processes, about 20 ms each to start on Windows, and `ls-tree -r` and `read-tree` read the whole tree, which grows with the database.\n\n## Change\n- **Read git config once per sync:** one `git config --list -z` gives every value the sync needs (remote, sync mode, author), in place of one `git config --get` per value. Never cached across syncs, so a changed setting is always seen.\n- **Don't read back what a push just wrote:** remember the documents a push wrote (their blob ids), so the next sync doesn't fetch and import them again (1.8 s of the 2.7 s is `cat-file --batch` reading them back). What is skipped must be exactly what this replica wrote: update the design's §5 in the same change.\n- **Build the new tree from the changed folders only** (`mktree`), rather than reading the whole tree into an index (`read-tree`, `update-index`, `write-tree`).\n- Count the git processes per push before and after, and drop any other that isn't needed.\n\n## Tests\n- Unit: the transport's scripted git expects the new commands, every case (one change, many, a first push, a sync with nothing new, git failing at each step).\n- Integration: push and pull round-trip as before; a sync right after a push imports nothing.\n- Measure with `cargo bench --bench sync`, and on the Windows VM.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [],
       "files": [
         "src/sync/git.rs",
@@ -3470,7 +3470,7 @@
         "benches/sync.rs"
       ],
       "created_at": "2026-12-17T19:59:34Z",
-      "updated_at": "2026-12-17T21:12:40Z",
+      "updated_at": "2026-12-17T21:25:50Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 46,
@@ -3489,7 +3489,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "fee7342b401f0a567c2b8ba9d2cc0e40ef14fc4c",
+      "code_reviews": [
+        {
+          "id": "01a285e5-a936-772f-8329-cdb376caeb0f",
+          "ref": "CR-36"
+        }
+      ],
+      "review_requested_at": "2026-12-17T21:25:50Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-17T21:25:50Z",
+          "kind": "review",
+          "text": "CR-36: A small sync: one config read, one cat-file, no read-back of a push",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     },
     {
       "id": "01a285a0-d362-711a-9c7d-38166dd90dcd",
@@ -3502,7 +3519,7 @@
       "description": "From SDB-IN-6 (atm's ATM-1108 spike): atm counts events per sprint, and today puts the sprint's name in `what`, then reads every event of a kind and groups them itself (4 ms for a sprint's counts, growing with the project, not the sprint). `what` was meant as the text a timeline shows (the item's title), so it does two jobs and its name fits neither.\n\n## Change\n- **`group`, a new event field:** one string, indexed, set by an event rule's CEL expression (`EventRule::group(\"item.fields.sprint\")`) or a hook's `Event::group(...)`. The name follows analytics tools (Segment, Amplitude: group; Activity Streams and xAPI call it context).\n- **`EventQuery::group(\"Sprint 4\")`**: only that group's events, from the index; every event query takes it, `event_counts` too, so a sprint's counts and burndown are one indexed query each.\n- **`Store::event_counts_by_group(&EventQuery, width) -> Result<Vec<(String, i64, u64)>>`**: (group, bucket, count), for every group at once.\n- **`what` renamed `subject`** everywhere: `Event`, `EventRule`, the schema's JSON (`\"subject\"`), the index, the JSON export (`export_items_derived`, the `sidedb` command), the docs and guides.\n- **No alias and no lens for `what`:** a breaking change, allowed before 1.0 (the maintainer's decision, SDB-IN-6 triage). Update the encoding policy to say so: AGENTS.md (*Commits and releases*) and the design's §4.3 say that data written before 1.0 may not be readable by a later release; from 1.0 on, it stays readable. The release notes name the break.\n\n## Tests\n- Unit, every case: a group set and not set; the filter alone and with kind, item, actor and time; counts by group, empty, one, many, across buckets; a schema rule with `group` and `subject`, and one with a malformed expression for each; the export's new keys.\n- A bench case for a sprint's counts by group (`benches/index.rs`).",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [],
       "files": [
         "src/derive.rs",
@@ -3519,7 +3536,7 @@
         "benches/index.rs"
       ],
       "created_at": "2026-12-17T20:10:39Z",
-      "updated_at": "2026-12-17T20:14:23Z",
+      "updated_at": "2026-12-17T21:25:52Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 47,
@@ -3532,7 +3549,13 @@
           "from": "2026-12-17T20:14:23Z"
         }
       ],
-      "sprint": "0.2"
+      "sprint": "0.2",
+      "started_at": "2026-12-17T21:25:52Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a285a1-a608-751a-bdd8-f36a1685c957",
