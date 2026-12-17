@@ -2,28 +2,68 @@
 
 use crate::{ItemId, Kind, LinkId, Scalar};
 
-/// A list of items: of one kind or any, matching every condition on indexed fields, in ID order (creation order).
+/// A list of items: of one kind or any, matching every condition on indexed fields and on who wrote them when, in ID
+/// order (creation order) unless [`Query::order`] says another.
 ///
 /// Items with the tombstone are left out unless [`Query::with_deleted`] asks for them.
 ///
 /// ```
-/// use sidedb::{Query, Scalar};
+/// use sidedb::{Order, Query, Scalar};
 /// let open_in_s3 = Query::kind("task")
 ///     .is_in("status", [Scalar::from("todo"), Scalar::from("in_progress")])
 ///     .eq("sprint", "S3");
+/// let adas_latest = Query::kind("task")
+///     .last_updated_by("ada@example.com")
+///     .order(Order::LastUpdateNewestFirst)
+///     .limit(10);
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct Query {
     pub(crate) kind: Option<Kind>,
     pub(crate) conditions: Vec<(String, Condition)>,
+    pub(crate) writes: Vec<(Write, WriteCondition)>,
     pub(crate) with_deleted: bool,
     pub(crate) limit: Option<u32>,
+    pub(crate) order: Order,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum Condition {
     Eq(Scalar),
     In(Vec<Scalar>),
+}
+
+/// Which of an item's recorded writes a condition is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Write {
+    Creation,
+    LastUpdate,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum WriteCondition {
+    /// Its author's email or name is this.
+    By(String),
+    /// Its time is at or after the first, and before the second.
+    Between(i64, i64),
+}
+
+/// The order of a [`Query`]'s items. An item that records no time (written before sidedb recorded one) comes after
+/// the others, in either direction; ties go by ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Order {
+    /// By ID: creation order, whichever replica created them.
+    #[default]
+    Id,
+    /// By the time each was created, oldest first.
+    Creation,
+    /// By the time each was created, newest first.
+    CreationNewestFirst,
+    /// By the time of each one's latest change, oldest first.
+    LastUpdate,
+    /// By the time of each one's latest change, newest first.
+    LastUpdateNewestFirst,
 }
 
 impl Query {
@@ -58,6 +98,45 @@ impl Query {
     ) -> Self {
         self.conditions
             .push((field.into(), Condition::In(values.into_iter().collect())));
+        self
+    }
+
+    /// Items whose creator's email or name is `who` (SDB-39).
+    #[must_use]
+    pub fn created_by(mut self, who: impl Into<String>) -> Self {
+        self.writes
+            .push((Write::Creation, WriteCondition::By(who.into())));
+        self
+    }
+
+    /// Items whose latest change's author has the email or name `who`.
+    #[must_use]
+    pub fn last_updated_by(mut self, who: impl Into<String>) -> Self {
+        self.writes
+            .push((Write::LastUpdate, WriteCondition::By(who.into())));
+        self
+    }
+
+    /// Items created at or after `start` and before `end`, in milliseconds since the Unix epoch (UTC). An item that
+    /// records no time matches none.
+    #[must_use]
+    pub fn created_between(mut self, start: i64, end: i64) -> Self {
+        self.writes
+            .push((Write::Creation, WriteCondition::Between(start, end)));
+        self
+    }
+
+    /// Items whose latest change was written at or after `start` and before `end`, as [`Query::created_between`].
+    #[must_use]
+    pub fn last_updated_between(mut self, start: i64, end: i64) -> Self {
+        self.writes
+            .push((Write::LastUpdate, WriteCondition::Between(start, end)));
+        self
+    }
+
+    #[must_use]
+    pub fn order(mut self, order: Order) -> Self {
+        self.order = order;
         self
     }
 

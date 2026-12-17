@@ -103,7 +103,12 @@ impl crate::Store {
     /// chooses where it is kept, in the clone's git folder, never committed and shared by the clone's worktrees; the
     /// place and what it holds are sidedb's own, and change between releases. Opening is as [`Store::open`] says.
     ///
+    /// Its writes are by the clone's git user ([`Store::with_author`]): `user.name` and `user.email` as git's
+    /// configuration gives them, read when it opens; the name alone with `git config sidedb.<name>.author name-only`.
+    /// Without a `user.name`, they record their time alone.
+    ///
     /// [`Store::open`]: crate::Store::open
+    /// [`Store::with_author`]: crate::Store::with_author
     ///
     /// # Errors
     /// [`Error::Transport`](crate::Error::Transport) when `repo` isn't in a git clone or git can't run; otherwise as
@@ -113,8 +118,13 @@ impl crate::Store {
         name: &str,
         schema: crate::Schema,
     ) -> crate::Result<Self> {
-        let folder = super::store_folder(&GitCommandLine { repo: repo.into() }, name)?;
-        Self::open_named(&folder, name, schema)
+        let git = GitCommandLine { repo: repo.into() };
+        let folder = super::store_folder(&git, name)?;
+        let store = Self::open_named(&folder, name, schema)?;
+        Ok(match super::database_author(&git, name)? {
+            Some(author) => store.with_author(author),
+            None => store,
+        })
     }
 
     /// Opens the database `name` of the clone at `repo` to read it, without its application's schema, as
@@ -160,8 +170,9 @@ impl crate::Store {
     /// [`Error::DatabaseDeleted`](crate::Error::DatabaseDeleted) for a database deleted already; otherwise as
     /// [`Store::open_in_repository`](crate::Store::open_in_repository).
     pub fn delete_in_repository(repo: impl Into<PathBuf>, name: &str) -> crate::Result<usize> {
-        let folder = super::store_folder(&GitCommandLine { repo: repo.into() }, name)?;
-        crate::store::delete_in(&folder, name)
+        let git = GitCommandLine { repo: repo.into() };
+        let folder = super::store_folder(&git, name)?;
+        crate::store::delete_in(&folder, name, super::database_author(&git, name)?.as_ref())
     }
 
     /// Restores the database `name` of the clone at `repo`: its latest deletion is undone, and its items come back
@@ -173,8 +184,9 @@ impl crate::Store {
     /// [`Error::DatabaseNotDeleted`](crate::Error::DatabaseNotDeleted) for a database no deletion is in force for;
     /// otherwise as [`Store::open_in_repository`](crate::Store::open_in_repository).
     pub fn restore_in_repository(repo: impl Into<PathBuf>, name: &str) -> crate::Result<usize> {
-        let folder = super::store_folder(&GitCommandLine { repo: repo.into() }, name)?;
-        crate::store::restore_in(&folder, name)
+        let git = GitCommandLine { repo: repo.into() };
+        let folder = super::store_folder(&git, name)?;
+        crate::store::restore_in(&folder, name, super::database_author(&git, name)?.as_ref())
     }
 
     /// Adds a version to the schema of the database `name` of the clone at `repo` (ADR-004), as
@@ -191,8 +203,10 @@ impl crate::Store {
         name: &str,
         change: &crate::SchemaChange,
     ) -> crate::Result<crate::VersionId> {
-        let folder = super::store_folder(&GitCommandLine { repo: repo.into() }, name)?;
-        crate::store::set_schema_in(&folder, name, change)
+        let git = GitCommandLine { repo: repo.into() };
+        let folder = super::store_folder(&git, name)?;
+        let author = super::database_author(&git, name)?;
+        crate::store::set_schema_in(&folder, name, change, author.as_ref())
     }
 
     /// Syncs the database `name` of the clone at `repo` now, with no application open: what `sidedb sync` does. It
@@ -210,7 +224,9 @@ impl crate::Store {
         name: &str,
     ) -> crate::Result<crate::SyncReport> {
         let repo = repo.into();
-        let folder = super::store_folder(&GitCommandLine { repo: repo.clone() }, name)?;
+        let git = GitCommandLine { repo: repo.clone() };
+        let folder = super::store_folder(&git, name)?;
+        let author = super::database_author(&git, name)?;
         let mut transport =
             match super::DatabaseSync::of(Box::new(GitCommandLine { repo }), name)? {
                 super::DatabaseSync::Scheduled(transport)
@@ -222,7 +238,7 @@ impl crate::Store {
                     });
                 }
             };
-        crate::store::sync_now(&folder, name, &mut transport)
+        crate::store::sync_now(&folder, name, author.as_ref(), &mut transport)
     }
 
     /// Syncs the database `name` of the clone at `repo` as [`Store::sync_in_repository`] does, when a sync is due: the
@@ -239,10 +255,12 @@ impl crate::Store {
         name: &str,
     ) -> crate::Result<Option<crate::SyncStatus>> {
         let repo = repo.into();
-        let folder = super::store_folder(&GitCommandLine { repo: repo.clone() }, name)?;
+        let git = GitCommandLine { repo: repo.clone() };
+        let folder = super::store_folder(&git, name)?;
         match super::DatabaseSync::of(Box::new(GitCommandLine { repo }), name)? {
             super::DatabaseSync::Scheduled(transport) => {
-                crate::store::sync_if_due(&folder, name, transport).map(Some)
+                let author = super::database_author(&git, name)?;
+                crate::store::sync_if_due(&folder, name, author.as_ref(), transport).map(Some)
             }
             super::DatabaseSync::Manual(_) | super::DatabaseSync::NoRemote(_) => Ok(None),
         }

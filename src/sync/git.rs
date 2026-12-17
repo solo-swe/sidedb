@@ -19,7 +19,7 @@ use loro::LoroDoc;
 
 use super::{RemoteItem, ReplicaRecord, Transport, TransportError, Version};
 use crate::encoding::{LORO_VERSION, is_newer_loro};
-use crate::{ItemId, ReplicaId};
+use crate::{Author, ItemId, ReplicaId};
 
 /// The store's format in `store.json`.
 const STORE_FORMAT: u64 = 1;
@@ -750,6 +750,29 @@ impl DatabaseSync {
             Self::Scheduled(transport)
         })
     }
+}
+
+/// Who the clone's writes to the database `name` are by (SDB-39): git's `user.name` and `user.email`, as git's
+/// configuration gives them (the clone's, the user's, the system's); the name alone when `sidedb.<name>.author` is
+/// `name-only`. `None` without a name: git refuses to commit without one too.
+pub(crate) fn database_author(git: &dyn Git, name: &str) -> Result<Option<Author>, TransportError> {
+    let read = |key: &str| -> Result<String, TransportError> {
+        Ok(text(&checked(
+            git,
+            &["config", "--get", "--default", "", key],
+            None,
+            &[],
+        )?))
+    };
+    let user = read("user.name")?;
+    if user.is_empty() {
+        return Ok(None);
+    }
+    let author = Author::new(user);
+    if read(&format!("sidedb.{name}.author"))? == "name-only" {
+        return Ok(Some(author));
+    }
+    Ok(Some(author.email(read("user.email")?)))
 }
 
 /// The databases the clone's `origin` shares, by name: its refs under `refs/sidedb/db/`. None without an `origin`.

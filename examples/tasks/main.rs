@@ -342,7 +342,15 @@ fn history_lines(store: &Store, id: &str) -> anyhow::Result<Vec<String>> {
     let mut lines: Vec<String> = history
         .commits
         .iter()
-        .map(|c| commit_line(c.time, c.id, c.message.as_deref(), c.operations))
+        .map(|c| {
+            commit_line(
+                c.time,
+                c.id,
+                c.author.as_ref().map(|a| a.name.as_str()),
+                c.message.as_deref(),
+                c.operations,
+            )
+        })
         .collect();
     if history.trimmed {
         lines.insert(0, "(earlier history trimmed)".to_owned());
@@ -545,7 +553,15 @@ fn details(
     lines
 }
 
-fn commit_line(time: Option<i64>, id: CommitId, message: Option<&str>, operations: u32) -> String {
+/// One commit of `history`: when, which writer, who (its author's name, sidedb's record of the clone's git user), why
+/// and how much.
+fn commit_line(
+    time: Option<i64>,
+    id: CommitId,
+    who: Option<&str>,
+    message: Option<&str>,
+    operations: u32,
+) -> String {
     let when = time.map_or_else(
         || "-".repeat(19),
         |ms| {
@@ -560,7 +576,8 @@ fn commit_line(time: Option<i64>, id: CommitId, message: Option<&str>, operation
         },
     );
     format!(
-        "{when}  {id}  {}  ({operations} op{})",
+        "{when}  {id}  {}  {}  ({operations} op{})",
+        who.unwrap_or("-"),
         message.unwrap_or("-"),
         if operations == 1 { "" } else { "s" }
     )

@@ -95,8 +95,8 @@ labels    @errand
 history   2 commits
 
 $ t history 6c2da252
-2026-12-16 17:02:34  2953416376933742882:8  add  (9 ops)
-2026-12-16 17:02:37  11958524213220997175:1  complete  (2 ops)
+2026-12-16 17:02:34  2953416376933742882:8  Ada  add  (9 ops)
+2026-12-16 17:02:37  11958524213220997175:1  Ada  complete  (2 ops)
 
 $ t log
 2026-12-16  6c2da252  Call the plumber
@@ -109,7 +109,8 @@ $ t undo 6c2da252
 ```
 
 `list --due today` includes what is overdue. A commit in `history` is named by the writer that made it (each run of
-a command is its own) and a counter. `log` lists the `completed` events the schema derived.
+a command is its own) and a counter, then by who made it: the clone's git `user.name`, which sidedb records with
+every write. `log` lists the `completed` events the schema derived.
 
 `t help` lists every command: `add`, `list`, `find`, `show`, `update`, `complete`,
 `reopen`, `remove`, `restore`, `projects`, `project-add`, `labels`, `history`, `undo`, `revert`, `log` and `sync`;
@@ -190,6 +191,42 @@ The due date only Bob changed merges in. For the title both changed, the merge k
 replica, and the sync that saw both writes reports them, so the application can tell its user or apply a rule of its
 own (sidedb's `Hook::resolve`). Every replica decides which one by the same rule, from the edits themselves, so in
 your run it may be the other title.
+
+### Who changed what
+
+Every write records who made it, the clone's git user, and when. With Alice and Bob as each clone's `user.name`, and
+Bob keeping his email out of the shared tasks (`git config sidedb.tasks.author name-only` in his clone):
+
+```console
+$ t -C alice add 'Plan the trip' -l travel
+added bb2fbbb5
+$ t -C alice sync
+pulled 0, pushed 1
+$ t -C bob sync
+pulled 1, pushed 0
+$ t -C bob update bb2fbbb5 --due +7
+updated bb2fbbb5
+$ t -C bob complete bb2fbbb5
+completed bb2fbbb5
+$ t -C bob sync
+pulled 0, pushed 1
+$ t -C alice sync
+pulled 1, pushed 0
+
+$ t -C alice history bb2fbbb5
+2026-12-17 03:51:05  13629670191379645867:8  Alice  add  (9 ops)
+2026-12-17 03:51:06  2305791912648296363:1  Bob  update  (2 ops)
+2026-12-17 03:51:07  15830483721597399322:2  Bob  complete  (3 ops)
+
+$ sidedb -C alice history 01a28220-0102-721d-861a-24cdbb2fbbb5
+2026-12-17 03:51:05 UTC	Alice <alice@example.com>	done, labels, priority, title	add
+2026-12-17 03:51:06 UTC	Bob	due	update
+2026-12-17 03:51:07 UTC	Bob	completed_at, done	complete
+```
+
+`sidedb history` adds the fields each change made. The export carries the first and the latest:
+`"created_by":{"name":"Alice","email":"alice@example.com"},"created_at":1797479465218,"last_updated_by":{"name":"Bob","email":null},"last_updated_at":1797479467310`.
+A name is what the writer's git said, not a proof of who it was.
 
 Without a shared remote, `sync --folder` merges through a folder both reach instead:
 

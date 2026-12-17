@@ -734,10 +734,11 @@ fn a_commit_line_shows_when_who_why_and_how_much() {
                 peer: 4660,
                 counter: 7
             },
+            Some("Ada"),
             Some("add"),
             3
         ),
-        "2025-12-16 00:01:01  4660:7  add  (3 ops)"
+        "2025-12-16 00:01:01  4660:7  Ada  add  (3 ops)"
     );
     assert_eq!(
         commit_line(
@@ -747,9 +748,10 @@ fn a_commit_line_shows_when_who_why_and_how_much() {
                 counter: 0
             },
             None,
+            None,
             1
         ),
-        format!("{}  1:0  -  (1 op)", "-".repeat(19))
+        format!("{}  1:0  -  -  (1 op)", "-".repeat(19))
     );
 }
 

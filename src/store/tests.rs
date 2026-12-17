@@ -716,8 +716,10 @@ fn the_message_is_kept_in_the_history() {
     let change = doc
         .get_change(doc.oplog_frontiers().as_single().unwrap())
         .unwrap();
-    // The application's message, as it gave it, in the document and in the history
-    assert_eq!(change.message.as_deref(), Some("create the task"));
+    // The application's message, as it gave it, after the stamp's line in the document, and alone in the history
+    let raw = change.message.as_deref().unwrap();
+    assert!(raw.starts_with("sidedb:by {\"at\":"), "{raw}");
+    assert!(raw.ends_with("}\ncreate the task"), "{raw}");
     let commit = &store.history(id).unwrap().unwrap().commits[0];
     assert_eq!(commit.message.as_deref(), Some("create the task"));
 }
@@ -850,7 +852,8 @@ fn links_added_on_both_sides_are_both_kept() {
 #[test]
 fn writes_with_one_message_stay_commits_of_their_own_unless_in_one_second() {
     // Loro folds a peer's consecutive commits with one message: on import, those of one second; sidedb lets it fold
-    // nothing more, so a later write can always be gone back past (design §4.5)
+    // nothing more, so a later write can always be gone back past (design §4.5). Each message starts with the write's
+    // stamp, to the millisecond (SDB-39): only writes of one millisecond, by one author, fold
     let clock = Arc::new(FakeClock::at_millis(1_700_000_000_000));
     let mut store = memory(schema()).with_clock(clock.clone());
     let id = store
@@ -869,7 +872,9 @@ fn writes_with_one_message_stay_commits_of_their_own_unless_in_one_second() {
     }
     let history = store.history(id).unwrap().unwrap();
     let operations: Vec<u32> = history.commits.iter().map(|c| c.operations).collect();
-    assert_eq!(&operations[1..], [1, 3], "{operations:?}");
+    // b: its title and its stamp; c, d and e, of one millisecond, folded: their titles, and the stamp once (a map
+    // value set again to what it holds writes nothing)
+    assert_eq!(&operations[1..], [2, 4], "{operations:?}");
 }
 
 #[test]
@@ -901,21 +906,31 @@ fn the_history_holds_each_write_with_its_message_and_time() {
         .collect();
     assert_eq!(messages, [Some("create"), Some("start"), Some("finish")]);
     let operations: Vec<_> = history.commits.iter().map(|c| c.operations).collect();
-    // id, kind, title and the writer's schema version; status; status and the note (the version, the same, isn't
-    // written again)
-    assert_eq!(operations, [4, 1, 2]);
+    // id, kind, title, the writer's schema version and the stamps of its creation and latest change; status and the
+    // stamp; status, the note and the stamp (the version, the same, isn't written again)
+    assert_eq!(operations, [6, 2, 3]);
     for commit in &history.commits {
         assert_eq!(commit.peer, store.peer);
+        assert_eq!(commit.author, None);
     }
-    // The store's clock, kept to the second
+    // The store's clock, to the millisecond, from each commit's stamp
     let times: Vec<_> = history.commits.iter().map(|c| c.time).collect();
     assert_eq!(
         times,
         [
-            Some(1_700_000_000_000),
-            Some(1_700_000_060_000),
-            Some(1_700_000_061_000)
+            Some(1_700_000_000_250),
+            Some(1_700_000_060_250),
+            Some(1_700_000_061_750)
         ]
+    );
+    let changed: Vec<_> = history
+        .commits
+        .iter()
+        .map(|c| c.changed.clone().unwrap())
+        .collect();
+    assert_eq!(
+        changed,
+        [vec!["title"], vec!["status"], vec!["notes", "status"]]
     );
     assert!(
         history
@@ -972,7 +987,8 @@ fn an_empty_store_exports_no_items() {
 
 #[test]
 fn every_item_is_exported_with_its_fields_links_and_history() {
-    let mut store = memory(schema());
+    let mut store =
+        memory(schema()).with_author(crate::Author::new("Ada \"A\"").email("ada@example.com"));
     let first = task(&mut store, "Say \"hi\"", "Line one\nline two");
     let second = store
         .put(
@@ -1015,24 +1031,37 @@ fn every_item_is_exported_with_its_fields_links_and_history() {
             times.iter().max().unwrap()
         )
     };
+    // Who wrote it and when, after its schema version
+    let stamps = |id| {
+        let item = store.get(id).unwrap().unwrap();
+        let ada = r#"{"name":"Ada \"A\"","email":"ada@example.com"}"#;
+        format!(
+            "\"created_by\":{ada},\"created_at\":{},\"last_updated_by\":{ada},\"last_updated_at\":{}",
+            item.created_at().unwrap(),
+            item.last_updated_at().unwrap()
+        )
+    };
     assert_eq!(
         lines[1],
         format!(
-            "{{\"id\":\"{first}\",\"kind\":\"task\",\"deleted\":false,\"schema_version\":\"{version}\",\"fields\":{{\"description\":\"Line one\\nline two\",\"status\":\"todo\",\"title\":\"Say \\\"hi\\\"\"}},\"links\":[],{},",
+            "{{\"id\":\"{first}\",\"kind\":\"task\",\"deleted\":false,\"schema_version\":\"{version}\",{},\"fields\":{{\"description\":\"Line one\\nline two\",\"status\":\"todo\",\"title\":\"Say \\\"hi\\\"\"}},\"links\":[],{},",
+            stamps(first),
             history(first)
         )
     );
     assert_eq!(
         lines[2],
         format!(
-            "{{\"id\":\"{second}\",\"kind\":\"task\",\"deleted\":true,\"schema_version\":\"{version}\",\"fields\":{{\"notes\":[7],\"title\":\"Second\",\"votes\":2.5}},\"links\":[{{\"id\":\"{link}\",\"rel\":\"depends_on\",\"target\":\"{first}\",\"attrs\":{{}}}}],{},",
+            "{{\"id\":\"{second}\",\"kind\":\"task\",\"deleted\":true,\"schema_version\":\"{version}\",{},\"fields\":{{\"notes\":[7],\"title\":\"Second\",\"votes\":2.5}},\"links\":[{{\"id\":\"{link}\",\"rel\":\"depends_on\",\"target\":\"{first}\",\"attrs\":{{}}}}],{},",
+            stamps(second),
             history(second)
         )
     );
     assert_eq!(
         lines[3],
         format!(
-            "{{\"id\":\"{review}\",\"kind\":\"review\",\"deleted\":false,\"schema_version\":\"{version}\",\"fields\":{{\"title\":\"R\"}},\"links\":[],{}",
+            "{{\"id\":\"{review}\",\"kind\":\"review\",\"deleted\":false,\"schema_version\":\"{version}\",{},\"fields\":{{\"title\":\"R\"}},\"links\":[],{}",
+            stamps(review),
             history(review)
         )
     );

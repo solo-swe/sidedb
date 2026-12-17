@@ -155,6 +155,8 @@ Two names, and nothing else:
 | `item.kind` | its kind's name, a string |
 | `item.deleted` | whether it is deleted (it carries the tombstone) |
 | `item.fields` | its fields, a map by the names the version has; `item.fields.title` reads one |
+| `item.created_by`, `item.last_updated_by` | who wrote it first and last: `{name, email}`, `email` only when the author gave one. Not there when the item records no one: `has(item.last_updated_by) ? item.last_updated_by.name : 'nobody'` |
+| `item.created_at`, `item.last_updated_at` | when, an integer of UTC milliseconds; not there when the item records none |
 | `neighbors` | the items one link away, either way: a list of `{edge, item}` |
 | `n.edge.rel` | a neighbor's link relation |
 | `n.edge.from`, `n.edge.to` | the IDs the link goes from and to: `n.edge.from == item.id` for a link the item makes, `n.edge.to == item.id` for one made to it |

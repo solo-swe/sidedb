@@ -166,11 +166,15 @@
 //!
 //! ```json
 //! {"sidedb_export":1,"items":[
-//! {"id":"…","kind":"task","deleted":false,"schema_version":"0750c76c61e0ee80aea174a8425203e0","fields":{"title":"…","votes":2.0},"links":[{"id":"…","rel":"depends_on","target":"…","attrs":{}}],"history":{"commits":3,"peers":2,"first":1765843200000,"last":1765843260000,"trimmed":false}}
+//! {"id":"…","kind":"task","deleted":false,"schema_version":"0750c76c61e0ee80aea174a8425203e0","created_by":{"name":"Ada Lovelace","email":"ada@example.com"},"created_at":1765843200000,"last_updated_by":{"name":"Bob","email":null},"last_updated_at":1765843260000,"fields":{"title":"…","votes":2.0},"links":[{"id":"…","rel":"depends_on","target":"…","attrs":{}}],"history":{"commits":3,"peers":2,"first":1765843200000,"last":1765843260000,"trimmed":false}}
 //! ]}
 //! ```
 //!
 //! - Items come in creation order, deleted ones included.
+//! - `created_by` and `last_updated_by` are who wrote the item first and last ([`Author`], [`Store::with_author`]):
+//!   `email` is `null` when the author gave none, and the whole is `null` when the item records none (one written
+//!   before 0.1 recorded it). `created_at` and `last_updated_at` are their times, UTC milliseconds since the Unix
+//!   epoch, or `null`. They are what the writer claimed: see the design's §5.
 //! - A field's value is its JSON: a scalar as itself, text as a string, a list as an array, a counter as a number.
 //!   The schema says which. A float that isn't finite is `null`.
 //! - Its fields are as the store's schema version reads them; `schema_version` is the version the item was last
@@ -187,6 +191,7 @@
 //! It merges documents and leaves the index to the application's store, which indexes and derives what came in when it
 //! next opens, syncs or looks for changes.
 
+mod author;
 mod change;
 mod changes;
 mod clock;
@@ -203,6 +208,7 @@ mod store;
 mod sync;
 mod value;
 
+pub use author::Author;
 pub use change::Change;
 pub use changes::{
     ChangeSource, Changes, Cursor, ItemChange, MalformedCursor, Since, SyncFailure, SyncPolicy,
@@ -212,7 +218,7 @@ pub use derive::{DerivedData, Event, EventQuery, Hook, Neighbor};
 pub use error::{Error, Result};
 pub use history::{Commit, CommitId, History, MalformedCommitId};
 pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
-pub use query::{Direction, Edge, Query};
+pub use query::{Direction, Edge, Order, Query};
 pub use schema::{
     EventRule, FieldType, Kind, KindSchema, Lens, MalformedVersionId, Mapping, Schema,
     SchemaChange, VersionId,

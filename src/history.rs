@@ -4,7 +4,14 @@
 use std::fmt;
 use std::str::FromStr;
 
-use loro::{ID, LoroDoc};
+use std::collections::BTreeSet;
+
+use loro::event::Diff;
+use loro::{ContainerID, Frontiers, ID, LoroDoc};
+
+use crate::Author;
+use crate::author::Stamp;
+use crate::item::{COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, TEXT_PREFIX};
 
 /// The commits of an item's document, oldest first: by Lamport time, then peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,13 +33,23 @@ pub struct Commit {
     /// The Loro peer that wrote it: a store draws a new one each time it opens (design §3.4).
     pub peer: u64,
     pub lamport: u32,
-    /// When it was written, in milliseconds since the Unix epoch, to the second; `None` when the writer didn't record
-    /// it (sidedb records it from 0.1).
+    /// When it was written, in milliseconds since the Unix epoch (UTC), by its writer's clock: to the millisecond when
+    /// the writer recorded its stamp (SDB-39), to the second for one written before; `None` when the writer recorded
+    /// no time.
     pub time: Option<i64>,
+    /// Who wrote it, as its writer claimed: [`Store::with_author`](crate::Store::with_author)'s author, the clone's
+    /// git user for [`Store::open_in_repository`](crate::Store::open_in_repository). `None` when the writer had none,
+    /// or wrote before sidedb recorded one.
+    pub author: Option<Author>,
     /// The [`Change::message`](crate::Change::message) it was written with.
     pub message: Option<String>,
     /// How many operations it holds.
     pub operations: u32,
+    /// The fields it changed, by name at the store's schema version (a field the version doesn't know, by the key the
+    /// document holds it under), in order; `links` when it changed a link, `deleted` when it set or took away the
+    /// tombstone. Only [`Store::history`](crate::Store::history) reads them: `None` elsewhere, and for a commit whose
+    /// state before it a trim dropped.
+    pub changed: Option<Vec<String>>,
 }
 
 /// A commit of an item's history (design §4.5): its peer and its last operation's counter, which together name it in
@@ -87,8 +104,14 @@ impl History {
                 let Some(change) = doc.get_change(ID::new(*peer, counter)) else {
                     break;
                 };
-                let message = unstamped(change.message.as_deref());
+                let (stamp, message) = match change.message.as_deref() {
+                    Some(message) => Stamp::of_message(message),
+                    None => (None, None),
+                };
+                let message = unstamped(message);
                 let len = i32::try_from(change.len).unwrap_or(i32::MAX);
+                let loro_time =
+                    (change.timestamp != 0).then(|| change.timestamp.saturating_mul(1000));
                 commits.push(Commit {
                     id: CommitId {
                         peer: *peer,
@@ -96,9 +119,11 @@ impl History {
                     },
                     peer: *peer,
                     lamport: change.lamport,
-                    time: (change.timestamp != 0).then(|| change.timestamp.saturating_mul(1000)),
+                    time: stamp.as_ref().map(|s| s.at).or(loro_time),
+                    author: stamp.and_then(|s| s.author),
                     message: message.map(str::to_owned),
                     operations: u32::try_from(change.len).unwrap_or(u32::MAX),
+                    changed: None,
                 });
                 let next = change
                     .id
@@ -113,6 +138,50 @@ impl History {
         commits.sort_by_key(|commit| (commit.lamport, commit.peer));
         Self { commits, trimmed }
     }
+}
+
+/// What `commit` of `doc` changed (design §2.1's layout): the fields, by `name_of` their key; `links`; and `deleted`
+/// for the tombstone. Sorted, each once. `None` when the document no longer holds the state before it (a trim dropped
+/// it) or holds no such commit.
+pub(crate) fn changed_in(
+    doc: &LoroDoc,
+    commit: CommitId,
+    name_of: impl Fn(&str) -> String,
+) -> Option<Vec<String>> {
+    let change = doc.get_change(commit.id())?;
+    let before = change.deps.clone();
+    let after = Frontiers::from_id(commit.id());
+    let diff = doc.diff(&before, &after).ok()?;
+    let mut changed = BTreeSet::new();
+    for (container, diff) in diff.iter() {
+        let ContainerID::Root { name, .. } = container else {
+            continue;
+        };
+        let keys = || -> Vec<String> {
+            match diff {
+                Diff::Map(delta) => delta.updated.keys().map(ToString::to_string).collect(),
+                _ => Vec::new(),
+            }
+        };
+        match name.as_str() {
+            FIELDS => changed.extend(keys().iter().map(|key| name_of(key))),
+            LINKS => {
+                changed.insert("links".to_owned());
+            }
+            ITEM if keys().iter().any(|key| key == "deleted") => {
+                changed.insert("deleted".to_owned());
+            }
+            other => {
+                if let Some(key) = [TEXT_PREFIX, LIST_PREFIX, COUNTER_PREFIX]
+                    .iter()
+                    .find_map(|prefix| other.strip_prefix(prefix))
+                {
+                    changed.insert(name_of(key));
+                }
+            }
+        }
+    }
+    Some(changed.into_iter().collect())
 }
 
 /// The first line sidedb wrote in a commit's message before ADR-004, followed by the writer's kind version.

@@ -13,6 +13,7 @@ sidedb restoredb tasks                          # restored tasks: 28 items back
 sidedb setschema tasks rename.json              # set the schema of tasks: version 0750c76c…, shared by its next sync
 sidedb export --json > items.json               # every item
 sidedb export --json --derived                  # with what the schema derives for each
+sidedb history 0190f0e0-…                       # an item's changes: time, who, fields, message
 sidedb log                                      # each sync's commit: ID, time, author, items, message
 sidedb export --json --at v1.2 > then.json      # every item as it was at a tag, or at a commit `log` lists
 sidedb sync                                     # synced tasks: 2 items in, 1 item out
@@ -80,6 +81,20 @@ file's forms, and examples).
   ([the derived data guide](https://github.com/solo-swe/sidedb/blob/main/docs/SideDBDerivedDataGuide.md)):
   `"derived": {"fields": {"open_subtasks": 1}, "events": [{"event": "completed", "time": …, "what": …, "actor": …}]}`.
   What an application derives with its own code isn't there.
+- Each item says who created it and who last updated it, and when: `"created_by": {"name": …, "email": …}`,
+  `"created_at"`, `"last_updated_by"` and `"last_updated_at"` (UTC milliseconds). A clone writes as its git
+  `user.name` and `user.email`; `git config sidedb.<name>.author name-only` keeps the email out, since what goes in a
+  database syncs to every replica and can't be purged. It is what the writer's git said: a claim, not a proof.
+- `sidedb history [--db <name>] <ID>` prints an item's changes, oldest first, from the clone's database: a line each,
+  separated by tabs, with its time in UTC, who wrote it (`-` when it records no one), the fields it changed and its
+  message's first line, control characters escaped:
+
+  ```text
+  2026-12-17 05:20:11 UTC	Ada <ada@example.com>	title	create the task
+  2026-12-17 05:24:40 UTC	Bob	status	mark it done
+  ```
+
+  A field it can't tell, because the database trimmed the history before that change, is `?`.
 - `sidedb log [--db <name>] [--limit N]` lists the commits the database's syncs shared, newest first (100 by
   default), as the clone's last sync left them: a line per push, with its commit ID, its time in UTC, its author, how
   many items it changed and its message's first line. Other replicas wrote it, so control characters are printed

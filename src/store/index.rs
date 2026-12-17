@@ -16,14 +16,14 @@ use std::fmt::Write as _;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, Transaction, params, params_from_iter};
 
-use crate::query::{Condition, Direction, Edge, Query};
+use crate::query::{Condition, Direction, Edge, Order, Query, Write, WriteCondition};
 use crate::{
     DerivedData, Event, EventQuery, Item, ItemId, KindSchema, Result, Scalar, Schema, Value,
 };
 
 /// The index's own format: a change to its tables or to what it stores bumps it, and every index is rebuilt.
-/// 5 added `item_index.version`.
-const INDEX_FORMAT: u32 = 5;
+/// 5 added `item_index.version`; 6, who created each item and who last updated it, and when (SDB-39).
+const INDEX_FORMAT: u32 = 6;
 
 const TABLES: &str = "
     CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -31,9 +31,17 @@ const TABLES: &str = "
         id TEXT PRIMARY KEY REFERENCES items (id),
         kind TEXT NOT NULL,
         deleted INTEGER NOT NULL,
-        version BLOB NOT NULL
+        version BLOB NOT NULL,
+        created_name TEXT,
+        created_email TEXT,
+        created_at INTEGER,
+        updated_name TEXT,
+        updated_email TEXT,
+        updated_at INTEGER
     ) STRICT;
     CREATE INDEX item_index_kind ON item_index (kind, deleted, id);
+    CREATE INDEX item_index_created ON item_index (created_at);
+    CREATE INDEX item_index_updated ON item_index (updated_at);
     CREATE TABLE field_index (
         item TEXT NOT NULL REFERENCES items (id),
         field TEXT NOT NULL,
@@ -195,11 +203,28 @@ pub(crate) fn write(
     for table in ["search_rows", "link_index", "field_index"] {
         tx.execute(&format!("DELETE FROM {table} WHERE item = ?1"), [&key])?;
     }
+    let (created, updated) = (item.created_by(), item.last_updated_by());
     tx.execute(
-        "INSERT INTO item_index (id, kind, deleted, version) VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO item_index (id, kind, deleted, version, created_name, created_email, created_at,
+             updated_name, updated_email, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, deleted = excluded.deleted,
-             version = excluded.version",
-        params![key, item.kind().as_str(), item.is_deleted(), version],
+             version = excluded.version, created_name = excluded.created_name,
+             created_email = excluded.created_email, created_at = excluded.created_at,
+             updated_name = excluded.updated_name, updated_email = excluded.updated_email,
+             updated_at = excluded.updated_at",
+        params![
+            key,
+            item.kind().as_str(),
+            item.is_deleted(),
+            version,
+            created.map(|a| &a.name),
+            created.and_then(|a| a.email.as_ref()),
+            item.created_at(),
+            updated.map(|a| &a.name),
+            updated.and_then(|a| a.email.as_ref()),
+            item.last_updated_at(),
+        ],
     )?;
     for (link, edge) in item.links() {
         tx.execute(
@@ -492,6 +517,24 @@ fn query_statement(query: &Query) -> Option<(String, Vec<SqlValue>)> {
         wheres.push("i.kind = ?".into());
         args.push(SqlValue::Text(kind.as_str().to_owned()));
     }
+    for (write, condition) in &query.writes {
+        let column = match write {
+            Write::Creation => "created",
+            Write::LastUpdate => "updated",
+        };
+        match condition {
+            WriteCondition::By(who) => {
+                wheres.push(format!("(i.{column}_email = ? OR i.{column}_name = ?)"));
+                args.push(SqlValue::Text(who.clone()));
+                args.push(SqlValue::Text(who.clone()));
+            }
+            WriteCondition::Between(start, end) => {
+                wheres.push(format!("i.{column}_at >= ? AND i.{column}_at < ?"));
+                args.push(SqlValue::Integer(*start));
+                args.push(SqlValue::Integer(*end));
+            }
+        }
+    }
     if !query.with_deleted {
         wheres.push("i.deleted = 0".into());
     }
@@ -499,7 +542,17 @@ fn query_statement(query: &Query) -> Option<(String, Vec<SqlValue>)> {
         sql.push_str(" WHERE ");
         sql.push_str(&wheres.join(" AND "));
     }
-    sql.push_str(" ORDER BY i.id");
+    sql.push_str(match query.order {
+        Order::Id => " ORDER BY i.id",
+        Order::Creation => " ORDER BY i.created_at IS NULL, i.created_at, i.id",
+        Order::CreationNewestFirst => {
+            " ORDER BY i.created_at IS NULL, i.created_at DESC, i.id DESC"
+        }
+        Order::LastUpdate => " ORDER BY i.updated_at IS NULL, i.updated_at, i.id",
+        Order::LastUpdateNewestFirst => {
+            " ORDER BY i.updated_at IS NULL, i.updated_at DESC, i.id DESC"
+        }
+    });
     if let Some(limit) = query.limit {
         let _ = write!(sql, " LIMIT {limit}");
     }

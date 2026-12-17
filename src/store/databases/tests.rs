@@ -71,13 +71,16 @@ fn a_database_is_deleted_and_restored_by_name_and_its_application_sees_both() {
     let (folder, mut app) = named(&stores, "a", "tasks", 3);
     let since = app.changes(Since::Now, Duration::ZERO).unwrap().cursor;
 
-    assert_eq!(delete_with(&folder, "tasks", &SystemClock).unwrap(), 3);
+    assert_eq!(
+        delete_with(&folder, "tasks", None, &SystemClock).unwrap(),
+        3
+    );
     assert_eq!(
         summaries_in(&stores).unwrap(),
         vec![summary("tasks", 0, true, 3)]
     );
     assert!(matches!(
-        delete_with(&folder, "tasks", &SystemClock),
+        delete_with(&folder, "tasks", None, &SystemClock),
         Err(Error::DatabaseDeleted(name)) if name == "tasks"
     ));
     // The application open on it hears of it
@@ -85,7 +88,10 @@ fn a_database_is_deleted_and_restored_by_name_and_its_application_sees_both() {
     assert_eq!(changes.items.len(), 3);
     assert!(changes.items.iter().all(|c| c.deleted));
 
-    assert_eq!(restore_with(&folder, "tasks", &SystemClock).unwrap(), 3);
+    assert_eq!(
+        restore_with(&folder, "tasks", None, &SystemClock).unwrap(),
+        3
+    );
     // Listed with its items at once, though its application brings them back when it next looks
     assert_eq!(
         summaries_in(&stores).unwrap(),
@@ -97,7 +103,7 @@ fn a_database_is_deleted_and_restored_by_name_and_its_application_sees_both() {
     assert_eq!(back.items.len(), 3);
     assert!(back.items.iter().all(|c| !c.deleted));
     assert!(matches!(
-        restore_with(&folder, "tasks", &SystemClock),
+        restore_with(&folder, "tasks", None, &SystemClock),
         Err(Error::DatabaseNotDeleted(name)) if name == "tasks"
     ));
 }
@@ -107,11 +113,11 @@ fn a_database_no_application_opened_is_refused_by_name() {
     let stores = tempdir();
     let folder = stores.join("none");
     assert!(matches!(
-        delete_with(&folder, "ghost", &SystemClock),
+        delete_with(&folder, "ghost", None, &SystemClock),
         Err(Error::DatabaseNotFound(name)) if name == "ghost"
     ));
     assert!(matches!(
-        restore_with(&folder, "ghost", &SystemClock),
+        restore_with(&folder, "ghost", None, &SystemClock),
         Err(Error::DatabaseNotFound(_))
     ));
     assert!(matches!(
@@ -119,7 +125,7 @@ fn a_database_no_application_opened_is_refused_by_name() {
         Err(Error::DatabaseNotFound(_))
     ));
     assert!(matches!(
-        set_schema_with(&folder, "ghost", &rename(), &SystemClock),
+        set_schema_with(&folder, "ghost", &rename(), None, &SystemClock),
         Err(Error::DatabaseNotFound(_))
     ));
     assert!(!folder.exists());
@@ -135,7 +141,7 @@ fn a_databases_schema_is_changed_by_name_and_each_application_reads_at_its_versi
     let stores = tempdir();
     let (folder, app) = named(&stores, "a", "tasks", 1);
     drop(app);
-    let id = super::set_schema_in(&folder, "tasks", &rename()).unwrap();
+    let id = super::set_schema_in(&folder, "tasks", &rename(), None).unwrap();
     // Read at its own schema, it is at the new version
     let reader = open_read_only_named(&folder, "tasks").unwrap();
     assert_eq!(reader.schema_version(), Some(&id));
@@ -148,7 +154,7 @@ fn a_databases_schema_is_changed_by_name_and_each_application_reads_at_its_versi
     drop(app);
     // The same change again starts from the new head: the title is gone there
     assert!(matches!(
-        set_schema_with(&folder, "tasks", &rename(), &SystemClock),
+        set_schema_with(&folder, "tasks", &rename(), None, &SystemClock),
         Err(Error::LensRefused { .. })
     ));
 }
@@ -191,11 +197,11 @@ fn a_deleted_database_is_opened_empty_and_a_restore_comes_back_at_the_next_open(
     let stores = tempdir();
     let (folder, app) = named(&stores, "a", "tasks", 2);
     drop(app);
-    super::delete_in(&folder, "tasks").unwrap();
+    super::delete_in(&folder, "tasks", None).unwrap();
     let app = Store::open_named(&folder, "tasks", schema()).unwrap();
     assert_eq!(app.query(&crate::Query::kind("task")).unwrap().len(), 0);
     drop(app);
-    super::restore_in(&folder, "tasks").unwrap();
+    super::restore_in(&folder, "tasks", None).unwrap();
     let app = Store::open_named(&folder, "tasks", schema()).unwrap();
     assert_eq!(app.query(&crate::Query::kind("task")).unwrap().len(), 2);
 }
@@ -257,14 +263,14 @@ fn a_database_syncs_with_no_application_open_and_its_application_indexes_what_ca
 
     // Nothing to take while the remote has nothing either: no database is made
     assert!(matches!(
-        super::sync_now(&folder, "tasks", &mut SharedTransport::default()),
+        super::sync_now(&folder, "tasks", None, &mut SharedTransport::default()),
         Err(Error::DatabaseNotShared(name)) if name == "tasks"
     ));
     assert!(!folder.exists());
 
     // A clone that lacks it takes it, listed by its name
     elsewhere.sync(&mut remote.clone()).unwrap();
-    let report = super::sync_now(&folder, "tasks", &mut remote.clone()).unwrap();
+    let report = super::sync_now(&folder, "tasks", None, &mut remote.clone()).unwrap();
     assert_eq!(report.pulled, vec![id]);
     assert_eq!(
         summaries_in(&stores).unwrap()[1],
@@ -287,7 +293,7 @@ fn a_database_syncs_with_no_application_open_and_its_application_indexes_what_ca
     elsewhere.sync(&mut remote.clone()).unwrap();
     let since = here.changes(Since::Now, Duration::ZERO).unwrap().cursor;
     assert_eq!(
-        super::sync_now(&folder, "tasks", &mut remote.clone())
+        super::sync_now(&folder, "tasks", None, &mut remote.clone())
             .unwrap()
             .pulled,
         vec![id]
@@ -306,7 +312,7 @@ fn a_database_syncs_with_no_application_open_and_its_application_indexes_what_ca
         .put(Change::update(id).set("title", "unpack"))
         .unwrap();
     elsewhere.sync(&mut remote.clone()).unwrap();
-    super::sync_now(&folder, "tasks", &mut remote.clone()).unwrap();
+    super::sync_now(&folder, "tasks", None, &mut remote.clone()).unwrap();
     let mut here = Store::open_named(&folder, "tasks", deriving_app()).unwrap();
     assert_eq!(found(&here, "loud", "UNPACK"), vec![id]);
     assert!(!super::db::has_unindexed(&here.conn).unwrap());
@@ -315,7 +321,7 @@ fn a_database_syncs_with_no_application_open_and_its_application_indexes_what_ca
     let new = here
         .put(Change::create("task").set("title", "rest"))
         .unwrap();
-    let report = super::sync_now(&folder, "tasks", &mut remote.clone()).unwrap();
+    let report = super::sync_now(&folder, "tasks", None, &mut remote.clone()).unwrap();
     assert_eq!(report.pushed, vec![new]);
     elsewhere.sync(&mut remote.clone()).unwrap();
     assert_eq!(found(&elsewhere, "loud", "REST"), vec![new]);
@@ -327,29 +333,29 @@ fn a_sync_with_no_application_open_runs_when_one_is_due() {
     let stores = tempdir();
     let remote = SharedTransport::default();
     assert!(matches!(
-        super::sync_if_due(&stores.join("none"), "tasks", remote.clone()),
+        super::sync_if_due(&stores.join("none"), "tasks", None, remote.clone()),
         Err(Error::DatabaseNotFound(name)) if name == "tasks"
     ));
     let (folder, mut app) = named(&stores, "a", "tasks", 1);
     // Never synced: due
-    let status = super::sync_if_due(&folder, "tasks", remote.clone()).unwrap();
+    let status = super::sync_if_due(&folder, "tasks", None, remote.clone()).unwrap();
     assert!(status.last_success.is_some());
     // The task, and the database's record with its schema
     assert_eq!(remote.with(|t| (t.lists, t.items.len())), (1, 2));
     // Just synced, and nothing written since: not due
-    super::sync_if_due(&folder, "tasks", remote.clone()).unwrap();
+    super::sync_if_due(&folder, "tasks", None, remote.clone()).unwrap();
     assert_eq!(remote.with(|t| t.lists), 1);
     // A write no sync pushed is due at once
     app.put(Change::create("task").set("title", "more"))
         .unwrap();
-    let status = super::sync_if_due(&folder, "tasks", remote.clone()).unwrap();
+    let status = super::sync_if_due(&folder, "tasks", None, remote.clone()).unwrap();
     assert!(!status.pending_writes);
     assert_eq!(remote.with(|t| (t.lists, t.items.len())), (2, 3));
     // A failure is told, not raised
     app.put(Change::create("task").set("title", "offline"))
         .unwrap();
     remote.with(|t| t.failing = true);
-    let status = super::sync_if_due(&folder, "tasks", remote.clone()).unwrap();
+    let status = super::sync_if_due(&folder, "tasks", None, remote.clone()).unwrap();
     assert!(status.last_failure.unwrap().message.contains("offline"));
 }
 
@@ -361,21 +367,21 @@ fn a_deletion_and_a_restore_sync_with_no_application_open_and_its_application_fo
     let (there, mut elsewhere) = named(&stores, "elsewhere", "tasks", 2);
     elsewhere.sync(&mut remote.clone()).unwrap();
     let folder = stores.join("here");
-    super::sync_now(&folder, "tasks", &mut remote.clone()).unwrap();
+    super::sync_now(&folder, "tasks", None, &mut remote.clone()).unwrap();
     let here = Store::open_named(&folder, "tasks", schema()).unwrap();
     assert_eq!(here.query(&crate::Query::kind("task")).unwrap().len(), 2);
 
     // Deleted there: the sync sets the items aside here, out of the application's index
-    delete_with(&there, "tasks", &SystemClock).unwrap();
+    delete_with(&there, "tasks", None, &SystemClock).unwrap();
     elsewhere.sync(&mut remote.clone()).unwrap();
-    super::sync_now(&folder, "tasks", &mut remote.clone()).unwrap();
+    super::sync_now(&folder, "tasks", None, &mut remote.clone()).unwrap();
     assert!(summaries_in(&stores).unwrap()[1].deleted);
     assert_eq!(here.query(&crate::Query::kind("task")).unwrap().len(), 0);
 
     // Restored there: the sync brings them back, and the application indexes them when it looks
-    restore_with(&there, "tasks", &SystemClock).unwrap();
+    restore_with(&there, "tasks", None, &SystemClock).unwrap();
     elsewhere.sync(&mut remote.clone()).unwrap();
-    super::sync_now(&folder, "tasks", &mut remote.clone()).unwrap();
+    super::sync_now(&folder, "tasks", None, &mut remote.clone()).unwrap();
     let mut here = here;
     here.changes(Since::Now, Duration::ZERO).unwrap();
     assert_eq!(here.query(&crate::Query::kind("task")).unwrap().len(), 2);

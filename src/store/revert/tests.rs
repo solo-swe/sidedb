@@ -50,8 +50,9 @@ fn store() -> Store {
     Store::in_memory(schema()).unwrap()
 }
 
+/// The item as a revert sets it back: a revert is a write, with a stamp of its own
 fn get(store: &Store, id: ItemId) -> Item {
-    store.get(id).unwrap().unwrap()
+    store.get(id).unwrap().unwrap().without_stamps()
 }
 
 fn last_commit(store: &Store, id: ItemId) -> CommitId {

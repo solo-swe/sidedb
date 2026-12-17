@@ -231,8 +231,83 @@ fn a_sync_line_says_what_came_in_and_went_out_and_what_is_left() {
 }
 
 #[test]
+fn history_takes_an_items_id_and_a_database_when_the_clone_has_several() {
+    let id = "0190f0e0-1111-7000-8000-000000000001";
+    let cli = Cli::try_parse_from(["sidedb", "history", id]).unwrap();
+    assert!(matches!(cli.command, Command::History { db: None, id: got } if got.to_string() == id));
+    let cli = Cli::try_parse_from(["sidedb", "history", "--db", "tasks", id]).unwrap();
+    assert!(matches!(cli.command, Command::History { db: Some(db), .. } if db == "tasks"));
+}
+
+/// A commit as `history_line` takes it, and the line it gives
+type HistoryCase<'a> = (
+    Option<i64>,
+    Option<&'a Author>,
+    Option<&'a [String]>,
+    Option<&'a str>,
+    &'a str,
+);
+
+#[test]
+fn a_history_line_is_its_time_author_fields_and_subject() {
+    let ada = Author::new("Ada").email("ada@example.com");
+    let fields = ["status".to_owned(), "title".to_owned()];
+    let cases: [HistoryCase; 6] = [
+        (
+            Some(1_765_843_200_000),
+            Some(&ada),
+            Some(&fields),
+            Some("finish\nthe rest"),
+            "2025-12-16 00:00:00 UTC\tAda <ada@example.com>\tstatus, title\tfinish",
+        ),
+        (None, None, None, None, "-\t-\t?\t"),
+        (
+            Some(0),
+            None,
+            Some(&[]),
+            Some(""),
+            "1970-01-01 00:00:00 UTC\t-\t-\t",
+        ),
+        // What a remote wrote can't drive the terminal
+        (
+            Some(0),
+            Some(&Author::new("Eve\u{1b}[2J")),
+            Some(&["x\ty".to_owned()]),
+            Some("\u{7}bell"),
+            "1970-01-01 00:00:00 UTC\tEve\\u{1b}[2J\tx\\ty\t\\u{7}bell",
+        ),
+        (
+            Some(0),
+            Some(&Author::new("Ada")),
+            Some(&fields[..1]),
+            Some("one line"),
+            "1970-01-01 00:00:00 UTC\tAda\tstatus\tone line",
+        ),
+        (
+            Some(-1),
+            None,
+            None,
+            Some("x"),
+            "1969-12-31 23:59:59 UTC\t-\t?\tx",
+        ),
+    ];
+    for (time, author, changed, message, want) in cases {
+        assert_eq!(history_line(time, author, changed, message), want);
+    }
+}
+
+#[test]
 fn wrong_arguments_are_refused() {
-    let cases: [&[&str]; 25] = [
+    let cases: [&[&str]; 29] = [
+        &["sidedb", "history"],
+        &["sidedb", "history", "not-an-id"],
+        &["sidedb", "history", "--db"],
+        &[
+            "sidedb",
+            "history",
+            "0190f0e0-1111-7000-8000-000000000001",
+            "0190f0e0-1111-7000-8000-000000000002",
+        ],
         &["sidedb", "sync", "a", "b"],
         &["sidedb", "sync", "--remote", "origin"],
         &["sidedb"],

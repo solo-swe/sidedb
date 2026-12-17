@@ -467,6 +467,75 @@ fn the_databases_origin_shares_are_its_refs_named_after_them() {
 }
 
 #[test]
+fn a_databases_author_is_the_clones_git_user() {
+    let config = |key: &str| ["config", "--get", "--default", "", key].map(str::to_owned);
+    let run = |answers: &[(&str, Answer)]| {
+        let git = ScriptedGit::default();
+        for (key, answer) in answers {
+            let args = config(key);
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            git.expect(
+                &args,
+                match answer {
+                    Answer::Prints(out) => Answer::Prints(out.clone()),
+                    Answer::Fails(err) => Answer::Fails(err),
+                    _ => unreachable!(),
+                },
+            );
+        }
+        let got = database_author(&git, "tasks");
+        git.assert_done();
+        got
+    };
+    // A name and an email
+    assert_eq!(
+        run(&[
+            ("user.name", prints("Ada Lovelace\n")),
+            ("sidedb.tasks.author", prints("\n")),
+            ("user.email", prints("ada@example.com\n")),
+        ])
+        .unwrap(),
+        Some(Author::new("Ada Lovelace").email("ada@example.com"))
+    );
+    // No email: the name alone
+    assert_eq!(
+        run(&[
+            ("user.name", prints("Ada\n")),
+            ("sidedb.tasks.author", prints("")),
+            ("user.email", prints("")),
+        ])
+        .unwrap(),
+        Some(Author::new("Ada"))
+    );
+    // Name only, as the database's config says: the email isn't read
+    assert_eq!(
+        run(&[
+            ("user.name", prints("Ada\n")),
+            ("sidedb.tasks.author", prints("name-only\n")),
+        ])
+        .unwrap(),
+        Some(Author::new("Ada"))
+    );
+    // Another value: the email too
+    assert_eq!(
+        run(&[
+            ("user.name", prints("Ada\n")),
+            ("sidedb.tasks.author", prints("full\n")),
+            ("user.email", prints("ada@example.com\n")),
+        ])
+        .unwrap(),
+        Some(Author::new("Ada").email("ada@example.com"))
+    );
+    // No user: no author
+    assert_eq!(run(&[("user.name", prints("\n"))]).unwrap(), None);
+    // Git fails
+    assert!(matches!(
+        run(&[("user.name", Answer::Fails("fatal: bad config"))]),
+        Err(TransportError::Git { command, .. }) if command == "config"
+    ));
+}
+
+#[test]
 fn each_remote_has_its_own_tracking_ref_outside_the_data_ref() {
     let dir = GitDir::new();
     let origin = open(&ScriptedGit::default(), &dir);

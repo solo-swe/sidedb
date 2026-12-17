@@ -146,9 +146,7 @@ pub(crate) fn write_record(
         doc
     };
     edit(&doc.get_map(FIELDS))?;
-    doc.set_next_commit_message(message);
-    doc.set_record_timestamp(true);
-    doc.set_next_commit_timestamp(committer.seconds);
+    committer.prepare(&doc, Some(message));
     doc.commit();
     db::write_set_aside(tx, ItemId::DATABASE, &doc)
 }

@@ -7,6 +7,7 @@
 //! - `sidedb setschema <NAME> <FILE>` adds a version to its schema (ADR-004), shared the same way;
 //! - `sidedb export --json [--db <NAME>] [ID ...]` prints its items; with `--at <commit or tag>`, as they were at a
 //!   commit its syncs shared (§4.5), which `sidedb log [--db <NAME>] [--limit N]` lists;
+//! - `sidedb history [--db <NAME>] <ID>` prints an item's changes: when, who, which fields, and the message;
 //! - `sidedb sync [NAME]` syncs one database now, or every one the clone holds or its remote shares.
 //!
 //! Before a command reads a database, and after one writes it, the database syncs when a sync is due (§3.5), unless
@@ -20,8 +21,8 @@ use std::process::ExitCode;
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use sidedb::{
-    DatabaseSummary, Error, GitDatabase, GitRepository, ItemId, SchemaChange, Store, SyncReport,
-    SyncStatus,
+    Author, DatabaseSummary, Error, GitDatabase, GitRepository, ItemId, SchemaChange, Store,
+    SyncReport, SyncStatus,
 };
 
 #[derive(Debug, Parser)]
@@ -90,6 +91,15 @@ enum Command {
         /// The most commits to list
         #[arg(long, value_name = "N", default_value_t = 100)]
         limit: usize,
+    },
+    /// Print an item's history, oldest first: a line per change, with its time in UTC, who wrote it, the fields it
+    /// changed and its message
+    History {
+        /// The database, by name; needed only when the clone has several
+        #[arg(long, value_name = "NAME")]
+        db: Option<String>,
+        /// The item, by ID
+        id: ItemId,
     },
     /// Sync a database now, whatever its schedule: what this clone changed goes to every replica, and what they changed
     /// comes in. Without a name, every database this clone holds or its remote shares
@@ -214,8 +224,66 @@ fn run(folder: &Path, command: Command, out: &mut dyn Write) -> anyhow::Result<E
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::History { db, id } => history(folder, db, id, out),
         Command::Sync { name } => sync(folder, name, out),
     }
+}
+
+/// `sidedb history`: the item's commits, oldest first, from the clone's copy, synced first when due.
+fn history(
+    folder: &Path,
+    db: Option<String>,
+    id: ItemId,
+    out: &mut dyn Write,
+) -> anyhow::Result<ExitCode> {
+    let name = database_name(folder, db)?;
+    sync_due(folder, &[&name]);
+    let store = Store::open_read_only_in_repository(folder, &name)
+        .with_context(|| format!("opening {name}"))?;
+    let history = store
+        .history(id)
+        .with_context(|| format!("reading {id}'s history"))?
+        .with_context(|| format!("{name} has no item {id}"))?;
+    if history.trimmed {
+        writeln!(
+            out,
+            "(trimmed: the changes before these are merged into its state)"
+        )
+        .context("writing to stdout")?;
+    }
+    for commit in &history.commits {
+        let line = history_line(
+            commit.time,
+            commit.author.as_ref(),
+            commit.changed.as_deref(),
+            commit.message.as_deref(),
+        );
+        writeln!(out, "{line}").context("writing to stdout")?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// One line of `history`, separated by tabs: a commit's time in UTC, who wrote it, the fields it changed and its
+/// message's first line; `-` for what it doesn't record, `?` for fields a trim left unknown. What other replicas wrote
+/// is escaped as `log` escapes it.
+fn history_line(
+    time: Option<i64>,
+    author: Option<&Author>,
+    changed: Option<&[String]>,
+    message: Option<&str>,
+) -> String {
+    let changed = match changed {
+        Some([]) => "-".to_owned(),
+        Some(fields) => fields.join(", "),
+        None => "?".to_owned(),
+    };
+    format!(
+        "{}\t{}\t{}\t{}",
+        time.map_or_else(|| "-".to_owned(), utc),
+        author.map_or_else(|| "-".to_owned(), |author| escaped(&author.to_string())),
+        escaped(&changed),
+        escaped(message.and_then(|m| m.lines().next()).unwrap_or_default())
+    )
 }
 
 /// `sidedb listdbs`: each database the clone holds, synced first when due, deleted ones only with `include_deleted`.

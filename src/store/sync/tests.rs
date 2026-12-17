@@ -570,10 +570,15 @@ fn item_with_history(edits: usize) -> (Store, Store, ItemId) {
 #[test]
 fn a_trimmed_document_with_nothing_to_add_to_replaces_ours() {
     let (mut a, mut b, id) = item_with_history(100);
+    // Trimmed where b is, as a sync trims, as far as every replica holds: b lacks only what came after
+    let held = LoroDoc::new();
+    held.import(&b.snapshot(id)).unwrap();
+    let at = held.oplog_frontiers();
     a.put(Change::update(id).set("status", "done")).unwrap();
-    b.merge(id, &trimmed_at_its_version(&a, id))
-        .unwrap()
-        .unwrap();
+    let doc = LoroDoc::new();
+    doc.import(&a.snapshot(id)).unwrap();
+    let trimmed = doc.export(loro::ExportMode::shallow_snapshot(&at)).unwrap();
+    b.merge(id, &trimmed).unwrap().unwrap();
     assert!(is_shallow(&b.snapshot(id)));
     assert_eq!(a.get(id).unwrap(), b.get(id).unwrap());
     // And it goes on from there

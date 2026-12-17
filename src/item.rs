@@ -1,7 +1,9 @@
 //! An item (design §2.1) and the Loro document that holds it.
 //!
 //! The document's layout, which every replica and every later version reads:
-//! - the root map `item`: `id` and `kind`, written once at creation, and `deleted`, the tombstone;
+//! - the root map `item`: `id` and `kind`, written once at creation, and `deleted`, the tombstone; `created`, who
+//!   created it and when, written once, and `updated`, who wrote its latest change and when, by every write
+//!   ([`crate::author`]);
 //! - the root map `fields`: every scalar field;
 //! - a root container per text, list and counter field, named `text:<field>`, `list:<field>`, `counter:<field>`. Root
 //!   containers, not containers inside `fields`: two replicas creating the same child container concurrently would
@@ -19,7 +21,8 @@ use std::str::FromStr;
 use loro::{LoroDoc, LoroValue};
 use uuid::Uuid;
 
-use crate::{Error, Kind, Result, Scalar, Value, VersionId};
+use crate::author::{CREATED, Stamp, UPDATED};
+use crate::{Author, Error, Kind, Result, Scalar, Value, VersionId};
 
 pub(crate) const ITEM: &str = "item";
 pub(crate) const FIELDS: &str = "fields";
@@ -100,9 +103,38 @@ pub struct Item {
     fields: BTreeMap<String, Value>,
     links: BTreeMap<LinkId, Link>,
     version: Option<VersionId>,
+    created: Option<Stamp>,
+    updated: Option<Stamp>,
 }
 
 impl Item {
+    /// Who wrote the change that created it, as its writer claimed (SDB-39); `None` when the writer recorded no
+    /// author, or wrote before sidedb recorded one.
+    #[must_use]
+    pub fn created_by(&self) -> Option<&Author> {
+        self.created.as_ref().and_then(|s| s.author.as_ref())
+    }
+
+    /// When it was created, in milliseconds since the Unix epoch (UTC), by its writer's clock; `None` for an item
+    /// written before sidedb recorded it.
+    #[must_use]
+    pub fn created_at(&self) -> Option<i64> {
+        self.created.as_ref().map(|s| s.at)
+    }
+
+    /// Who wrote its latest change, as [`Item::created_by`]. Of two replicas' concurrent changes, the one the merge
+    /// keeps, the same on every replica.
+    #[must_use]
+    pub fn last_updated_by(&self) -> Option<&Author> {
+        self.updated.as_ref().and_then(|s| s.author.as_ref())
+    }
+
+    /// When its latest change was written, as [`Item::created_at`].
+    #[must_use]
+    pub fn last_updated_at(&self) -> Option<i64> {
+        self.updated.as_ref().map(|s| s.at)
+    }
+
     /// The schema version its last write was made under (ADR-004); `None` for an item that records none.
     #[must_use]
     pub fn schema_version(&self) -> Option<&VersionId> {
@@ -112,6 +144,14 @@ impl Item {
     /// Its fields by physical key, as the document holds them, before it's read at a version.
     pub(crate) fn raw_fields(&self) -> &BTreeMap<String, Value> {
         &self.fields
+    }
+
+    /// The item without who wrote it and when: what tests compare when a later write sets an item back.
+    #[cfg(test)]
+    pub(crate) fn without_stamps(mut self) -> Self {
+        self.created = None;
+        self.updated = None;
+        self
     }
 
     /// The item read at a version: its kind's name and its fields there.
@@ -168,6 +208,8 @@ impl Item {
         }
         let kind = Kind::new(meta.get("kind").and_then(as_str).ok_or_else(malformed)?);
         let deleted = matches!(meta.get("deleted"), Some(LoroValue::Bool(true)));
+        let created = meta.get(CREATED).and_then(Stamp::of_value);
+        let updated = meta.get(UPDATED).and_then(Stamp::of_value);
         // A version that doesn't read is no version: the item reads as any other, by its keys
         let version = roots
             .get(SCHEMA)
@@ -215,6 +257,8 @@ impl Item {
             fields,
             links,
             version,
+            created,
+            updated,
         })
     }
 }

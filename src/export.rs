@@ -37,6 +37,33 @@ pub(crate) fn write_item(
         Some(version) => write!(out, ",\"schema_version\":\"{version}\"")?,
         None => write!(out, ",\"schema_version\":null")?,
     }
+    for (key, author, at) in [
+        ("created", item.created_by(), item.created_at()),
+        (
+            "last_updated",
+            item.last_updated_by(),
+            item.last_updated_at(),
+        ),
+    ] {
+        write!(out, ",\"{key}_by\":")?;
+        match author {
+            Some(author) => {
+                out.write_all(b"{\"name\":")?;
+                string(out, &author.name)?;
+                out.write_all(b",\"email\":")?;
+                match &author.email {
+                    Some(email) => string(out, email)?,
+                    None => out.write_all(b"null")?,
+                }
+                out.write_all(b"}")?;
+            }
+            None => out.write_all(b"null")?,
+        }
+        match at {
+            Some(at) => write!(out, ",\"{key}_at\":{at}")?,
+            None => write!(out, ",\"{key}_at\":null")?,
+        }
+    }
     out.write_all(b",\"fields\":{")?;
     for (n, (name, value)) in item.fields().enumerate() {
         if n > 0 {

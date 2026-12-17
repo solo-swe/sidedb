@@ -10,7 +10,7 @@ use cel::common::ast::{EntryExpr, Expr, MapExpr, StructExpr};
 use cel::objects::{Key, Map};
 use cel::{Context, Env, ExecutionError, IdedExpr, RuntimeOptions, Value as Cel};
 
-use crate::{DerivedData, Event, EventRule, Item, KindSchema, Neighbor, Scalar, Value};
+use crate::{Author, DerivedData, Event, EventRule, Item, KindSchema, Neighbor, Scalar, Value};
 
 /// The most bytes an expression may have.
 pub(crate) const MAX_SOURCE_BYTES: usize = 4096;
@@ -247,8 +247,11 @@ fn map<K: Into<String>>(entries: impl IntoIterator<Item = (K, Cel)>) -> Cel {
     Cel::Map(Map { map: Arc::new(map) })
 }
 
+/// An item as CEL sees it: `id`, `kind`, `deleted` and `fields`; and, when the item records them (SDB-39),
+/// `created_by` and `last_updated_by` (each `{name, email}`, `email` only when recorded) and `created_at` and
+/// `last_updated_at` (milliseconds since the Unix epoch), to be read with `has()`.
 fn item_value(item: &Item) -> Cel {
-    map([
+    let mut entries = vec![
         ("id", Cel::from(item.id().to_string())),
         ("kind", Cel::from(item.kind().as_str().to_owned())),
         ("deleted", Cel::Bool(item.is_deleted())),
@@ -258,7 +261,32 @@ fn item_value(item: &Item) -> Cel {
                 .fields()
                 .map(|(name, value)| (name.to_owned(), field_value(value)))),
         ),
-    ])
+    ];
+    for (key, author) in [
+        ("created_by", item.created_by()),
+        ("last_updated_by", item.last_updated_by()),
+    ] {
+        if let Some(author) = author {
+            entries.push((key, author_value(author)));
+        }
+    }
+    for (key, at) in [
+        ("created_at", item.created_at()),
+        ("last_updated_at", item.last_updated_at()),
+    ] {
+        if let Some(at) = at {
+            entries.push((key, Cel::Int(at)));
+        }
+    }
+    map(entries)
+}
+
+fn author_value(author: &Author) -> Cel {
+    let mut entries = vec![("name", Cel::from(author.name.clone()))];
+    if let Some(email) = &author.email {
+        entries.push(("email", Cel::from(email.clone())));
+    }
+    map(entries)
 }
 
 /// A field as CEL sees it: a text as a string, a list as a list, a counter as a double.

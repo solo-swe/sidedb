@@ -719,6 +719,67 @@ fn sync_shares_a_database_between_clones_with_no_application_syncing() {
 }
 
 #[test]
+fn each_clone_writes_as_its_git_user_and_history_shows_who_changed_what() {
+    let scratch = Scratch::new("history");
+    let (a, b) = (scratch.clone_dir("a"), scratch.clone_dir("b"));
+    git(&b, &["config", "user.name", "Bob"]);
+    git(&b, &["config", "user.email", "bob@example.com"]);
+    // Bob's clone keeps his email out of the database
+    git(&b, &["config", "sidedb.tasks.author", "name-only"]);
+    manual(&a, NAME);
+    manual(&b, NAME);
+    let id = add(&a, NAME, &["one"])[0];
+    assert!(sidedb(&a, &["sync", NAME]).status.success());
+    assert!(sidedb(&b, &["sync", NAME]).status.success());
+    let mut store = app(&b, NAME);
+    store
+        .put(
+            Change::update(id)
+                .set("title", "one, renamed")
+                .message("rename\u{1b}[2J it"),
+        )
+        .unwrap();
+    let item = store.get(id).unwrap().unwrap();
+    assert_eq!(item.created_by().map(|a| a.name.as_str()), Some("Ada"));
+    assert_eq!(item.last_updated_by(), Some(&sidedb::Author::new("Bob")));
+    drop(store);
+    assert!(sidedb(&b, &["sync", NAME]).status.success());
+    assert!(sidedb(&a, &["sync", NAME]).status.success());
+
+    // Each clone reads the same: Ada created it, Bob changed it last
+    for clone in [&a, &b] {
+        let history = sidedb(clone, &["history", &id.to_string()]);
+        assert!(history.status.success(), "{}", stderr(&history));
+        let lines: Vec<Vec<String>> = stdout(&history)
+            .lines()
+            .map(|line| line.split('\t').map(str::to_owned).collect())
+            .collect();
+        assert_eq!(lines.len(), 2, "{}", stdout(&history));
+        assert!(lines[0][0].ends_with(" UTC"), "{:?}", lines[0]);
+        assert_eq!(lines[0][1..], ["Ada <ada@example.com>", "title", ""]);
+        // The message's control characters, escaped
+        assert_eq!(lines[1][1..], ["Bob", "title", "rename\\u{1b}[2J it"]);
+        let json = stdout(&sidedb(clone, &["export", "--json", &id.to_string()]));
+        assert!(
+            json.contains(r#""created_by":{"name":"Ada","email":"ada@example.com"},"created_at":"#),
+            "{json}"
+        );
+        assert!(
+            json.contains(r#""last_updated_by":{"name":"Bob","email":null},"last_updated_at":"#),
+            "{json}"
+        );
+    }
+    // An item the database doesn't hold
+    let missing = sidedb(&a, &["history", "0190f0e0-1111-7000-8000-000000000001"]);
+    assert!(!missing.status.success());
+    assert!(
+        stderr(&missing).contains("tasks has no item"),
+        "{}",
+        stderr(&missing)
+    );
+}
+
+#[test]
 fn a_command_syncs_when_due_unless_told_manual_and_a_failure_only_warns() {
     let scratch = Scratch::new("due");
     let clone = scratch.clone_dir("clone");

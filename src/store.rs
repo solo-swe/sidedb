@@ -1,6 +1,8 @@
 //! The store: items read and written through their documents, every write checked against the schema and written in
 //! one SQLite transaction with the index ([`db`], [`index`]).
 
+#[cfg(test)]
+mod author_tests;
 mod changes;
 mod databases;
 mod db;
@@ -30,6 +32,7 @@ use std::sync::Arc;
 use loro::{LoroDoc, LoroValue, UpdateOptions};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
+use crate::author::{CREATED, Stamp, UPDATED};
 use crate::change::{ChangeTarget, FieldOp};
 use crate::changes::ChangeSource;
 use crate::clock::{Clock, SystemClock};
@@ -39,8 +42,8 @@ use crate::item::{
 use crate::query::{Direction, Edge, Query};
 use crate::schema::{FieldSpec, held};
 use crate::{
-    Change, Error, FieldType, Item, ItemId, Kind, KindSchema, Result, Schema, SchemaChange, Value,
-    VersionId,
+    Author, Change, Error, FieldType, Item, ItemId, Kind, KindSchema, Result, Schema, SchemaChange,
+    Value, VersionId,
 };
 
 /// The most items a search returns.
@@ -74,26 +77,48 @@ pub struct Store {
     /// first write or sync, after the sync's pull, so a replica that only reads writes nothing, and one that pulls them
     /// first has nothing to add.
     unpublished: Vec<(VersionId, crate::schema::VersionEntry)>,
+    /// Who its writes are by (SDB-39): [`Store::with_author`], or the clone's git user for
+    /// [`Store::open_in_repository`].
+    author: Option<Author>,
 }
 
 /// Who writes a commit, and when: the store's peer, the time in seconds Loro keeps, and in milliseconds for the change
-/// log.
+/// log and the stamp; and the author the store writes as, when it has one (SDB-39).
 #[derive(Debug, Clone, Copy)]
-struct Committer {
+struct Committer<'a> {
     peer: u64,
     seconds: i64,
     millis: i64,
+    author: Option<&'a Author>,
 }
 
-impl Committer {
-    /// `peer`, at the time `clock` reads.
-    fn now(peer: u64, clock: &dyn Clock) -> Self {
+impl<'a> Committer<'a> {
+    /// `peer`, writing as `author`, at the time `clock` reads.
+    fn now(peer: u64, author: Option<&'a Author>, clock: &dyn Clock) -> Self {
         let millis = clock.now_millis();
         Self {
             peer,
             seconds: millis / 1000,
             millis,
+            author,
         }
+    }
+
+    /// What its commits record of who wrote them and when.
+    fn stamp(&self) -> Stamp {
+        Stamp {
+            author: self.author.cloned(),
+            at: self.millis,
+        }
+    }
+
+    /// Readies `doc`'s next commit as this committer's: its time, and its message, the stamp's line then `message`.
+    /// The caller set the peer before writing: setting it now would commit what is pending.
+    fn prepare(&self, doc: &LoroDoc, message: Option<&str>) {
+        doc.set_next_commit_message(&self.stamp().message(message));
+        // Its time, for the history (to the second, as Loro keeps it), from the store's clock
+        doc.set_record_timestamp(true);
+        doc.set_next_commit_timestamp(self.seconds);
     }
 }
 
@@ -218,6 +243,7 @@ impl Store {
             clock,
             remote: None,
             unpublished: settled.missing,
+            author: None,
         };
         if store.read_only.is_none() {
             store.reconcile(ChangeSource::Write)?;
@@ -248,8 +274,20 @@ impl Store {
         self
     }
 
-    fn committer(&self) -> Committer {
-        Committer::now(self.peer, &*self.clock)
+    fn committer(&self) -> Committer<'_> {
+        Committer::now(self.peer, self.author.as_ref(), &*self.clock)
+    }
+
+    /// The store, writing as `author` (SDB-39): each change it writes records it, with its time, as who wrote it
+    /// ([`Item::created_by`], [`Item::last_updated_by`], [`crate::Commit::author`]). Without one, changes record their
+    /// time alone. [`Store::open_in_repository`] writes as the clone's git user.
+    ///
+    /// The author syncs to every replica, and sidedb can't purge it (design §3.6): an application that would rather
+    /// not share an email gives the name alone.
+    #[must_use]
+    pub fn with_author(mut self, author: Author) -> Self {
+        self.author = Some(author);
+        self
     }
 
     /// Opens the store kept in `folder` (as [`Store::open`] keeps one) to read it, at the database's own schema
@@ -275,6 +313,7 @@ impl Store {
             clock: Arc::new(SystemClock),
             remote: None,
             unpublished: Vec::new(),
+            author: None,
         })
     }
 
@@ -425,13 +464,25 @@ impl Store {
             .transpose()
     }
 
-    /// The item's history: its commits, oldest first, as far back as its document keeps them. `None` when this
-    /// replica has no such item.
+    /// The item's history: its commits, oldest first, as far back as its document keeps them, each with who wrote it
+    /// and the fields it changed ([`crate::Commit::changed`]), named at the store's schema version. `None` when this
+    /// replica has no such item. What `sidedb history` prints.
     ///
     /// # Errors
-    /// [`Error::Sqlite`] or [`Error::Loro`] when the store can't be read.
+    /// [`Error::MalformedDocument`] when its document doesn't hold an item; [`Error::Sqlite`] or [`Error::Loro`] when
+    /// the store can't be read.
     pub fn history(&self, id: ItemId) -> Result<Option<crate::History>> {
-        Ok(db::load(&self.conn, id)?.map(|doc| crate::History::of(&doc)))
+        let Some(doc) = db::load(&self.conn, id)? else {
+            return Ok(None);
+        };
+        let kind = Item::read(id, &doc)?.kind().clone();
+        let mut history = crate::History::of(&doc);
+        for commit in &mut history.commits {
+            commit.changed = crate::history::changed_in(&doc, commit.id, |key| {
+                self.schema.field_of_key(&kind, key)
+            });
+        }
+        Ok(Some(history))
     }
 
     /// Writes `change` as one commit to its item, creating the item for [`Change::create`], and returns its ID.
@@ -726,12 +777,14 @@ fn put_in(
     if let Some(version) = schema.version() {
         doc.get_map(SCHEMA).insert(VERSION, version.as_str())?;
     }
-    if let Some(message) = &change.message {
-        doc.set_next_commit_message(message);
+    // Who wrote it and when: the item's latest change, and its first when it creates it
+    let stamp = committer.stamp().value();
+    let meta = doc.get_map(ITEM);
+    if matches!(change.target, ChangeTarget::Create(_)) {
+        meta.insert(CREATED, stamp.clone())?;
     }
-    // Its time, for the history (to the second, as Loro keeps it), from the store's clock
-    doc.set_record_timestamp(true);
-    doc.set_next_commit_timestamp(committer.seconds);
+    meta.insert(UPDATED, stamp)?;
+    committer.prepare(&doc, change.message.as_deref());
     doc.commit();
     let item = schema.read(id, &doc)?;
     let former_targets = db::write(

@@ -60,6 +60,22 @@ What it costs:
 | `fields` | key → value | a map, one entry per field |
 | `links` | typed edges to other items: `(rel, target, attributes)` | a map of link ID → link, so two replicas adding links both keep theirs |
 | history | who changed what, when | Loro's changes: peer, Lamport clock, dependencies, timestamp, message |
+| created, last updated | who wrote the item first and last, and when (SDB-39) | `created` and `updated` in the `item` map: `{at, name, email}` |
+
+**Who wrote it, and when** (SDB-39). A store writes as an **author**, a name and maybe an email:
+`Store::with_author`, or the clone's git `user.name` and `user.email` for `Store::open_in_repository` (with
+`git config sidedb.<name>.author name-only`, the name alone). Every write records it with the store clock's time in
+UTC milliseconds, twice:
+- in the item: `created` is set once, by the write that creates it, and `updated` by every write. They are map
+  values, so a merge keeps one of two concurrent writes' `updated`, the same on every replica, and a trim (§4.2) keeps
+  both, being state. `Item::created_by`, `created_at`, `last_updated_by` and `last_updated_at` read them; an item
+  written before SDB-39 reads none until its next write;
+- in the commit: its message starts with a line `sidedb:by {"at":…,"email":…,"name":…}`, the application's message
+  after it. `Store::history` reads each commit's author and time from it, and what it changed, by diffing the
+  commit's document against its parents' (`Commit::changed`: the fields, named at the store's version, `links` and
+  `deleted`; none once a trim dropped the state before it). `sidedb history <ID>` prints them.
+
+Writes of one millisecond with one message may fold into one commit, as Loro folds them (before, it was one second).
 
 **Values,** by the field's type in the kind's schema (§2.3):
 - **scalar:** a string, number, boolean, null, or a JSON object kept whole. Last writer wins (Loro's map).
@@ -108,7 +124,10 @@ older. It holds:
   application open (`sidedb sync`, §4.4) merges documents and leaves the index alone, having neither the
   application's hook nor, perhaps, its version; it marks the file. The application's store, when it next opens, syncs
   or looks for changes, finds the mark, indexes again and derives again each item whose document's version isn't the
-  one its rows record, and clears it: a comparison of two columns, no rebuild.
+  one its rows record, and clears it: a comparison of two columns, no rebuild;
+- who created each item and who last updated it, and when (index format 6, SDB-39, §2.1), for
+  `Query::created_by`, `last_updated_by`, `created_between` and `last_updated_between`, and to order by either time
+  (`Query::order`; items that record no time come last).
 
 **SQLite with FTS5** (settled, CR-422), through `rusqlite` with its bundled SQLite: one file, with queries. The spike
 measured queries under a millisecond at 10,000 items, and full-text in 2 ms at 50,000.
@@ -830,6 +849,11 @@ for debugging, and what an application's checks read against its schema.
   operation count, and whether the document was trimmed.
   - A write records its time from 0.1, to the second. Documents written before that have none.
   - Loro may fold a peer's consecutive commits without a message into one.
+  - From SDB-39 each commit also has its author and its time to the millisecond, from the stamp line its message
+    starts with, and the fields it changed (§2.1). The message `history` gives is the application's alone.
+- The export gives each item, after `schema_version`, `created_by` and `last_updated_by` (`{"name", "email"}`, the
+  email `null` when the author gave none; `null` when the item records none) and `created_at` and `last_updated_at`
+  (UTC milliseconds, or `null`): an addition, so still `sidedb_export: 1`.
 
 **The command (SDB-21; CR-25):** `sidedb`, in its own crate (`crates/sidedb-cli`, clap and anyhow), runs in a clone
 and never takes a store's path. Every command names a database by the name its application opened it with, and works
@@ -860,6 +884,10 @@ one takes `--db <name>`; without it the clone's only database is read, and none 
   {...}, "events": [{"event", "time", "what", "actor"}]}`, through `Store::export_items_derived`: computed from the
   documents, never the index, which the command's own sync leaves behind them. The hook's fields are the
   application's, so not there. Not with `--at`.
+- `sidedb history [--db <name>] <ID>` (SDB-39) prints an item's commits from the clone's store, oldest first, a line
+  each, separated by tabs: the time in UTC, the author (`Name <email>`, or `-`), the fields it changed (`-` for
+  none, `?` when a trim left them unknown) and the message's first line, its control characters escaped as `log`'s
+  are. A trimmed document says so on a line first. An ID the database doesn't hold fails.
 - `export --at` and `log` read the database's shared history as the clone's last sync left it
   (`GitRepository::last_sync_of(repo, name)`, then `database(name)`, §3.2's ref); a database that never synced has
   none, and they say so. The database's own record (§3.6, the nil ID) is never exported, counted or logged as an item.
@@ -1129,6 +1157,13 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   runs out of steps gives no value. A long-running expression can still slow every write by up to its budget, as an
   application's own hook could. The fuzz target `schema_record` forges versions holding any expression under their
   true name, past `setschema`.
+- **Who wrote an item** (SDB-39, §2.1) is a claim, not a proof: the author is the name and email the writing replica's
+  git configuration or application gave, nothing checks them, and anyone who can push can write any author, or a
+  document's `created` and `updated` values or a commit's stamp line by hand. They are data, as item text is: a
+  record that doesn't read (not a map, no integer `at`) is none, a name or email that isn't a string is left out, and
+  each is cut at 256 characters. `sidedb history` escapes the author and the message's control characters, as `log`
+  does. An application that must know who wrote something signs it itself. An author's email syncs to every replica
+  and can't be purged (§3.6): `sidedb.<name>.author name-only` keeps it out.
 - **The store's folder** is in the clone's git folder, which only the clone's user writes: sidedb trusts it as it
   trusts the clone itself. It is never committed or pushed, so nothing in it reaches another replica except through
   a sync's checked documents.
@@ -1159,7 +1194,9 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   ADR-005) `KindSchema::derived_as` and `event`, `EventRule`, `Lens::derive_as`, `add_event` and `drop_event`, and
   the error `ExpressionRefused` (§2.5). And (SDB-26) `Store::sync_in_repository`, `sync_if_due_in_repository`,
   `databases_to_sync_in_repository` and `export_items_derived`, and the errors `DatabaseNotShared` and `NoRemote`
-  (§4.4).
+  (§4.4). And (SDB-39) `Author`, `Store::with_author`, `Item::created_by`, `created_at`, `last_updated_by` and
+  `last_updated_at`, `Commit::author` and `changed`, `Query::created_by`, `last_updated_by`, `created_between`,
+  `last_updated_between` and `order`, and `Order` (§2.1, §2.4).
 - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
 
 ## 7. Implementation, in order

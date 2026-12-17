@@ -646,6 +646,17 @@ impl Schema {
         item.viewed_as(name.clone(), fields)
     }
 
+    /// The name at this version of the field an item of the physical kind `kind` holds under `key`: the field whose
+    /// key it is, or one of whose former keys; `key` itself for a key this version doesn't know.
+    pub(crate) fn field_of_key(&self, kind: &Kind, key: &str) -> String {
+        let fields = self.by_key.get(kind).map(|name| &self.kinds[name].fields);
+        let named = fields
+            .into_iter()
+            .flatten()
+            .find(|(_, spec)| spec.key == key || spec.lineage.iter().any(|step| step.key == key));
+        named.map_or_else(|| key.to_owned(), |(name, _)| name.clone())
+    }
+
     /// The name items of the kind called `name` here record.
     pub(crate) fn physical_kind(&self, name: &Kind) -> Kind {
         self.kinds

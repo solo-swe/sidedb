@@ -11,8 +11,8 @@ use super::deletion::{self, DeletionRecord};
 use super::{Committer, Store, database_in, db};
 use crate::clock::{Clock, SystemClock};
 use crate::{
-    Error, ItemId, Result, Schema, SchemaChange, SyncPolicy, SyncReport, SyncStatus, Transport,
-    VersionId,
+    Author, Error, ItemId, Result, Schema, SchemaChange, SyncPolicy, SyncReport, SyncStatus,
+    Transport, VersionId,
 };
 
 /// The name an application opened its store with, in `meta`.
@@ -99,12 +99,13 @@ pub(crate) fn open_read_only_named(folder: &Path, name: &str) -> Result<Store> {
 pub(crate) fn sync_now(
     folder: &Path,
     name: &str,
+    author: Option<&Author>,
     transport: &mut dyn Transport,
 ) -> Result<SyncReport> {
     if !database_in(folder).is_file() && transport.list()?.is_empty() {
         return Err(Error::DatabaseNotShared(name.to_owned()));
     }
-    let mut store = Store::open_named(folder, name, Schema::merging_only())?;
+    let mut store = merging(folder, name, author)?;
     store.sync(transport)
 }
 
@@ -113,68 +114,89 @@ pub(crate) fn sync_now(
 pub(crate) fn sync_if_due(
     folder: &Path,
     name: &str,
+    author: Option<&Author>,
     transport: impl Transport + Send + 'static,
 ) -> Result<SyncStatus> {
     if !database_in(folder).is_file() {
         return Err(Error::DatabaseNotFound(name.to_owned()));
     }
-    let mut store = Store::open_named(folder, name, Schema::merging_only())?;
+    let mut store = merging(folder, name, author)?;
     store.sync_through(transport, SyncPolicy::default())?;
     store.sync_if_due()
 }
 
-/// A commit by a peer of its own, now.
-fn committer(clock: &dyn Clock) -> Committer {
-    let millis = clock.now_millis();
-    Committer {
-        peer: LoroDoc::new().peer_id(),
-        seconds: millis / 1000,
-        millis,
-    }
+/// A commit by a peer of its own, as `author`, now.
+fn committer<'a>(author: Option<&'a Author>, clock: &dyn Clock) -> Committer<'a> {
+    Committer::now(LoroDoc::new().peer_id(), author, clock)
 }
 
-/// Deletes the database `name` keeps in `folder`; how many items it set aside.
-pub(crate) fn delete_in(folder: &Path, name: &str) -> Result<usize> {
-    delete_with(folder, name, &SystemClock)
+/// The store `name` keeps in `folder`, opened to merge without its application, writing as `author`.
+fn merging(folder: &Path, name: &str, author: Option<&Author>) -> Result<Store> {
+    let store = Store::open_named(folder, name, Schema::merging_only())?;
+    Ok(match author {
+        Some(author) => store.with_author(author.clone()),
+        None => store,
+    })
 }
 
-pub(crate) fn delete_with(folder: &Path, name: &str, clock: &dyn Clock) -> Result<usize> {
+/// Deletes the database `name` keeps in `folder`, as `author`; how many items it set aside.
+pub(crate) fn delete_in(folder: &Path, name: &str, author: Option<&Author>) -> Result<usize> {
+    delete_with(folder, name, author, &SystemClock)
+}
+
+pub(crate) fn delete_with(
+    folder: &Path,
+    name: &str,
+    author: Option<&Author>,
+    clock: &dyn Clock,
+) -> Result<usize> {
     let conn = open(folder, name)?;
     let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
-    let deleted = deletion::delete(&tx, committer(clock))?
+    let deleted = deletion::delete(&tx, committer(author, clock))?
         .ok_or_else(|| Error::DatabaseDeleted(name.to_owned()))?;
     tx.commit()?;
     Ok(deleted)
 }
 
-/// Restores the database `name` keeps in `folder`; how many items come back.
-pub(crate) fn restore_in(folder: &Path, name: &str) -> Result<usize> {
-    restore_with(folder, name, &SystemClock)
+/// Restores the database `name` keeps in `folder`, as `author`; how many items come back.
+pub(crate) fn restore_in(folder: &Path, name: &str, author: Option<&Author>) -> Result<usize> {
+    restore_with(folder, name, author, &SystemClock)
 }
 
-pub(crate) fn restore_with(folder: &Path, name: &str, clock: &dyn Clock) -> Result<usize> {
+pub(crate) fn restore_with(
+    folder: &Path,
+    name: &str,
+    author: Option<&Author>,
+    clock: &dyn Clock,
+) -> Result<usize> {
     let conn = open(folder, name)?;
     let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
-    let restored = deletion::restore(&tx, committer(clock))?
+    let restored = deletion::restore(&tx, committer(author, clock))?
         .ok_or_else(|| Error::DatabaseNotDeleted(name.to_owned()))?;
     tx.commit()?;
     Ok(restored)
 }
 
-/// Adds `change` to the schema of the database `name` keeps in `folder` (ADR-004); the version it names.
-pub(crate) fn set_schema_in(folder: &Path, name: &str, change: &SchemaChange) -> Result<VersionId> {
-    set_schema_with(folder, name, change, &SystemClock)
+/// Adds `change` to the schema of the database `name` keeps in `folder` (ADR-004), as `author`; the version it names.
+pub(crate) fn set_schema_in(
+    folder: &Path,
+    name: &str,
+    change: &SchemaChange,
+    author: Option<&Author>,
+) -> Result<VersionId> {
+    set_schema_with(folder, name, change, author, &SystemClock)
 }
 
 pub(crate) fn set_schema_with(
     folder: &Path,
     name: &str,
     change: &SchemaChange,
+    author: Option<&Author>,
     clock: &dyn Clock,
 ) -> Result<VersionId> {
     let conn = open(folder, name)?;
     let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
-    let id = super::versions::set(&tx, committer(clock), change)?;
+    let id = super::versions::set(&tx, committer(author, clock), change)?;
     tx.commit()?;
     Ok(id)
 }
