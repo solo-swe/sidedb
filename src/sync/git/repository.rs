@@ -308,7 +308,7 @@ impl GitRepository {
         let mut first = true;
         crate::export::write_header(out)?;
         let refused = self.read_checked(&selected, &mut |doc, item| {
-            crate::export::write_item(out, &item, &History::of(&doc), first)?;
+            crate::export::write_item(out, &item, &History::of(&doc), None, first)?;
             first = false;
             Ok(())
         })?;

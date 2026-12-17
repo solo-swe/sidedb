@@ -715,6 +715,66 @@ fn database_remote(git: &dyn Git, name: &str) -> Result<String, TransportError> 
     Ok(text(&output))
 }
 
+/// How the database `name` of a clone syncs with no application open (the `sidedb` command), as git's configuration
+/// says.
+#[derive(Debug)]
+pub(crate) enum DatabaseSync {
+    /// When it is due, and when asked: through this transport.
+    Scheduled(GitTransport),
+    /// Only when asked (`git config sidedb.<name>.sync manual`): through this transport.
+    Manual(GitTransport),
+    /// Never: the remote it would sync with, by this name, is neither one of the clone's remotes nor a URL or a path.
+    NoRemote(String),
+}
+
+impl DatabaseSync {
+    /// Reads the clone's configuration for the database `name`: the remote [`GitTransport::for_database`] picks, and
+    /// `sidedb.<name>.sync`, which is `manual` or anything else for the schedule.
+    pub(crate) fn of(git: Box<dyn Git>, name: &str) -> Result<Self, TransportError> {
+        let remote = database_remote(&*git, name)?;
+        let remotes = text(&checked(&*git, &["remote"], None, &[])?);
+        if !remotes.lines().any(|known| known == remote) && !remote.contains(['/', ':', '\\']) {
+            return Ok(Self::NoRemote(remote));
+        }
+        let key = format!("sidedb.{name}.sync");
+        let mode = text(&checked(
+            &*git,
+            &["config", "--get", "--default", "scheduled", &key],
+            None,
+            &[],
+        )?);
+        let transport = GitTransport::with_git(git, remote, database_ref(name))?;
+        Ok(if mode == "manual" {
+            Self::Manual(transport)
+        } else {
+            Self::Scheduled(transport)
+        })
+    }
+}
+
+/// The databases the clone's `origin` shares, by name: its refs under `refs/sidedb/db/`. None without an `origin`.
+pub(crate) fn shared_databases(git: &dyn Git) -> Result<Vec<String>, TransportError> {
+    let remotes = text(&checked(git, &["remote"], None, &[])?);
+    if !remotes.lines().any(|known| known == "origin") {
+        return Ok(Vec::new());
+    }
+    let listing = text(&checked(
+        git,
+        &["ls-remote", "--refs", "--", "origin", "refs/sidedb/db/*"],
+        None,
+        &[],
+    )?);
+    let mut names: Vec<String> = listing
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter_map(|(_, name)| name.strip_prefix("refs/sidedb/db/"))
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
 /// The folder of the clone's stores, each in a folder of its own.
 fn stores_folder(git: &dyn Git) -> Result<PathBuf, TransportError> {
     let git_dir = text(&checked(

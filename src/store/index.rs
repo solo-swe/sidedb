@@ -1,7 +1,9 @@
 //! The index (design §2.4): derived from the documents, never synced, and rebuilt from them whenever it's missing or
 //! was built for another schema's indexed and searched fields.
 //!
-//! - `item_index`: each item's kind and tombstone, as the schema's version reads them (ADR-004);
+//! - `item_index`: each item's kind and tombstone, as the schema's version reads them (ADR-004), and the version of its
+//!   document they were read from: a store that merges without indexing (the `sidedb` command's sync) leaves a row
+//!   behind its document, which the application's store finds and indexes again ([`stale`]);
 //! - `field_index`: one row per indexed field with a value;
 //! - `link_index`: each link, looked up from either end;
 //! - `search`: FTS5, contentless: it keeps the words' index but not the text, which the documents hold. Measured on
@@ -20,14 +22,16 @@ use crate::{
 };
 
 /// The index's own format: a change to its tables or to what it stores bumps it, and every index is rebuilt.
-const INDEX_FORMAT: u32 = 4;
+/// 5 added `item_index.version`.
+const INDEX_FORMAT: u32 = 5;
 
 const TABLES: &str = "
     CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
     CREATE TABLE item_index (
         id TEXT PRIMARY KEY REFERENCES items (id),
         kind TEXT NOT NULL,
-        deleted INTEGER NOT NULL
+        deleted INTEGER NOT NULL,
+        version BLOB NOT NULL
     ) STRICT;
     CREATE INDEX item_index_kind ON item_index (kind, deleted, id);
     CREATE TABLE field_index (
@@ -100,17 +104,17 @@ pub(crate) fn ensure(
     }
     tx.execute_batch(DROP)?;
     tx.execute_batch(TABLES)?;
-    let keys: Vec<String> = tx
-        .prepare("SELECT id FROM items")?
-        .query_map([], |r| r.get(0))?
+    let rows: Vec<(String, Vec<u8>)> = tx
+        .prepare("SELECT id, version FROM items")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut indexed = Vec::new();
-    for key in keys {
+    for (key, version) in rows {
         let Ok(id) = key.parse::<ItemId>() else {
             continue;
         };
         if let Some(item) = load(tx, id)? {
-            write(tx, &item, schema.get(item.kind()))?;
+            write(tx, &item, schema.get(item.kind()), &version)?;
             indexed.push(id);
         }
     }
@@ -122,13 +126,61 @@ pub(crate) fn ensure(
     Ok(indexed)
 }
 
-/// Replaces the item's rows with what it holds now; `schema` is its kind's, `None` for a kind the application
-/// doesn't know, whose items are indexed by kind and links only. Its derived fields go too, until they're derived
-/// again. Returns the items it linked to before: a link it lost changes what they derive.
+/// Creates the index's tables, empty and built for no schema, when the file has none: a store that merges without
+/// indexing still removes an item's rows when a deletion sets it aside. The application's store builds them.
+pub(crate) fn create_missing(tx: &Transaction<'_>) -> Result<()> {
+    let present: bool = tx.query_row(
+        "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'index_meta'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        tx.execute_batch(TABLES)?;
+    }
+    Ok(())
+}
+
+/// The items whose rows weren't read from the document the store now holds: merged by a store that doesn't index, or
+/// with none yet. In ID order, each with its document's version as the store keeps it.
+pub(crate) fn stale(conn: &Connection) -> Result<Vec<(ItemId, Vec<u8>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT d.id, d.version FROM items d LEFT JOIN item_index i ON i.id = d.id
+         WHERE i.id IS NULL OR i.version != d.version ORDER BY d.id",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
+    let mut stale = Vec::new();
+    for row in rows {
+        let (id, version) = row?;
+        if let Ok(id) = id.parse() {
+            stale.push((id, version));
+        }
+    }
+    Ok(stale)
+}
+
+/// Records that the item's rows were read from the document at `version` as well, when they were read from the one at
+/// `before`: a trim changes the document's version, not what it holds (design §4.2).
+pub(crate) fn carry_version(
+    tx: &Transaction<'_>,
+    id: ItemId,
+    before: &[u8],
+    version: &[u8],
+) -> Result<()> {
+    tx.execute(
+        "UPDATE item_index SET version = ?3 WHERE id = ?1 AND version = ?2",
+        params![id.to_string(), before, version],
+    )?;
+    Ok(())
+}
+
+/// Replaces the item's rows with what it holds now, read from its document at `version`; `schema` is its kind's,
+/// `None` for a kind the application doesn't know, whose items are indexed by kind and links only. Its derived fields
+/// go too, until they're derived again. Returns the items it linked to before: a link it lost changes what they derive.
 pub(crate) fn write(
     tx: &Transaction<'_>,
     item: &Item,
     schema: Option<&KindSchema>,
+    version: &[u8],
 ) -> Result<Vec<ItemId>> {
     let key = item.id().to_string();
     let former_targets = ids(
@@ -144,9 +196,10 @@ pub(crate) fn write(
         tx.execute(&format!("DELETE FROM {table} WHERE item = ?1"), [&key])?;
     }
     tx.execute(
-        "INSERT INTO item_index (id, kind, deleted) VALUES (?1, ?2, ?3)
-         ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, deleted = excluded.deleted",
-        params![key, item.kind().as_str(), item.is_deleted()],
+        "INSERT INTO item_index (id, kind, deleted, version) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, deleted = excluded.deleted,
+             version = excluded.version",
+        params![key, item.kind().as_str(), item.is_deleted(), version],
     )?;
     for (link, edge) in item.links() {
         tx.execute(

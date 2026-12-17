@@ -79,7 +79,9 @@ A whole application is in [`examples/tasks`](examples/tasks/README.md): a task m
 The `sidedb` command (`cargo install sidedb-cli`) lists a clone's databases by name (`sidedb listdbs`), deletes and
 restores them (`sidedb deletedb tasks`, `sidedb restoredb tasks`: changes like any other, which sync carries
 everywhere; [ADR-003](docs/adr/ADR-003-deleting-and-restoring-a-database.md)), changes a database's schema
-(`sidedb setschema tasks lens.json`), and prints its items as JSON (`sidedb export --json`). A deletion sets items aside and never removes them, so it can be undone; nothing in
+(`sidedb setschema tasks lens.json`), prints its items as JSON (`sidedb export --json`, with `--derived` what its schema
+derives for each), and syncs it (`sidedb sync`) with no application running: every command syncs first when a sync is
+due, and in a new clone `sidedb sync` brings the databases its remote shares. A deletion sets items aside and never removes them, so it can be undone; nothing in
 sidedb purges data, which only rewriting the git history of every replica and remote could.
 
 ## Syncing, and knowing what changed

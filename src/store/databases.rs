@@ -10,7 +10,10 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use super::deletion::{self, DeletionRecord};
 use super::{Committer, Store, database_in, db};
 use crate::clock::{Clock, SystemClock};
-use crate::{Error, ItemId, Result, SchemaChange, VersionId};
+use crate::{
+    Error, ItemId, Result, Schema, SchemaChange, SyncPolicy, SyncReport, SyncStatus, Transport,
+    VersionId,
+};
 
 /// The name an application opened its store with, in `meta`.
 pub(crate) const NAME: &str = "name";
@@ -88,6 +91,36 @@ pub(crate) fn open_read_only_named(folder: &Path, name: &str) -> Result<Store> {
         return Err(Error::DatabaseNotFound(name.to_owned()));
     }
     Store::open_read_only(folder)
+}
+
+/// Syncs the database `name` keeps in `folder` through `transport` now, without its application: documents are merged
+/// and pushed, and the application's store indexes and derives what came in when it next opens, syncs or looks for
+/// changes. A database the clone doesn't hold yet is taken from the transport, when it has one there.
+pub(crate) fn sync_now(
+    folder: &Path,
+    name: &str,
+    transport: &mut dyn Transport,
+) -> Result<SyncReport> {
+    if !database_in(folder).is_file() && transport.list()?.is_empty() {
+        return Err(Error::DatabaseNotShared(name.to_owned()));
+    }
+    let mut store = Store::open_named(folder, name, Schema::merging_only())?;
+    store.sync(transport)
+}
+
+/// Syncs the database `name` keeps in `folder` through `transport` when a sync is due (the schedule every store on the
+/// file shares, [`SyncPolicy::default`]'s); how syncing goes. Merged as [`sync_now`] merges.
+pub(crate) fn sync_if_due(
+    folder: &Path,
+    name: &str,
+    transport: impl Transport + Send + 'static,
+) -> Result<SyncStatus> {
+    if !database_in(folder).is_file() {
+        return Err(Error::DatabaseNotFound(name.to_owned()));
+    }
+    let mut store = Store::open_named(folder, name, Schema::merging_only())?;
+    store.sync_through(transport, SyncPolicy::default())?;
+    store.sync_if_due()
 }
 
 /// A commit by a peer of its own, now.

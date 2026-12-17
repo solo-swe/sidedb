@@ -1,22 +1,23 @@
 //! Deriving (design §2.5): the schema's expressions, and the application's hook, run after a write or a merge, in its
 //! transaction, for each item it changed and the items one link away from them, before or after it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, Transaction};
 
 use super::{db, index};
-use crate::query::Direction;
-use crate::{Item, ItemId, Neighbor, Result, Schema};
+use crate::query::{Direction, Edge};
+use crate::{DerivedData, Item, ItemId, Neighbor, Result, Schema};
 
 /// Derives again the items `changed` names and their neighbors, and writes what the hook and the expressions give into
-/// the index: an expression's field takes the place of the hook's. Nothing without either.
+/// the index: an expression's field takes the place of the hook's. Nothing without either, nor in a store that doesn't
+/// keep the index: the application's store derives what it merged.
 pub(crate) fn refresh(
     tx: &Transaction<'_>,
     schema: &Schema,
     changed: &BTreeSet<ItemId>,
 ) -> Result<()> {
-    if !schema.derives() {
+    if !schema.derives() || !schema.keeps_index() {
         return Ok(());
     }
     let mut targets = changed.clone();
@@ -43,6 +44,71 @@ pub(crate) fn refresh(
         index::write_derived(tx, id, schema.get(item.kind()), &derived)?;
     }
     Ok(())
+}
+
+/// Every item the store holds, read at the schema's version, with the links between them: derived from the documents
+/// alone, never the index, which a sync with no application open leaves behind them. What an export derives with.
+pub(crate) struct Graph {
+    items: BTreeMap<ItemId, Item>,
+    /// The links to each item, by the item they point to: in the order of the items they're from.
+    incoming: BTreeMap<ItemId, Vec<Edge>>,
+}
+
+impl Graph {
+    pub(crate) fn read(conn: &Connection, schema: &Schema) -> Result<Self> {
+        let mut items = BTreeMap::new();
+        for (id, _) in db::versions(conn)? {
+            if let Some(item) = read(conn, schema, id)? {
+                items.insert(id, item);
+            }
+        }
+        let mut incoming: BTreeMap<ItemId, Vec<Edge>> = BTreeMap::new();
+        for (id, item) in &items {
+            for (link, to) in item.links() {
+                incoming.entry(to.target).or_default().push(Edge {
+                    link,
+                    rel: to.rel.clone(),
+                    from: *id,
+                    to: to.target,
+                });
+            }
+        }
+        Ok(Self { items, incoming })
+    }
+
+    /// What the schema derives for `item`, as [`refresh`] does: the hook's, then the expressions'; only the fields its
+    /// kind declares.
+    pub(crate) fn derive(&self, schema: &Schema, item: &Item) -> DerivedData {
+        let outgoing = item.links().map(|(link, to)| Edge {
+            link,
+            rel: to.rel.clone(),
+            from: item.id(),
+            to: to.target,
+        });
+        let incoming = self.incoming.get(&item.id()).into_iter().flatten().cloned();
+        let neighbors: Vec<Neighbor> = outgoing
+            .map(|edge| (edge.to, edge))
+            .chain(incoming.map(|edge| (edge.from, edge)))
+            .filter_map(|(other, edge)| {
+                Some(Neighbor {
+                    item: self.items.get(&other)?.clone(),
+                    edge,
+                })
+            })
+            .collect();
+        let mut derived = schema
+            .derive_hook()
+            .map(|hook| hook.derive(item, &neighbors))
+            .unwrap_or_default();
+        if let Some(rules) = schema.rules(item.kind()) {
+            rules.apply(item, &neighbors, &mut derived);
+        }
+        let kind = schema.get(item.kind());
+        derived
+            .fields
+            .retain(|field, _| kind.is_some_and(|kind| kind.is_derived(field)));
+        derived
+    }
 }
 
 #[cfg(test)]

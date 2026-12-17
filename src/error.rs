@@ -118,6 +118,15 @@ pub enum Error {
     /// No database of that name in the repository: no application opened one by it there.
     #[error("no database {0} in this repository")]
     DatabaseNotFound(String),
+    /// A sync of a database the clone doesn't hold, and its remote doesn't share either.
+    #[error("no database {0} in this repository, and none shared by the one it syncs with")]
+    DatabaseNotShared(String),
+    /// A sync of a database whose remote isn't one of the clone's: `origin`, or the one
+    /// `git config sidedb.<database>.remote` names.
+    #[error(
+        "{database} can't sync: this clone has no remote {remote} (`git config sidedb.{database}.remote` names another)"
+    )]
+    NoRemote { database: String, remote: String },
     /// A deletion of a database that is deleted already (design §3.6).
     #[error("database {0} is deleted already: restore it, or write to it")]
     DatabaseDeleted(String),

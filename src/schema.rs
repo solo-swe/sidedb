@@ -385,6 +385,9 @@ pub struct Schema {
     hook: Option<Arc<dyn Hook>>,
     /// [`Schema::stored`]: the database's own head, whatever it is.
     stored: bool,
+    /// A store opened with it merges documents and leaves the index to its application's store, which indexes them
+    /// again when it next opens, syncs or looks for changes: what the `sidedb` command syncs with, having no hook.
+    merges_only: bool,
     /// The kinds at [`Schema::version`], by name.
     kinds: BTreeMap<Kind, KindSchema>,
     version: Option<VersionId>,
@@ -459,6 +462,20 @@ impl Schema {
 
     pub(crate) fn is_stored(&self) -> bool {
         self.stored
+    }
+
+    /// [`Schema::stored`], for a store that merges documents and never writes the index: the application's store
+    /// indexes what it merged, with its own hook, at its own version.
+    pub(crate) fn merging_only() -> Self {
+        Self {
+            merges_only: true,
+            ..Self::stored()
+        }
+    }
+
+    /// Whether a store opened with it keeps the index: every store but one [`Schema::merging_only`] opens.
+    pub(crate) fn keeps_index(&self) -> bool {
+        !self.merges_only
     }
 
     /// The versions it declares, first to last, or why one of its lenses or expressions is refused.

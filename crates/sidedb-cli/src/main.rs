@@ -1,12 +1,17 @@
 //! The `sidedb` command (design §4.4, §3.6): a git repository's sidedb databases, by name. Every command works on the
-//! clone's own copy, without the network.
+//! clone's own copy.
 //!
 //! - `sidedb listdbs [--include-deleted]` lists the clone's databases;
 //! - `sidedb deletedb <NAME>` deletes one, and `sidedb restoredb <NAME>` undoes its latest deletion: changes like any
 //!   other, which its next sync carries to every replica;
 //! - `sidedb setschema <NAME> <FILE>` adds a version to its schema (ADR-004), shared the same way;
 //! - `sidedb export --json [--db <NAME>] [ID ...]` prints its items; with `--at <commit or tag>`, as they were at a
-//!   commit its syncs shared (§4.5), which `sidedb log [--db <NAME>] [--limit N]` lists.
+//!   commit its syncs shared (§4.5), which `sidedb log [--db <NAME>] [--limit N]` lists;
+//! - `sidedb sync [NAME]` syncs one database now, or every one the clone holds or its remote shares.
+//!
+//! Before a command reads a database, and after one writes it, the database syncs when a sync is due (§3.5), unless
+//! `git config sidedb.<name>.sync manual`: sync is sidedb's, and a failed one only warns, the command going on with the
+//! clone's copy.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,7 +19,10 @@ use std::process::ExitCode;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use sidedb::{DatabaseSummary, GitDatabase, GitRepository, ItemId, SchemaChange, Store};
+use sidedb::{
+    DatabaseSummary, Error, GitDatabase, GitRepository, ItemId, SchemaChange, Store, SyncReport,
+    SyncStatus,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -67,6 +75,9 @@ enum Command {
         /// Print the items as they were at this commit its syncs shared (`log` lists them), or at this tag
         #[arg(long, value_name = "COMMIT or TAG")]
         at: Option<String>,
+        /// Print with each item what its schema's expressions derive for it, under "derived": its fields and events
+        #[arg(long, conflicts_with = "at")]
+        derived: bool,
         /// The items to print, by ID; every item without one
         #[arg(value_name = "ID")]
         ids: Vec<ItemId>,
@@ -79,6 +90,12 @@ enum Command {
         /// The most commits to list
         #[arg(long, value_name = "N", default_value_t = 100)]
         limit: usize,
+    },
+    /// Sync a database now, whatever its schedule: what this clone changed goes to every replica, and what they changed
+    /// comes in. Without a name, every database this clone holds or its remote shares
+    Sync {
+        /// The database's name; a database the clone doesn't hold yet is taken from its remote
+        name: Option<String>,
     },
 }
 
@@ -100,20 +117,12 @@ fn main() -> ExitCode {
 
 fn run(folder: &Path, command: Command, out: &mut dyn Write) -> anyhow::Result<ExitCode> {
     match command {
-        Command::Listdbs { include_deleted } => {
-            let databases = Store::databases_in_repository(folder, include_deleted)
-                .context("listing the databases")?;
-            if databases.is_empty() {
-                eprintln!("no database in this repository");
-            }
-            for database in &databases {
-                writeln!(out, "{}", listing(database)).context("writing to stdout")?;
-            }
-            Ok(ExitCode::SUCCESS)
-        }
+        Command::Listdbs { include_deleted } => listdbs(folder, include_deleted, out),
         Command::Deletedb { name } => {
+            sync_due(folder, &[&name]);
             let deleted = Store::delete_in_repository(folder, &name)
                 .with_context(|| format!("deleting {name}"))?;
+            sync_due(folder, &[&name]);
             writeln!(
                 out,
                 "deleted {name}: {} set aside; `sidedb restoredb {name}` brings {} back",
@@ -124,8 +133,10 @@ fn run(folder: &Path, command: Command, out: &mut dyn Write) -> anyhow::Result<E
             Ok(ExitCode::SUCCESS)
         }
         Command::Restoredb { name } => {
+            sync_due(folder, &[&name]);
             let restored = Store::restore_in_repository(folder, &name)
                 .with_context(|| format!("restoring {name}"))?;
+            sync_due(folder, &[&name]);
             writeln!(out, "restored {name}: {} back", items(restored))
                 .context("writing to stdout")?;
             Ok(ExitCode::SUCCESS)
@@ -135,8 +146,11 @@ fn run(folder: &Path, command: Command, out: &mut dyn Write) -> anyhow::Result<E
                 .with_context(|| format!("reading {}", file.display()))?;
             let change = SchemaChange::from_json(&json)
                 .with_context(|| format!("reading {}", file.display()))?;
+            // In line with the schema the other replicas shared first: a lens starts from the latest version
+            sync_due(folder, &[&name]);
             let version = Store::set_schema_in_repository(folder, &name, &change)
                 .with_context(|| format!("changing the schema of {name}"))?;
+            sync_due(folder, &[&name]);
             writeln!(
                 out,
                 "set the schema of {name}: version {version}, shared by its next sync"
@@ -148,15 +162,20 @@ fn run(folder: &Path, command: Command, out: &mut dyn Write) -> anyhow::Result<E
             json: _,
             db,
             at,
+            derived,
             ids,
         } => {
             let name = database_name(folder, db)?;
+            sync_due(folder, &[&name]);
             let Some(rev) = at else {
                 let store = Store::open_read_only_in_repository(folder, &name)
                     .with_context(|| format!("opening {name}"))?;
-                store
-                    .export_items(&ids, out)
-                    .with_context(|| format!("exporting {name}"))?;
+                if derived {
+                    store.export_items_derived(&ids, out)
+                } else {
+                    store.export_items(&ids, out)
+                }
+                .with_context(|| format!("exporting {name}"))?;
                 return Ok(ExitCode::SUCCESS);
             };
             let (repository, database) = synced(folder, &name)?;
@@ -177,6 +196,7 @@ fn run(folder: &Path, command: Command, out: &mut dyn Write) -> anyhow::Result<E
         }
         Command::Log { db, limit } => {
             let name = database_name(folder, db)?;
+            sync_due(folder, &[&name]);
             let (repository, database) = synced(folder, &name)?;
             let commits = repository
                 .log(&database, limit)
@@ -194,7 +214,116 @@ fn run(folder: &Path, command: Command, out: &mut dyn Write) -> anyhow::Result<E
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Sync { name } => sync(folder, name, out),
     }
+}
+
+/// `sidedb listdbs`: each database the clone holds, synced first when due, deleted ones only with `include_deleted`.
+fn listdbs(folder: &Path, include_deleted: bool, out: &mut dyn Write) -> anyhow::Result<ExitCode> {
+    let held = Store::databases_in_repository(folder, true).context("listing the databases")?;
+    let names: Vec<&str> = held.iter().map(|d| d.name.as_str()).collect();
+    sync_due(folder, &names);
+    let databases =
+        Store::databases_in_repository(folder, include_deleted).context("listing the databases")?;
+    if databases.is_empty() {
+        eprintln!("no database in this repository");
+    }
+    for database in &databases {
+        writeln!(out, "{}", listing(database)).context("writing to stdout")?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `sidedb sync`: the database `name` now, or every one the clone holds or its remote shares. One database's failure
+/// fails the command; with several, the others still sync.
+fn sync(folder: &Path, name: Option<String>, out: &mut dyn Write) -> anyhow::Result<ExitCode> {
+    let names = match name {
+        Some(name) => vec![name],
+        None => Store::databases_to_sync_in_repository(folder).context("listing the databases")?,
+    };
+    if names.is_empty() {
+        bail!("no database in this repository, and none shared by the one it syncs with");
+    }
+    let mut code = ExitCode::SUCCESS;
+    for name in &names {
+        let report = match Store::sync_in_repository(folder, name) {
+            Ok(report) => report,
+            Err(error) if names.len() == 1 => {
+                return Err(error).with_context(|| format!("syncing {name}"));
+            }
+            Err(error) => {
+                eprintln!("Error: syncing {name}: {error}");
+                code = ExitCode::FAILURE;
+                continue;
+            }
+        };
+        writeln!(out, "{}", sync_line(name, &report)).context("writing to stdout")?;
+        for refused in &report.refused {
+            eprintln!("refused {} of {name}: {}", refused.item, refused.reason);
+            code = ExitCode::FAILURE;
+        }
+    }
+    Ok(code)
+}
+
+/// What a sync of `name` did, in one line.
+fn sync_line(name: &str, report: &SyncReport) -> String {
+    let mut parts = vec![format!(
+        "synced {name}: {} in, {} out",
+        items(report.pulled.len()),
+        items(report.pushed.len())
+    )];
+    let fields = report.concurrent_writes.len();
+    if fields > 0 {
+        parts.push(format!(
+            "{fields} field{} written on both sides, one value kept",
+            if fields == 1 { "" } else { "s" }
+        ));
+    }
+    if !report.deferred.is_empty() {
+        parts.push(format!(
+            "{} left for its next sync",
+            items(report.deferred.len())
+        ));
+    }
+    parts.join("; ")
+}
+
+/// Syncs each database of `names` when a sync is due, before a command reads it and after one writes it. A failure
+/// warns, and the command goes on with the clone's copy; a database the clone doesn't hold is the command's to refuse.
+fn sync_due(folder: &Path, names: &[&str]) {
+    for name in names {
+        let started = now_millis();
+        match Store::sync_if_due_in_repository(folder, name) {
+            Ok(status) => {
+                if let Some(message) = status.as_ref().and_then(|s| failed_since(s, started)) {
+                    eprintln!("{}", sync_warning(name, message));
+                }
+            }
+            Err(Error::DatabaseNotFound(_)) => {}
+            Err(error) => eprintln!("{}", sync_warning(name, &error.to_string())),
+        }
+    }
+}
+
+/// What the transport said of a sync that failed at `started` or later: one this call ran.
+fn failed_since(status: &SyncStatus, started: i64) -> Option<&str> {
+    status
+        .last_failure
+        .as_ref()
+        .filter(|failure| failure.time >= started)
+        .map(|failure| failure.message.as_str())
+}
+
+fn sync_warning(name: &str, message: &str) -> String {
+    format!("warning: {name} didn't sync: {message}; it syncs again when due")
+}
+
+/// Now, in milliseconds since the epoch: the clock the library's schedule reads.
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// The database a command reads: the one `--db` names, else the clone's only one.

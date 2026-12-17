@@ -101,6 +101,20 @@ fn the_arguments_parse_with_their_defaults() {
 }
 
 #[test]
+fn export_prints_derived_data_when_asked_and_not_with_at() {
+    let cli = Cli::try_parse_from(["sidedb", "export", "--json"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Command::Export { derived: false, .. }
+    ));
+    let cli = Cli::try_parse_from(["sidedb", "export", "--json", "--derived"]).unwrap();
+    assert!(matches!(cli.command, Command::Export { derived: true, .. }));
+    assert!(
+        Cli::try_parse_from(["sidedb", "export", "--json", "--derived", "--at", "v1"]).is_err()
+    );
+}
+
+#[test]
 fn export_at_names_a_commit_or_a_tag() {
     for rev in ["c1c1c1c", "v1.0", "release/2"] {
         let cli = Cli::try_parse_from(["sidedb", "export", "--json", "--at", rev]).unwrap();
@@ -170,8 +184,57 @@ fn a_time_reads_as_its_utc_date_and_time() {
 }
 
 #[test]
+fn sync_takes_one_name_or_none() {
+    let cli = Cli::try_parse_from(["sidedb", "sync"]).unwrap();
+    assert!(matches!(cli.command, Command::Sync { name: None }));
+    let cli = Cli::try_parse_from(["sidedb", "sync", "tasks", "-C", "clone"]).unwrap();
+    assert!(matches!(cli.command, Command::Sync { name: Some(name) } if name == "tasks"));
+}
+
+#[test]
+fn a_sync_line_says_what_came_in_and_went_out_and_what_is_left() {
+    let id = || -> ItemId { "0190f0e0-1111-7000-8000-000000000001".parse().unwrap() };
+    let mut report = SyncReport::default();
+    assert_eq!(
+        sync_line("tasks", &report),
+        "synced tasks: 0 items in, 0 items out"
+    );
+    report.pulled = vec![id()];
+    report.pushed = vec![id(), id()];
+    assert_eq!(
+        sync_line("tasks", &report),
+        "synced tasks: 1 item in, 2 items out"
+    );
+    let write = sidedb::ConcurrentWrite {
+        item: id(),
+        field: "title".into(),
+        ours: None,
+        theirs: None,
+        kept: None,
+    };
+    report.concurrent_writes = vec![write.clone()];
+    report.deferred = vec![id(), id(), id()];
+    assert_eq!(
+        sync_line("tasks", &report),
+        "synced tasks: 1 item in, 2 items out; 1 field written on both sides, one value kept; 3 items left for its next sync"
+    );
+    report.concurrent_writes = vec![write.clone(), write];
+    report.deferred.clear();
+    assert_eq!(
+        sync_line("notes", &report),
+        "synced notes: 1 item in, 2 items out; 2 fields written on both sides, one value kept"
+    );
+    assert_eq!(
+        sync_warning("tasks", "git push: rejected"),
+        "warning: tasks didn't sync: git push: rejected; it syncs again when due"
+    );
+}
+
+#[test]
 fn wrong_arguments_are_refused() {
-    let cases: [&[&str]; 23] = [
+    let cases: [&[&str]; 25] = [
+        &["sidedb", "sync", "a", "b"],
+        &["sidedb", "sync", "--remote", "origin"],
         &["sidedb"],
         &["sidedb", "setschema"],
         &["sidedb", "setschema", "tasks"],

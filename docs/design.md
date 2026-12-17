@@ -103,7 +103,12 @@ older. It holds:
 - links both ways, so "what depends on this item" or "the comments of this review" is one lookup;
 - full-text search over the searched fields;
 - the derived data (§2.5);
-- each document's version, so a sync updates only what changed.
+- each document's version, so a sync updates only what changed;
+- for each item, the version of the document its rows were read from (index format 5, SDB-26). A sync with no
+  application open (`sidedb sync`, §4.4) merges documents and leaves the index alone, having neither the
+  application's hook nor, perhaps, its version; it marks the file. The application's store, when it next opens, syncs
+  or looks for changes, finds the mark, indexes again and derives again each item whose document's version isn't the
+  one its rows record, and clears it: a comparison of two columns, no rebuild.
 
 **SQLite with FTS5** (settled, CR-422), through `rusqlite` with its bundled SQLite: one file, with queries. The spike
 measured queries under a millisecond at 10,000 items, and full-text in 2 ms at 50,000.
@@ -828,21 +833,39 @@ for debugging, and what an application's checks read against its schema.
 
 **The command (SDB-21; CR-25):** `sidedb`, in its own crate (`crates/sidedb-cli`, clap and anyhow), runs in a clone
 and never takes a store's path. Every command names a database by the name its application opened it with, and works
-on the clone's own copy, without the network: a user works with a database and its sync, never with remotes or refs.
-A command that reads one takes `--db <name>`; without it the clone's only database is read, and none or several fail,
-saying so.
+on the clone's own copy: a user works with a database and its sync, never with remotes or refs. A command that reads
+one takes `--db <name>`; without it the clone's only database is read, and none or several fail, saying so.
+- **It syncs on its own (SDB-26):** sync is sidedb's, not an application's. Before a command reads a database, and
+  after one writes it, the database syncs when a sync is due, by the schedule every store of the database shares
+  (§3.5, `SyncPolicy::default`: a write no sync pushed is due at once). `Store::sync_if_due_in_repository(repo, name)`.
+  A failure warns on stderr and the command goes on with the clone's copy; the backoff keeps the next ones quiet.
+  `git config sidedb.<name>.sync manual` turns it off; a clone without the database's remote (`origin`, or
+  `sidedb.<name>.remote`) syncs nothing, silently.
+- `sidedb sync [name]` syncs now, whatever the schedule (`Store::sync_in_repository`); without a name, every database
+  the clone holds, deleted ones too, and every one its `origin` shares under `refs/sidedb/db/`
+  (`Store::databases_to_sync_in_repository`): a new clone gets the shared databases this way. It prints a line per
+  database (`synced tasks: 2 items in, 1 item out`), and a refused document on stderr, exiting with 1.
+- **Without the application:** the command's sync opens the store with `Schema::merging_only` (crate-internal): the
+  database's head, no hook. It merges documents, pushes, applies deletions and restores, and writes the change log
+  (so an application waiting on `changes` hears of it), but never writes the index or derives: §2.4 says how the
+  application's store catches up. A concurrent write it finds is logged as any merge logs one; no hook resolves it.
+  No git merge driver is involved: the documents merge as any sync merges them.
 - **The clone's databases** (§3.6): `sidedb listdbs [--include-deleted]` prints each name the clone's applications
   opened a store by, with its item count; a deleted one, only with `--include-deleted`, with how many items a restore
   brings back. `sidedb deletedb <name>` and `sidedb restoredb <name>` delete and restore one.
 - `sidedb export --json [--db <name>] [ID ...]` prints a database's items, every one without IDs, from the clone's
   store (`Store::open_read_only_in_repository`, then `Store::export_items`), writes not yet synced included. An ID the
   database doesn't hold fails, naming it, before anything is printed.
+- `export --derived` adds to each item what the database's schema derives for it (§2.5), `"derived": {"fields":
+  {...}, "events": [{"event", "time", "what", "actor"}]}`, through `Store::export_items_derived`: computed from the
+  documents, never the index, which the command's own sync leaves behind them. The hook's fields are the
+  application's, so not there. Not with `--at`.
 - `export --at` and `log` read the database's shared history as the clone's last sync left it
   (`GitRepository::last_sync_of(repo, name)`, then `database(name)`, §3.2's ref); a database that never synced has
   none, and they say so. The database's own record (§3.6, the nil ID) is never exported, counted or logged as an item.
-- **Reading never writes:** no push, no replica record, no store file, no ref. Each document read from the shared
-  history gets the checks a sync gives it (§5): one that fails is left out of the export and named on stderr, and the
-  command exits with 1.
+- **Reading never writes,** beyond the sync when due: no store file, no ref of its own. Each document read from the
+  shared history gets the checks a sync gives it (§5): one that fails is left out of the export and named on stderr,
+  and the command exits with 1.
 - Until CR-25, `export` and `log` read the remote's refs (`--remote`, `--offline`), and `--db` named a ref. The
   library keeps that reading for an application that wants it: `GitRepository::new` with a `RefSource`,
   `databases`, `export`, and the table below.
@@ -1030,7 +1053,15 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   A ref's tree is read whatever it holds: without `store.json` it isn't a database. Each exported document is checked
   as a sync checks it (its size, its header, the item it claims to be), and one that fails is left out and named.
   Blobs are read 16 at a time, at most 256 MiB with every one at the document limit; as in a sync, a blob is read
-  whole before its size is checked. The command writes nothing: no ref, no store file, no push.
+  whole before its size is checked. Reading writes nothing: no ref, no store file, no push.
+- **The command's own sync** (SDB-26, §4.4) takes in the remote's documents as any sync does, through the same checked
+  merge, with the same limits; it differs only in what it doesn't do (index, derive, resolve). It runs before every
+  command when due, so a command reached through a script also pulls: what it pulls is data, as always. `sidedb sync`
+  without a name also takes the database names `origin` advertises under `refs/sidedb/db/` (`git ls-remote --refs`):
+  each is a ref name git accepted, so it holds no control character, and a database the clone lacks is made for each,
+  a folder under the clone's git folder named by a hash. A remote with very many such refs makes that many stores; a
+  person runs this command, and sees a line for each. The remote and the schedule come from the clone's own git
+  configuration (`sidedb.<name>.remote`, `sidedb.<name>.sync`), which only its user writes.
 - **A database's history** (SDB-32, §4.5): `git log`'s commits are the remote's, and anyone who can push wrote them.
   Their author, email and message are read as data, each field cut at its NUL. `sidedb log` prints them with control
   characters escaped, so a message can't drive the terminal. A past commit's blobs get a sync's checks, in
@@ -1126,7 +1157,9 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   errors `DatabaseNotFound`, `DatabaseDeleted` and `DatabaseNotDeleted` (§3.6); `GitTransport::for_database`,
   `GitRepository::last_sync_of` and `GitRepository::database`, by the database's name (§3.2). And (SDB-38,
   ADR-005) `KindSchema::derived_as` and `event`, `EventRule`, `Lens::derive_as`, `add_event` and `drop_event`, and
-  the error `ExpressionRefused` (§2.5).
+  the error `ExpressionRefused` (§2.5). And (SDB-26) `Store::sync_in_repository`, `sync_if_due_in_repository`,
+  `databases_to_sync_in_repository` and `export_items_derived`, and the errors `DatabaseNotShared` and `NoRemote`
+  (§4.4).
 - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
 
 ## 7. Implementation, in order

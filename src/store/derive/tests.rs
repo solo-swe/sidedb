@@ -898,3 +898,91 @@ fn the_readmes_derived_data_example_derives_what_it_says() {
         (1_797_465_600, "sub")
     );
 }
+
+/// The export's line for the item `id`.
+fn export_line(json: &str, id: ItemId) -> &str {
+    json.lines()
+        .find(|line| line.starts_with(&format!("{{\"id\":\"{id}\"")))
+        .unwrap()
+}
+
+#[test]
+fn a_derived_export_gives_what_the_hook_and_the_expressions_derive_from_the_documents() {
+    let blocked = "neighbors.exists(n, n.edge.from == item.id && n.edge.rel == 'depends_on' \
+        && !(has(n.item.fields.status) && n.item.fields.status == 'done'))";
+    let schema = Schema::new()
+        .kind("task", kind().derived_as("blocked", blocked))
+        .hook(Rules { version: "1" });
+    let mut store = Store::in_memory(schema).unwrap();
+    let a = task(&mut store, "done");
+    let b = store
+        .put(
+            Change::create("task")
+                .set("status", "doing")
+                .link("depends_on", a),
+        )
+        .unwrap();
+    transitions(&mut store, b, &["5 doing ada"]);
+    let c = store
+        .put(
+            Change::create("task")
+                .set("status", "todo")
+                .link("depends_on", b),
+        )
+        .unwrap();
+    let mut out = Vec::new();
+    store.export_items_derived(&[], &mut out).unwrap();
+    let json = String::from_utf8(out).unwrap();
+    // The hook's declared fields (not its undeclared one), the expression's, and the hook's events with their actor
+    assert!(
+        export_line(&json, b).ends_with(
+            r#""derived":{"fields":{"blocked":false,"dependents":1,"ready":true,"waiting_on":0},"events":[{"event":"doing","time":5,"what":"status","actor":"ada"}]}},"#
+        ),
+        "{json}"
+    );
+    assert!(
+        export_line(&json, c).ends_with(
+            r#""derived":{"fields":{"blocked":true,"dependents":0,"ready":false,"waiting_on":1},"events":[]}}"#
+        ),
+        "{json}"
+    );
+    // Only the items asked for; and nothing derived without asking
+    let mut out = Vec::new();
+    store.export_items_derived(&[a], &mut out).unwrap();
+    let json = String::from_utf8(out).unwrap();
+    assert_eq!(json.matches("\"derived\"").count(), 1);
+    assert!(
+        export_line(&json, a).contains(r#""dependents":1"#),
+        "{json}"
+    );
+    let mut out = Vec::new();
+    store.export_items(&[], &mut out).unwrap();
+    assert!(!String::from_utf8(out).unwrap().contains("derived"));
+}
+
+#[test]
+fn a_derived_export_reads_what_a_sync_with_no_application_open_merged() {
+    // A store that merges without indexing leaves the index behind: the export derives from the documents
+    let remote = crate::store::memory_transport_tests::SharedTransport::default();
+    let mut writer = Store::in_memory(expression_schema()).unwrap();
+    let parent = writer
+        .put(Change::create("task").set("title", "Trip"))
+        .unwrap();
+    subtask(&mut writer, parent);
+    writer.sync(&mut remote.clone()).unwrap();
+    let folder = tempdir();
+    Store::open(&folder, Schema::merging_only())
+        .unwrap()
+        .sync(&mut remote.clone())
+        .unwrap();
+    // Read at the database's head, as `sidedb` reads it: its index has nothing, its documents everything
+    let reader = Store::open_read_only(&folder).unwrap();
+    assert_eq!(reader.query(&Query::kind("task")).unwrap(), []);
+    let mut out = Vec::new();
+    reader.export_items_derived(&[parent], &mut out).unwrap();
+    let json = String::from_utf8(out).unwrap();
+    assert!(
+        json.contains(r#""derived":{"fields":{"open_subtasks":1},"events":[]}"#),
+        "{json}"
+    );
+}

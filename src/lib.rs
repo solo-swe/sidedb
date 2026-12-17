@@ -178,6 +178,14 @@
 //! - `first` and `last` are the history's first and last commit times in milliseconds since the Unix epoch, or `null`
 //!   when none was recorded. A change in a field's meaning would be a new `sidedb_export` number; a field added
 //!   isn't.
+//! - [`Store::export_items_derived`] (`sidedb export --json --derived`) adds to each item, after `history`, what the
+//!   schema derives for it, from the documents:
+//!   `"derived":{"fields":{"open_subtasks":1},"events":[{"event":"completed","time":1765843260000,"what":"…","actor":null}]}`.
+//!
+//! The command syncs too, with no application running ([`Store::sync_in_repository`],
+//! [`Store::sync_if_due_in_repository`]): `sidedb sync [name]` now, and every other command first when a sync is due.
+//! It merges documents and leaves the index to the application's store, which indexes and derives what came in when it
+//! next opens, syncs or looks for changes.
 
 mod change;
 mod changes;

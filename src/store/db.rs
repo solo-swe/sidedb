@@ -204,15 +204,28 @@ pub(crate) fn newer_loro(conn: &Connection) -> Result<Option<String>> {
 }
 
 /// Replaces the item's stored document with `doc` whole, its pending updates folded in: how a trimmed document
-/// replaces the full one (design §4.2). The index is unchanged: the item's state is the same.
-pub(crate) fn replace_document(tx: &Transaction<'_>, id: ItemId, doc: &LoroDoc) -> Result<()> {
+/// replaces the full one (design §4.2). The index is unchanged, the item's state being the same; a store that keeps it
+/// records that its rows hold for the new version too.
+pub(crate) fn replace_document(
+    tx: &Transaction<'_>,
+    id: ItemId,
+    doc: &LoroDoc,
+    keeps_index: bool,
+) -> Result<()> {
     let key = id.to_string();
+    let before: Vec<u8> = tx.query_row("SELECT version FROM items WHERE id = ?1", [&key], |r| {
+        r.get(0)
+    })?;
+    let version = doc.oplog_vv().encode();
     let snapshot = doc.export(ExportMode::snapshot())?;
     tx.execute("DELETE FROM updates WHERE item = ?1", [&key])?;
     tx.execute(
         "UPDATE items SET version = ?2, snapshot = ?3 WHERE id = ?1",
-        params![key, doc.oplog_vv().encode(), snapshot],
+        params![key, version, snapshot],
     )?;
+    if keeps_index {
+        index::carry_version(tx, id, &before, &version)?;
+    }
     Ok(())
 }
 
@@ -379,6 +392,23 @@ pub(crate) struct ItemRow<'a> {
     pub source: ChangeSource,
     /// When it was written, in milliseconds since the epoch, by the store's clock.
     pub time: i64,
+    /// Whether the store keeps the index ([`Schema::keeps_index`](crate::Schema)): one that doesn't leaves the item's
+    /// rows behind its document, and marks the file as having such items.
+    pub keeps_index: bool,
+}
+
+/// The `meta` key set while the file has items a store that doesn't index merged: the application's store indexes them
+/// again, and clears it.
+const UNINDEXED: &str = "unindexed";
+
+/// Whether a store that doesn't index wrote items since the application's store last indexed them again.
+pub(crate) fn has_unindexed(conn: &Connection) -> Result<bool> {
+    Ok(meta(conn, UNINDEXED)?.is_some())
+}
+
+pub(crate) fn clear_unindexed(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute("DELETE FROM meta WHERE key = ?1", [UNINDEXED])?;
+    Ok(())
 }
 
 /// Writes the item's document, its index rows and its change log row: the changes since it was loaded as one pending
@@ -415,7 +445,12 @@ pub(crate) fn write(tx: &Transaction<'_>, row: &ItemRow<'_>) -> Result<Vec<ItemI
             )?;
         }
     }
-    index::write(tx, row.item, row.schema)
+    if row.keeps_index {
+        index::write(tx, row.item, row.schema, &version)
+    } else {
+        set_meta(tx, UNINDEXED, "1")?;
+        Ok(Vec::new())
+    }
 }
 
 /// Adds a change log row for the item as it now is, dropping the oldest past [`LOG_ROWS`]; its sequence number.

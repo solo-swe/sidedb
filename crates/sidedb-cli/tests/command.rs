@@ -1,6 +1,6 @@
 //! The `sidedb` binary on real git, run as a user runs it (design §4.4): clones whose application opened a database by
-//! name and synced it through a bare remote, then listed, exported, logged, deleted and restored from the command.
-//! Every command reads the clone, never the network.
+//! name and synced it through a bare remote, then listed, exported, logged, deleted, restored and synced from the
+//! command. Every command reads the clone's copy; it syncs first when a sync is due, unless the clone says manual.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -63,15 +63,37 @@ impl Scratch {
 
     /// A clone with the remote as `origin`.
     fn clone_dir(&self, name: &str) -> PathBuf {
-        let path = self.0.join(name);
-        std::fs::create_dir_all(&path).unwrap();
-        git(&path, &["init", "--quiet"]);
+        let path = self.solo_dir(name);
         git(
             &path,
             &["remote", "add", "origin", self.remote().to_str().unwrap()],
         );
         path
     }
+
+    /// A repository with no remote, with an identity of its own: the command's sync commits as git's configuration
+    /// says, and a machine running the tests may have none.
+    fn solo_dir(&self, name: &str) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        git(&path, &["init", "--quiet"]);
+        git(&path, &["config", "user.name", "Ada"]);
+        git(&path, &["config", "user.email", "ada@example.com"]);
+        path
+    }
+}
+
+/// Sets the clone to sync the database `name` only when asked.
+fn manual(clone: &Path, name: &str) {
+    git(clone, &["config", &format!("sidedb.{name}.sync"), "manual"]);
+}
+
+/// The commit the remote's ref for the database names, empty when it has none.
+fn remote_head(scratch: &Scratch) -> String {
+    git(
+        &scratch.remote(),
+        &["for-each-ref", "--format=%(objectname)", DATA_REF],
+    )
 }
 
 impl Drop for Scratch {
@@ -134,6 +156,8 @@ fn titles(json: &str) -> Vec<String> {
 fn export_reads_the_clones_own_database_unsynced_writes_included_and_writes_nothing() {
     let scratch = Scratch::new("export");
     let clone = scratch.clone_dir("clone");
+    // Syncing only when asked: what is read is the clone's copy alone
+    manual(&clone, NAME);
     let ids = add(&clone, NAME, &["First", "Second"]);
     let refs_before = git(&clone, &["for-each-ref"]);
 
@@ -316,6 +340,7 @@ fn the_log_lists_each_sync_newest_first_from_the_clones_last_sync() {
 fn a_database_that_never_synced_has_no_shared_history_yet() {
     let scratch = Scratch::new("unsynced");
     let clone = scratch.clone_dir("clone");
+    manual(&clone, NAME);
     add(&clone, NAME, &["A"]);
     for args in [&["log"][..], &["export", "--json", "--at", "v1"]] {
         let output = sidedb(&clone, args);
@@ -636,6 +661,152 @@ fn setschema_adds_derived_fields_that_every_store_derives_and_refuses_a_bad_expr
         events
     );
     assert_eq!(events.len(), 2);
+    drop((stored, with_lens));
+
+    // The command prints them with each item when asked
+    let exported = sidedb(&b, &["export", "--json", "--derived", &ids[0].to_string()]);
+    assert!(exported.status.success(), "{}", stderr(&exported));
+    assert!(
+        stdout(&exported).contains(
+            r#""derived":{"fields":{"length":3},"events":[{"event":"named","time":3,"what":"one","actor":null}]}"#
+        ),
+        "{}",
+        stdout(&exported)
+    );
+    assert!(!stdout(&sidedb(&b, &["export", "--json"])).contains("\"derived\""));
+}
+
+#[test]
+fn sync_shares_a_database_between_clones_with_no_application_syncing() {
+    let scratch = Scratch::new("sync");
+    let (a, b) = (scratch.clone_dir("a"), scratch.clone_dir("b"));
+    manual(&a, NAME);
+    add(&a, NAME, &["one", "two"]);
+
+    // Pushed by name; then taken by a clone that never had it, by syncing every database
+    let pushed = sidedb(&a, &["sync", NAME]);
+    assert_eq!(
+        stdout(&pushed),
+        "synced tasks: 0 items in, 2 items out\n",
+        "{}",
+        stderr(&pushed)
+    );
+    let taken = sidedb(&b, &["sync"]);
+    assert_eq!(
+        stdout(&taken),
+        "synced tasks: 2 items in, 0 items out\n",
+        "{}",
+        stderr(&taken)
+    );
+    assert_eq!(stdout(&sidedb(&b, &["listdbs"])), "tasks\t2 items\n");
+    // The application indexes what the command merged when it opens, and its write goes out with the next command:
+    // a write no sync pushed is due at once
+    let mut store = app(&b, NAME);
+    assert_eq!(titles_in(&store), ["one", "two"]);
+    store
+        .put(Change::create("task").set("title", "three"))
+        .unwrap();
+    drop(store);
+    let before = remote_head(&scratch);
+    let listed = sidedb(&b, &["listdbs"]);
+    assert_eq!(stdout(&listed), "tasks\t3 items\n");
+    assert_eq!(stderr(&listed), "");
+    assert_ne!(remote_head(&scratch), before);
+    let pulled = sidedb(&a, &["sync"]);
+    assert_eq!(stdout(&pulled), "synced tasks: 1 item in, 0 items out\n");
+    assert_eq!(titles_in(&app(&a, NAME)), ["one", "three", "two"]);
+    assert_eq!(git(&a, &["status", "--porcelain", "--ignored"]), "");
+}
+
+#[test]
+fn a_command_syncs_when_due_unless_told_manual_and_a_failure_only_warns() {
+    let scratch = Scratch::new("due");
+    let clone = scratch.clone_dir("clone");
+    add(&clone, NAME, &["one"]);
+    // Never synced: due, before the listing
+    let listed = sidedb(&clone, &["listdbs"]);
+    assert_eq!(stdout(&listed), "tasks\t1 item\n", "{}", stderr(&listed));
+    let head = remote_head(&scratch);
+    assert_ne!(head, "");
+
+    // Manual: a write waits for `sidedb sync`
+    manual(&clone, NAME);
+    add(&clone, NAME, &["two"]);
+    sidedb(&clone, &["export", "--json"]);
+    sidedb(&clone, &["listdbs"]);
+    assert_eq!(remote_head(&scratch), head);
+    let synced = sidedb(&clone, &["sync"]);
+    assert_eq!(stdout(&synced), "synced tasks: 0 items in, 1 item out\n");
+    assert_ne!(remote_head(&scratch), head);
+
+    // A remote that fails: the command warns, and goes on with the clone's copy
+    git(
+        &clone,
+        &["config", "--unset", &format!("sidedb.{NAME}.sync")],
+    );
+    let gone = scratch.0.join("gone.git");
+    git(
+        &clone,
+        &[
+            "config",
+            &format!("sidedb.{NAME}.remote"),
+            gone.to_str().unwrap(),
+        ],
+    );
+    add(&clone, NAME, &["three"]);
+    let listed = sidedb(&clone, &["listdbs"]);
+    assert!(listed.status.success());
+    assert_eq!(stdout(&listed), "tasks\t3 items\n");
+    let warned = stderr(&listed);
+    assert!(
+        warned.starts_with("warning: tasks didn't sync: git ")
+            && warned.ends_with("; it syncs again when due\n"),
+        "{warned}"
+    );
+    // Backing off: the next command doesn't try again at once, and says nothing
+    let listed = sidedb(&clone, &["listdbs"]);
+    assert_eq!(stderr(&listed), "");
+    // Asked for, it fails
+    let failed = sidedb(&clone, &["sync", NAME]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(
+        stderr(&failed).starts_with("Error: syncing tasks: git ls-remote: "),
+        "{}",
+        stderr(&failed)
+    );
+}
+
+#[test]
+fn a_repository_without_its_remote_syncs_nothing_and_says_so_when_asked() {
+    let scratch = Scratch::new("solo");
+    let solo = scratch.solo_dir("solo");
+    add(&solo, NAME, &["one"]);
+    // Every other command works as before, silently
+    let listed = sidedb(&solo, &["listdbs"]);
+    assert_eq!(stdout(&listed), "tasks\t1 item\n");
+    assert_eq!(stderr(&listed), "");
+    let synced = sidedb(&solo, &["sync"]);
+    assert_eq!(synced.status.code(), Some(1));
+    assert_eq!(
+        stderr(&synced),
+        "Error: syncing tasks: tasks can't sync: this clone has no remote origin (`git config sidedb.tasks.remote` names another)\n"
+    );
+    let empty = scratch.solo_dir("empty");
+    let synced = sidedb(&empty, &["sync"]);
+    assert_eq!(
+        stderr(&synced),
+        "Error: no database in this repository, and none shared by the one it syncs with\n"
+    );
+    // A name neither the clone nor its remote has
+    let clone = scratch.clone_dir("clone");
+    let ghost = sidedb(&clone, &["sync", "ghost"]);
+    assert_eq!(ghost.status.code(), Some(1));
+    assert_eq!(
+        stderr(&ghost),
+        "Error: syncing ghost: no database ghost in this repository, and none shared by the one it syncs with\n"
+    );
+    // ...and makes none
+    assert_eq!(stdout(&sidedb(&clone, &["listdbs"])), "");
 }
 
 #[test]
@@ -675,7 +846,7 @@ fn help_and_version_are_printed() {
         assert!(!help.contains(gone), "{gone}: {help}");
     }
     let main_help = stdout(&sidedb(Path::new("."), &["--help"]));
-    for command in ["listdbs", "deletedb", "restoredb", "export", "log"] {
+    for command in ["listdbs", "deletedb", "restoredb", "export", "log", "sync"] {
         assert!(main_help.contains(command), "{command}: {main_help}");
     }
     let listdbs_help = stdout(&sidedb(Path::new("."), &["listdbs", "--help"]));

@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::io::{self, Write};
 
-use crate::{History, Item, Scalar, Value};
+use crate::{DerivedData, History, Item, Scalar, Value};
 
 /// The export's format, in its `sidedb_export` field: a later one that changes a field's meaning is a new number.
 pub(crate) const EXPORT_FORMAT: u32 = 1;
@@ -18,11 +18,12 @@ pub(crate) fn write_footer(out: &mut dyn Write) -> io::Result<()> {
     writeln!(out, "\n]}}")
 }
 
-/// One item, on a line of its own; `first` puts no comma before it.
+/// One item, on a line of its own, with what is derived for it when given; `first` puts no comma before it.
 pub(crate) fn write_item(
     out: &mut dyn Write,
     item: &Item,
     history: &History,
+    derived: Option<&DerivedData>,
     first: bool,
 ) -> io::Result<()> {
     out.write_all(if first { b"\n" } else { b",\n" })?;
@@ -69,13 +70,40 @@ pub(crate) fn write_item(
     let times = || history.commits.iter().filter_map(|c| c.time);
     write!(
         out,
-        "],\"history\":{{\"commits\":{},\"peers\":{},\"first\":{},\"last\":{},\"trimmed\":{}}}}}",
+        "],\"history\":{{\"commits\":{},\"peers\":{},\"first\":{},\"last\":{},\"trimmed\":{}}}",
         history.commits.len(),
         peers.len(),
         times().min().map_or("null".to_owned(), |t| t.to_string()),
         times().max().map_or("null".to_owned(), |t| t.to_string()),
         history.trimmed,
-    )
+    )?;
+    if let Some(derived) = derived {
+        write_derived(out, derived)?;
+    }
+    out.write_all(b"}")
+}
+
+/// `,"derived":{"fields":{...},"events":[...]}`: the fields by name, the events in the order they were derived.
+fn write_derived(out: &mut dyn Write, derived: &DerivedData) -> io::Result<()> {
+    out.write_all(b",\"derived\":{\"fields\":")?;
+    scalar(out, &Scalar::Map(derived.fields.clone()))?;
+    out.write_all(b",\"events\":[")?;
+    for (n, event) in derived.events.iter().enumerate() {
+        if n > 0 {
+            out.write_all(b",")?;
+        }
+        out.write_all(b"{\"event\":")?;
+        string(out, &event.kind)?;
+        write!(out, ",\"time\":{},\"what\":", event.time)?;
+        string(out, &event.what)?;
+        out.write_all(b",\"actor\":")?;
+        match &event.actor {
+            Some(actor) => string(out, actor)?,
+            None => out.write_all(b"null")?,
+        }
+        out.write_all(b"}")?;
+    }
+    out.write_all(b"]}")
 }
 
 fn scalar(out: &mut dyn Write, value: &Scalar) -> io::Result<()> {
@@ -171,6 +199,24 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(json(|out| string(out, input)), want, "{input:?}");
         }
+    }
+
+    #[test]
+    fn derived_data_is_its_fields_by_name_and_its_events_in_order() {
+        let none = DerivedData::new();
+        assert_eq!(
+            json(|out| write_derived(out, &none)),
+            r#","derived":{"fields":{},"events":[]}"#
+        );
+        let derived = DerivedData::new()
+            .field("ready", true)
+            .field("count", 2_i64)
+            .event(crate::Event::new(7, "done").what("a \"quoted\" title"))
+            .event(crate::Event::new(-1, "started").actor("ada"));
+        assert_eq!(
+            json(|out| write_derived(out, &derived)),
+            r#","derived":{"fields":{"count":2,"ready":true},"events":[{"event":"done","time":7,"what":"a \"quoted\" title","actor":null},{"event":"started","time":-1,"what":"","actor":"ada"}]}"#
+        );
     }
 
     #[test]

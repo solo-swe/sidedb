@@ -194,6 +194,77 @@ impl crate::Store {
         let folder = super::store_folder(&GitCommandLine { repo: repo.into() }, name)?;
         crate::store::set_schema_in(&folder, name, change)
     }
+
+    /// Syncs the database `name` of the clone at `repo` now, with no application open: what `sidedb sync` does. It
+    /// syncs through [`GitTransport::for_database`]'s ref and remote, whatever `sidedb.<name>.sync` says. Documents are
+    /// merged and pushed; its application's store indexes and derives what came in, at its own version and with its own
+    /// hook, when it next opens, syncs or looks for changes. A database the clone doesn't hold yet is taken from the
+    /// remote, when it shares one.
+    ///
+    /// # Errors
+    /// [`Error::NoRemote`](crate::Error::NoRemote) when the clone has no such remote;
+    /// [`Error::DatabaseNotShared`](crate::Error::DatabaseNotShared) for a database neither the clone nor the remote
+    /// has; otherwise as [`Store::sync`](crate::Store::sync).
+    pub fn sync_in_repository(
+        repo: impl Into<PathBuf>,
+        name: &str,
+    ) -> crate::Result<crate::SyncReport> {
+        let repo = repo.into();
+        let folder = super::store_folder(&GitCommandLine { repo: repo.clone() }, name)?;
+        let mut transport =
+            match super::DatabaseSync::of(Box::new(GitCommandLine { repo }), name)? {
+                super::DatabaseSync::Scheduled(transport)
+                | super::DatabaseSync::Manual(transport) => transport,
+                super::DatabaseSync::NoRemote(remote) => {
+                    return Err(crate::Error::NoRemote {
+                        database: name.to_owned(),
+                        remote,
+                    });
+                }
+            };
+        crate::store::sync_now(&folder, name, &mut transport)
+    }
+
+    /// Syncs the database `name` of the clone at `repo` as [`Store::sync_in_repository`] does, when a sync is due: the
+    /// schedule every store of the database shares, [`SyncPolicy::default`](crate::SyncPolicy)'s, by which a write no
+    /// sync pushed is due at once. What the `sidedb` command runs before each command. `None`, and nothing synced, when
+    /// `git config sidedb.<name>.sync` is `manual` or the clone has no such remote; otherwise how syncing goes, a
+    /// failed sync included ([`SyncStatus::last_failure`](crate::SyncStatus)).
+    ///
+    /// # Errors
+    /// [`Error::DatabaseNotFound`](crate::Error::DatabaseNotFound) for a database the clone doesn't hold; otherwise
+    /// the store's own errors, as [`Store::sync_if_due`](crate::Store::sync_if_due).
+    pub fn sync_if_due_in_repository(
+        repo: impl Into<PathBuf>,
+        name: &str,
+    ) -> crate::Result<Option<crate::SyncStatus>> {
+        let repo = repo.into();
+        let folder = super::store_folder(&GitCommandLine { repo: repo.clone() }, name)?;
+        match super::DatabaseSync::of(Box::new(GitCommandLine { repo }), name)? {
+            super::DatabaseSync::Scheduled(transport) => {
+                crate::store::sync_if_due(&folder, name, transport).map(Some)
+            }
+            super::DatabaseSync::Manual(_) | super::DatabaseSync::NoRemote(_) => Ok(None),
+        }
+    }
+
+    /// The databases a sync of the whole clone at `repo` takes, by name: those it holds, deleted ones too (their
+    /// deletion syncs), and those its `origin` shares that it doesn't hold yet.
+    ///
+    /// # Errors
+    /// As [`Store::databases_in_repository`]; [`Error::Transport`](crate::Error::Transport) when `origin` can't be
+    /// asked.
+    pub fn databases_to_sync_in_repository(repo: impl Into<PathBuf>) -> crate::Result<Vec<String>> {
+        let git = GitCommandLine { repo: repo.into() };
+        let mut names: Vec<String> = Self::databases_in_repository(git.repo.clone(), true)?
+            .into_iter()
+            .map(|summary| summary.name)
+            .collect();
+        names.extend(super::shared_databases(&git)?);
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
 }
 
 impl GitRepository {

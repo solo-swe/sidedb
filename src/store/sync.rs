@@ -252,7 +252,7 @@ impl Store {
                 if let Some(trimmed) = trimmed_document(transport, &doc, id, forget_before)? {
                     let tx =
                         Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-                    db::replace_document(&tx, id, &trimmed)?;
+                    db::replace_document(&tx, id, &trimmed, self.schema.keeps_index())?;
                     tx.commit()?;
                     snapshot = trimmed.export(ExportMode::snapshot())?;
                     doc = trimmed;
@@ -364,6 +364,7 @@ pub(crate) fn merge_document(
             schema: schema.get(item.kind()),
             source: ChangeSource::Pull,
             time: committer.millis,
+            keeps_index: schema.keeps_index(),
         },
     )?;
     db::log_conflicts(tx, id, &writes)?;

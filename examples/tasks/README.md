@@ -210,6 +210,37 @@ process on the clone's tasks shares that schedule: that is `sidedb`'s `Store::sy
 t -C alice --sync add 'Water the plants'    # pushed
 ```
 
+### With no app running
+
+The `sidedb` command syncs the tasks without `t`: `sidedb sync` now, and any other `sidedb` command when a sync is
+due, the same schedule. A clone that has never seen the tasks gets them from `sidedb sync`:
+
+```console
+$ t -C alice add 'Move house'
+added 0e38864d
+$ sidedb -C alice listdbs          # due: never synced, so it pushes
+tasks	1 item
+$ sidedb -C bob sync               # every database the clone holds or its remote shares
+synced tasks: 1 item in, 0 items out
+$ t -C bob list
+[ ] 0e38864d  p4              Move house
+
+$ t -C bob add 'Book the van' --parent 0e38864d
+added 7e9ac430
+$ sidedb -C bob listdbs            # a change no sync pushed is due at once
+tasks	2 items
+$ sidedb -C alice sync tasks
+synced tasks: 1 item in, 0 items out
+$ t -C alice show 0e38864d
+Move house
+…
+subtasks, 1 open:
+  [ ] 7e9ac430  p4              Book the van
+```
+
+`sidedb` merges the tasks without `t`'s code; `t` indexes them and derives the open subtasks when it next runs.
+`git config sidedb.tasks.sync manual` leaves the syncing to `sidedb sync` alone.
+
 ## Derived data
 
 A task's open subtasks and its `completed` events aren't stored in any task: sidedb derives them from the tasks, after
@@ -268,6 +299,21 @@ completion became an event. The web app shows the same count beside a task ("1 s
 ("Subtasks · 1 of 2 open"). A sync derives again whatever it brought, so another clone shows the same.
 
 ### From the command line
+
+`sidedb export --json --derived` prints each task with what the schema derives for it, under `derived`, with no
+application running. After `t complete` on the first of two subtasks of "Move house", the parent and that subtask
+(their lines cut short here):
+
+```console
+$ sidedb export --json --derived 01a281c5-f85a-7655-960f-babe12e503bb 01a281c6-0a64-70ab-8ff2-b794bc97fa43
+{"sidedb_export":1,"items":[
+{"id":"01a281c5-…","kind":"task", … "title":"Move house"}, … "derived":{"fields":{"open_subtasks":1},"events":[]}},
+{"id":"01a281c6-…","kind":"task", … "title":"Book the van"}, … "derived":{"fields":{"open_subtasks":0},"events":[{"event":"completed","time":1797473573072,"what":"Book the van","actor":null}]}}
+]}
+```
+
+It derives them from the tasks themselves, so it shows what a sync just brought in too. What an application derives
+with its own code (its `Hook`) isn't there; `t` derives nothing that way.
 
 `sidedb setschema` adds derived data to the database with no application, in a lens: here, every task's subtasks,
 open or not. The lens goes in a JSON file:

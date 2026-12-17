@@ -346,6 +346,127 @@ fn a_database_syncs_through_a_ref_named_after_it_with_the_remote_git_config_name
 }
 
 #[test]
+fn a_database_syncs_on_schedule_or_manually_as_git_config_says_and_never_without_its_remote() {
+    let dir = GitDir::new();
+    let configure = |git: &ScriptedGit, remote: &str, remotes: &str| {
+        git.expect(
+            &[
+                "config",
+                "--get",
+                "--default",
+                "origin",
+                "sidedb.tasks.remote",
+            ],
+            prints(&format!("{remote}\n")),
+        );
+        git.expect(&["remote"], prints(remotes));
+    };
+    let sync_of = |remote: &str, remotes: &str, mode: &str| {
+        let git = ScriptedGit::default();
+        configure(&git, remote, remotes);
+        git.expect(
+            &[
+                "config",
+                "--get",
+                "--default",
+                "scheduled",
+                "sidedb.tasks.sync",
+            ],
+            prints(mode),
+        );
+        git.expect(&["check-ref-format", "refs/sidedb/db/tasks"], prints(""));
+        git.expect(
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            prints(&dir.0.display().to_string()),
+        );
+        let sync = DatabaseSync::of(Box::new(git.clone()), "tasks").unwrap();
+        git.assert_done();
+        sync
+    };
+    // Unset, or anything but manual, is the schedule
+    for mode in ["scheduled\n", "auto\n", "Manual\n"] {
+        let DatabaseSync::Scheduled(t) = sync_of("origin", "backup\norigin\n", mode) else {
+            panic!("{mode}");
+        };
+        assert_eq!(
+            (t.remote.as_str(), t.data_ref.as_str()),
+            ("origin", "refs/sidedb/db/tasks")
+        );
+    }
+    assert!(matches!(
+        sync_of("origin", "origin\n", "manual\n"),
+        DatabaseSync::Manual(t) if t.remote == "origin"
+    ));
+    // A URL or a path isn't among the remotes, and is one all the same
+    for url in [
+        "git@example.com:team/repo.git",
+        "/srv/git/repo.git",
+        r"C:\repo",
+    ] {
+        assert!(matches!(
+            sync_of(url, "origin\n", "scheduled\n"),
+            DatabaseSync::Scheduled(t) if t.remote == url
+        ));
+    }
+    // A clone without that remote: nothing more is asked of git
+    for remotes in ["", "upstream\n", "origin-old\n"] {
+        let git = ScriptedGit::default();
+        configure(&git, "origin", remotes);
+        assert!(matches!(
+            DatabaseSync::of(Box::new(git.clone()), "tasks"),
+            Ok(DatabaseSync::NoRemote(remote)) if remote == "origin"
+        ));
+        git.assert_done();
+    }
+    // git failing is git's error
+    let git = ScriptedGit::default();
+    git.expect(
+        &[
+            "config",
+            "--get",
+            "--default",
+            "origin",
+            "sidedb.tasks.remote",
+        ],
+        prints("origin\n"),
+    );
+    git.expect(&["remote"], Answer::Fails("fatal: not a git repository"));
+    assert!(matches!(
+        DatabaseSync::of(Box::new(git), "tasks"),
+        Err(TransportError::Git { command, .. }) if command == "remote"
+    ));
+}
+
+#[test]
+fn the_databases_origin_shares_are_its_refs_named_after_them() {
+    // No origin: none, and no network
+    let git = ScriptedGit::default();
+    git.expect(&["remote"], prints("upstream\n"));
+    assert_eq!(shared_databases(&git).unwrap(), Vec::<String>::new());
+    git.assert_done();
+    let git = ScriptedGit::default();
+    git.expect(&["remote"], prints("origin\n"));
+    git.expect(
+        &["ls-remote", "--refs", "--", "origin", "refs/sidedb/db/*"],
+        prints(&format!(
+            "{C1}\trefs/sidedb/db/tasks\n{C2}\trefs/sidedb/db/notes\n{C2}\trefs/sidedb/other\nnot a line\n"
+        )),
+    );
+    assert_eq!(shared_databases(&git).unwrap(), ["notes", "tasks"]);
+    git.assert_done();
+    let git = ScriptedGit::default();
+    git.expect(&["remote"], prints("origin\n"));
+    git.expect(
+        &["ls-remote", "--refs", "--", "origin", "refs/sidedb/db/*"],
+        Answer::Fails("fatal: could not read from remote repository"),
+    );
+    assert!(matches!(
+        shared_databases(&git),
+        Err(TransportError::Git { command, .. }) if command == "ls-remote"
+    ));
+}
+
+#[test]
 fn each_remote_has_its_own_tracking_ref_outside_the_data_ref() {
     let dir = GitDir::new();
     let origin = open(&ScriptedGit::default(), &dir);

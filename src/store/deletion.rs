@@ -286,6 +286,7 @@ pub(crate) fn bring_back(
                 schema: schema.get(item.kind()),
                 source,
                 time,
+                keeps_index: schema.keeps_index(),
             };
             changed.extend(db::write(tx, &row)?);
             db::remove_set_aside(tx, *id)?;

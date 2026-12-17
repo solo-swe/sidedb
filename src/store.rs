@@ -18,7 +18,7 @@ mod watch;
 
 pub use databases::DatabaseSummary;
 pub(crate) use databases::{
-    delete_in, open_read_only_named, restore_in, set_schema_in, summaries_in,
+    delete_in, open_read_only_named, restore_in, set_schema_in, summaries_in, sync_if_due, sync_now,
 };
 pub use revert::RevertReport;
 pub use watch::{Notice, Update, Watch};
@@ -148,7 +148,16 @@ impl Store {
     /// and brings back what a restore gave back, logged as `source`'s. Most calls find nothing to do, without the write
     /// lock.
     fn reconcile(&self, source: ChangeSource) -> Result<()> {
-        if self.read_only.is_some() || !deletion::due(&self.conn)? {
+        if self.read_only.is_some() {
+            return Ok(());
+        }
+        // What a store that doesn't index merged since (the `sidedb` command's sync), into this one's index
+        if self.schema.keeps_index() && db::has_unindexed(&self.conn)? {
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            index_merged(&tx, &self.schema)?;
+            tx.commit()?;
+        }
+        if !deletion::due(&self.conn)? {
             return Ok(());
         }
         let committer = self.committer();
@@ -187,12 +196,17 @@ impl Store {
             (None, unreadable) => Some(ReadOnlyCause::NewerSchema(unreadable)),
         };
         let schema = settled.schema;
-        let indexed = index::ensure(&tx, &schema, |conn, id| {
-            db::load(conn, id)?
-                .map(|doc| schema.read(id, &doc))
-                .transpose()
-        })?;
-        derive::refresh(&tx, &schema, &indexed.into_iter().collect())?;
+        if schema.keeps_index() {
+            let indexed = index::ensure(&tx, &schema, |conn, id| {
+                db::load(conn, id)?
+                    .map(|doc| schema.read(id, &doc))
+                    .transpose()
+            })?;
+            derive::refresh(&tx, &schema, &indexed.into_iter().collect())?;
+            index_merged(&tx, &schema)?;
+        } else {
+            index::create_missing(&tx)?;
+        }
         tx.commit()?;
         let store = Self {
             schema,
@@ -331,6 +345,25 @@ impl Store {
     /// [`Error::ItemNotFound`] for the first of `ids` the store doesn't hold, before anything is written; otherwise as
     /// [`Store::export`].
     pub fn export_items(&self, ids: &[ItemId], out: &mut dyn std::io::Write) -> Result<()> {
+        self.write_export(ids, out, false)
+    }
+
+    /// [`Store::export_items`], each item with what the store's schema derives for it, under `derived`: its
+    /// expressions' fields and events (ADR-005), from the items as the store holds them. A [`Hook`]'s are its
+    /// application's, and are there only in a store opened with it. What `sidedb export --derived` prints.
+    ///
+    /// # Errors
+    /// As [`Store::export_items`].
+    pub fn export_items_derived(&self, ids: &[ItemId], out: &mut dyn std::io::Write) -> Result<()> {
+        self.write_export(ids, out, true)
+    }
+
+    fn write_export(
+        &self,
+        ids: &[ItemId],
+        out: &mut dyn std::io::Write,
+        derived: bool,
+    ) -> Result<()> {
         let mut chosen: Vec<ItemId> = db::versions(&self.conn)?
             .into_iter()
             .map(|(id, _)| id)
@@ -341,12 +374,27 @@ impl Store {
             }
             chosen.retain(|id| ids.contains(id));
         }
+        // Derived from the documents, not the index: a sync with no application open leaves its index behind them
+        let graph = if derived {
+            Some(derive::Graph::read(&self.conn, &self.schema)?)
+        } else {
+            None
+        };
         crate::export::write_header(out)?;
         let mut first = true;
         for id in chosen {
             if let Some(doc) = db::load(&self.conn, id)? {
                 let item = self.schema.read(id, &doc)?;
-                crate::export::write_item(out, &item, &crate::History::of(&doc), first)?;
+                let derived = graph
+                    .as_ref()
+                    .map(|graph| graph.derive(&self.schema, &item));
+                crate::export::write_item(
+                    out,
+                    &item,
+                    &crate::History::of(&doc),
+                    derived.as_ref(),
+                    first,
+                )?;
                 first = false;
             }
         }
@@ -572,6 +620,24 @@ impl Store {
     }
 }
 
+/// Indexes, and derives again, the items a store that doesn't index merged since this file's index last caught up
+/// ([`index::stale`]), read at `schema`'s version with its hook; then clears the file's mark. Nothing without the mark.
+fn index_merged(tx: &Transaction<'_>, schema: &Schema) -> Result<()> {
+    if !db::has_unindexed(tx)? {
+        return Ok(());
+    }
+    let mut changed = BTreeSet::new();
+    for (id, version) in index::stale(tx)? {
+        if let Some(doc) = db::load(tx, id)? {
+            let item = schema.read(id, &doc)?;
+            changed.extend(index::write(tx, &item, schema.get(item.kind()), &version)?);
+            changed.insert(id);
+        }
+    }
+    derive::refresh(tx, schema, &changed)?;
+    db::clear_unindexed(tx)
+}
+
 /// Writes every change, then derives again what they changed, in the caller's transaction.
 fn put_in_all(
     tx: &Transaction<'_>,
@@ -677,6 +743,7 @@ fn put_in(
             schema: Some(kind_schema),
             source,
             time: committer.millis,
+            keeps_index: schema.keeps_index(),
         },
     )?;
     changed.insert(id);

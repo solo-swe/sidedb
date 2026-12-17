@@ -12,12 +12,29 @@ sidedb listdbs --include-deleted                # tasks	deleted	28 items to rest
 sidedb restoredb tasks                          # restored tasks: 28 items back
 sidedb setschema tasks rename.json              # set the schema of tasks: version 0750c76c…, shared by its next sync
 sidedb export --json > items.json               # every item
+sidedb export --json --derived                  # with what the schema derives for each
 sidedb log                                      # each sync's commit: ID, time, author, items, message
 sidedb export --json --at v1.2 > then.json      # every item as it was at a tag, or at a commit `log` lists
+sidedb sync                                     # synced tasks: 2 items in, 1 item out
 ```
 
 It runs in a git clone, and never takes a database's path: a database is named. `-C <folder>` runs it in another folder, as git's `-C` does.
-Every command works on the clone's own copy of its databases, without the network.
+Every command works on the clone's own copy of its databases, and syncs it first when a sync is due.
+
+## Sync
+
+Sync is sidedb's: no application needs to be running for a database to be shared.
+
+- Before a command reads a database, and after one writes it, the database syncs when a sync is due: at most once a
+  minute, and at once when the clone has writes no sync pushed. A sync that fails warns on stderr, and the command goes
+  on with the clone's copy; it tries again later, backing off.
+- `sidedb sync [name]` syncs now. Without a name, it syncs every database the clone holds and every one its remote
+  shares: in a new clone, that is how the shared databases arrive.
+- A database syncs with the clone's `origin`; `git config sidedb.<name>.remote <remote>` names another.
+  `git config sidedb.<name>.sync manual` turns the syncing before and after commands off, leaving `sidedb sync`. A
+  clone without the remote syncs nothing, and `sidedb sync` says why.
+- The application indexes and derives what the command's sync brought in when it next opens, syncs or looks for
+  changes.
 
 ## The clone's databases
 
@@ -59,6 +76,10 @@ file's forms, and examples).
   history, deleted ones too, every item without IDs. The format is in [sidedb's docs](https://docs.rs/sidedb). It
   reads the clone's database as it is, writes not yet synced included. An ID the database doesn't hold fails, naming
   it, before anything is printed.
+- `sidedb export --json --derived` adds to each item what its schema's expressions derive for it
+  ([the derived data guide](https://github.com/solo-swe/sidedb/blob/main/docs/SideDBDerivedDataGuide.md)):
+  `"derived": {"fields": {"open_subtasks": 1}, "events": [{"event": "completed", "time": …, "what": …, "actor": …}]}`.
+  What an application derives with its own code isn't there.
 - `sidedb log [--db <name>] [--limit N]` lists the commits the database's syncs shared, newest first (100 by
   default), as the clone's last sync left them: a line per push, with its commit ID, its time in UTC, its author, how
   many items it changed and its message's first line. Other replicas wrote it, so control characters are printed
@@ -68,6 +89,6 @@ file's forms, and examples).
   tree holds a database: tag it before a risky change and it stays readable. A value starting with `-` is written
   `--at=<value>`. Every document is checked as a sync checks it; one that fails is left out, named on stderr, and the
   command exits with 1.
-- **They write nothing:** no push, no ref, no file.
+- **They write nothing** but the sync when due: no ref, no file of their own.
 
 Apache-2.0.
