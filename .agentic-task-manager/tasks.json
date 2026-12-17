@@ -1292,7 +1292,7 @@
       "description": "Publish sidedb 0.1.0 and sidedb-cli 0.1.0 from CI with crates.io's **trusted publishing**, never from a machine with a token. Split out of SDB-11 (whose work, export, history and the docs, is done).\n\n## The workflow\nA new `.github/workflows/release.yml`:\n- **Trigger:** a pushed tag `v*` (for 0.1, `v0.1.0`), and nothing else. It checks that the tag matches both crates' `version` and stops otherwise.\n- **The gate:** a GitHub environment `release` with the maintainer as required reviewer. The publish job waits there for their approval in GitHub.\n- **Before publishing,** it runs what CI runs (or requires CI's checks on the tagged commit to have passed), then `cargo publish --dry-run` for each crate.\n- **Publishing:** the job has `permissions: id-token: write` and nothing more. It exchanges GitHub's OIDC token for a short-lived crates.io token with `rust-lang/crates-io-auth-action`, then runs `cargo publish -p sidedb`, then `cargo publish -p sidedb-cli` (which depends on the published `sidedb`).\n- **Supply chain:** every action is pinned to a commit SHA, with its version in a comment. No crates.io token is stored in the repository's secrets.\n\n## Steps\n1. Write the workflow, and a short `RELEASING.md` (or a README section) saying how a release is made: bump the versions, tag, push the tag, approve in the `release` environment.\n2. Check that no commit to be pushed mentions Claude or an AI session (`git log origin/main..HEAD -i --grep=claude`); stop if one does.\n3. Push `main`, with the user's approval. Wait for CI to pass on Linux, macOS and Windows.\n4. **The maintainer, on crates.io and GitHub** (I can't do these):\n   - create the `release` environment with themself as required reviewer;\n   - add the trusted publisher on crates.io for each crate: repository `solo-swe/sidedb`, workflow `release.yml`, environment `release`.\n\n   If crates.io still lets a trusted publisher be added only to a crate that already exists, the first version of each crate needs a one-time publish by the maintainer. Check crates.io's docs at that point and ask the maintainer before anything else.\n5. With the user's approval, push the tag `v0.1.0`. The maintainer approves the job in GitHub, and CI publishes.\n\n## Done when\nBoth crates are on crates.io, published by the workflow through trusted publishing, with the maintainer's approval. Publishing can't be undone (a version can only be yanked).\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [
         "01a27b0f-7c17-739b-9348-a588b913193e",
         "01a27c42-3574-7555-8048-91aa7bd909e6",
@@ -1328,7 +1328,7 @@
         "RELEASING.md"
       ],
       "created_at": "2026-12-16T00:32:17Z",
-      "updated_at": "2026-12-17T08:37:55Z",
+      "updated_at": "2026-12-17T09:07:48Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1353,6 +1353,24 @@
           "kind": "handoff",
           "text": "Nothing pushed or published. Commit check clean (52 commits), sidedb dry run passes. Now waits on the example apps, SDB-22 to SDB-26, which the user tries before the release.",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-17T09:00:04Z",
+          "kind": "review",
+          "text": "CR-31: Release 0.1: the workflow, and git run as on a clean machine",
+          "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-17T09:07:39Z",
+          "kind": "note",
+          "text": "Approved: in CR-31 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-17T09:07:48Z",
+          "kind": "outcome",
+          "text": "sidedb and sidedb-cli 0.1.0 published to crates.io by release.yml with trusted publishing (run 50012893588, from d75f486). CR-31 approved. Follow-ups in the backlog: SDB-40 (sidedb status), SDB-41 (check the tag CI result instead of rerunning CI).",
+          "by": "claude:dfa9ff76"
         }
       ],
       "started_at": "2026-12-17T07:12:04Z",
@@ -1361,7 +1379,27 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "commit": "d75f486c1b96beb55a7f1cc744a66c004b79f08c"
+      "commit": "81b8ce07245b3615f37a31fc5acb637c2e78cf92",
+      "code_reviews": [
+        {
+          "id": "01a2833a-e556-7312-a24a-c880f30aae24",
+          "ref": "CR-31"
+        }
+      ],
+      "review_requested_at": "2026-12-17T09:00:04Z",
+      "reviews": [
+        {
+          "from": "2026-12-17T09:00:04Z",
+          "to": "2026-12-17T09:07:39Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-17T09:07:48Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a27c4d-f487-7709-8915-c60b3e5eb84b",
