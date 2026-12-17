@@ -541,6 +541,8 @@ fn a_store_is_kept_in_its_folder_and_found_there_again() {
     assert_eq!(field(&store, id, "description"), text("In the folder."));
     let read = Store::open_read_only(&path).unwrap();
     assert_eq!(field(&read, id, "description"), text("In the folder."));
+    // Windows doesn't delete an open file
+    drop((store, read));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
