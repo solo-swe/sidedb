@@ -54,6 +54,10 @@ let schema = Schema::new().kind(
             "size(neighbors.filter(n, n.edge.rel == 'subtask_of' && n.edge.to == item.id \
              && !n.item.deleted && !(has(n.item.fields.done) && n.item.fields.done)))",
         )
+        .derived_as(
+            "subtasks",
+            "size(neighbors.filter(n, n.edge.rel == 'subtask_of' && n.edge.to == item.id && !n.item.deleted))",
+        )
         .event(
             "completed",
             EventRule::new("has(item.fields.done) && item.fields.done && has(item.fields.completed_at)",
@@ -73,14 +77,19 @@ An event has up to four expressions:
 | `what` | no | its text, a string |
 | `actor` | no | who did it, a string |
 
-**The same in JSON,** for `sidedb setschema` on a database with no schema yet: a kind's `derive` maps a field to its
-expression, and its `events` map an event to its parts.
+A kind has as many derived fields and events as it likes: call `derived_as` and `event` once for each.
+
+**The same in JSON,** for `sidedb setschema` on a database with no schema yet: a kind's `derive` maps each derived
+field to its expression, and its `events` map each event to its parts. Each field has one expression, which gives one
+value: a boolean, a number or a string (a list gives no value, [What it gives](#what-it-gives)).
 
 ```json
 {"kinds": {"task": {
   "fields": {"title": "scalar", "done": "scalar", "completed_at": "scalar", "owner": "scalar"},
   "links": {"subtask_of": ["task"]},
-  "derive": {"open_subtasks": "size(neighbors.filter(n, n.edge.rel == 'subtask_of' && n.edge.to == item.id && !n.item.deleted && !(has(n.item.fields.done) && n.item.fields.done)))"},
+  "derive": {
+    "open_subtasks": "size(neighbors.filter(n, n.edge.rel == 'subtask_of' && n.edge.to == item.id && !n.item.deleted && !(has(n.item.fields.done) && n.item.fields.done)))",
+    "subtasks": "size(neighbors.filter(n, n.edge.rel == 'subtask_of' && n.edge.to == item.id && !n.item.deleted))"},
   "events": {"completed": {
     "when": "has(item.fields.done) && item.fields.done && has(item.fields.completed_at)",
     "time": "item.fields.completed_at",
@@ -90,7 +99,7 @@ expression, and its `events` map an event to its parts.
 ```
 
 **In a lens,** for a database that has a schema: `derive` with an `expression` adds a field, `add_event` an event;
-`underive` and `drop_event` take them away.
+`underive` and `drop_event` take them away. Each op is about one field or event; a lens holds as many ops as it needs.
 
 ```json
 {"lens": [
