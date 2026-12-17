@@ -2934,7 +2934,7 @@
       "description": "The user's request, verbatim: \"capture created_by, last_updated_by as git user email/name, and created_at, last_updated-at as utc times. Additionally, we should be able to log the update history of an item given id.\"\n\nIt goes in before the release (SDB-19): what it writes into documents stays readable by every later release (design §4.3), and items written before it would have no author.\n\n## Today\n`Store::history(id)` lists each commit's time (to the second), Loro peer, message and operation count (`src/history.rs`). Nothing records who wrote it.\n\n## Change\n1. **An author with each commit.**\n   - `Store::open_in_repository` reads the clone's git `user.name` and `user.email` once, when it opens.\n   - A store opened without git takes an author from the application, through a new open option. With none, the author is empty.\n   - The time is recorded in UTC, in milliseconds.\n   - The record goes in sidedb's own part of the commit (not the item's fields), so no schema's field collides with it.\n   - **Name only:** `git config sidedb.<name>.author name-only` leaves the email out. sidedb can't purge, so an email that is synced stays in every replica and the remote.\n2. **`Item` gains `created_by`, `created_at`, `last_updated_by` and `last_updated_at`**, from the first and last commits.\n   - The export has them, and the index keeps them, so queries can filter and sort on them.\n   - A trim keeps the first commit's record, so `created_*` survives it.\n   - An old document with no record reads as none.\n3. **The derived events' `actor`** (null today) comes from the author of the commit that caused the event.\n4. **`sidedb history <id> [--db <name>]`:** a line per commit, oldest first, with:\n   - its time in UTC;\n   - its author;\n   - the fields it changed;\n   - its message, with control characters escaped.\n   It is synced first when due, like every command. The library gets what the command needs (the changed fields per commit) on `Commit` or `Store::history`.\n5. **Docs:**\n   - the design's §2.1, §4.4 and §6;\n   - a §5 entry: an author is a claim made by whoever wrote the commit, not a verified identity (anyone who can push can write any name), and its text is data, escaped where printed;\n   - the CLI README, the crate docs and the export format;\n   - the tasks README, with real output of `sidedb history`.\n\n## Tests\n- **Unit tests:**\n  - an author from git, from the application, and none;\n  - name-only;\n  - an old document with no record;\n  - a trimmed document;\n  - two replicas' writes (`last_updated_by` follows the merge);\n  - a forged or oversized record, refused or cut as other remote data is;\n  - the export, the index columns and the events' `actor`;\n  - the CLI's parsing and its lines.\n- **Integration, on real git:** two clones with different git users editing one item, then `sidedb history` and `export` in each.\n- **Fuzzing:** the fuzz targets cover the new record.\n\nThe git config `user.*` values are read, never written.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [],
       "files": [
         "src/history.rs",
@@ -2950,7 +2950,7 @@
         "examples/tasks/README.md"
       ],
       "created_at": "2026-12-17T03:15:36Z",
-      "updated_at": "2026-12-17T03:35:30Z",
+      "updated_at": "2026-12-17T06:33:56Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -2962,9 +2962,71 @@
       "sprint": "0.1",
       "review": "async",
       "number": 39,
-      "started_at": "2026-12-17T03:35:30Z",
+      "started_at": "2026-12-17T06:32:35Z",
       "started_by": "claude:dfa9ff76",
       "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      },
+      "commit": "cee0b83208ebf0efe9301cd6fec660576dac7e13",
+      "code_reviews": [
+        {
+          "id": "01a28231-a70e-7492-b09b-4f732aa7c3c8",
+          "ref": "CR-29"
+        },
+        {
+          "id": "01a282b4-f3ff-7618-8bd5-8fedef9f1948",
+          "ref": "CR-30"
+        }
+      ],
+      "notes": [
+        {
+          "at": "2026-12-17T04:10:21Z",
+          "kind": "review",
+          "text": "CR-29: Who wrote an item and when, and sidedb history",
+          "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-17T06:32:31Z",
+          "kind": "note",
+          "text": "Approved: in CR-29 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-17T06:33:46Z",
+          "kind": "review",
+          "text": "CR-30: The unit suite runs 16 property-test cases instead of 64",
+          "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-17T06:33:51Z",
+          "kind": "note",
+          "text": "Approved: in CR-30 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-17T06:33:56Z",
+          "kind": "outcome",
+          "text": "Approved in CR-29 (cee0b83) and CR-30 (3050634, the unit suite at 16 proptest cases)",
+          "by": "claude:dfa9ff76"
+        }
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-17T04:10:21Z",
+          "to": "2026-12-17T06:32:31Z",
+          "outcome": "approved"
+        },
+        {
+          "from": "2026-12-17T06:33:46Z",
+          "to": "2026-12-17T06:33:51Z",
+          "outcome": "approved"
+        }
+      ],
+      "review_requested_at": "2026-12-17T06:33:46Z",
+      "completed_at": "2026-12-17T06:33:56Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       }
