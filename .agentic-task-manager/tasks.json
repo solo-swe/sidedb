@@ -5,7 +5,7 @@
     "description": "A local-first item store synced with Loro CRDTs over git refs",
     "key": "SDB",
     "format": 2,
-    "next_number": 52,
+    "next_number": 56,
     "id": "820732ab",
     "repository": "https://github.com/solo-swe/sidedb",
     "sprints": [
@@ -3587,6 +3587,104 @@
         }
       ],
       "sprint": "0.2"
+    },
+    {
+      "id": "01a285b5-e578-71f0-b283-8a11f6a4b75c",
+      "name": "ADR: sidedb as a general-purpose local-first database, without a git clone",
+      "type": "docs",
+      "priority": "P2",
+      "labels": [
+        "adr",
+        "anywhere"
+      ],
+      "description": "sidedb today fits an application that runs in a git clone (atm in a code repository). This ADR (`docs/adr/ADR-008-...md`) designs sidedb for any application, desktop or mobile, that keeps its data in a shared home it doesn't run: a private or organization git repository, or an S3 bucket, with no backend to operate. Written with the maintainer.\n\n## Decided already (the maintainer, 2026-12-17)\n- **Transport: gitoxide (`gix`), in process.** No `git` program, no GitHub API. A new dependency: the ADR is its proposal (reason, alternatives: libgit2 through `git2`, the git CLI as today; license and `cargo deny`).\n- **Credentials: a credential provider in the API.** The application gives sidedb a provider (a token from GitHub's device flow, a GitHub App, a fine-grained token, S3 credentials); sidedb never shows UI and never stores a secret.\n- **Opening a database names where it is shared, once.** No clone; sidedb keeps its own hidden store per database. The user model stays: no remotes, refs or storage exposed beyond that one setting.\n\n## To design\n- **The shared homes, compared:** a git remote (GitHub, GitLab, any git server) against **S3 in detail** (and S3-compatible stores): how a sync commits atomically (S3 conditional writes, `If-Match`/`If-None-Match`, against git's ref update), the layout of objects and the head, how a replica learns what changed (listing, a manifest, ETags), costs per request and per GB, rate limits, consistency, versioning and Object Lock, lifecycle rules, and per-prefix IAM permissions. Whether the transport trait stays as it is or the store side of it changes.\n- **Mobile and desktop builds:** the Rust core for iOS and Android, bindings (UniFFI) for Swift and Kotlin, SQLite with FTS5 bundled, background sync within the platforms' schedulers, offline as the normal case.\n- **Limits and history:** the git host's limits (repository size; throttling of git traffic, undocumented for GitHub), polling cost, batching and backoff; history that grows forever (no purge): what a new device downloads (a shallow fetch of the tip only, deepened on demand), how much git's delta compression saves on Loro documents (the spike measures it), and the repository's size over years.\n- **Mixed client versions:** applications update at different times (app stores); what a client does with data from a newer schema (ADR-004), from 1.0 on.\n- **What a developer gets:** converging merges, local transactions only, no uniqueness constraint across devices; said plainly, against MySQL and DynamoDB expectations.\n\nAccess control and privacy are their own ADR (the next task). The mobile spike's figures inform this one. The design (§1, §5, §6) is updated in the same change.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "docs/adr/ADR-008-sidedb-without-a-clone.md",
+        "docs/design.md"
+      ],
+      "created_at": "2026-12-17T20:33:40Z",
+      "updated_at": "2026-12-17T20:33:40Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "with": "user",
+      "number": 52
+    },
+    {
+      "id": "01a285b5-e578-71f0-b283-8a120436f662",
+      "name": "ADR: access control and privacy for a shared database",
+      "type": "docs",
+      "priority": "P2",
+      "labels": [
+        "adr",
+        "anywhere",
+        "security"
+      ],
+      "description": "The deep question, and possibly the deal breaker, for sidedb beyond a working folder: who can read and change what. A git repository grants access all or nothing: everyone with access reads everything and can rewrite or delete sidedb's ref (GitHub's rulesets protect branches and tags). If this can't be solved well enough, the general-purpose model may not be worth building. Written with the maintainer (`docs/adr/ADR-009-...md`), before the general-purpose design is accepted.\n\n## To work out\n- **Threats, by who:** the host (GitHub, AWS), a collaborator with access, a former collaborator, a stolen device or token, another tenant of the same app.\n- **What each home can enforce:** a git repository (all or nothing, per repository; protected refs or not), S3 (IAM policies per prefix, write-once with Object Lock, versioning against rewrite), and what that means for each threat.\n- **Units of sharing:** a repository or bucket prefix per user, per team, per database; what an app built on many of them looks like.\n- **End-to-end encryption:** documents encrypted on the device so the host sees opaque blobs; keys, sharing a key, revoking a member (a new key, and what the old one still opens), searching what the host can't read (the index stays local).\n- **Integrity:** detecting a rewrite or a forged change (signed commits, a hash chain), and what a replica does when it finds one (§5's untrusted remote, now other people's devices).\n- **Per-item permissions:** whether any are possible without a server, and what an application would have to give up.\n- **The verdict:** which applications the model serves, which it can't, and whether to go on.\n\nThe design's §5 is updated in the same change.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "docs/adr/ADR-009-access-control-and-privacy.md",
+        "docs/design.md"
+      ],
+      "created_at": "2026-12-17T20:33:40Z",
+      "updated_at": "2026-12-17T20:33:40Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "with": "user",
+      "number": 53
+    },
+    {
+      "id": "01a285b5-e578-71f0-b283-8a13f2bb7df3",
+      "name": "Spike: sidedb in a mobile app, syncing through gix and S3",
+      "type": "test",
+      "priority": "P2",
+      "labels": [
+        "spike",
+        "anywhere"
+      ],
+      "description": "Measure whether the general-purpose model works on a phone before the ADR is accepted. Throwaway code under `spikes/mobile/`, outside the crate's build; a report in `docs/spikes/mobile.md`.\n\n## Build\n- sidedb's core for Android (an emulator) and, if a Mac is at hand, iOS (a simulator), through UniFFI, with SQLite and FTS5 bundled: does it build, how big is it.\n- A spike transport through `gix` (no `git` program) to a private GitHub repository, and one to an S3-compatible store (MinIO in Docker, within the machine's 4 CPUs) with conditional writes.\n- A token from a credential provider the app gives (a fine-grained token for the spike).\n\n## Measure, on each\n- First sync of 1,000 and 10,000 items; a push of one change and of 100; a sync with nothing new; a pull of one change.\n- A new device's first download: full history against a shallow fetch, after 10,000 and 100,000 edits; how much git's delta compression saves on Loro documents.\n- Requests per sync (for S3's cost per request), and two replicas pushing at once (a rejected push and its retry; a failed conditional write and its retry).\n- The app's size, memory, and a sync from a background task.\n\nThe report answers the general-purpose ADR's open questions with figures. No timing assertion in any test (the project's rule); figures go in the report.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "spikes/mobile/",
+        "docs/spikes/mobile.md"
+      ],
+      "created_at": "2026-12-17T20:33:40Z",
+      "updated_at": "2026-12-17T20:33:40Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "number": 54
+    },
+    {
+      "id": "01a285b5-e578-71f0-b283-8a149ad4182a",
+      "name": "Guide: what you get from a local-first database",
+      "type": "docs",
+      "priority": "P3",
+      "labels": [
+        "anywhere"
+      ],
+      "description": "A page for developers who know MySQL, RDS or DynamoDB (`docs/guides/consistency.md`, linked from the README): what sidedb promises and what it can't.\n\n- **Merges always converge:** every replica ends the same, whatever order changes arrive in (with an example per field type: a scalar, a text, a list, a link, a counter).\n- **Transactions are local:** a write is atomic on the device; nothing is atomic across devices.\n- **No uniqueness across devices:** two offline devices can both create `username = ada`; how an application deals with it (ids sidedb makes, a check after sync, a merge rule).\n- **Counters:** what one adds when replicas count the same change (see the inbox item SDB-IN-7 if it lands here), and aggregates as the alternative (SDB-50).\n- **Reads are local and eventually consistent,** in DynamoDB's terms; what a sync does and when.\n- A table: MySQL / DynamoDB concept against sidedb's.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "docs/guides/consistency.md",
+        "README.md"
+      ],
+      "created_at": "2026-12-17T20:33:40Z",
+      "updated_at": "2026-12-17T20:33:40Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "number": 55
     }
   ]
 }
