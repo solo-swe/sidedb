@@ -51,7 +51,8 @@ From the repository root:
   test asserts on time
 - `cargo make proptest` runs the merge's property tests with 4,096 cases each (the unit suite runs 16, to stay within
   its second; `PROPTEST_CASES` sets it). A regression file proptest writes, in `proptest-regressions/`, is committed
-- `cargo publish --dry-run` before a release; publishing is the maintainer's to approve
+- `cargo publish --workspace --dry-run` before a release; publishing is the maintainer's to approve, from CI only
+  ([RELEASING.md](RELEASING.md))
 - `ci/windows/vm.sh up`, `wait`, `check`, `down`: `cargo make check` on Windows, in this project's own
   [dockur/windows](https://github.com/dockur/windows) VM (Windows 11 LTSC). It needs KVM and access to Docker, and
   about 40 GB of disk, kept in `~/.local/share/sidedb-windows`. The first `up` downloads and installs Windows and the

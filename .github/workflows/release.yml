@@ -1,0 +1,92 @@
+# Publishes sidedb and sidedb-cli to crates.io when a version tag is pushed (RELEASING.md). Trusted publishing: the job
+# trades GitHub's OIDC token for a crates.io token that lasts 30 minutes, so no crates.io token is stored anywhere. The
+# publish job waits in the `release` environment for the maintainer's approval. Actions are pinned by commit SHA
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: the tag names the crates' version, on main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Check the tag against both crates' version and main
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          for crate in sidedb sidedb-cli; do
+            version=$(cargo metadata --no-deps --format-version 1 --locked \
+              | jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .version')
+            if [ "v$version" != "$TAG" ]; then
+              echo "::error::the tag $TAG doesn't match $crate's version $version"
+              exit 1
+            fi
+          done
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::the tag $TAG isn't on main"
+            exit 1
+          fi
+
+  ci:
+    name: CI
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  publish:
+    name: publish to crates.io
+    needs: [version, ci]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Dry run
+        run: cargo publish --workspace --locked --dry-run
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Publish sidedb, then sidedb-cli, each unless that version is published already (a run again)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=${TAG#v}
+          for crate in sidedb sidedb-cli; do
+            status=$(curl -s -o /dev/null -w '%{http_code}' -A 'sidedb-release (github.com/solo-swe/sidedb)' \
+              "https://crates.io/api/v1/crates/$crate/$version")
+            case "$status" in
+              200) echo "$crate $version is published already" ;;
+              404) cargo publish -p "$crate" --locked ;;
+              *) echo "::error::crates.io answered $status for $crate $version"; exit 1 ;;
+            esac
+          done

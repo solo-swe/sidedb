@@ -1,11 +1,13 @@
 # Every check (`cargo make check`, Makefile.toml) on Linux, macOS and Windows. Actions are pinned by commit SHA, the
-# token is read-only, runner images are named by version. The toolchain comes from rust-toolchain.toml
+# token is read-only, runner images are named by version. The toolchain comes from rust-toolchain.toml. The release
+# workflow calls it before it publishes
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
