@@ -1694,6 +1694,25 @@ fn a_converted_field_reads_the_latest_write_at_either_version() {
     old.put(Change::update(id).unset("owner")).unwrap();
     new.merge(id, &old.snapshot(id)).unwrap().unwrap();
     assert_eq!(field(&new, id, "owner"), None);
+    // The newer writes on from that: the list it held is emptied first, so the older's unset isn't undone
+    let unset = new
+        .history(id)
+        .unwrap()
+        .unwrap()
+        .commits
+        .iter()
+        .max_by_key(|c| c.lamport)
+        .unwrap()
+        .id;
+    new.put(Change::update(id).push("owner", "eve")).unwrap();
+    assert_eq!(field(&new, id, "owner"), Some(list(&["eve"])));
+    old.merge(id, &new.snapshot(id)).unwrap().unwrap();
+    assert_eq!(field(&old, id, "owner"), scalar("eve"));
+    // The newer empties its list (going back to the unset): the older key is unset too
+    new.revert_item(id, unset).unwrap();
+    assert_eq!(field(&new, id, "owner"), Some(list(&[])));
+    old.merge(id, &new.snapshot(id)).unwrap().unwrap();
+    assert_eq!(field(&old, id, "owner"), None);
 }
 
 #[test]

@@ -144,10 +144,68 @@ fn a_same_value_write_on_both_sides_is_not_concurrent() {
     a.sync(&mut transport).unwrap();
     let mut b = store();
     b.sync(&mut transport).unwrap();
-    a.put(Change::update(id).set("status", "todo")).unwrap();
-    b.put(Change::update(id).set("status", "todo")).unwrap();
+    // Both write the same new value: agreement, not a conflict
+    a.put(Change::update(id).set("status", "done")).unwrap();
+    b.put(Change::update(id).set("status", "done")).unwrap();
     b.sync(&mut transport).unwrap();
     assert_eq!(a.sync(&mut transport).unwrap().concurrent_writes.len(), 0);
+    assert_eq!(scalar(&a, id, "status"), Some("done".into()));
+}
+
+/// `base` with `key` set to `value` in its fields by peer `peer`, as another replica's application would write it
+fn written_by(base: &[u8], peer: u64, key: &str, value: &str) -> Vec<u8> {
+    let doc = LoroDoc::new();
+    doc.import(base).unwrap();
+    doc.set_peer_id(peer).unwrap();
+    doc.get_map("fields").insert(key, value).unwrap();
+    doc.commit();
+    doc.export(loro::ExportMode::snapshot()).unwrap()
+}
+
+/// Two other replicas write `key` of the item `id` concurrently: this store pulls the first, then the second
+fn two_concurrent_writes(
+    store: &mut Store,
+    transport: &mut MemoryTransport,
+    id: ItemId,
+    key: &str,
+) -> Vec<crate::ConcurrentWrite> {
+    let base = transport.items[&id].0.clone();
+    transport.plant(id, written_by(&base, 1001, key, "one"));
+    assert_eq!(store.sync(transport).unwrap().concurrent_writes.len(), 0);
+    transport.plant(id, written_by(&base, 1002, key, "two"));
+    store.sync(transport).unwrap().concurrent_writes
+}
+
+#[test]
+fn a_concurrent_write_to_a_field_the_kind_doesnt_name_is_reported_by_its_key() {
+    let mut transport = MemoryTransport::default();
+    let mut a = store();
+    let id = task(&mut a, "T");
+    a.sync(&mut transport).unwrap();
+    // A field a newer version of the application writes, unknown to this one
+    let writes = two_concurrent_writes(&mut a, &mut transport, id, "estimate");
+    let fields: Vec<&str> = writes.iter().map(|w| w.field.as_str()).collect();
+    assert_eq!(fields, ["estimate"], "{writes:?}");
+    // Kept as the application doesn't know it: the merge's pick of the two
+    let write = &writes[0];
+    assert!(write.kept.is_some() && (write.kept == write.ours || write.kept == write.theirs));
+}
+
+#[test]
+fn a_concurrent_write_to_an_item_of_an_unknown_kind_is_reported_by_its_key() {
+    let mut transport = MemoryTransport::default();
+    let mut other =
+        Store::in_memory(schema().kind("note", KindSchema::new().field("body", FieldType::Scalar)))
+            .unwrap();
+    let id = other
+        .put(Change::create("note").set("body", "hello"))
+        .unwrap();
+    other.sync(&mut transport).unwrap();
+    let mut a = store();
+    a.sync(&mut transport).unwrap();
+    let writes = two_concurrent_writes(&mut a, &mut transport, id, "body");
+    let fields: Vec<&str> = writes.iter().map(|w| w.field.as_str()).collect();
+    assert_eq!(fields, ["body"], "{writes:?}");
 }
 
 #[test]

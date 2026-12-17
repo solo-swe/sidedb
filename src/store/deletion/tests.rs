@@ -393,6 +393,15 @@ fn a_record_reads_what_it_can_and_leaves_the_rest_out() {
         .unwrap();
     doc.commit();
     assert_eq!(DeletionRecord::of(&doc), DeletionRecord::default());
+    // Fields that read as text or a list, not a scalar, are left out
+    let doc = LoroDoc::new();
+    let meta = doc.get_map(ITEM);
+    meta.insert("id", ItemId::DATABASE.to_string()).unwrap();
+    meta.insert("kind", RECORD_KIND).unwrap();
+    doc.get_text("text:deletion:d1").insert(0, "5").unwrap();
+    doc.get_list("list:deletion:d2").push(5).unwrap();
+    doc.commit();
+    assert_eq!(DeletionRecord::of(&doc), DeletionRecord::default());
     // A document that isn't the record reads as none
     let doc = LoroDoc::new();
     doc.get_map(ITEM).insert("id", "wrong").unwrap();

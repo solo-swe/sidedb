@@ -312,7 +312,9 @@ fn a_database_syncs_with_no_application_open_and_its_application_indexes_what_ca
         .put(Change::update(id).set("title", "unpack"))
         .unwrap();
     elsewhere.sync(&mut remote.clone()).unwrap();
-    super::sync_now(&folder, "tasks", None, &mut remote.clone()).unwrap();
+    // Merged as the clone's git user, as the command line does
+    let ada = crate::Author::new("Ada").email("ada@example.com");
+    super::sync_now(&folder, "tasks", Some(&ada), &mut remote.clone()).unwrap();
     let mut here = Store::open_named(&folder, "tasks", deriving_app()).unwrap();
     assert_eq!(found(&here, "loud", "UNPACK"), vec![id]);
     assert!(!super::db::has_unindexed(&here.conn).unwrap());
