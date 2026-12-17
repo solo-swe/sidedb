@@ -5,7 +5,7 @@
     "description": "A local-first item store synced with Loro CRDTs over git refs",
     "key": "SDB",
     "format": 2,
-    "next_number": 42,
+    "next_number": 52,
     "id": "820732ab",
     "repository": "https://github.com/solo-swe/sidedb",
     "sprints": [
@@ -3192,6 +3192,303 @@
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 41
+    },
+    {
+      "id": "01a28592-6a23-7671-9cd8-30a1739dd96c",
+      "name": "Write a push's blobs and trees as one pack",
+      "type": "refactor",
+      "priority": "P2",
+      "labels": [
+        "perf"
+      ],
+      "description": "From SDB-IN-1 (atm's ATM-1108 spike): a first push of 10,000 items takes 57 s on Windows (1.1 s on Linux), because each document goes to a temporary file and `git hash-object -w --stdin-paths` stores it as a loose object (about 2 ms each), and `pack-objects` then reads them all back. The same blobs through one `git fast-import` took 0.17 s.\n\n## Change\n- Write a push's blobs (and trees) through one `git fast-import` process, fed from memory: one pack, no loose objects, no temporary files.\n- Trace a new clone's first pull of 10,000 items (7.5 s on Windows, 1.7 s on Linux), which may have a similar cause; fix it here if it does, or record what it is.\n\n## Tests\n- Unit: the transport's scripted git expects the fast-import stream (every case: one blob, many, none, git failing mid-stream).\n- Integration (`tests/git_*.rs`): a push and a pull round-trip byte for byte.\n- Measure before and after with `cargo bench --bench sync`, and on the Windows VM (`ci/windows/vm.sh`).",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "src/sync/git.rs",
+        "src/sync/git/transport_tests.rs",
+        "benches/sync.rs"
+      ],
+      "created_at": "2026-12-17T19:54:54Z",
+      "updated_at": "2026-12-17T19:54:54Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "number": 42,
+      "from": [
+        "IN-1"
+      ]
+    },
+    {
+      "id": "01a28592-6a23-7671-9cd8-30a27eba34c6",
+      "name": "Re-derive a neighbor only when its kind can derive something",
+      "type": "refactor",
+      "priority": "P1",
+      "labels": [
+        "perf"
+      ],
+      "description": "From SDB-IN-4 (atm's ATM-1108 spike): a write re-derives the changed item's one-hop neighbors, each loaded with all of its own neighbors, even when the neighbor's kind derives nothing. A task linked to a sprint of 2,000 takes 132 ms a status change; unlinked, 0.14 ms. atm keeps big many-to-one relations as indexed fields until this is fixed.\n\n## Change\n- Skip a neighbor whose kind derives nothing: no `derived`/`derived_as` field, no `event`, and no hook derive for that kind.\n- A `Hook` says which kinds its `derive` covers, so sidedb knows (a hook that says nothing keeps today's behavior).\n- Load a neighbor's own neighbors only when an expression of its kind reads `neighbors`.\n\n## Tests\n- Unit, every case: a neighbor deriving nothing is not loaded; one with a derived field, an event, or a hook covering its kind is; `neighbors` loaded only when read; results unchanged from today where something derives.\n- A bench case in `benches/index.rs`: a status change of a task linked to a sprint of 2,000 that derives nothing.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "src/store/derive.rs",
+        "src/store/derive/tests.rs",
+        "src/derive.rs",
+        "src/expression.rs",
+        "benches/index.rs"
+      ],
+      "created_at": "2026-12-17T19:54:54Z",
+      "updated_at": "2026-12-17T19:54:54Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "number": 43,
+      "from": [
+        "IN-4"
+      ]
+    },
+    {
+      "id": "01a28592-6a23-7671-9cd8-30a3c325bb51",
+      "name": "Re-derive a neighbor only when a field its expressions read has changed",
+      "type": "refactor",
+      "priority": "P2",
+      "labels": [
+        "perf"
+      ],
+      "description": "From SDB-IN-4, the finer step after the first: a task's `name` changing can't change a sprint's count of done tasks, so the sprint needn't be derived again.\n\n## Change\n- From each kind's expressions, know which fields of a neighbor they read.\n- On a write, re-derive a neighbor only when one of those fields (or the link itself, or the tombstone) changed.\n\n## Tests\nUnit: a change to an unread field derives nothing; a change to a read field, a link added or removed, a delete or restore does; replicas converging after a merge still derive the same result.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a28592-6a23-7671-9cd8-30a27eba34c6"
+      ],
+      "files": [
+        "src/store/derive.rs",
+        "src/store/derive/tests.rs",
+        "src/expression.rs"
+      ],
+      "created_at": "2026-12-17T19:54:54Z",
+      "updated_at": "2026-12-17T19:54:54Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "number": 44,
+      "from": [
+        "IN-4"
+      ]
+    },
+    {
+      "id": "01a28592-6a23-7671-9cd8-30a4278667b8",
+      "name": "Run git with no console window and no prompt, on every system",
+      "type": "bugfix",
+      "priority": "P1",
+      "labels": [
+        "windows"
+      ],
+      "description": "An application (a GUI, a service, a background server such as atm's dashboard) calls sidedb, which starts git. On Windows, a git started from a process with no console opens a console window for each git process, unless it is started with the `CREATE_NO_WINDOW` creation flag. A sync must also never wait on a prompt: `GIT_TERMINAL_PROMPT=0` covers git's own credential prompt, but not ssh asking for a host key or a passphrase (ssh reads the terminal directly), nor a credential helper's own dialog.\n\n## Change, in `GitCommandLine::run` (`src/sync/git/command_line.rs`), the one place sidedb starts git\n- On Windows, start git with `CREATE_NO_WINDOW` (`std::os::windows::process::CommandExt::creation_flags`).\n- Find every way git can still prompt during a sync (ssh host key and passphrase, Git Credential Manager's dialog, an askpass program) and decide, for each, how sidedb keeps it from waiting, without overriding a setting the user made (`core.sshCommand`, `GIT_SSH_COMMAND`). Record the decision in the design's §5.\n\n## Tests\n- Integration, on Linux and in the Windows VM: a sync from a process with no console opens no window and never waits; a remote that would ask for credentials fails with the transport's error.\n- Check by hand on the Windows VM, from a windowless parent, that no console window flashes.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "src/sync/git/command_line.rs",
+        "docs/design.md",
+        "tests/git_transport.rs"
+      ],
+      "created_at": "2026-12-17T19:54:54Z",
+      "updated_at": "2026-12-17T19:54:54Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "number": 45
+    },
+    {
+      "id": "01a28596-af8d-74ee-92fa-a3db3a145eec",
+      "name": "Make a small sync cheap: fewer git processes, no reading back, no whole-tree index",
+      "type": "refactor",
+      "priority": "P2",
+      "labels": [
+        "perf"
+      ],
+      "description": "From SDB-IN-2 (atm's ATM-1108 spike, 10,000 items): a push of one change takes 0.8 s on Windows (0.07 s on Linux), and the sync right after a first push 2.7 s. A push starts about 30 git processes, about 20 ms each to start on Windows, and `ls-tree -r` and `read-tree` read the whole tree, which grows with the database.\n\n## Change\n- **Read git config once per sync:** one `git config --list -z` gives every value the sync needs (remote, sync mode, author), in place of one `git config --get` per value. Never cached across syncs, so a changed setting is always seen.\n- **Don't read back what a push just wrote:** remember the documents a push wrote (their blob ids), so the next sync doesn't fetch and import them again (1.8 s of the 2.7 s is `cat-file --batch` reading them back). What is skipped must be exactly what this replica wrote: update the design's §5 in the same change.\n- **Build the new tree from the changed folders only** (`mktree`), rather than reading the whole tree into an index (`read-tree`, `update-index`, `write-tree`).\n- Count the git processes per push before and after, and drop any other that isn't needed.\n\n## Tests\n- Unit: the transport's scripted git expects the new commands, every case (one change, many, a first push, a sync with nothing new, git failing at each step).\n- Integration: push and pull round-trip as before; a sync right after a push imports nothing.\n- Measure with `cargo bench --bench sync`, and on the Windows VM.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "src/sync/git.rs",
+        "src/sync/git/transport_tests.rs",
+        "docs/design.md",
+        "benches/sync.rs"
+      ],
+      "created_at": "2026-12-17T19:59:34Z",
+      "updated_at": "2026-12-17T19:59:34Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "number": 46,
+      "from": [
+        "IN-2"
+      ]
+    },
+    {
+      "id": "01a285a0-d362-711a-9c7d-38166dd90dcd",
+      "name": "Events: a group to filter and count by, and `what` renamed `subject`",
+      "type": "feature",
+      "priority": "P2",
+      "labels": [
+        "api"
+      ],
+      "description": "From SDB-IN-6 (atm's ATM-1108 spike): atm counts events per sprint, and today puts the sprint's name in `what`, then reads every event of a kind and groups them itself (4 ms for a sprint's counts, growing with the project, not the sprint). `what` was meant as the text a timeline shows (the item's title), so it does two jobs and its name fits neither.\n\n## Change\n- **`group`, a new event field:** one string, indexed, set by an event rule's CEL expression (`EventRule::group(\"item.fields.sprint\")`) or a hook's `Event::group(...)`. The name follows analytics tools (Segment, Amplitude: group; Activity Streams and xAPI call it context).\n- **`EventQuery::group(\"Sprint 4\")`**: only that group's events, from the index; every event query takes it, `event_counts` too, so a sprint's counts and burndown are one indexed query each.\n- **`Store::event_counts_by_group(&EventQuery, width) -> Result<Vec<(String, i64, u64)>>`**: (group, bucket, count), for every group at once.\n- **`what` renamed `subject`** everywhere: `Event`, `EventRule`, the schema's JSON (`\"subject\"`), the index, the JSON export (`export_items_derived`, the `sidedb` command), the docs and guides.\n- **No alias and no lens for `what`:** a breaking change, allowed before 1.0 (the maintainer's decision, SDB-IN-6 triage). Update the encoding policy to say so: AGENTS.md (*Commits and releases*) and the design's §4.3 say that data written before 1.0 may not be readable by a later release; from 1.0 on, it stays readable. The release notes name the break.\n\n## Tests\n- Unit, every case: a group set and not set; the filter alone and with kind, item, actor and time; counts by group, empty, one, many, across buckets; a schema rule with `group` and `subject`, and one with a malformed expression for each; the export's new keys.\n- A bench case for a sprint's counts by group (`benches/index.rs`).",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "src/derive.rs",
+        "src/schema.rs",
+        "src/schema/lens.rs",
+        "src/expression.rs",
+        "src/store/index.rs",
+        "src/export.rs",
+        "src/lib.rs",
+        "docs/design.md",
+        "docs/SideDBDerivedDataGuide.md",
+        "docs/SideDBSchemaGuide.md",
+        "AGENTS.md",
+        "benches/index.rs"
+      ],
+      "created_at": "2026-12-17T20:10:39Z",
+      "updated_at": "2026-12-17T20:10:39Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "number": 47,
+      "from": [
+        "IN-6"
+      ]
+    },
+    {
+      "id": "01a285a1-a608-751a-bdd8-f36a1685c957",
+      "name": "ADR: undo one change, keeping the changes made after it",
+      "type": "docs",
+      "priority": "P2",
+      "labels": [
+        "api",
+        "adr"
+      ],
+      "description": "From SDB-IN-3 (atm's ATM-1108 spike). atm wants an Undo for an item, as a document editor has: take back one commit while keeping every later change, a concurrent one from another replica included. Today `Store::revert_item` and `revert_to` set whole items back, undoing later changes too, and `history` holds only the names of the fields a commit changed.\n\nWrite the ADR (`docs/adr/ADR-006-...md`) with the maintainer, deciding:\n- **How one commit is inverted over later ones:** Loro's diff between the commit's versions applied as its inverse to the current state, against what Loro's `UndoManager` does (it undoes local operations only); texts and lists rebased so others' edits around the change stay.\n- **Scalars a later commit set again:** keep the later value and report the field (`UndoReport::kept_later`), as the item proposes, or another rule.\n- **Links and the tombstone:** a link added is removed, one removed is added back, a delete undone.\n- **The undo itself:** one new commit, by the store's author, with a message naming the commit undone; synced like any write, so every replica ends the same; undoable in turn.\n- **Reading an item at a commit** (`get_at`), and whether `history` gains each scalar's before and after values instead or as well.\n- The API: `Store::undo(id, commit) -> Result<UndoReport>`, `Store::get_at(id, commit) -> Result<Option<Item>>`.\n\nThe ADR follows the template of the existing ones (status, context, decision, consequences). The design (§6, the public API) is updated in the same change.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "docs/adr/ADR-006-undo-one-change.md",
+        "docs/design.md"
+      ],
+      "created_at": "2026-12-17T20:11:33Z",
+      "updated_at": "2026-12-17T20:11:33Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "with": "user",
+      "number": 48,
+      "from": [
+        "IN-3"
+      ]
+    },
+    {
+      "id": "01a285a1-a608-751a-bdd8-f36b4e5bd254",
+      "name": "Undo one change, and read an item as it was at a commit",
+      "type": "feature",
+      "priority": "P2",
+      "labels": [
+        "api"
+      ],
+      "description": "From SDB-IN-3: implement what the undo ADR decides: `Store::undo(id, commit) -> Result<UndoReport>` and `Store::get_at(id, commit) -> Result<Option<Item>>` (and history's before and after values, if the ADR chose them).\n\n## Tests\nUnit, the spike's four examples and every case besides:\n1. A rename undone after a later status change: the old name back, the status kept.\n2. A text edit undone while another replica appended to the same text: the edit gone, the other text kept.\n3. A link added by mistake undone: the link gone, nothing else touched.\n4. A change pulled from another replica undone: the undo syncs, and every replica ends the same.\n\nAnd: a scalar set again later (kept and reported); a delete undone; an undo undone; a commit that didn't touch the item; an unknown commit or item; `get_at` at the first commit, a middle one, the last, and a deleted item. A property test that replicas undoing and editing concurrently converge.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a285a1-a608-751a-bdd8-f36a1685c957"
+      ],
+      "files": [
+        "src/store.rs",
+        "src/store/revert.rs",
+        "src/store/revert/tests.rs",
+        "src/history.rs",
+        "src/lib.rs"
+      ],
+      "created_at": "2026-12-17T20:11:33Z",
+      "updated_at": "2026-12-17T20:11:33Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "number": 49,
+      "from": [
+        "IN-3"
+      ]
+    },
+    {
+      "id": "01a285a1-a608-751a-bdd8-f36cfeabb603",
+      "name": "ADR: aggregates over linking items, kept incrementally",
+      "type": "docs",
+      "priority": "P2",
+      "labels": [
+        "api",
+        "adr",
+        "perf"
+      ],
+      "description": "From SDB-IN-5 (atm's ATM-1108 spike). atm wants each sprint's counts (to do, in progress, done, skipped) in the index: as cheap to read as a field, as cheap to keep as a write, and right on every replica. Today a count derived over `neighbors` re-derives over all of them on each write (175 ms under a sprint of 2,000), and counters the application keeps drift when two replicas change the same item apart.\n\nWrite the ADR (`docs/adr/ADR-007-...md`, extending ADR-005) with the maintainer, deciding:\n- **The declaration:** an aggregate on the target kind, `Aggregate::count(link, kind)` with a CEL `when` over the linking item, and `Aggregate::sum(link, kind, expression)`; in the schema's JSON too (ADR-004).\n- **How it is kept:** on each write and each import, a linking item's contribution before and after is compared and the difference applied, with no other neighbor loaded.\n- **Never synced as increments:** each replica computes it from its own merged items, so a change two replicas made apart counts once.\n- **Rebuilt from scratch** when its expression or the schema version changes, and checked against a rebuild in tests.\n- **Read and queried like a derived field:** `Store::derived`, indexed, `Query::eq(\"open\", 0)`.\n- How it fits SDB-43's narrower re-derivation (a write to a task needn't re-derive its sprint for an aggregate).\n\nThe ADR follows the existing ones' template; the design and the derived-data guide are updated in the same change.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "docs/adr/ADR-007-aggregates-over-linking-items.md",
+        "docs/design.md",
+        "docs/SideDBDerivedDataGuide.md"
+      ],
+      "created_at": "2026-12-17T20:11:33Z",
+      "updated_at": "2026-12-17T20:11:33Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "with": "user",
+      "number": 50,
+      "from": [
+        "IN-5"
+      ]
+    },
+    {
+      "id": "01a285a1-a608-751a-bdd8-f36ddf1009e7",
+      "name": "Aggregates over linking items, kept incrementally",
+      "type": "feature",
+      "priority": "P2",
+      "labels": [
+        "api",
+        "perf"
+      ],
+      "description": "From SDB-IN-5: implement what the aggregates ADR decides: `KindSchema::aggregate(name, Aggregate::count(...).when(...))` and `Aggregate::sum(...)`, in the schema's JSON, kept by delta on each write and import, read and queried like a derived field, rebuilt when the schema changes.\n\n## Tests\n- Unit, every case: count and sum; an item starting to link, stopping, moving between targets, matching `when` and no longer; deleted and restored; a malformed expression refused at `set_schema`; a rebuild on a new schema version equal to the kept value.\n- Property test: two replicas changing the same items apart, in any order, end with the same aggregates, equal to a rebuild from scratch.\n- Bench (`benches/index.rs`): a status change under a sprint of 2,000 with a count aggregate, against today's derived count.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a285a1-a608-751a-bdd8-f36cfeabb603",
+        "01a28592-6a23-7671-9cd8-30a27eba34c6"
+      ],
+      "files": [
+        "src/schema.rs",
+        "src/store/derive.rs",
+        "src/store/derive/tests.rs",
+        "src/store/index.rs",
+        "src/expression.rs",
+        "src/store/merge_props.rs",
+        "benches/index.rs"
+      ],
+      "created_at": "2026-12-17T20:11:33Z",
+      "updated_at": "2026-12-17T20:11:33Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "number": 51,
+      "from": [
+        "IN-5"
+      ]
     }
   ]
 }

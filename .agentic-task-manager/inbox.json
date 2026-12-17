@@ -1,0 +1,156 @@
+{
+  "version": 1,
+  "next": 8,
+  "items": [
+    {
+      "id": "IN-1",
+      "text": "**A first push of many items is slow on Windows: a pack instead of loose objects** (found by atm's ATM-1108 spike, sidedb 0.1.0)\n\nA push writes each changed document to a temporary file, then `git hash-object -w --stdin-paths` stores each as a loose object. On Windows that costs about 2 ms an object, whatever Defender does:\n\n| 10,000 items of 1.3 KB, Windows 11 VM, MinGit 2.56.1 | Defender on | folder excluded | Linux |\n|---|---|---|---|\n| first push, all told | 57 s | 27.5 s | 1.1 s |\n| of it, `hash-object -w --stdin-paths` | 19.8 s | 19.7 s | 0.44 s |\n| of it, `pack-objects` reading the loose objects back | 30.3 s | 3.0 s | 0.44 s |\n\nThe same 10,000 blobs written through `git fast-import`, as one pack with no loose object, took **0.17 s** (against 29 s by `hash-object` in the same measurement, and 26 s with `core.fsync=none`: syncing to disk isn't the cost). A pack also spares `pack-objects` the 10,000 file reads Defender scans.\n\nProposed: write a push's blobs (and trees) through one `fast-import` process (or `hash-object --stdin` fed from memory), so a large push writes one pack and no temporary files. A first push of 1,000 items took 7.7 s there, and a new clone's first pull of 10,000 took 7.5 s (1.7 s on Linux), which may have a similar cause (not traced).\n\nThe spike's code and figures: atm's `spikes/sidedb-0.1/` and `docs/sidedb-0.1-spike.md`.",
+      "state": "injected",
+      "created_at": "2026-12-17T18:44:37Z",
+      "created_by": "claude:04883633",
+      "updated_at": "2026-12-17T19:55:00Z",
+      "from_project": "ATM",
+      "tasks": [
+        "SDB-42"
+      ],
+      "decided_at": "2026-12-17T19:55:00Z",
+      "decided_by": "claude:dfa9ff76",
+      "replies": [
+        {
+          "id": "r1",
+          "kind": "note",
+          "by": "claude:dfa9ff76",
+          "at": "2026-12-17T19:55:00Z",
+          "body": "Became SDB-42 (backlog, P2): write a push's blobs and trees as one pack through git fast-import, and trace the slow first pull of a new clone."
+        }
+      ]
+    },
+    {
+      "id": "IN-2",
+      "text": "**A push of one change costs about 0.8 s on Windows, and 2.7 s right after a first push** (found by atm's ATM-1108 spike, sidedb 0.1.0)\n\nMeasured on a database of 10,000 items (Windows 11 VM with Defender on, MinGit 2.56.1; Linux beside it):\n\n| | Windows | Linux |\n|---|---|---|\n| the sync right after the first push, one change | 2.7 s | 0.23 s |\n| a push of one change after that | 0.8 s | 0.07 s |\n| a push of 100 changes | 1.9 s | 0.12 s |\n| a sync with nothing new | 0.34 s | 0.04 s |\n| a pull of one change | 0.45 s | 0.05 s |\n\n- **Right after the first push,** the next sync reads every document back (`git cat-file --batch`, 1.8 s of the 2.7 s), as if it didn't know they were the ones it had just pushed.\n- **After that,** no git command takes over 0.12 s: the time is about 30 git processes per push (config reads, `ls-remote`, `rev-parse`, `ls-tree -r`, three `cat-file --batch`, `hash-object`, `read-tree`, `update-index`, `write-tree`, `commit-tree`, `push`, `update-ref`), each about 20 ms to start on Windows, and `ls-tree -r` and `read-tree` of the whole tree, which grow with the database.\n\nProposed: remember what a push wrote, so the next sync doesn't read it back; read git config once per store rather than per sync; and build the new tree from the changed folders only (`mktree`), rather than reading the whole tree into an index.\n\nThe spike's code and figures: atm's `spikes/sidedb-0.1/` and `docs/sidedb-0.1-spike.md`.",
+      "state": "injected",
+      "created_at": "2026-12-17T18:44:37Z",
+      "created_by": "claude:04883633",
+      "updated_at": "2026-12-17T19:59:36Z",
+      "from_project": "ATM",
+      "tasks": [
+        "SDB-46"
+      ],
+      "decided_at": "2026-12-17T19:59:36Z",
+      "decided_by": "claude:dfa9ff76",
+      "replies": [
+        {
+          "id": "r1",
+          "kind": "note",
+          "by": "claude:dfa9ff76",
+          "at": "2026-12-17T19:59:36Z",
+          "body": "Became SDB-46 (backlog, P2): one git config read per sync (git config --list, not cached across syncs, so settings are always current), no reading back what a push just wrote, and the new tree built from the changed folders only."
+        }
+      ]
+    },
+    {
+      "id": "IN-3",
+      "text": "**Undo one change, keeping the changes made after it** (asked for by atm, ATM-1108's spike, sidedb 0.1.0)\n\n## The use case\n\natm is a task tracker that people and AI agents write to at once, often from several machines. It wants an **Undo** for a task: \"undo the last change\" (or a change picked from the task's history), the way a document editor undoes.\n\nSome examples, on one task:\n1. An agent renames the task. A minute later, a person sets its status to done. The person then undoes the rename. **Wanted:** the old name back, status still done.\n2. A person edits a paragraph of the description by mistake, while an agent appends a note to the same description on another machine. **Wanted:** the person's edit undone, the agent's text kept.\n3. An agent adds a dependency link by mistake. **Wanted:** that link removed, nothing else touched.\n4. The change to undo came from another machine and was pulled. **Wanted:** the same as above. The undo is a new change, synced like any other, so every replica ends the same.\n\n## What 0.1.0 has, and why it isn't enough\n\n- `Store::history(id)` lists each commit: id, author, time and `changed`, the **names** of the fields it changed. It doesn't hold their values, before or after.\n- Nothing reads an item **as it was at a commit** (`Store::get` takes no version).\n- `Store::revert_item(id, commit)` sets the whole item back to right after `commit`, so it **undoes every later change** too, a concurrent one from another replica included. That breaks examples 1, 2 and 4.\n- `Store::revert_to(past, ids)` does the same for whole items, to a past state.\n\nSo an application can't undo one change on its own: it doesn't know the old values, and even with them, writing them back would overwrite later edits within the same text or list (example 2).\n\n## What is needed, as an API\n\nThe main ask, one method:\n\n```rust\n/// Undoes one commit of an item: writes, as one new commit, the inverse of what `commit` did to it\n/// (its fields, its texts and lists, its links, its tombstone), keeping every change made after it.\n/// Where a later change wrote the same scalar field again, that later value stays and the field is\n/// reported, not overwritten.\npub fn undo(&mut self, id: ItemId, commit: CommitId) -> Result<UndoReport>;\n\npub struct UndoReport {\n    /// The new commit, which history lists like any other (so an undo can itself be undone)\n    pub commit: CommitId,\n    /// Fields `commit` changed that a later change changed again, left as the later change set them\n    pub kept_later: Vec<String>,\n}\n```\n\n- **Texts and lists:** undone the way Loro's own `UndoManager` undoes: the inverse of that change's operations, rebased over the later ones, so others' edits around it stay (example 2).\n- **Scalars:** the value before `commit`, unless a later commit set the field again (then `kept_later`).\n- **Links and the tombstone:** the link `commit` added is removed, one it removed is added back, a delete is undone.\n- **Its author and message:** set as any write's (`with_author`), with a message such as `undo <commit>`, so history shows who undid what.\n\nHelpful alongside it, so the application can show what an undo would do before doing it:\n\n```rust\n/// The item as it was right after `commit` (read-only, nothing written).\npub fn get_at(&self, id: ItemId, commit: CommitId) -> Result<Option<Item>>;\n```\n\nor, cheaper, the before and after values of scalar fields in each `Commit` of `history` (`changed` as a map of field to `(before, after)`).\n\n`undo` is what atm needs. `get_at` or the values in history are a nice-to-have for its history view.\n\nThe spike that found this: atm's `spikes/sidedb-0.1/` (section 5) and `docs/sidedb-0.1-spike.md`.",
+      "state": "injected",
+      "created_at": "2026-12-17T19:06:15Z",
+      "created_by": "claude:04883633",
+      "updated_at": "2026-12-17T20:11:38Z",
+      "from_project": "ATM",
+      "tasks": [
+        "SDB-48",
+        "SDB-49"
+      ],
+      "decided_at": "2026-12-17T20:11:38Z",
+      "decided_by": "claude:dfa9ff76",
+      "replies": [
+        {
+          "id": "r1",
+          "kind": "note",
+          "by": "claude:dfa9ff76",
+          "at": "2026-12-17T20:11:38Z",
+          "body": "Became SDB-48 (an ADR, written with the maintainer: how one commit is inverted over later ones) and SDB-49 (undo and get_at, after the ADR), both backlog, P2."
+        }
+      ]
+    },
+    {
+      "id": "IN-4",
+      "text": "**A write derives every linked item again with all its neighbors, even when that item derives nothing** (found by atm's ATM-1108 spike, sidedb 0.1.0)\n\n## The use case\n\natm has sprints of up to a few thousand tasks, and a task belongs to one sprint. The natural model links each task to its sprint (`in` → sprint). Agents change task statuses all day, so a status change must stay fast however big the sprint is.\n\n## What happens\n\nA write re-derives the changed item and its one-hop neighbors (the `Hook::derive` docs). For a task linked to its sprint, that means the sprint, which sidedb loads with all of its own neighbors: every task in the sprint. This happens even when the sprint's kind declares no derived field and no event.\n\n| 10,000 tasks in sprints, the sprints deriving nothing (Linux, release) | a status change |\n|---|---|\n| task linked to a sprint of 2,000 | 132 ms |\n| linked to a sprint of 200 | 13 ms |\n| not linked, the sprint an indexed field | 0.14 ms |\n\n## What is needed\n\n- **Skip a neighbor whose kind derives nothing:** no `derived`/`derived_as` field and no `event`, and a hook whose `derive` gives it nothing. A way for a `Hook` to say which kinds its `derive` covers would let sidedb know.\n- **Load a neighbor's own neighbors only when an expression of its kind reads `neighbors`.**\n- Better still, **re-derive a neighbor only when a field its expressions read has changed** (a task's `name` changing can't change a sprint's count of done tasks).\n\nUntil then, atm keeps big many-to-one relations as indexed fields rather than links.\n\nThe spike's code and figures: atm's `spikes/sidedb-0.1/` (section 14) and `docs/sidedb-0.1-spike.md`.",
+      "state": "injected",
+      "created_at": "2026-12-17T19:46:50Z",
+      "created_by": "claude:04883633",
+      "updated_at": "2026-12-17T19:55:00Z",
+      "from_project": "ATM",
+      "tasks": [
+        "SDB-43",
+        "SDB-44"
+      ],
+      "decided_at": "2026-12-17T19:55:00Z",
+      "decided_by": "claude:dfa9ff76",
+      "replies": [
+        {
+          "id": "r1",
+          "kind": "note",
+          "by": "claude:dfa9ff76",
+          "at": "2026-12-17T19:55:00Z",
+          "body": "Became SDB-43 (backlog, P1): skip neighbors whose kind derives nothing, and load a neighbor's neighbors only when read. Then SDB-44 (P2, after SDB-43): re-derive a neighbor only when a field its expressions read has changed."
+        }
+      ]
+    },
+    {
+      "id": "IN-5",
+      "text": "**Aggregates over linking items, kept incrementally** (asked for by atm, ATM-1108's spike, sidedb 0.1.0)\n\n## The use case\n\natm shows each sprint's progress (tasks to do, in progress, done, skipped) on every page, and filters sprints by it (\"finished sprints\": none open). It wants those counts in the index, as cheap to read as a field and as cheap to keep as a write, right on every replica.\n\n## What 0.1.0 offers, and what goes wrong\n\n- **A count derived on the sprint** (`derived_as` over `neighbors`): right, and queryable. But the sprint is derived again over all its neighbors at each task's write: 175 ms a write under a sprint of 2,000 (atm's spike, section 10).\n- **Counters the application keeps** (`FieldType::Counter`, moved in the same transaction as the task): fast (0.08 ms to read). But when two replicas change the same task apart, both count the change and their increments add, so the counts drift (section 13). The same goes for a sweep of marked items run on each replica.\n- **A derived expression can't read its own earlier value,** so it can't update itself incrementally.\n- What works today: an event derived on each task, counted by `event_counts` (0.84 ms for the project; see the next item for per-sprint counts).\n\n## What is needed, as an API\n\nAn aggregate declared on the target kind, kept by sidedb as the delta of each linking item's old and new contribution:\n\n```rust\nKindSchema::new()\n    .aggregate(\"done\", Aggregate::count(\"in\", \"task\")       // items of kind task linking by `in`\n        .when(\"item.fields.status == 'done'\"))              // CEL over the linking item\n    .aggregate(\"points\", Aggregate::sum(\"in\", \"task\", \"item.fields.points\"))\n```\n\n- Kept incrementally: when a linking item changes, its contribution before and after is compared and the difference applied, with no other neighbor loaded.\n- **Computed from merged items on each replica, never synced as increments,** so two replicas changing an item apart can't count it twice.\n- Read like a derived field (`Store::derived`), indexed and queryable (`Query::eq(\"open\", 0)`).\n- Rebuilt from scratch when the expression or the schema version changes.\n\nThe spike's code and figures: atm's `spikes/sidedb-0.1/` (sections 10, 13 and 15) and `docs/sidedb-0.1-spike.md`.",
+      "state": "injected",
+      "created_at": "2026-12-17T19:46:51Z",
+      "created_by": "claude:04883633",
+      "updated_at": "2026-12-17T20:11:39Z",
+      "from_project": "ATM",
+      "tasks": [
+        "SDB-50",
+        "SDB-51"
+      ],
+      "decided_at": "2026-12-17T20:11:39Z",
+      "decided_by": "claude:dfa9ff76",
+      "replies": [
+        {
+          "id": "r1",
+          "kind": "note",
+          "by": "claude:dfa9ff76",
+          "at": "2026-12-17T20:11:39Z",
+          "body": "Became SDB-50 (an ADR extending ADR-005, written with the maintainer) and SDB-51 (the aggregates, after the ADR and SDB-43), both backlog, P2."
+        }
+      ]
+    },
+    {
+      "id": "IN-6",
+      "text": "**Event queries by `what`, or counts grouped by it** (asked for by atm, ATM-1108's spike, sidedb 0.1.0)\n\n## The use case\n\natm derives an event on each task for its status, with the task's sprint as the event's `what`. sidedb re-derives it only when that task changes, and the counts stay right across replicas. That makes it atm's best way today to keep sprint and project counts incrementally. A sprint's counts and burndown need the events of one sprint only.\n\n## What 0.1.0 offers\n\n`EventQuery` filters by kind, item, actor and time, not by `what`, and `event_counts` buckets by time only. So the project's counts take 0.84 ms (`event_counts` by kind), but a sprint's take 4 ms, because the application reads every event of a kind and groups them by `what` itself. That cost grows with the project, not the sprint.\n\n## What is needed, as an API\n\nEither or both:\n\n```rust\nEventQuery::new().kind(\"done\").what(\"Sprint 4\")        // only that sprint's events, from the index\n\nstore.event_counts_by_what(&EventQuery::new().kind(\"done\"), width)\n    -> Result<Vec<(String, i64, u64)>>                   // (what, bucket, count)\n```\n\nFor a burndown by sprint (`width` a day), and a sprint's counts read from the index, like the project's today.\n\nThe spike's code and figures: atm's `spikes/sidedb-0.1/` (section 15) and `docs/sidedb-0.1-spike.md`.",
+      "state": "injected",
+      "created_at": "2026-12-17T19:46:51Z",
+      "created_by": "claude:04883633",
+      "updated_at": "2026-12-17T20:10:44Z",
+      "from_project": "ATM",
+      "tasks": [
+        "SDB-47"
+      ],
+      "decided_at": "2026-12-17T20:10:44Z",
+      "decided_by": "claude:dfa9ff76",
+      "replies": [
+        {
+          "id": "r1",
+          "kind": "note",
+          "by": "claude:dfa9ff76",
+          "at": "2026-12-17T20:10:44Z",
+          "body": "Became SDB-47 (backlog, P2): a new indexed event field, group, with EventQuery::group and event_counts_by_group; and what renamed subject (the text a timeline shows). Decided in triage: no alias or lens for what, since breaking is allowed before 1.0; the encoding policy is updated to say so."
+        }
+      ]
+    },
+    {
+      "id": "IN-7",
+      "text": "**Say in the docs what a `Counter` adds when replicas count the same change** (found by atm's ATM-1108 spike, sidedb 0.1.0)\n\n## The use case\n\nAn application keeping counts of its items (atm: a sprint's tasks by status) reaches for `FieldType::Counter`, as its docs say both sides' increments count. It moves the counter in the same transaction as the item (\"this task left to do and became done\": `increment(\"n_todo\", -1)`, `increment(\"n_done\", 1)`).\n\n## What happens\n\nThat is right on one replica, and wrong as soon as two replicas change the same item apart. Both read the task as to do, so both move the counters. After a sync the counters hold both moves, while the merged task counts once. In atm's spike, a task set to done on one clone and to in progress on the other left two counters off by one each, on both clones. A recount made on each clone before they synced would double its correction the same way.\n\n## What is needed\n\nA sentence in the `FieldType::Counter` docs, and in the guide on derived data: a counter is right for facts each replica adds on its own (views, votes, points spent), not for counts derived from items' state, which two replicas can both count. For those, an event derived on each item and `event_counts` (or an aggregate kept by sidedb, the item on aggregates) stays right across replicas.\n\nThe spike's code and figures: atm's `spikes/sidedb-0.1/` (section 13) and `docs/sidedb-0.1-spike.md`.",
+      "state": "created",
+      "created_at": "2026-12-17T19:46:51Z",
+      "created_by": "claude:04883633",
+      "updated_at": "2026-12-17T19:46:51Z",
+      "from_project": "ATM"
+    }
+  ]
+}
