@@ -1,3 +1,6 @@
+# The docs are checked out with LF line endings everywhere: tests read their code blocks (`include_str!`), on Windows too
+*.md text eol=lf
+
 # The encoding fixtures (design §4.3) are read byte for byte: never converted
 tests/fixtures/**/*.loro binary
 tests/fixtures/**/*.sqlite binary

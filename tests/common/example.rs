@@ -45,6 +45,9 @@ pub fn repository(dir: &std::path::Path, name: &str, remote: Option<&std::path::
     let repo = dir.join(name);
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "--quiet"]);
+    // A git user of its own: a sync commits, and a machine such as a CI runner may have none
+    git(&repo, &["config", "user.name", "Ada"]);
+    git(&repo, &["config", "user.email", "ada@example.com"]);
     if let Some(remote) = remote {
         git(
             &repo,
