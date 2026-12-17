@@ -196,6 +196,46 @@ fn a_push_is_written_from_memory_as_one_pack_and_read_back_byte_for_byte() {
 }
 
 #[test]
+fn a_sync_right_after_a_push_reads_and_imports_nothing_of_it() {
+    let scratch = Scratch::new("after-push");
+    let bare = scratch.bare("remote.git");
+    let clone = scratch.clone_dir("a");
+    let mut a = scratch.store("a");
+    let changes: Vec<Change> = (0..50)
+        .map(|n| Change::create("task").set("title", format!("task {n}")))
+        .collect();
+    let ids = a.put_all(changes).unwrap();
+    // A transport per sync, as an application or the sidedb command opens one
+    assert_eq!(
+        a.sync(&mut transport(&clone, &bare)).unwrap().pushed.len(),
+        ids.len()
+    );
+    // The versions of what it pushed are kept on the clone: the next transport reads none of its blobs back
+    let cache = std::fs::read_dir(clone.join(".git/sidedb"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("versions-")
+        })
+        .unwrap();
+    let pushed = git(
+        &bare,
+        &["ls-tree", "-r", "--object-only", DATA_REF, "--", "items"],
+    );
+    let cached = std::fs::read_to_string(&cache).unwrap();
+    for blob in pushed.lines() {
+        assert!(cached.contains(blob), "{blob} isn't in the cache");
+    }
+    // ...and the sync right after brings nothing in and pushes nothing
+    let report = a.sync(&mut transport(&clone, &bare)).unwrap();
+    assert_eq!((report.pulled.len(), report.pushed.len()), (0, 0));
+    assert_eq!(a.query(&Query::kind("task")).unwrap().len(), ids.len());
+}
+
+#[test]
 fn a_sync_runs_none_of_the_clones_hooks_and_is_committed_by_sidedb() {
     let scratch = Scratch::new("hooks");
     let bare = scratch.bare("remote.git");

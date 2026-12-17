@@ -155,7 +155,7 @@ impl GitTransport {
         git: Box<dyn Git>,
         name: &str,
     ) -> Result<Self, TransportError> {
-        let remote = database_remote(&*git, name)?;
+        let remote = database_remote(&GitConfig::read(&*git)?, name);
         Ok(Self::with_git(git, remote, database_ref(name))?.of_database(name))
     }
 
@@ -188,13 +188,67 @@ impl GitTransport {
         cat_blobs(&*self.git, oids)
     }
 
-    /// One blob, through `git cat-file --batch`: empty when git lacks it.
-    fn cat_blob(&self, oid: &str) -> Result<Vec<u8>, TransportError> {
-        Ok(self
-            .cat_blobs(&[oid])?
-            .pop()
-            .map(|(_, bytes)| bytes)
-            .unwrap_or_default())
+    /// Reads every blob of a listed tree it hasn't read yet, in one `cat-file` (SDB-46): `store.json` and the replicas
+    /// file when they changed (one git lacks reads as empty), and the items whose versions aren't known. An item's blob
+    /// git lacks fails the list: the tree names it, so the clone is damaged.
+    fn read_tree_blobs(
+        &mut self,
+        items: &[(ItemId, String)],
+        store_json: Option<String>,
+        replicas: Option<String>,
+    ) -> Result<(), TransportError> {
+        let store_json_unread = store_json
+            .clone()
+            .filter(|oid| self.checked_store_json.as_ref() != Some(oid));
+        let replicas_changed = replicas != self.replicas_blob;
+        let unknown: Vec<&str> = items
+            .iter()
+            .map(|(_, oid)| oid.as_str())
+            .filter(|oid| !self.versions.contains_key(*oid))
+            .collect();
+        let wanted: Vec<&str> = store_json_unread
+            .iter()
+            .chain(replicas.iter().filter(|_| replicas_changed))
+            .map(String::as_str)
+            .chain(unknown.iter().copied())
+            .collect();
+        let mut found: HashMap<String, Vec<u8>> = self.cat_blobs(&wanted)?.into_iter().collect();
+        let bytes_of = |oid: &str| found.get(oid).cloned().unwrap_or_default();
+        match store_json {
+            Some(oid) if store_json_unread.is_some() => {
+                self.newer_loro = check_store_json(&bytes_of(&oid))?;
+                self.checked_store_json = Some(oid);
+            }
+            Some(_) => {}
+            None => {
+                self.newer_loro = None;
+                self.checked_store_json = None;
+            }
+        }
+        if replicas_changed {
+            self.replicas = replicas
+                .as_deref()
+                .map(|oid| parse_replicas(&bytes_of(oid)))
+                .unwrap_or_default();
+            self.replicas_blob = replicas;
+        }
+        for oid in unknown {
+            // The same blob may be several items'
+            if self.versions.contains_key(oid) {
+                continue;
+            }
+            let Some(bytes) = found.remove(oid) else {
+                return Err(TransportError::Git {
+                    command: "cat-file".into(),
+                    stderr: format!("{oid} missing"),
+                });
+            };
+            self.versions
+                .insert(oid.to_owned(), version_of_blob(&bytes));
+            self.versions_changed = true;
+            self.read.insert(oid.to_owned(), bytes);
+        }
+        Ok(())
     }
 
     fn cache_path(&self) -> PathBuf {
@@ -311,35 +365,7 @@ impl Transport for GitTransport {
             store_json,
             replicas,
         } = TreeListing::parse(&tree.stdout);
-        match store_json {
-            Some(oid) if self.checked_store_json.as_ref() != Some(&oid) => {
-                self.newer_loro = check_store_json(&self.cat_blob(&oid)?)?;
-                self.checked_store_json = Some(oid);
-            }
-            Some(_) => {}
-            None => {
-                self.newer_loro = None;
-                self.checked_store_json = None;
-            }
-        }
-        if replicas != self.replicas_blob {
-            self.replicas = match &replicas {
-                Some(oid) => parse_replicas(&self.cat_blob(oid)?),
-                None => BTreeMap::new(),
-            };
-            self.replicas_blob = replicas;
-        }
-
-        let unknown: Vec<&str> = blobs
-            .iter()
-            .map(|(_, oid)| oid.as_str())
-            .filter(|oid| !self.versions.contains_key(*oid))
-            .collect();
-        for (oid, bytes) in self.cat_blobs(&unknown)? {
-            self.versions.insert(oid.clone(), version_of_blob(&bytes));
-            self.versions_changed = true;
-            self.read.insert(oid, bytes);
-        }
+        self.read_tree_blobs(&blobs, store_json, replicas)?;
         // Blobs read before and still in the tree stay for a fetch; the rest go
         let live: std::collections::HashSet<&String> = blobs.iter().map(|(_, oid)| oid).collect();
         self.read.retain(|oid, _| live.contains(oid));
@@ -590,7 +616,8 @@ impl GitTransport {
         // Committed by sidedb, so a sync needs no git user; authored by the clone's git user when it has one, as its
         // writes to items are (without the email where the database is name-only), and by sidedb otherwise
         let (sidedb, sidedb_email) = DATA_COMMIT_IDENTITY;
-        let author = match clone_author(&*self.git, self.database.as_deref())? {
+        let config = GitConfig::read(&*self.git)?;
+        let author = match clone_author(&config, self.database.as_deref()) {
             Some(author) => identity(&author.name, author.email.as_deref().unwrap_or_default()),
             None => identity(sidedb, sidedb_email),
         };
@@ -631,12 +658,8 @@ impl GitTransport {
             });
         };
         let commit = commit.clone();
+        let blobs = blobs.to_vec();
         let _ = self.git(&["update-ref", "-d", &push_ref, &commit]);
-        // Our own blobs' versions, read from their headers here: the next list doesn't read them back
-        for ((_, document), oid) in pending.iter().zip(blobs) {
-            self.versions.insert(oid.clone(), version_of_blob(document));
-            self.versions_changed = true;
-        }
 
         // `--no-verify`: the clone's own hooks are for its branches; sidedb's data ref is internal to it
         let push = self.git.run(
@@ -673,6 +696,17 @@ impl GitTransport {
             .unwrap_or_else(|| ZERO_OID.to_owned());
         let _ = self.git(&["update-ref", &self.tracking_ref, &commit, &old]);
         self.remote_commit = Some(commit);
+        // What it pushed, as the tree now holds it, its versions read from the documents here and kept for the next
+        // transport on the clone (SDB-46): a blob's ID is its bytes' hash, so the version kept for it is that of the
+        // very bytes written, and the next list doesn't read them back. A cache that can't be written costs only that
+        // read; the push stands
+        for ((id, document), oid) in pending.iter().zip(blobs) {
+            let version = version_of_blob(document);
+            self.versions.insert(oid.clone(), version.clone());
+            self.listed.insert(*id, (oid, version));
+            self.versions_changed = true;
+        }
+        let _ = self.save_versions();
         Ok(())
     }
 }
@@ -773,16 +807,66 @@ fn database_ref(name: &str) -> String {
     format!("refs/sidedb/db/{name}")
 }
 
+/// The clone's git configuration as git resolves it (the clone's, the user's, the system's, includes followed), read
+/// whole by one `git config --list -z` (SDB-46): what a sync reads of it, in one process. Read anew for each sync and
+/// never kept past it, so a changed setting is seen at the next.
+#[derive(Debug, Default)]
+pub(crate) struct GitConfig {
+    /// Each entry in git's order, its key as git prints it: the section and the name in lower case, a subsection as
+    /// written.
+    entries: Vec<(String, String)>,
+}
+
+impl GitConfig {
+    pub(crate) fn read(git: &dyn Git) -> Result<Self, TransportError> {
+        let output = checked(git, &["config", "--list", "-z"], None, &[])?;
+        Ok(Self::parse(&output.stdout))
+    }
+
+    /// `git config --list -z`'s output: entries ended by NUL, each its key, a newline and its value; a key with no
+    /// value (a bare boolean) has no newline, and reads as empty.
+    fn parse(stdout: &[u8]) -> Self {
+        let entries = stdout
+            .split(|b| *b == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                let entry = String::from_utf8_lossy(entry);
+                match entry.split_once('\n') {
+                    Some((key, value)) => (key.to_owned(), value.to_owned()),
+                    None => (entry.into_owned(), String::new()),
+                }
+            })
+            .collect();
+        Self { entries }
+    }
+
+    /// The value of `key` (`section.name` or `section.subsection.name`, the section and the name in lower case), the
+    /// last one set winning, as `git config --get` reads it.
+    fn get(&self, key: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Whether the clone has a remote by this name: one with a setting of its own (`remote.<name>.*`), as `git remote`
+    /// lists them.
+    fn has_remote(&self, name: &str) -> bool {
+        self.entries.iter().any(|(key, _)| {
+            key.strip_prefix("remote.")
+                .and_then(|rest| rest.rsplit_once('.'))
+                .is_some_and(|(remote, _)| remote == name)
+        })
+    }
+}
+
 /// The remote the database `name` syncs with: `sidedb.<name>.remote` in git's configuration, `origin` without one.
-fn database_remote(git: &dyn Git, name: &str) -> Result<String, TransportError> {
-    let key = format!("sidedb.{name}.remote");
-    let output = checked(
-        git,
-        &["config", "--get", "--default", "origin", &key],
-        None,
-        &[],
-    )?;
-    Ok(text(&output))
+fn database_remote(config: &GitConfig, name: &str) -> String {
+    config
+        .get(&format!("sidedb.{name}.remote"))
+        .unwrap_or("origin")
+        .to_owned()
 }
 
 /// How the database `name` of a clone syncs with no application open (the `sidedb` command), as git's configuration
@@ -798,23 +882,20 @@ pub(crate) enum DatabaseSync {
 }
 
 impl DatabaseSync {
-    /// Reads the clone's configuration for the database `name`: the remote [`GitTransport::for_database`] picks, and
-    /// `sidedb.<name>.sync`, which is `manual` or anything else for the schedule.
-    pub(crate) fn of(git: Box<dyn Git>, name: &str) -> Result<Self, TransportError> {
-        let remote = database_remote(&*git, name)?;
-        let remotes = text(&checked(&*git, &["remote"], None, &[])?);
-        if !remotes.lines().any(|known| known == remote) && !remote.contains(['/', ':', '\\']) {
+    /// The database `name` as the clone's configuration says it syncs: the remote [`GitTransport::for_database`]
+    /// picks, and `sidedb.<name>.sync`, which is `manual` or anything else for the schedule.
+    pub(crate) fn of(
+        git: Box<dyn Git>,
+        config: &GitConfig,
+        name: &str,
+    ) -> Result<Self, TransportError> {
+        let remote = database_remote(config, name);
+        if !config.has_remote(&remote) && !remote.contains(['/', ':', '\\']) {
             return Ok(Self::NoRemote(remote));
         }
-        let key = format!("sidedb.{name}.sync");
-        let mode = text(&checked(
-            &*git,
-            &["config", "--get", "--default", "scheduled", &key],
-            None,
-            &[],
-        )?);
+        let manual = config.get(&format!("sidedb.{name}.sync")) == Some("manual");
         let transport = GitTransport::with_git(git, remote, database_ref(name))?.of_database(name);
-        Ok(if mode == "manual" {
+        Ok(if manual {
             Self::Manual(transport)
         } else {
             Self::Scheduled(transport)
@@ -825,37 +906,25 @@ impl DatabaseSync {
 /// Who the clone's writes to the database `name` are by (SDB-39): git's `user.name` and `user.email`, as git's
 /// configuration gives them (the clone's, the user's, the system's); the name alone when `sidedb.<name>.author` is
 /// `name-only`. `None` without a name, as git takes no author without one.
-pub(crate) fn database_author(git: &dyn Git, name: &str) -> Result<Option<Author>, TransportError> {
-    clone_author(git, Some(name))
+pub(crate) fn database_author(config: &GitConfig, name: &str) -> Option<Author> {
+    clone_author(config, Some(name))
 }
 
 /// The clone's git user, as [`database_author`] reads it for `database`; with no database, the name and email both.
-fn clone_author(git: &dyn Git, database: Option<&str>) -> Result<Option<Author>, TransportError> {
-    let read = |key: &str| -> Result<String, TransportError> {
-        Ok(text(&checked(
-            git,
-            &["config", "--get", "--default", "", key],
-            None,
-            &[],
-        )?))
-    };
-    let user = read("user.name")?;
-    if user.is_empty() {
-        return Ok(None);
-    }
+fn clone_author(config: &GitConfig, database: Option<&str>) -> Option<Author> {
+    let user = config.get("user.name").filter(|user| !user.is_empty())?;
     let author = Author::new(user);
     if let Some(name) = database
-        && read(&format!("sidedb.{name}.author"))? == "name-only"
+        && config.get(&format!("sidedb.{name}.author")) == Some("name-only")
     {
-        return Ok(Some(author));
+        return Some(author);
     }
-    Ok(Some(author.email(read("user.email")?)))
+    Some(author.email(config.get("user.email").unwrap_or_default()))
 }
 
 /// The databases the clone's `origin` shares, by name: its refs under `refs/sidedb/db/`. None without an `origin`.
 pub(crate) fn shared_databases(git: &dyn Git) -> Result<Vec<String>, TransportError> {
-    let remotes = text(&checked(git, &["remote"], None, &[])?);
-    if !remotes.lines().any(|known| known == "origin") {
+    if !GitConfig::read(git)?.has_remote("origin") {
         return Ok(Vec::new());
     }
     let listing = text(&checked(

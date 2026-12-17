@@ -125,13 +125,8 @@ fn listed(
         .map(|(p, o)| (p.as_str(), o.as_str()))
         .collect();
     git.expect(&ls_tree_args(C1), tree(&entries));
+    // store.json, the replicas file and the items, in one read
     git.expect(&["cat-file", "--batch"], Answer::Objects);
-    if replicas.is_some() {
-        git.expect(&["cat-file", "--batch"], Answer::Objects);
-    }
-    if !items.is_empty() {
-        git.expect(&["cat-file", "--batch"], Answer::Objects);
-    }
     t.list().unwrap();
     git.assert_done();
     (t, git)
@@ -146,23 +141,18 @@ fn record(replica: ReplicaId, merged_all: bool) -> ReplicaRecord {
     }
 }
 
-/// How a commit reads the clone's git user.
-const USER_NAME: [&str; 5] = ["config", "--get", "--default", "", "user.name"];
-
 /// How a push writes its commit: one fast-import.
 const FAST_IMPORT: [&str; 4] = ["fast-import", "--quiet", "--done", "--date-format=now"];
 
 /// The commands that write a commit, ending at `commit`, and drop the ref fast-import put it on.
 fn expect_commit(git: &ScriptedGit, commit: &str) {
     // The clone's git user: none here, so sidedb authors the commit
-    expect_commit_by(git, commit, &[("user.name", "\n")]);
+    expect_commit_by(git, commit, &[]);
 }
 
-/// [`expect_commit`], git's configuration answering each key's read with its text.
+/// [`expect_commit`], git's configuration holding these entries.
 fn expect_commit_by(git: &ScriptedGit, commit: &str, config: &[(&str, &str)]) {
-    for (key, answer) in config {
-        git.expect(&["config", "--get", "--default", "", key], prints(answer));
-    }
+    git.expect(&CONFIG_LIST, config_list(config));
     git.expect(&FAST_IMPORT, Answer::Imports(commit_static(commit)));
     git.expect(&["update-ref", "-d", ANY, commit], prints(""));
 }
@@ -293,22 +283,83 @@ fn a_store_is_kept_in_the_git_folder_under_a_hash_of_its_name() {
     ));
 }
 
+/// How a sync reads git's configuration: once, whole.
+const CONFIG_LIST: [&str; 3] = ["config", "--list", "-z"];
+
+/// `git config --list -z`'s output listing these entries, in order.
+fn config_bytes(entries: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (key, value) in entries {
+        out.extend(format!("{key}\n{value}\0").bytes());
+    }
+    out
+}
+
+fn config_list(entries: &[(&str, &str)]) -> Answer {
+    Answer::Prints(config_bytes(entries))
+}
+
+#[test]
+fn the_configuration_reads_as_git_config_get_would() {
+    let config = GitConfig::parse(
+        b"user.name\nAda\0core.bare\0user.name\nAda Lovelace\0remote.origin.url\n/srv/a.git\0\
+          remote.up.stream.fetch\n+refs/*\0sidedb.Tasks.remote\nbackup\0note.text\nline one\nline two\0",
+    );
+    // The last one set wins
+    assert_eq!(config.get("user.name"), Some("Ada Lovelace"));
+    // A bare key reads as empty; one never set, as none
+    assert_eq!(config.get("core.bare"), Some(""));
+    assert_eq!(config.get("user.email"), None);
+    // A subsection as written: another case is another key
+    assert_eq!(config.get("sidedb.Tasks.remote"), Some("backup"));
+    assert_eq!(config.get("sidedb.tasks.remote"), None);
+    // A value's own newlines are its own
+    assert_eq!(config.get("note.text"), Some("line one\nline two"));
+    // Remotes: those with a setting, a dotted name whole
+    assert!(config.has_remote("origin"));
+    assert!(config.has_remote("up.stream"));
+    for not in ["up", "stream", "Origin", ""] {
+        assert!(!config.has_remote(not), "{not}");
+    }
+    // Nothing set
+    let empty = GitConfig::parse(b"");
+    assert_eq!(empty.get("user.name"), None);
+    assert!(!empty.has_remote("origin"));
+}
+
+#[test]
+fn a_configuration_git_cant_read_fails_with_its_message() {
+    for answer in [
+        Answer::Fails("fatal: bad config line 1"),
+        Answer::Unstartable,
+    ] {
+        let git = ScriptedGit::default();
+        git.expect(&CONFIG_LIST, answer);
+        match GitConfig::read(&git) {
+            Err(TransportError::Git { command, stderr }) => {
+                assert_eq!(
+                    (command.as_str(), stderr.as_str()),
+                    ("config", "fatal: bad config line 1")
+                );
+            }
+            Err(TransportError::Io(_)) => {}
+            other => panic!("{other:?}"),
+        }
+        git.assert_done();
+    }
+}
+
 #[test]
 fn a_database_syncs_through_a_ref_named_after_it_with_the_remote_git_config_names() {
     let dir = GitDir::new();
-    // git prints the default, origin, when the configuration names none
-    for (configured, remote) in [("origin\n", "origin"), ("upstream\n", "upstream")] {
+    // origin when the configuration names none
+    for (entries, remote) in [
+        (&[][..], "origin"),
+        (&[("sidedb.tasks.remote", "upstream")][..], "upstream"),
+        (&[("sidedb.notes.remote", "upstream")][..], "origin"),
+    ] {
         let git = ScriptedGit::default();
-        git.expect(
-            &[
-                "config",
-                "--get",
-                "--default",
-                "origin",
-                "sidedb.tasks.remote",
-            ],
-            prints(configured),
-        );
+        git.expect(&CONFIG_LIST, config_list(entries));
         git.expect(&["check-ref-format", "refs/sidedb/db/tasks"], prints(""));
         git.expect(
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -327,31 +378,13 @@ fn a_database_syncs_through_a_ref_named_after_it_with_the_remote_git_config_name
     }
     // A configuration git can't read, and a name that makes no ref, fail with git's message
     let git = ScriptedGit::default();
-    git.expect(
-        &[
-            "config",
-            "--get",
-            "--default",
-            "origin",
-            "sidedb.tasks.remote",
-        ],
-        Answer::Fails("fatal: bad config line 1"),
-    );
+    git.expect(&CONFIG_LIST, Answer::Fails("fatal: bad config line 1"));
     assert!(matches!(
         GitTransport::for_database_with_git(Box::new(git), "tasks"),
         Err(TransportError::Git { command, stderr }) if command == "config" && stderr == "fatal: bad config line 1"
     ));
     let git = ScriptedGit::default();
-    git.expect(
-        &[
-            "config",
-            "--get",
-            "--default",
-            "origin",
-            "sidedb.a..b.remote",
-        ],
-        prints("origin\n"),
-    );
+    git.expect(&CONFIG_LIST, config_list(&[]));
     git.expect(
         &["check-ref-format", "refs/sidedb/db/a..b"],
         Answer::Fails("fatal: bad ref"),
@@ -365,45 +398,26 @@ fn a_database_syncs_through_a_ref_named_after_it_with_the_remote_git_config_name
 #[test]
 fn a_database_syncs_on_schedule_or_manually_as_git_config_says_and_never_without_its_remote() {
     let dir = GitDir::new();
-    let configure = |git: &ScriptedGit, remote: &str, remotes: &str| {
-        git.expect(
-            &[
-                "config",
-                "--get",
-                "--default",
-                "origin",
-                "sidedb.tasks.remote",
-            ],
-            prints(&format!("{remote}\n")),
-        );
-        git.expect(&["remote"], prints(remotes));
-    };
-    let sync_of = |remote: &str, remotes: &str, mode: &str| {
+    // The configuration as the caller read it, once: no git command for it here
+    let sync_of = |entries: &[(&str, &str)]| {
         let git = ScriptedGit::default();
-        configure(&git, remote, remotes);
-        git.expect(
-            &[
-                "config",
-                "--get",
-                "--default",
-                "scheduled",
-                "sidedb.tasks.sync",
-            ],
-            prints(mode),
-        );
         git.expect(&["check-ref-format", "refs/sidedb/db/tasks"], prints(""));
         git.expect(
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
             prints(&dir.0.display().to_string()),
         );
-        let sync = DatabaseSync::of(Box::new(git.clone()), "tasks").unwrap();
+        let config = GitConfig::parse(&config_bytes(entries));
+        let sync = DatabaseSync::of(Box::new(git.clone()), &config, "tasks").unwrap();
         git.assert_done();
         sync
     };
+    let origin = ("remote.origin.url", "/srv/repo.git");
     // Unset, or anything but manual, is the schedule
-    for mode in ["scheduled\n", "auto\n", "Manual\n"] {
-        let DatabaseSync::Scheduled(t) = sync_of("origin", "backup\norigin\n", mode) else {
-            panic!("{mode}");
+    for mode in [None, Some("auto"), Some("Manual"), Some("")] {
+        let mut entries = vec![("remote.backup.url", "/b.git"), origin];
+        entries.extend(mode.map(|mode| ("sidedb.tasks.sync", mode)));
+        let DatabaseSync::Scheduled(t) = sync_of(&entries) else {
+            panic!("{mode:?}");
         };
         assert_eq!(
             (
@@ -415,8 +429,17 @@ fn a_database_syncs_on_schedule_or_manually_as_git_config_says_and_never_without
         );
     }
     assert!(matches!(
-        sync_of("origin", "origin\n", "manual\n"),
+        sync_of(&[origin, ("sidedb.tasks.sync", "manual")]),
         DatabaseSync::Manual(t) if t.remote == "origin"
+    ));
+    // The last setting wins
+    assert!(matches!(
+        sync_of(&[
+            origin,
+            ("sidedb.tasks.sync", "manual"),
+            ("sidedb.tasks.sync", "scheduled")
+        ]),
+        DatabaseSync::Scheduled(_)
     ));
     // A URL or a path isn't among the remotes, and is one all the same
     for url in [
@@ -425,48 +448,45 @@ fn a_database_syncs_on_schedule_or_manually_as_git_config_says_and_never_without
         r"C:\repo",
     ] {
         assert!(matches!(
-            sync_of(url, "origin\n", "scheduled\n"),
+            sync_of(&[origin, ("sidedb.tasks.remote", url)]),
             DatabaseSync::Scheduled(t) if t.remote == url
         ));
     }
-    // A clone without that remote: nothing more is asked of git
-    for remotes in ["", "upstream\n", "origin-old\n"] {
+    // A clone without that remote: nothing is asked of git
+    for entries in [
+        &[][..],
+        &[("remote.upstream.url", "/u.git")][..],
+        &[("remote.origin-old.url", "/o.git")][..],
+    ] {
         let git = ScriptedGit::default();
-        configure(&git, "origin", remotes);
+        let config = GitConfig::parse(&config_bytes(entries));
         assert!(matches!(
-            DatabaseSync::of(Box::new(git.clone()), "tasks"),
+            DatabaseSync::of(Box::new(git.clone()), &config, "tasks"),
             Ok(DatabaseSync::NoRemote(remote)) if remote == "origin"
         ));
         git.assert_done();
     }
-    // git failing is git's error
-    let git = ScriptedGit::default();
-    git.expect(
-        &[
-            "config",
-            "--get",
-            "--default",
-            "origin",
-            "sidedb.tasks.remote",
-        ],
-        prints("origin\n"),
-    );
-    git.expect(&["remote"], Answer::Fails("fatal: not a git repository"));
-    assert!(matches!(
-        DatabaseSync::of(Box::new(git), "tasks"),
-        Err(TransportError::Git { command, .. }) if command == "remote"
-    ));
 }
 
 #[test]
 fn the_databases_origin_shares_are_its_refs_named_after_them() {
     // No origin: none, and no network
     let git = ScriptedGit::default();
-    git.expect(&["remote"], prints("upstream\n"));
+    git.expect(
+        &CONFIG_LIST,
+        config_list(&[("remote.upstream.url", "/u.git")]),
+    );
     assert_eq!(shared_databases(&git).unwrap(), Vec::<String>::new());
     git.assert_done();
-    let git = ScriptedGit::default();
-    git.expect(&["remote"], prints("origin\n"));
+    let with_origin = || {
+        let git = ScriptedGit::default();
+        git.expect(
+            &CONFIG_LIST,
+            config_list(&[("remote.origin.url", "/o.git")]),
+        );
+        git
+    };
+    let git = with_origin();
     git.expect(
         &["ls-remote", "--refs", "--", "origin", "refs/sidedb/db/*"],
         prints(&format!(
@@ -475,8 +495,7 @@ fn the_databases_origin_shares_are_its_refs_named_after_them() {
     );
     assert_eq!(shared_databases(&git).unwrap(), ["notes", "tasks"]);
     git.assert_done();
-    let git = ScriptedGit::default();
-    git.expect(&["remote"], prints("origin\n"));
+    let git = with_origin();
     git.expect(
         &["ls-remote", "--refs", "--", "origin", "refs/sidedb/db/*"],
         Answer::Fails("fatal: could not read from remote repository"),
@@ -485,75 +504,65 @@ fn the_databases_origin_shares_are_its_refs_named_after_them() {
         shared_databases(&git),
         Err(TransportError::Git { command, .. }) if command == "ls-remote"
     ));
+    // A configuration git can't read
+    let git = ScriptedGit::default();
+    git.expect(&CONFIG_LIST, Answer::Fails("fatal: bad config"));
+    assert!(matches!(
+        shared_databases(&git),
+        Err(TransportError::Git { command, .. }) if command == "config"
+    ));
 }
 
 #[test]
 fn a_databases_author_is_the_clones_git_user() {
-    let config = |key: &str| ["config", "--get", "--default", "", key].map(str::to_owned);
-    let run = |answers: &[(&str, Answer)]| {
-        let git = ScriptedGit::default();
-        for (key, answer) in answers {
-            let args = config(key);
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            git.expect(
-                &args,
-                match answer {
-                    Answer::Prints(out) => Answer::Prints(out.clone()),
-                    Answer::Fails(err) => Answer::Fails(err),
-                    _ => unreachable!(),
-                },
-            );
-        }
-        let got = database_author(&git, "tasks");
-        git.assert_done();
-        got
+    type Case<'a> = (&'a [(&'a str, &'a str)], Option<Author>);
+    let author = |entries: &[(&str, &str)]| {
+        database_author(&GitConfig::parse(&config_bytes(entries)), "tasks")
     };
-    // A name and an email
-    assert_eq!(
-        run(&[
-            ("user.name", prints("Ada Lovelace\n")),
-            ("sidedb.tasks.author", prints("\n")),
-            ("user.email", prints("ada@example.com\n")),
-        ])
-        .unwrap(),
-        Some(Author::new("Ada Lovelace").email("ada@example.com"))
-    );
-    // No email: the name alone
-    assert_eq!(
-        run(&[
-            ("user.name", prints("Ada\n")),
-            ("sidedb.tasks.author", prints("")),
-            ("user.email", prints("")),
-        ])
-        .unwrap(),
-        Some(Author::new("Ada"))
-    );
-    // Name only, as the database's config says: the email isn't read
-    assert_eq!(
-        run(&[
-            ("user.name", prints("Ada\n")),
-            ("sidedb.tasks.author", prints("name-only\n")),
-        ])
-        .unwrap(),
-        Some(Author::new("Ada"))
-    );
-    // Another value: the email too
-    assert_eq!(
-        run(&[
-            ("user.name", prints("Ada\n")),
-            ("sidedb.tasks.author", prints("full\n")),
-            ("user.email", prints("ada@example.com\n")),
-        ])
-        .unwrap(),
-        Some(Author::new("Ada").email("ada@example.com"))
-    );
-    // No user: no author
-    assert_eq!(run(&[("user.name", prints("\n"))]).unwrap(), None);
-    // Git fails
-    assert!(matches!(
-        run(&[("user.name", Answer::Fails("fatal: bad config"))]),
-        Err(TransportError::Git { command, .. }) if command == "config"
-    ));
+    let cases: [Case; 7] = [
+        // A name and an email
+        (
+            &[
+                ("user.name", "Ada Lovelace"),
+                ("user.email", "ada@example.com"),
+            ],
+            Some(Author::new("Ada Lovelace").email("ada@example.com")),
+        ),
+        // No email: the name alone
+        (&[("user.name", "Ada")], Some(Author::new("Ada"))),
+        (
+            &[("user.name", "Ada"), ("user.email", "")],
+            Some(Author::new("Ada")),
+        ),
+        // Name only, as the database's config says
+        (
+            &[
+                ("user.name", "Ada"),
+                ("user.email", "ada@example.com"),
+                ("sidedb.tasks.author", "name-only"),
+            ],
+            Some(Author::new("Ada")),
+        ),
+        // Another database's setting, or another value: the email too
+        (
+            &[
+                ("user.name", "Ada"),
+                ("user.email", "ada@example.com"),
+                ("sidedb.notes.author", "name-only"),
+                ("sidedb.tasks.author", "full"),
+            ],
+            Some(Author::new("Ada").email("ada@example.com")),
+        ),
+        // No user, or an empty one: no author
+        (&[("user.email", "ada@example.com")], None),
+        (
+            &[("user.name", ""), ("user.email", "ada@example.com")],
+            None,
+        ),
+    ];
+    for (entries, want) in cases {
+        assert_eq!(author(entries), want, "{entries:?}");
+    }
 }
 
 #[test]
@@ -692,10 +701,14 @@ fn a_damaged_version_cache_is_read_past_and_its_blobs_read_again() {
         &ls_tree_args(C1),
         tree(&[("store.json", &json), (&path, &blob)]),
     );
-    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    // store.json and the blob read again, in one read
     git.expect(&["cat-file", "--batch"], Answer::Objects);
     t.list().unwrap();
     git.assert_done();
+    assert_eq!(
+        git.last("cat-file").input.unwrap(),
+        format!("{json}\n{blob}\n").into_bytes()
+    );
 }
 
 #[test]
@@ -1056,30 +1069,27 @@ fn a_commit_is_authored_by_the_clones_git_user_as_its_database_says() {
         // A ref of its own: the name and the email
         (
             None,
-            &[("user.name", "Ada\n"), ("user.email", "ada@example.com\n")],
+            &[("user.name", "Ada"), ("user.email", "ada@example.com")],
             ("Ada", "ada@example.com"),
         ),
         // A name with no email
-        (
-            None,
-            &[("user.name", "Ada\n"), ("user.email", "\n")],
-            ("Ada", ""),
-        ),
+        (None, &[("user.name", "Ada")], ("Ada", "")),
         // A database's, as its setting says: the email too, or the name alone
         (
             Some("tasks"),
             &[
-                ("user.name", "Ada\n"),
-                ("sidedb.tasks.author", "\n"),
-                ("user.email", "ada@example.com\n"),
+                ("user.name", "Ada"),
+                ("sidedb.tasks.author", ""),
+                ("user.email", "ada@example.com"),
             ],
             ("Ada", "ada@example.com"),
         ),
         (
             Some("tasks"),
             &[
-                ("user.name", "Ada\n"),
-                ("sidedb.tasks.author", "name-only\n"),
+                ("user.name", "Ada"),
+                ("user.email", "ada@example.com"),
+                ("sidedb.tasks.author", "name-only"),
             ],
             ("Ada", ""),
         ),
@@ -1200,7 +1210,7 @@ fn a_fast_import_that_answers_too_few_or_too_many_ids_fails_the_finish() {
         let doc = document(1, 1);
         t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
             .unwrap();
-        git.expect(&USER_NAME, prints("\n"));
+        git.expect(&CONFIG_LIST, config_list(&[]));
         git.expect(&FAST_IMPORT, prints(answer));
         let finished = t.finish(&record(ReplicaId::generate(), true));
         let Err(TransportError::Git { command, stderr }) = finished else {
@@ -1218,13 +1228,80 @@ fn a_fast_import_that_answers_too_few_or_too_many_ids_fails_the_finish() {
 }
 
 #[test]
+fn a_push_keeps_what_it_wrote_so_the_next_transport_doesnt_read_it_back() {
+    let dir = GitDir::new();
+    let (mut t, git) = listed(&dir, &[], None);
+    let (a, b) = (ItemId::generate(), ItemId::generate());
+    let (doc_a, doc_b) = (document(1, 2), document(2, 3));
+    t.store(a, &doc_a, &version_of_blob(&doc_a), None).unwrap();
+    t.store(b, &doc_b, &version_of_blob(&doc_b), None).unwrap();
+    expect_commit(&git, C2);
+    expect_push(&git, C2, prints(""));
+    git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+    t.finish(&record(ReplicaId::generate(), true)).unwrap();
+    git.assert_done();
+    drop(t);
+
+    // The next sync's transport, as an application or the sidedb command opens one per sync: of the pushed tree, it
+    // reads store.json and the replicas file, never the documents it wrote
+    let git = ScriptedGit::default();
+    let mut t = open(&git, &dir);
+    expect_list(&git, &t, Some(C2), Some(C2));
+    let json = git.object(&store_json(LORO_VERSION));
+    let replicas = git.object(b"");
+    let (oid_a, oid_b) = (oid(&doc_a), oid(&doc_b));
+    git.expect(
+        &ls_tree_args(C2),
+        tree(&[
+            ("store.json", &json),
+            ("replicas", &replicas),
+            (&path_of_item(a), &oid_a),
+            (&path_of_item(b), &oid_b),
+        ]),
+    );
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    let items = t.list().unwrap();
+    git.assert_done();
+    assert_eq!(
+        git.last("cat-file").input.unwrap(),
+        format!("{json}\n{replicas}\n").into_bytes()
+    );
+    let versions: Vec<_> = items.into_iter().map(|i| (i.id, i.version)).collect();
+    let mut want = vec![(a, version_of_blob(&doc_a)), (b, version_of_blob(&doc_b))];
+    want.sort_by_key(|(id, _)| *id);
+    assert_eq!(versions, want);
+}
+
+#[test]
+fn a_version_cache_that_cant_be_written_after_a_push_leaves_the_push_standing() {
+    let dir = GitDir::new();
+    let (mut t, git) = listed(&dir, &[], None);
+    // Where the cache goes, a folder
+    std::fs::create_dir_all(t.cache_path()).unwrap();
+    let doc = document(1, 1);
+    t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
+        .unwrap();
+    expect_commit(&git, C2);
+    expect_push(&git, C2, prints(""));
+    git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+    assert_eq!(
+        t.finish(&record(ReplicaId::generate(), true)).unwrap(),
+        NO_REPLICA
+    );
+    git.assert_done();
+    assert_eq!(t.last_commit().as_deref(), Some(C2));
+    // Known in memory all the same
+    assert_eq!(t.versions[&oid(&doc)], version_of_blob(&doc));
+}
+
+#[test]
 fn a_push_ref_that_cant_be_dropped_doesnt_stop_the_push() {
     let dir = GitDir::new();
     let (mut t, git) = listed(&dir, &[], None);
     let doc = document(1, 1);
     t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
         .unwrap();
-    git.expect(&USER_NAME, prints("\n"));
+    git.expect(&CONFIG_LIST, config_list(&[]));
     git.expect(&FAST_IMPORT, Answer::Imports(C2));
     git.expect(
         &["update-ref", "-d", ANY, C2],
@@ -1241,7 +1318,7 @@ fn a_push_ref_that_cant_be_dropped_doesnt_stop_the_push() {
 fn each_git_command_failing_while_committing_fails_the_finish_and_pushes_nothing() {
     // fast-import failing mid-stream (a full disk, a parent it lacks) writes no ref: nothing to drop
     let steps: [(&[&str], Answer); 2] = [
-        (&USER_NAME, prints("\n")),
+        (&CONFIG_LIST, config_list(&[])),
         (&FAST_IMPORT, Answer::Imports(C2)),
     ];
     for failing in 0..steps.len() {
@@ -1267,7 +1344,7 @@ fn each_git_command_failing_while_committing_fails_the_finish_and_pushes_nothing
     // git that doesn't start
     let dir = GitDir::new();
     let (mut t, git) = listed(&dir, &[], None);
-    git.expect(&USER_NAME, prints("\n"));
+    git.expect(&CONFIG_LIST, config_list(&[]));
     git.expect(&FAST_IMPORT, Answer::Unstartable);
     let doc = document(1, 1);
     t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
@@ -1281,28 +1358,93 @@ fn each_git_command_failing_while_committing_fails_the_finish_and_pushes_nothing
 
 #[test]
 fn an_unreadable_replicas_file_or_blob_fails_the_list() {
-    for replicas_read_fails in [true, false] {
-        let dir = GitDir::new();
-        let git = ScriptedGit::default();
-        let mut t = open(&git, &dir);
-        expect_list(&git, &t, Some(C1), None);
-        let replicas = git.object(b"");
-        let blob = git.object(&document(1, 1));
-        let path = path_of_item(ItemId::generate());
-        git.expect(
-            &ls_tree_args(C1),
-            tree(&[("replicas", &replicas), (&path, &blob)]),
-        );
-        if !replicas_read_fails {
-            git.expect(&["cat-file", "--batch"], Answer::Objects);
-        }
-        git.expect(&["cat-file", "--batch"], Answer::Fails("fatal: bad object"));
-        assert!(matches!(
-            t.list(),
-            Err(TransportError::Git { command, .. }) if command == "cat-file"
-        ));
-        git.assert_done();
-    }
+    // The replicas file and the item's blob are read together: git failing fails the list, and nothing is kept
+    let dir = GitDir::new();
+    let git = ScriptedGit::default();
+    let mut t = open(&git, &dir);
+    expect_list(&git, &t, Some(C1), None);
+    let replicas = git.object(b"");
+    let blob = git.object(&document(1, 1));
+    let path = path_of_item(ItemId::generate());
+    git.expect(
+        &ls_tree_args(C1),
+        tree(&[("replicas", &replicas), (&path, &blob)]),
+    );
+    git.expect(&["cat-file", "--batch"], Answer::Fails("fatal: bad object"));
+    assert!(matches!(
+        t.list(),
+        Err(TransportError::Git { command, .. }) if command == "cat-file"
+    ));
+    git.assert_done();
+    assert_eq!(
+        git.last("cat-file").input.unwrap(),
+        format!("{replicas}\n{blob}\n").into_bytes()
+    );
+    assert_eq!((t.replicas_blob, t.versions.len()), (None, 0));
+}
+
+#[test]
+fn an_items_blob_git_lacks_fails_the_list_and_one_blob_of_two_items_is_read_once() {
+    let dir = GitDir::new();
+    let git = ScriptedGit::default();
+    let mut t = open(&git, &dir);
+    expect_list(&git, &t, Some(C1), None);
+    let blob = git.object(&document(1, 1));
+    let (a, b) = (ItemId::generate(), ItemId::generate());
+    // Two items holding the same bytes, and one whose blob the clone lacks
+    let lacking = "cd".repeat(20);
+    git.expect(
+        &ls_tree_args(C1),
+        tree(&[
+            (&path_of_item(a), &blob),
+            (&path_of_item(b), &blob),
+            (&path_of_item(ItemId::generate()), &lacking),
+        ]),
+    );
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    assert!(matches!(
+        t.list(),
+        Err(TransportError::Git { command, stderr }) if command == "cat-file" && stderr == format!("{lacking} missing")
+    ));
+    git.assert_done();
+    assert_eq!(
+        git.last("cat-file").input.unwrap(),
+        format!("{blob}\n{blob}\n{lacking}\n").into_bytes()
+    );
+    // Without it, both list with the blob's version
+    let git = ScriptedGit::default();
+    let mut t = open(&git, &dir);
+    expect_list(&git, &t, Some(C2), None);
+    let blob = git.object(&document(1, 1));
+    git.expect(
+        &ls_tree_args(C2),
+        tree(&[(&path_of_item(a), &blob), (&path_of_item(b), &blob)]),
+    );
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    let versions: Vec<_> = t.list().unwrap().into_iter().map(|i| i.version).collect();
+    let version = version_of_blob(&document(1, 1));
+    assert_eq!(versions, [version.clone(), version]);
+    git.assert_done();
+}
+
+#[test]
+fn a_store_json_or_replicas_file_git_lacks_reads_as_empty() {
+    // As each read alone did before the shared read: this sidedb's store, and no replicas
+    let dir = GitDir::new();
+    let git = ScriptedGit::default();
+    let mut t = open(&git, &dir);
+    expect_list(&git, &t, Some(C1), None);
+    let lacking = "ab".repeat(20);
+    git.expect(
+        &ls_tree_args(C1),
+        tree(&[("store.json", &lacking), ("replicas", &lacking)]),
+    );
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    assert_eq!(t.list().unwrap().len(), 0);
+    git.assert_done();
+    assert_eq!(t.newer_loro, None);
+    assert_eq!(t.replicas.len(), 0);
+    assert_eq!(t.replicas_blob.as_deref(), Some(lacking.as_str()));
 }
 
 #[test]

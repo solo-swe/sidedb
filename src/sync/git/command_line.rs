@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-use super::{Git, GitOutput, GitRepository, GitTransport, RefSource};
+use super::{Git, GitConfig, GitOutput, GitRepository, GitTransport, RefSource};
 use crate::sync::TransportError;
 
 /// The commands that reach the remote, where ssh may run.
@@ -178,10 +178,12 @@ impl crate::Store {
         let git = GitCommandLine::new(repo);
         let folder = super::store_folder(&git, name)?;
         let store = Self::open_named(&folder, name, schema)?;
-        Ok(match super::database_author(&git, name)? {
-            Some(author) => store.with_author(author),
-            None => store,
-        })
+        Ok(
+            match super::database_author(&GitConfig::read(&git)?, name) {
+                Some(author) => store.with_author(author),
+                None => store,
+            },
+        )
     }
 
     /// Opens the database `name` of the clone at `repo` to read it, without its application's schema, as
@@ -229,7 +231,8 @@ impl crate::Store {
     pub fn delete_in_repository(repo: impl Into<PathBuf>, name: &str) -> crate::Result<usize> {
         let git = GitCommandLine::new(repo);
         let folder = super::store_folder(&git, name)?;
-        crate::store::delete_in(&folder, name, super::database_author(&git, name)?.as_ref())
+        let author = super::database_author(&GitConfig::read(&git)?, name);
+        crate::store::delete_in(&folder, name, author.as_ref())
     }
 
     /// Restores the database `name` of the clone at `repo`: its latest deletion is undone, and its items come back
@@ -243,7 +246,8 @@ impl crate::Store {
     pub fn restore_in_repository(repo: impl Into<PathBuf>, name: &str) -> crate::Result<usize> {
         let git = GitCommandLine::new(repo);
         let folder = super::store_folder(&git, name)?;
-        crate::store::restore_in(&folder, name, super::database_author(&git, name)?.as_ref())
+        let author = super::database_author(&GitConfig::read(&git)?, name);
+        crate::store::restore_in(&folder, name, author.as_ref())
     }
 
     /// Adds a version to the schema of the database `name` of the clone at `repo` (ADR-004), as
@@ -262,7 +266,7 @@ impl crate::Store {
     ) -> crate::Result<crate::VersionId> {
         let git = GitCommandLine::new(repo);
         let folder = super::store_folder(&git, name)?;
-        let author = super::database_author(&git, name)?;
+        let author = super::database_author(&GitConfig::read(&git)?, name);
         crate::store::set_schema_in(&folder, name, change, author.as_ref())
     }
 
@@ -283,9 +287,10 @@ impl crate::Store {
         let repo = repo.into();
         let git = GitCommandLine::new(repo.clone());
         let folder = super::store_folder(&git, name)?;
-        let author = super::database_author(&git, name)?;
+        let config = GitConfig::read(&git)?;
+        let author = super::database_author(&config, name);
         let mut transport =
-            match super::DatabaseSync::of(Box::new(GitCommandLine::new(repo)), name)? {
+            match super::DatabaseSync::of(Box::new(GitCommandLine::new(repo)), &config, name)? {
                 super::DatabaseSync::Scheduled(transport)
                 | super::DatabaseSync::Manual(transport) => transport,
                 super::DatabaseSync::NoRemote(remote) => {
@@ -314,9 +319,10 @@ impl crate::Store {
         let repo = repo.into();
         let git = GitCommandLine::new(repo.clone());
         let folder = super::store_folder(&git, name)?;
-        match super::DatabaseSync::of(Box::new(GitCommandLine::new(repo)), name)? {
+        let config = GitConfig::read(&git)?;
+        match super::DatabaseSync::of(Box::new(GitCommandLine::new(repo)), &config, name)? {
             super::DatabaseSync::Scheduled(transport) => {
-                let author = super::database_author(&git, name)?;
+                let author = super::database_author(&config, name);
                 crate::store::sync_if_due(&folder, name, author.as_ref(), transport).map(Some)
             }
             super::DatabaseSync::Manual(_) | super::DatabaseSync::NoRemote(_) => Ok(None),
@@ -335,12 +341,15 @@ impl crate::Store {
         name: &str,
     ) -> crate::Result<crate::DatabaseSyncStatus> {
         let repo = repo.into();
-        let folder = super::store_folder(&GitCommandLine::new(repo.clone()), name)?;
-        let schedule = match super::DatabaseSync::of(Box::new(GitCommandLine::new(repo)), name)? {
-            super::DatabaseSync::Scheduled(_) => crate::SyncSchedule::WhenDue,
-            super::DatabaseSync::Manual(_) => crate::SyncSchedule::WhenAsked,
-            super::DatabaseSync::NoRemote(_) => crate::SyncSchedule::Never,
-        };
+        let git = GitCommandLine::new(repo.clone());
+        let folder = super::store_folder(&git, name)?;
+        let config = GitConfig::read(&git)?;
+        let schedule =
+            match super::DatabaseSync::of(Box::new(GitCommandLine::new(repo)), &config, name)? {
+                super::DatabaseSync::Scheduled(_) => crate::SyncSchedule::WhenDue,
+                super::DatabaseSync::Manual(_) => crate::SyncSchedule::WhenAsked,
+                super::DatabaseSync::NoRemote(_) => crate::SyncSchedule::Never,
+            };
         crate::store::sync_status_in(&folder, name, schedule)
     }
 

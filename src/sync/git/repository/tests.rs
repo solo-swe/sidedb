@@ -269,16 +269,11 @@ fn the_copies_read_are_where_a_transport_syncing_with_the_remote_keeps_them() {
 
 #[test]
 fn a_database_is_found_by_name_in_the_last_sync_with_its_configured_remote() {
+    // Another remote for another database: this one's is origin
     let git = ScriptedGit::default();
     git.expect(
-        &[
-            "config",
-            "--get",
-            "--default",
-            "origin",
-            "sidedb.tasks.remote",
-        ],
-        prints("origin\n"),
+        &["config", "--list", "-z"],
+        prints("sidedb.notes.remote\nbackup\0"),
     );
     let repo = GitRepository::last_sync_of_with_git(Box::new(git.clone()), "tasks").unwrap();
     assert_eq!(repo.source(), &RefSource::LastSync("origin".into()));
@@ -310,16 +305,18 @@ fn a_database_is_found_by_name_in_the_last_sync_with_its_configured_remote() {
     // A configuration git can't read fails
     let git = ScriptedGit::default();
     git.expect(
-        &[
-            "config",
-            "--get",
-            "--default",
-            "origin",
-            "sidedb.tasks.remote",
-        ],
+        &["config", "--list", "-z"],
         Answer::Fails("fatal: bad config"),
     );
     assert!(GitRepository::last_sync_of_with_git(Box::new(git), "tasks").is_err());
+    // The remote the configuration names
+    let git = ScriptedGit::default();
+    git.expect(
+        &["config", "--list", "-z"],
+        prints("sidedb.tasks.remote\nbackup\0"),
+    );
+    let repo = GitRepository::last_sync_of_with_git(Box::new(git), "tasks").unwrap();
+    assert_eq!(repo.source(), &RefSource::LastSync("backup".into()));
 }
 
 #[test]

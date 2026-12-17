@@ -351,6 +351,12 @@ fails (offline, rejected) leaves the replica as it was, and the next one picks u
   - `git ls-tree` lists the fetched tree's blob IDs. Each blob's version is read from its header once and cached by
     blob ID in the clone's git folder, so a listing reads only the blobs that changed since: this is the tree diff, done
     by blob ID, so it needs no last merged commit. The store then imports the items whose versions it lacks (§3.1).
+    A push adds its own blobs' versions to that cache (SDB-46): the next sync, with a transport of its own as an
+    application or the `sidedb` command opens one, reads none of what this replica wrote back. `store.json`, the
+    replicas file and the blobs not cached are read by one `git cat-file --batch`.
+  - Git's configuration (the database's remote, its schedule, its author setting, the git user) is read whole, once
+    a sync and once a commit, by `git config --list -z`, not one `git config --get` a key; a remote is one with a
+    setting, `remote.<name>.*`, as `git remote` lists them.
 - **Pushing** (S10 built it simpler than first planned):
   - The changed items' snapshots, `store.json`, the replicas file and the commit are written by one `git fast-import`
     (SDB-42), fed from memory: no temporary file, and one pack (below git's `fastimport.unpackLimit`, 100 objects by
@@ -1153,6 +1159,11 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   a folder under the clone's git folder named by a hash. A remote with very many such refs makes that many stores; a
   person runs this command, and sees a line for each. The remote and the schedule come from the clone's own git
   configuration (`sidedb.<name>.remote`, `sidedb.<name>.sync`), which only its user writes.
+- **The versions a push keeps** (SDB-46, §3.2): a blob ID is the hash of the blob's bytes, so the version this
+  replica read from a document's header before pushing it is the version of the blob with that ID, wherever it is
+  fetched from: no remote can put other bytes under it. The cache is in the clone's git folder, the user's own, as
+  the versions a listing reads are. An item blob the fetched tree names that git can't give (a damaged clone) fails
+  the sync; before SDB-46 it stopped the process.
 - **A database's history** (SDB-32, §4.5): `git log`'s commits are the remote's, and anyone who can push wrote them.
   Their author, email and message are read as data, each field cut at its NUL. `sidedb log` prints them with control
   characters escaped, so a message can't drive the terminal. A past commit's blobs get a sync's checks, in

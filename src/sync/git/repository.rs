@@ -158,7 +158,7 @@ impl GitRepository {
         git: Box<dyn Git>,
         name: &str,
     ) -> Result<Self, TransportError> {
-        let remote = super::database_remote(&*git, name)?;
+        let remote = super::database_remote(&super::GitConfig::read(&*git)?, name);
         Ok(Self::with_git(git, RefSource::LastSync(remote)))
     }
 
