@@ -31,9 +31,11 @@ crate whose version is on crates.io already. A fix that changes the code needs a
 Done by the maintainer, on GitHub and crates.io:
 
 1. **The `release` environment** (the repository's *Settings*, *Environments*): with the maintainer as required
-   reviewer, and its deployment tags limited to `v*`.
+   reviewer, and one deployment rule, of ref type **Tag**, pattern `v*` (*Deployment branches and tags*, *Selected
+   branches and tags*). A rule of ref type *Branch* doesn't match a tag: the publish job is then refused ("not allowed
+   to deploy to release due to environment protection rules"), before it reaches crates.io.
 2. **A trusted publisher for each crate** (on crates.io, the crate's *Settings*, *Trusted Publishing*, *Add*, GitHub):
    owner `solo-swe`, repository `sidedb`, workflow `release.yml`, environment `release`.
 
-crates.io adds a trusted publisher only to a crate that already exists, published once with an API token. `sidedb`
-exists (0.0.0, a placeholder). `sidedb-cli` needs that first publish by hand before step 2.
+crates.io adds a trusted publisher only to a crate that already exists, published once with an API token. Both crates
+exist (0.0.0 placeholders, then 0.1.0 from this workflow).
