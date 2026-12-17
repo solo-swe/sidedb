@@ -88,11 +88,25 @@
             "01a281ff-8713-721b-a242-81f897273c46"
           ]
         }
+      },
+      {
+        "id": "0.2",
+        "state": "active",
+        "goal": "sidedb 0.2: what atm's spike asked for (a fast sync on Windows, cheaper derivation, event groups, undo and aggregates), and git never opens a window or waits on a prompt",
+        "release": "0.2",
+        "due": "2026-12-18",
+        "start": "2026-12-17T20:14:24Z"
       }
     ],
     "workflow": {
       "type": "direct"
-    }
+    },
+    "releases": [
+      {
+        "id": "0.2",
+        "state": "planned"
+      }
+    ]
   },
   "tasks": [
     {
@@ -3168,10 +3182,17 @@
         "docs/design.md"
       ],
       "created_at": "2026-12-17T08:41:38Z",
-      "updated_at": "2026-12-17T08:41:38Z",
+      "updated_at": "2026-12-17T20:14:23Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
-      "number": 40
+      "number": 40,
+      "sprint_history": [
+        {
+          "sprint": "0.2",
+          "from": "2026-12-17T20:14:23Z"
+        }
+      ],
+      "sprint": "0.2"
     },
     {
       "id": "01a2832f-c54e-7306-97fb-49e2d9a25dfb",
@@ -3188,10 +3209,17 @@
         "RELEASING.md"
       ],
       "created_at": "2026-12-17T08:47:55Z",
-      "updated_at": "2026-12-17T08:47:55Z",
+      "updated_at": "2026-12-17T20:14:23Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
-      "number": 41
+      "number": 41,
+      "sprint_history": [
+        {
+          "sprint": "0.2",
+          "from": "2026-12-17T20:14:23Z"
+        }
+      ],
+      "sprint": "0.2"
     },
     {
       "id": "01a28592-6a23-7671-9cd8-30a1739dd96c",
@@ -3212,13 +3240,20 @@
         "benches/sync.rs"
       ],
       "created_at": "2026-12-17T19:54:54Z",
-      "updated_at": "2026-12-17T19:54:54Z",
+      "updated_at": "2026-12-17T20:14:23Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 42,
       "from": [
         "IN-1"
-      ]
+      ],
+      "sprint_history": [
+        {
+          "sprint": "0.2",
+          "from": "2026-12-17T20:14:23Z"
+        }
+      ],
+      "sprint": "0.2"
     },
     {
       "id": "01a28592-6a23-7671-9cd8-30a27eba34c6",
@@ -3241,13 +3276,20 @@
         "benches/index.rs"
       ],
       "created_at": "2026-12-17T19:54:54Z",
-      "updated_at": "2026-12-17T19:54:54Z",
+      "updated_at": "2026-12-17T20:14:23Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 43,
       "from": [
         "IN-4"
-      ]
+      ],
+      "sprint_history": [
+        {
+          "sprint": "0.2",
+          "from": "2026-12-17T20:14:23Z"
+        }
+      ],
+      "sprint": "0.2"
     },
     {
       "id": "01a28592-6a23-7671-9cd8-30a3c325bb51",
@@ -3270,13 +3312,20 @@
         "src/expression.rs"
       ],
       "created_at": "2026-12-17T19:54:54Z",
-      "updated_at": "2026-12-17T19:54:54Z",
+      "updated_at": "2026-12-17T20:14:23Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 44,
       "from": [
         "IN-4"
-      ]
+      ],
+      "sprint_history": [
+        {
+          "sprint": "0.2",
+          "from": "2026-12-17T20:14:23Z"
+        }
+      ],
+      "sprint": "0.2"
     },
     {
       "id": "01a28592-6a23-7671-9cd8-30a4278667b8",
@@ -3297,10 +3346,17 @@
         "tests/git_transport.rs"
       ],
       "created_at": "2026-12-17T19:54:54Z",
-      "updated_at": "2026-12-17T19:54:54Z",
+      "updated_at": "2026-12-17T20:14:23Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
-      "number": 45
+      "number": 45,
+      "sprint_history": [
+        {
+          "sprint": "0.2",
+          "from": "2026-12-17T20:14:23Z"
+        }
+      ],
+      "sprint": "0.2"
     },
     {
       "id": "01a28596-af8d-74ee-92fa-a3db3a145eec",
@@ -3322,13 +3378,20 @@
         "benches/sync.rs"
       ],
       "created_at": "2026-12-17T19:59:34Z",
-      "updated_at": "2026-12-17T19:59:34Z",
+      "updated_at": "2026-12-17T20:14:23Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 46,
       "from": [
         "IN-2"
-      ]
+      ],
+      "sprint_history": [
+        {
+          "sprint": "0.2",
+          "from": "2026-12-17T20:14:23Z"
+        }
+      ],
+      "sprint": "0.2"
     },
     {
       "id": "01a285a0-d362-711a-9c7d-38166dd90dcd",
@@ -3358,13 +3421,20 @@
         "benches/index.rs"
       ],
       "created_at": "2026-12-17T20:10:39Z",
-      "updated_at": "2026-12-17T20:10:39Z",
+      "updated_at": "2026-12-17T20:14:23Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 47,
       "from": [
         "IN-6"
-      ]
+      ],
+      "sprint_history": [
+        {
+          "sprint": "0.2",
+          "from": "2026-12-17T20:14:23Z"
+        }
+      ],
+      "sprint": "0.2"
     },
     {
       "id": "01a285a1-a608-751a-bdd8-f36a1685c957",
@@ -3385,14 +3455,21 @@
         "docs/design.md"
       ],
       "created_at": "2026-12-17T20:11:33Z",
-      "updated_at": "2026-12-17T20:11:33Z",
+      "updated_at": "2026-12-17T20:14:23Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "with": "user",
       "number": 48,
       "from": [
         "IN-3"
-      ]
+      ],
+      "sprint_history": [
+        {
+          "sprint": "0.2",
+          "from": "2026-12-17T20:14:23Z"
+        }
+      ],
+      "sprint": "0.2"
     },
     {
       "id": "01a285a1-a608-751a-bdd8-f36b4e5bd254",
@@ -3417,13 +3494,20 @@
         "src/lib.rs"
       ],
       "created_at": "2026-12-17T20:11:33Z",
-      "updated_at": "2026-12-17T20:11:33Z",
+      "updated_at": "2026-12-17T20:14:23Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 49,
       "from": [
         "IN-3"
-      ]
+      ],
+      "sprint_history": [
+        {
+          "sprint": "0.2",
+          "from": "2026-12-17T20:14:23Z"
+        }
+      ],
+      "sprint": "0.2"
     },
     {
       "id": "01a285a1-a608-751a-bdd8-f36cfeabb603",
@@ -3446,14 +3530,21 @@
         "docs/SideDBDerivedDataGuide.md"
       ],
       "created_at": "2026-12-17T20:11:33Z",
-      "updated_at": "2026-12-17T20:11:33Z",
+      "updated_at": "2026-12-17T20:14:23Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "with": "user",
       "number": 50,
       "from": [
         "IN-5"
-      ]
+      ],
+      "sprint_history": [
+        {
+          "sprint": "0.2",
+          "from": "2026-12-17T20:14:23Z"
+        }
+      ],
+      "sprint": "0.2"
     },
     {
       "id": "01a285a1-a608-751a-bdd8-f36ddf1009e7",
@@ -3482,13 +3573,20 @@
         "benches/index.rs"
       ],
       "created_at": "2026-12-17T20:11:33Z",
-      "updated_at": "2026-12-17T20:11:33Z",
+      "updated_at": "2026-12-17T20:14:23Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 51,
       "from": [
         "IN-5"
-      ]
+      ],
+      "sprint_history": [
+        {
+          "sprint": "0.2",
+          "from": "2026-12-17T20:14:23Z"
+        }
+      ],
+      "sprint": "0.2"
     }
   ]
 }
