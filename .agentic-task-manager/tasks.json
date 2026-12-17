@@ -5,7 +5,7 @@
     "description": "A local-first item store synced with Loro CRDTs over git refs",
     "key": "SDB",
     "format": 2,
-    "next_number": 39,
+    "next_number": 40,
     "id": "820732ab",
     "repository": "https://github.com/solo-swe/sidedb",
     "sprints": [
@@ -1318,7 +1318,8 @@
         "01a27ddc-804f-755b-a4f4-fb8dd7c0c999",
         "01a27ddc-804f-755b-a4f4-fb8e8a3ca53d",
         "01a27ddc-804f-755b-a4f4-fb8fd66d8548",
-        "01a28120-9ce3-7378-961b-19b6f69a4fb4"
+        "01a28120-9ce3-7378-961b-19b6f69a4fb4",
+        "01a281ff-8713-721b-a242-81f897273c46"
       ],
       "files": [
         "Cargo.toml",
@@ -1327,7 +1328,7 @@
         "RELEASING.md"
       ],
       "created_at": "2026-12-16T00:32:17Z",
-      "updated_at": "2026-12-16T23:23:21Z",
+      "updated_at": "2026-12-17T03:15:38Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1852,7 +1853,7 @@
       "description": "`examples/tasks/README.md`: what the two examples show of sidedb (the schema, links, the hook, search, history, sync), then how to try them:\n1. `examples/tasks/seed.sh` for a demo database;\n2. the CLI's commands, with sample output;\n3. the web app: `cargo run --example tasks_web`, then the browser at `http://127.0.0.1:8080`;\n4. syncing two databases through a git ref (two clones of a bare repository) and through a folder, with a concurrent edit and what the sync reports.\n\nA line in the main `README.md` points to it. The user tries both apps from this README before the 0.1 release (SDB-19).",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [
         "01a27d37-f8bb-7372-9247-b95b17fc9201",
         "01a27d37-f8bb-7372-9247-b95d784aaf85"
@@ -1862,7 +1863,7 @@
         "README.md"
       ],
       "created_at": "2026-12-16T04:59:09Z",
-      "updated_at": "2026-12-17T02:13:59Z",
+      "updated_at": "2026-12-17T02:39:37Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1880,11 +1881,15 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "commit": "99d0c5a0995e9f367ad3e91590cf07011613766b",
+      "commit": "5620071ec68a55195081842e7acbde4e1be2bfa5",
       "code_reviews": [
         {
           "id": "01a27fd0-cb6e-7041-a44a-f6eb26e32e66",
           "ref": "CR-25"
+        },
+        {
+          "id": "01a281de-924f-7185-82c4-a1067426f41e",
+          "ref": "CR-28"
         }
       ],
       "notes": [
@@ -1899,6 +1904,12 @@
           "kind": "note",
           "text": "Approved: in CR-25 (round 9)",
           "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-17T02:39:37Z",
+          "kind": "review",
+          "text": "CR-28: The sidedb command's own sync, export --derived, and the web app's README",
+          "by": "claude:dfa9ff76"
         }
       ],
       "reviews": [
@@ -1907,7 +1918,9 @@
           "to": "2026-12-16T22:59:24Z",
           "outcome": "approved"
         }
-      ]
+      ],
+      "review_requested_at": "2026-12-17T02:39:37Z",
+      "review_state": "waiting"
     },
     {
       "id": "01a27d53-0daf-72e2-9752-3dda39b48329",
@@ -2887,6 +2900,46 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       }
+    },
+    {
+      "id": "01a281ff-8713-721b-a242-81f897273c46",
+      "name": "Who wrote an item and when, and an item's history from the command line",
+      "type": "feature",
+      "priority": "P1",
+      "labels": [
+        "history"
+      ],
+      "description": "The user's request, verbatim: \"capture created_by, last_updated_by as git user email/name, and created_at, last_updated-at as utc times. Additionally, we should be able to log the update history of an item given id.\"\n\nIt goes in before the release (SDB-19): what it writes into documents stays readable by every later release (design §4.3), and items written before it would have no author.\n\n## Today\n`Store::history(id)` lists each commit's time (to the second), Loro peer, message and operation count (`src/history.rs`). Nothing records who wrote it.\n\n## Change\n1. **An author with each commit.**\n   - `Store::open_in_repository` reads the clone's git `user.name` and `user.email` once, when it opens.\n   - A store opened without git takes an author from the application, through a new open option. With none, the author is empty.\n   - The time is recorded in UTC, in milliseconds.\n   - The record goes in sidedb's own part of the commit (not the item's fields), so no schema's field collides with it.\n   - **Name only:** `git config sidedb.<name>.author name-only` leaves the email out. sidedb can't purge, so an email that is synced stays in every replica and the remote.\n2. **`Item` gains `created_by`, `created_at`, `last_updated_by` and `last_updated_at`**, from the first and last commits.\n   - The export has them, and the index keeps them, so queries can filter and sort on them.\n   - A trim keeps the first commit's record, so `created_*` survives it.\n   - An old document with no record reads as none.\n3. **The derived events' `actor`** (null today) comes from the author of the commit that caused the event.\n4. **`sidedb history <id> [--db <name>]`:** a line per commit, oldest first, with:\n   - its time in UTC;\n   - its author;\n   - the fields it changed;\n   - its message, with control characters escaped.\n   It is synced first when due, like every command. The library gets what the command needs (the changed fields per commit) on `Commit` or `Store::history`.\n5. **Docs:**\n   - the design's §2.1, §4.4 and §6;\n   - a §5 entry: an author is a claim made by whoever wrote the commit, not a verified identity (anyone who can push can write any name), and its text is data, escaped where printed;\n   - the CLI README, the crate docs and the export format;\n   - the tasks README, with real output of `sidedb history`.\n\n## Tests\n- **Unit tests:**\n  - an author from git, from the application, and none;\n  - name-only;\n  - an old document with no record;\n  - a trimmed document;\n  - two replicas' writes (`last_updated_by` follows the merge);\n  - a forged or oversized record, refused or cut as other remote data is;\n  - the export, the index columns and the events' `actor`;\n  - the CLI's parsing and its lines.\n- **Integration, on real git:** two clones with different git users editing one item, then `sidedb history` and `export` in each.\n- **Fuzzing:** the fuzz targets cover the new record.\n\nThe git config `user.*` values are read, never written.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "src/history.rs",
+        "src/item.rs",
+        "src/store.rs",
+        "src/store/db.rs",
+        "src/store/index.rs",
+        "src/export.rs",
+        "src/sync/git/command_line.rs",
+        "crates/sidedb-cli/src/main.rs",
+        "docs/design.md",
+        "crates/sidedb-cli/README.md",
+        "examples/tasks/README.md"
+      ],
+      "created_at": "2026-12-17T03:15:36Z",
+      "updated_at": "2026-12-17T03:15:36Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "0.1",
+          "from": "2026-12-17T03:15:36Z"
+        }
+      ],
+      "sprint": "0.1",
+      "review": "async",
+      "number": 39
     }
   ]
 }
