@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::query::Edge;
-use crate::{Change, ConcurrentWrite, Item, ItemId, Scalar};
+use crate::{Change, ConcurrentWrite, Item, ItemId, Kind, Scalar};
 
 /// The application's rules for what is derived from its items.
 ///
@@ -18,8 +18,17 @@ pub trait Hook: fmt::Debug + Send + Sync {
 
     /// An item's derived fields and events, from the item and its neighbors: the items it links to and those linking
     /// to it, one link away. Called for every item a write or a merge changed, and for their neighbors, also when the
-    /// item has the tombstone.
+    /// item has the tombstone: only those of a kind [`Hook::derives`] says it derives for.
     fn derive(&self, item: &Item, neighbors: &[Neighbor]) -> DerivedData;
+
+    /// Whether [`Hook::derive`] may give anything for items of `kind`: every kind by default. Saying `false` for a
+    /// kind it derives nothing for spares a write the cost of deriving those items: one linked to many others (a
+    /// sprint of thousands of tasks) is otherwise derived again, with all its neighbors, whenever one of them is
+    /// written. It is part of the rules: change [`Hook::version`] when it changes.
+    fn derives(&self, kind: &Kind) -> bool {
+        let _ = kind;
+        true
+    }
 
     /// What to write about a sync's concurrent writes (design §3.3): changes the store writes as its own, in one
     /// transaction, before it pushes. A rule that picks a value must pick the same one on every replica. None by

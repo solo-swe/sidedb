@@ -227,7 +227,11 @@ impl Store {
                     .map(|doc| schema.read(id, &doc))
                     .transpose()
             })?;
-            derive::refresh(&tx, &schema, &indexed.into_iter().collect())?;
+            let rebuilt = derive::ChangedItems {
+                alone: indexed.into_iter().collect(),
+                ..derive::ChangedItems::default()
+            };
+            derive::refresh(&tx, &schema, &rebuilt)?;
             index_merged(&tx, &schema)?;
         } else {
             index::create_missing(&tx)?;
@@ -677,12 +681,14 @@ fn index_merged(tx: &Transaction<'_>, schema: &Schema) -> Result<()> {
     if !db::has_unindexed(tx)? {
         return Ok(());
     }
-    let mut changed = BTreeSet::new();
+    let mut changed = derive::ChangedItems::default();
     for (id, version) in index::stale(tx)? {
         if let Some(doc) = db::load(tx, id)? {
             let item = schema.read(id, &doc)?;
-            changed.extend(index::write(tx, &item, schema.get(item.kind()), &version)?);
-            changed.insert(id);
+            changed
+                .alone
+                .extend(index::write(tx, &item, schema.get(item.kind()), &version)?);
+            changed.written.insert(id);
         }
     }
     derive::refresh(tx, schema, &changed)?;
@@ -696,7 +702,7 @@ fn put_in_all(
     by: (Committer, ChangeSource),
     changes: impl IntoIterator<Item = Change>,
 ) -> Result<Vec<ItemId>> {
-    let mut touched = BTreeSet::new();
+    let mut touched = derive::ChangedItems::default();
     let mut ids = Vec::new();
     for change in changes {
         ids.push(put_in(tx, schema, by, change, &mut touched)?);
@@ -705,13 +711,13 @@ fn put_in_all(
     Ok(ids)
 }
 
-/// Writes one change; adds to `changed` the item and the items it linked to before.
+/// Writes one change; adds to `changed` the item, and the items it linked to before.
 fn put_in(
     tx: &Transaction<'_>,
     schema: &Schema,
     (committer, source): (Committer, ChangeSource),
     change: Change,
-    changed: &mut BTreeSet<ItemId>,
+    changed: &mut derive::ChangedItems,
 ) -> Result<ItemId> {
     let (id, doc, kind, held_before) = match &change.target {
         ChangeTarget::Create(kind) => (ItemId::generate(), LoroDoc::new(), kind.clone(), None),
@@ -799,8 +805,8 @@ fn put_in(
             keeps_index: schema.keeps_index(),
         },
     )?;
-    changed.insert(id);
-    changed.extend(former_targets);
+    changed.written.insert(id);
+    changed.alone.extend(former_targets);
     Ok(id)
 }
 

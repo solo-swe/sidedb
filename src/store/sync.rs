@@ -368,8 +368,10 @@ pub(crate) fn merge_document(
         },
     )?;
     db::log_conflicts(tx, id, &writes)?;
-    let mut changed: BTreeSet<ItemId> = former_targets.into_iter().collect();
-    changed.insert(id);
+    let changed = derive::ChangedItems {
+        written: BTreeSet::from([id]),
+        alone: former_targets.into_iter().collect(),
+    };
     derive::refresh(tx, schema, &changed)?;
     Ok(Ok(writes))
 }

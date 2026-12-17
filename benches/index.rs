@@ -87,5 +87,75 @@ fn queries(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, queries);
+const SPRINT_TASKS: usize = 2_000;
+
+/// A sprint of 2,000 tasks, each linked to it unless `linked` is false, and its tasks. Each task derives whether it's
+/// done; the sprint derives `sprint_derives`, an expression, or nothing.
+fn sprint(linked: bool, sprint_derives: Option<&str>) -> (Store, Vec<ItemId>) {
+    let mut sprint = KindSchema::new().field("name", FieldType::Scalar);
+    if let Some(expression) = sprint_derives {
+        sprint = sprint.derived_as("derived", expression);
+    }
+    let schema = Schema::new()
+        .kind(
+            "task",
+            KindSchema::new()
+                .field("status", FieldType::Scalar)
+                .link("in", ["sprint"])
+                .derived_as("done", "item.fields.status == 'done'"),
+        )
+        .kind("sprint", sprint);
+    let mut store = Store::in_memory(schema).unwrap();
+    let sprint = store
+        .put(Change::create("sprint").set("name", "4"))
+        .unwrap();
+    let tasks = store
+        .put_all((0..SPRINT_TASKS).map(|i| {
+            let task = Change::create("task").set("status", STATUSES[i % STATUSES.len()]);
+            if linked {
+                task.link("in", sprint)
+            } else {
+                task
+            }
+        }))
+        .unwrap();
+    (store, tasks)
+}
+
+fn writes(c: &mut Criterion) {
+    let cases = [
+        ("no task linked to it", false, None),
+        ("the sprint derives nothing", true, None),
+        (
+            "the sprint derives from itself",
+            true,
+            Some("'Sprint ' + item.fields.name"),
+        ),
+        (
+            "the sprint counts its done tasks",
+            true,
+            Some("size(neighbors.filter(n, n.item.fields.status == 'done'))"),
+        ),
+    ];
+    for (name, linked, sprint_derives) in cases {
+        let (mut store, tasks) = sprint(linked, sprint_derives);
+        // Each write to the next task in turn: one task written over and over would measure its growing history
+        let mut next =
+            (0..).map(|n: usize| (tasks[n % tasks.len()], (n / tasks.len()).is_multiple_of(2)));
+        c.bench_function(
+            &format!("a status change of a task in a sprint of 2,000: {name}"),
+            |b| {
+                b.iter(|| {
+                    let (task, done) = next.next().unwrap();
+                    let status = if done { "done" } else { "todo" };
+                    store
+                        .put(Change::update(task).set("status", status))
+                        .unwrap();
+                });
+            },
+        );
+    }
+}
+
+criterion_group!(benches, queries, writes);
 criterion_main!(benches);

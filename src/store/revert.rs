@@ -112,7 +112,7 @@ pub(super) fn revert(
     message: &str,
 ) -> Result<RevertReport> {
     let mut report = RevertReport::default();
-    let mut touched = BTreeSet::new();
+    let mut touched = derive::ChangedItems::default();
     for (id, past) in targets {
         let Some(doc) = db::load(tx, id)? else {
             if let Some(past) = past {

@@ -30,6 +30,12 @@ Neither is stored in the items. sidedb computes them again after every write and
 changed and every item one link away from it, before or after: a link removed derives its former target again too.
 Every replica, and every rebuild of the index, derives the same from the same items.
 
+What that costs follows what you derive. An item of a kind that derives nothing is never derived again, however many
+items link to it. One whose expressions never name `neighbors` is derived from itself alone, without reading the
+items linked to it. Only a kind that reads `neighbors` reads them all: a sprint that counts its tasks this way reads
+every task in it whenever one changes, so keep such fields on kinds with a modest number of links. With an
+application's `Hook`, say which kinds it derives for (`Hook::derives`), so the kinds it doesn't are left alone too.
+
 Each is an expression in the schema, so it syncs with the database and every program that opens the database at that
 version derives it, not only the application that wrote the rule.
 

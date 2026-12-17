@@ -285,15 +285,19 @@ pub(crate) fn write_derived(
     let key = id.to_string();
     tx.execute("DELETE FROM events WHERE item = ?1", [&key])?;
     if let Some(schema) = schema {
+        // Every derived field goes first: one the item no longer derives (an item derived again as a neighbor, not
+        // written) has no value from now on
         let mut delete =
             tx.prepare_cached("DELETE FROM field_index WHERE item = ?1 AND field = ?2")?;
+        for field in schema.derived.iter().filter(|f| schema.is_derived(f)) {
+            delete.execute(params![key, field])?;
+        }
         let mut insert =
             tx.prepare_cached("INSERT INTO field_index (item, field, value) VALUES (?1, ?2, ?3)")?;
         for (field, value) in &derived.fields {
             if schema.is_derived(field)
                 && let Some(value) = scalar_value(value)
             {
-                delete.execute(params![key, field])?;
                 insert.execute(params![key, field, value])?;
             }
         }

@@ -273,7 +273,7 @@ pub(crate) fn bring_back(
     source: ChangeSource,
     time: i64,
 ) -> Result<()> {
-    let mut changed = BTreeSet::new();
+    let mut changed = derive::ChangedItems::default();
     for id in ids {
         if let Some(doc) = db::load_set_aside(tx, *id)? {
             let item = schema.read(*id, &doc)?;
@@ -286,9 +286,9 @@ pub(crate) fn bring_back(
                 time,
                 keeps_index: schema.keeps_index(),
             };
-            changed.extend(db::write(tx, &row)?);
+            changed.alone.extend(db::write(tx, &row)?);
             db::remove_set_aside(tx, *id)?;
-            changed.insert(*id);
+            changed.written.insert(*id);
         }
     }
     derive::refresh(tx, schema, &changed)

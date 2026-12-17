@@ -3266,7 +3266,7 @@
       "description": "From SDB-IN-4 (atm's ATM-1108 spike): a write re-derives the changed item's one-hop neighbors, each loaded with all of its own neighbors, even when the neighbor's kind derives nothing. A task linked to a sprint of 2,000 takes 132 ms a status change; unlinked, 0.14 ms. atm keeps big many-to-one relations as indexed fields until this is fixed.\n\n## Change\n- Skip a neighbor whose kind derives nothing: no `derived`/`derived_as` field, no `event`, and no hook derive for that kind.\n- A `Hook` says which kinds its `derive` covers, so sidedb knows (a hook that says nothing keeps today's behavior).\n- Load a neighbor's own neighbors only when an expression of its kind reads `neighbors`.\n\n## Tests\n- Unit, every case: a neighbor deriving nothing is not loaded; one with a derived field, an event, or a hook covering its kind is; `neighbors` loaded only when read; results unchanged from today where something derives.\n- A bench case in `benches/index.rs`: a status change of a task linked to a sprint of 2,000 that derives nothing.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [],
       "files": [
         "src/store/derive.rs",
@@ -3276,7 +3276,7 @@
         "benches/index.rs"
       ],
       "created_at": "2026-12-17T19:54:54Z",
-      "updated_at": "2026-12-17T20:14:23Z",
+      "updated_at": "2026-12-17T20:33:52Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 43,
@@ -3289,7 +3289,13 @@
           "from": "2026-12-17T20:14:23Z"
         }
       ],
-      "sprint": "0.2"
+      "sprint": "0.2",
+      "started_at": "2026-12-17T20:33:52Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a28592-6a23-7671-9cd8-30a3c325bb51",

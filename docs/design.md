@@ -167,6 +167,11 @@ rules say: a value a rule picks, written as a normal change, or an entry for a p
 - The `Hook` is set on the `Schema`. `derive(item, neighbors)` runs in the write's or merge's transaction for each item
   it changed and every item one link away, before or after: a link removed derives its former target again too.
   Deeper chains are the application's to express through what each item holds.
+- What deriving costs follows what derives (SDB-43). An item one link away is derived again only when something derives
+  for its kind: the hook, unless its `derives(kind)` says no, or the kind's expressions. Its own neighbors are read
+  only when the hook derives for its kind or an expression names `neighbors`; and only the items written or merged
+  have their neighbors derived again, never a former target's. So a task linked to a sprint of thousands, whose kind
+  derives nothing, costs a write as much as an unlinked one.
 - Derived fields a kind declares (`KindSchema::derived`) go into the index's field table, so `query` filters on them,
   and `Store::derived` reads them back as the index holds them (a bool as 0 or 1).
 - Events are replaced whole for each item it derives again. `Store::events` and `Store::event_counts` (fixed-width

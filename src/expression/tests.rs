@@ -328,6 +328,61 @@ fn a_kinds_rules_leave_out_what_doesnt_compile_and_derive_the_rest() {
 }
 
 #[test]
+fn an_expression_reads_neighbors_wherever_it_names_them() {
+    let cases = [
+        // Not at all, or only as text or a field's name
+        ("item.fields.title", false),
+        ("'neighbors'", false),
+        ("item.fields.neighbors", false),
+        ("has(item.fields.neighbors)", false),
+        // Named, alone or deep within
+        ("neighbors", true),
+        ("size(neighbors)", true),
+        ("neighbors[0].item.id", true),
+        ("has(neighbors.x)", true),
+        ("neighbors.filter(n, n.edge.rel == 'in').size()", true),
+        ("[1, 2].exists(x, size(neighbors) > x)", true),
+        ("[item.id, size(neighbors)]", true),
+        ("{'n': neighbors}", true),
+        ("{neighbors: 1}", true),
+        ("Pair{first: neighbors}", true),
+        ("Pair{first: 1}", false),
+        ("item.deleted ? 0 : size(neighbors)", true),
+        // A comprehension's own variable of that name counts too: reading too much is safe, too little isn't
+        ("[1].exists(neighbors, neighbors > 0)", true),
+    ];
+    for (source, reads) in cases {
+        let expression = Expression::compile(source).unwrap();
+        assert_eq!(expression.reads_neighbors(), reads, "{source}");
+    }
+}
+
+#[test]
+fn a_kinds_rules_read_neighbors_when_any_of_its_expressions_does() {
+    let reads = |kind: KindSchema| KindRules::compile(&kind).reads_neighbors();
+    assert!(!reads(KindSchema::new()));
+    assert!(!reads(
+        KindSchema::new()
+            .derived_as("n", "size(item.fields.tags)")
+            .event("e", EventRule::new("true", "1").what("'w'").actor("'a'"))
+    ));
+    assert!(reads(KindSchema::new().derived_as("n", "size(neighbors)")));
+    for rule in [
+        EventRule::new("size(neighbors) > 0", "1"),
+        EventRule::new("true", "size(neighbors)"),
+        EventRule::new("true", "1").what("string(size(neighbors))"),
+        EventRule::new("true", "1").actor("string(size(neighbors))"),
+    ] {
+        assert!(
+            reads(KindSchema::new().event("e", rule.clone())),
+            "{rule:?}"
+        );
+    }
+    // One that doesn't compile derives nothing, so it reads nothing
+    assert!(!reads(KindSchema::new().derived_as("n", "size(neighbors")));
+}
+
+#[test]
 fn a_store_with_expressions_queries_their_fields_like_indexed_ones() {
     let schema = Schema::new().kind(
         "task",

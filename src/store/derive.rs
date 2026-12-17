@@ -6,22 +6,30 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{Connection, Transaction};
 
 use super::{db, index};
+use crate::expression::KindRules;
 use crate::query::{Direction, Edge};
-use crate::{DerivedData, Item, ItemId, Neighbor, Result, Schema};
+use crate::{DerivedData, Item, ItemId, Kind, Neighbor, Result, Schema};
 
-/// Derives again the items `changed` names and their neighbors, and writes what the hook and the expressions give into
-/// the index: an expression's field takes the place of the hook's. Nothing without either, nor in a store that doesn't
-/// keep the index: the application's store derives what it merged.
-pub(crate) fn refresh(
-    tx: &Transaction<'_>,
-    schema: &Schema,
-    changed: &BTreeSet<ItemId>,
-) -> Result<()> {
+/// The items a write, a merge or a rebuild changed, by what deriving them again takes in.
+#[derive(Debug, Default)]
+pub(crate) struct ChangedItems {
+    /// Written or merged: derived again, and so are the items one link away from them, whose neighbor changed.
+    pub(crate) written: BTreeSet<ItemId>,
+    /// Derived again by themselves: those a written item linked to before (a link it lost changes what they derive),
+    /// and every item of a rebuilt index.
+    pub(crate) alone: BTreeSet<ItemId>,
+}
+
+/// Derives again the items `changed` names, and the neighbors of those written, and writes what the hook and the
+/// expressions give into the index: an expression's field takes the place of the hook's. Nothing without either, nor
+/// in a store that doesn't keep the index: the application's store derives what it merged.
+pub(crate) fn refresh(tx: &Transaction<'_>, schema: &Schema, changed: &ChangedItems) -> Result<()> {
     if !schema.derives() || !schema.keeps_index() {
         return Ok(());
     }
-    let mut targets = changed.clone();
-    for id in changed {
+    let mut targets = changed.alone.clone();
+    for id in &changed.written {
+        targets.insert(*id);
         for direction in [Direction::Outgoing, Direction::Incoming] {
             for edge in index::links_of(tx, *id, None, direction)? {
                 targets.insert(edge.from);
@@ -33,17 +41,55 @@ pub(crate) fn refresh(
         let Some(item) = read(tx, schema, id)? else {
             continue;
         };
-        let neighbors = neighbors(tx, schema, id)?;
-        let mut derived = schema
-            .derive_hook()
-            .map(|hook| hook.derive(&item, &neighbors))
-            .unwrap_or_default();
-        if let Some(rules) = schema.rules(item.kind()) {
-            rules.apply(&item, &neighbors, &mut derived);
-        }
+        let neighbors = match DeriveScope::of(schema, item.kind()) {
+            // Nothing is derived for it, so nothing it had derived can change: the index was rebuilt with these rules
+            DeriveScope::Nothing => continue,
+            DeriveScope::Item => Vec::new(),
+            DeriveScope::Neighbors => neighbors(tx, schema, id)?,
+        };
+        let derived = derive(schema, &item, &neighbors);
         index::write_derived(tx, id, schema.get(item.kind()), &derived)?;
     }
     Ok(())
+}
+
+/// What deriving an item of a kind reads, beyond the item itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeriveScope {
+    /// Nothing: neither the hook nor an expression derives anything for the kind.
+    Nothing,
+    /// The item alone: the kind's expressions don't read `neighbors`, and the hook doesn't derive for it.
+    Item,
+    /// The item and its neighbors: the hook derives for the kind, or an expression reads them.
+    Neighbors,
+}
+
+impl DeriveScope {
+    fn of(schema: &Schema, kind: &Kind) -> Self {
+        let rules = schema.rules(kind);
+        if schema.derive_hook().is_some_and(|hook| hook.derives(kind))
+            || rules.is_some_and(KindRules::reads_neighbors)
+        {
+            Self::Neighbors
+        } else if rules.is_some_and(|rules| !rules.is_empty()) {
+            Self::Item
+        } else {
+            Self::Nothing
+        }
+    }
+}
+
+/// What the hook, when it derives for the item's kind, and then the expressions derive for `item`.
+fn derive(schema: &Schema, item: &Item, neighbors: &[Neighbor]) -> DerivedData {
+    let mut derived = schema
+        .derive_hook()
+        .filter(|hook| hook.derives(item.kind()))
+        .map(|hook| hook.derive(item, neighbors))
+        .unwrap_or_default();
+    if let Some(rules) = schema.rules(item.kind()) {
+        rules.apply(item, neighbors, &mut derived);
+    }
+    derived
 }
 
 /// Every item the store holds, read at the schema's version, with the links between them: derived from the documents
@@ -96,13 +142,7 @@ impl Graph {
                 })
             })
             .collect();
-        let mut derived = schema
-            .derive_hook()
-            .map(|hook| hook.derive(item, &neighbors))
-            .unwrap_or_default();
-        if let Some(rules) = schema.rules(item.kind()) {
-            rules.apply(item, &neighbors, &mut derived);
-        }
+        let mut derived = derive(schema, item, &neighbors);
         let kind = schema.get(item.kind());
         derived
             .fields

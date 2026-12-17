@@ -81,6 +81,42 @@ impl Expression {
     fn eval(&self, input: &Input) -> Result<Cel, ExecutionError> {
         Cel::resolve(&self.0, &input.context)
     }
+
+    /// Whether it may read `neighbors`: it names it anywhere, a comprehension's own variable of that name included.
+    fn reads_neighbors(&self) -> bool {
+        names(&self.0, "neighbors")
+    }
+}
+
+/// Whether `expr`, or any expression within it, is the name `name`.
+fn names(expr: &IdedExpr, name: &str) -> bool {
+    match &expr.expr {
+        Expr::Ident(ident) => ident == name,
+        Expr::Call(call) => call
+            .target
+            .as_deref()
+            .into_iter()
+            .chain(&call.args)
+            .any(|e| names(e, name)),
+        Expr::Comprehension(c) => [
+            &c.iter_range,
+            &c.accu_init,
+            &c.loop_cond,
+            &c.loop_step,
+            &c.result,
+        ]
+        .into_iter()
+        .any(|e| names(e, name)),
+        Expr::List(list) => list.elements.iter().any(|e| names(e, name)),
+        Expr::Map(MapExpr { entries }) | Expr::Struct(StructExpr { entries, .. }) => {
+            entries.iter().any(|entry| match &entry.expr {
+                EntryExpr::MapEntry(e) => names(&e.key, name) || names(&e.value, name),
+                EntryExpr::StructField(f) => names(&f.value, name),
+            })
+        }
+        Expr::Select(select) => names(&select.operand, name),
+        Expr::Literal(_) | Expr::Unspecified => false,
+    }
 }
 
 /// The first function `expr` calls that the standard library doesn't have, by its name. An operator is a call too,
@@ -339,6 +375,8 @@ fn scalar_of(value: Cel) -> Option<Scalar> {
 pub(crate) struct KindRules {
     fields: Vec<(String, Expression)>,
     events: Vec<(String, EventExpressions)>,
+    /// Whether any of its expressions may read `neighbors`.
+    reads_neighbors: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -356,17 +394,31 @@ impl KindRules {
             .expressions
             .iter()
             .filter_map(|(field, source)| Some((field.clone(), Expression::compile(source).ok()?)))
-            .collect();
+            .collect::<Vec<_>>();
         let events = schema
             .events
             .iter()
             .filter_map(|(name, rule)| Some((name.clone(), EventExpressions::compile(rule)?)))
-            .collect();
-        Self { fields, events }
+            .collect::<Vec<_>>();
+        let reads_neighbors = fields
+            .iter()
+            .map(|(_, e)| e)
+            .chain(events.iter().flat_map(|(_, e)| e.expressions()))
+            .any(Expression::reads_neighbors);
+        Self {
+            fields,
+            events,
+            reads_neighbors,
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.fields.is_empty() && self.events.is_empty()
+    }
+
+    /// Whether any of them may read `neighbors`: without, an item derives the same with none given.
+    pub(crate) fn reads_neighbors(&self) -> bool {
+        self.reads_neighbors
     }
 
     /// Adds what the expressions derive for `item` to `derived`: a field's value takes the place of the hook's, and a
@@ -399,6 +451,17 @@ impl EventExpressions {
             what: optional(&rule.what)?,
             actor: optional(&rule.actor)?,
         })
+    }
+
+    fn expressions(&self) -> impl Iterator<Item = &Expression> {
+        [
+            Some(&self.when),
+            Some(&self.time),
+            self.what.as_ref(),
+            self.actor.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     /// The event, when `when` is true and `time` an integer; `what` and `actor` when they are strings.
