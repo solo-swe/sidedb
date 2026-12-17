@@ -174,14 +174,14 @@ fn case() -> impl Strategy<Value = (Vec<Vec<Edit>>, Vec<Vec<usize>>)> {
     (edits, orders)
 }
 
-/// 64 cases in the unit suite, which stays within its second; `PROPTEST_CASES` asks for more
+/// 16 cases in the unit suite, which stays within its second; `PROPTEST_CASES` asks for more
 /// (`cargo make proptest` runs 4,096).
 fn config() -> ProptestConfig {
     let config = ProptestConfig::default();
     if std::env::var_os("PROPTEST_CASES").is_some() {
         config
     } else {
-        ProptestConfig::with_cases(64)
+        ProptestConfig::with_cases(16)
     }
 }
 

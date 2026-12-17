@@ -182,7 +182,7 @@ description = "Git push, pull and merge between replica containers through a git
 command = "tests/compose/run.sh"
 
 [tasks.proptest]
-description = "The merge's property tests with 4,096 cases each, where the unit suite runs 64 (PROPTEST_CASES sets it)"
+description = "The merge's property tests with 4,096 cases each, where the unit suite runs 16 (PROPTEST_CASES sets it)"
 env = { PROPTEST_CASES = { value = "4096", condition = { env_not_set = ["PROPTEST_CASES"] } } }
 command = "cargo"
 args = ["test", "--release", "--lib", "merge_props"]

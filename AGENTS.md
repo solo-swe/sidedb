@@ -49,7 +49,7 @@ From the repository root:
   container runs, and removes its containers after
 - `cargo bench --bench index` and `--bench sync`: criterion benchmarks for the design's numbers (§3.2), by hand; no
   test asserts on time
-- `cargo make proptest` runs the merge's property tests with 4,096 cases each (the unit suite runs 64, to stay within
+- `cargo make proptest` runs the merge's property tests with 4,096 cases each (the unit suite runs 16, to stay within
   its second; `PROPTEST_CASES` sets it). A regression file proptest writes, in `proptest-regressions/`, is committed
 - `cargo publish --dry-run` before a release; publishing is the maintainer's to approve
 - `ci/windows/vm.sh up`, `wait`, `check`, `down`: `cargo make check` on Windows, in this project's own
