@@ -152,7 +152,11 @@ fn expect_commit(
     commit: &str,
 ) {
     if stores {
-        git.expect(&["hash-object", "-w", "--stdin-paths"], Answer::Objects);
+        // Byte for byte: no conversion from the user's git config (core.autocrlf, a global filter)
+        git.expect(
+            &["hash-object", "-w", "--no-filters", "--stdin-paths"],
+            Answer::Objects,
+        );
     }
     git.expect(&["hash-object", "-w", "--stdin"], Answer::Objects);
     match parent {
@@ -977,7 +981,10 @@ fn a_push_that_lost_a_race_is_a_conflict_and_any_other_refusal_an_error() {
 fn each_git_command_failing_while_committing_fails_the_finish_and_pushes_nothing() {
     let message = "sidedb sync";
     let steps: [(&[&str], Answer); 7] = [
-        (&["hash-object", "-w", "--stdin-paths"], Answer::Objects),
+        (
+            &["hash-object", "-w", "--no-filters", "--stdin-paths"],
+            Answer::Objects,
+        ),
         (&["hash-object", "-w", "--stdin"], Answer::Objects),
         (&["read-tree", C1], prints("")),
         (&["hash-object", "-w", "--stdin"], Answer::Objects),

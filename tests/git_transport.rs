@@ -1,5 +1,6 @@
 //! The git-ref transport on real git (S10): two clones of one bare repository converge, offline edits included; a
-//! remote ref deleted or rewritten is merged and pushed back; a push another replica beat is pulled and pushed again.
+//! remote ref deleted or rewritten is merged and pushed back; a push another replica beat is pulled and pushed again;
+//! documents are stored byte for byte, whatever conversions the clone's git config asks for.
 
 #[path = "common/git.rs"]
 mod common;
@@ -71,6 +72,31 @@ fn two_clones_converge_offline_edits_included() {
         .cloned();
     assert_eq!(description, Some(Value::Text("Offline. Some text.".into())));
     assert_eq!(b.query(&Query::kind("task")).unwrap().len(), 3);
+}
+
+#[test]
+fn documents_are_stored_byte_for_byte_whatever_the_clones_conversions() {
+    let scratch = Scratch::new("no-filters");
+    let bare = scratch.bare("remote.git");
+    let (clone_a, clone_b) = (scratch.clone_dir("a"), scratch.clone_dir("b"));
+    // a's git converts every file it stores as text, CRLF to LF, as a Windows user's config may
+    git(&clone_a, &["config", "core.autocrlf", "true"]);
+    std::fs::write(clone_a.join(".git/info/attributes"), "* text\n").unwrap();
+    let (mut a, mut b) = (scratch.store("a"), scratch.store("b"));
+    let (mut to_a, mut to_b) = (transport(&clone_a, &bare), transport(&clone_b, &bare));
+
+    let id = a
+        .put(
+            Change::create("task")
+                .set("title", "one\r\ntwo")
+                .set_text("description", "a\r\nb\r\n\r\n"),
+        )
+        .unwrap();
+    a.sync(&mut to_a).unwrap();
+    assert_eq!(b.sync(&mut to_b).unwrap().pulled, [id]);
+    assert_eq!(b.get(id).unwrap(), a.get(id).unwrap());
+    let title = b.get(id).unwrap().unwrap().field("title").cloned();
+    assert_eq!(title, Some(Value::Scalar("one\r\ntwo".into())));
 }
 
 #[test]

@@ -585,7 +585,9 @@ impl GitTransport {
         replicas: &BTreeMap<ReplicaId, ReplicaLine>,
         work: &Path,
     ) -> Result<(), TransportError> {
-        // Every blob in one process: their paths on stdin, their IDs back in order
+        // Every blob in one process: their paths on stdin, their IDs back in order. `--no-filters`: a blob read from a
+        // path would otherwise go through the user's conversions (core.autocrlf, a global filter), and a document must
+        // be stored byte for byte
         let mut oids: Vec<String> = Vec::new();
         if !pending.is_empty() {
             let mut paths = String::new();
@@ -595,7 +597,7 @@ impl GitTransport {
                 let _ = writeln!(paths, "{}", path.display());
             }
             let hashed = self.git_with(
-                &["hash-object", "-w", "--stdin-paths"],
+                &["hash-object", "-w", "--no-filters", "--stdin-paths"],
                 Some(paths.as_bytes()),
                 &[],
             )?;

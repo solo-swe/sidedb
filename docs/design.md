@@ -347,8 +347,9 @@ fails (offline, rejected) leaves the replica as it was, and the next one picks u
     blob ID in the clone's git folder, so a listing reads only the blobs that changed since: this is the tree diff, done
     by blob ID, so it needs no last merged commit. The store then imports the items whose versions it lacks (§3.1).
 - **Pushing** (S10 built it simpler than first planned):
-  - The changed items' snapshots are written as blobs in one `git hash-object`, and the tree is built in an index file
-    of its own from the fetched tree, so files in the tree that aren't items are kept.
+  - The changed items' snapshots are written as blobs in one `git hash-object`, with `--no-filters`: byte for byte,
+    whatever conversions the clone's git config asks for (`core.autocrlf`, a filter in its attributes). The tree is
+    built in an index file of its own from the fetched tree, so files in the tree that aren't items are kept.
   - The commit has one parent: the fetched commit. The replica's unsynced changes are in its SQLite file (§4.1), not in
     a local ref.
   - `git push <remote> <commit>:<ref>`, never forced, is the compare-and-set: a rejection, from another replica or from

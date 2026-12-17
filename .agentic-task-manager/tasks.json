@@ -1328,7 +1328,7 @@
         "RELEASING.md"
       ],
       "created_at": "2026-12-16T00:32:17Z",
-      "updated_at": "2026-12-17T07:14:53Z",
+      "updated_at": "2026-12-17T07:37:50Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -1361,7 +1361,7 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "commit": "15189b62341dbb02706cc8f683ba43b0361b70c6"
+      "commit": "80407741ef8eb930df0862cb824edd0c3b9e0d50"
     },
     {
       "id": "01a27c4d-f487-7709-8915-c60b3e5eb84b",

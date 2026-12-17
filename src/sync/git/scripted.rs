@@ -105,7 +105,7 @@ impl ScriptedGit {
             .collect::<Vec<_>>()
             .as_slice()
         {
-            ["hash-object", "-w", "--stdin-paths"] => {
+            ["hash-object", "-w", "--no-filters", "--stdin-paths"] => {
                 for path in String::from_utf8_lossy(input).lines() {
                     let bytes = std::fs::read(path).unwrap();
                     let id = oid(&bytes);
