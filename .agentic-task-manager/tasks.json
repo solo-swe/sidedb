@@ -3266,7 +3266,7 @@
       "description": "From SDB-IN-4 (atm's ATM-1108 spike): a write re-derives the changed item's one-hop neighbors, each loaded with all of its own neighbors, even when the neighbor's kind derives nothing. A task linked to a sprint of 2,000 takes 132 ms a status change; unlinked, 0.14 ms. atm keeps big many-to-one relations as indexed fields until this is fixed.\n\n## Change\n- Skip a neighbor whose kind derives nothing: no `derived`/`derived_as` field, no `event`, and no hook derive for that kind.\n- A `Hook` says which kinds its `derive` covers, so sidedb knows (a hook that says nothing keeps today's behavior).\n- Load a neighbor's own neighbors only when an expression of its kind reads `neighbors`.\n\n## Tests\n- Unit, every case: a neighbor deriving nothing is not loaded; one with a derived field, an event, or a hook covering its kind is; `neighbors` loaded only when read; results unchanged from today where something derives.\n- A bench case in `benches/index.rs`: a status change of a task linked to a sprint of 2,000 that derives nothing.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [],
       "files": [
         "src/store/derive.rs",
@@ -3276,7 +3276,7 @@
         "benches/index.rs"
       ],
       "created_at": "2026-12-17T19:54:54Z",
-      "updated_at": "2026-12-17T20:33:52Z",
+      "updated_at": "2026-12-17T20:44:20Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 43,
@@ -3295,7 +3295,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "312b139dd024b6157d237a75007c20442f82ce9a",
+      "code_reviews": [
+        {
+          "id": "01a285bf-ac79-74c1-9377-588c22bb1bfa",
+          "ref": "CR-32"
+        }
+      ],
+      "review_requested_at": "2026-12-17T20:44:20Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-17T20:44:20Z",
+          "kind": "review",
+          "text": "CR-32: Derive again only what can change: no second hop, skip kinds that derive nothing",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     },
     {
       "id": "01a28592-6a23-7671-9cd8-30a3c325bb51",
@@ -3344,7 +3361,7 @@
       "description": "An application (a GUI, a service, a background server such as atm's dashboard) calls sidedb, which starts git. On Windows, a git started from a process with no console opens a console window for each git process, unless it is started with the `CREATE_NO_WINDOW` creation flag. A sync must also never wait on a prompt: `GIT_TERMINAL_PROMPT=0` covers git's own credential prompt, but not ssh asking for a host key or a passphrase (ssh reads the terminal directly), nor a credential helper's own dialog.\n\n## Change, in `GitCommandLine::run` (`src/sync/git/command_line.rs`), the one place sidedb starts git\n- On Windows, start git with `CREATE_NO_WINDOW` (`std::os::windows::process::CommandExt::creation_flags`).\n- Find every way git can still prompt during a sync (ssh host key and passphrase, Git Credential Manager's dialog, an askpass program) and decide, for each, how sidedb keeps it from waiting, without overriding a setting the user made (`core.sshCommand`, `GIT_SSH_COMMAND`). Record the decision in the design's §5.\n\n## Tests\n- Integration, on Linux and in the Windows VM: a sync from a process with no console opens no window and never waits; a remote that would ask for credentials fails with the transport's error.\n- Check by hand on the Windows VM, from a windowless parent, that no console window flashes.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [],
       "files": [
         "src/sync/git/command_line.rs",
@@ -3352,7 +3369,7 @@
         "tests/git_transport.rs"
       ],
       "created_at": "2026-12-17T19:54:54Z",
-      "updated_at": "2026-12-17T20:14:23Z",
+      "updated_at": "2026-12-17T20:44:22Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 45,
@@ -3362,7 +3379,13 @@
           "from": "2026-12-17T20:14:23Z"
         }
       ],
-      "sprint": "0.2"
+      "sprint": "0.2",
+      "started_at": "2026-12-17T20:44:22Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a28596-af8d-74ee-92fa-a3db3a145eec",

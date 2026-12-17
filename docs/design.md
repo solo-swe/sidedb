@@ -372,8 +372,8 @@ fails (offline, rejected) leaves the replica as it was, and the next one picks u
   is the application's (`with_message`), never item text.
 - **The git command line,** not a library: no new dependency, and the user's own remotes and credentials. What a
   clone's git config could change in sidedb's own work is pinned (§5): blobs are stored with `--no-filters`, the push
-  runs none of the clone's hooks (`--no-verify`), and git never asks at the terminal (`GIT_TERMINAL_PROMPT=0`): a
-  credential git lacks fails the sync, and a credential helper still answers.
+  runs none of the clone's hooks (`--no-verify`), and git never waits on anyone, at a terminal, in a dialog or in a
+  console window (§5): a credential git lacks fails the sync, and a credential helper still answers from what it holds.
 
 **Measured** (S10, on Linux with a local bare remote, 1,000 items; `cargo bench --bench sync` measures it again):
 
@@ -1093,9 +1093,25 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   identity, so no git user is needed; the git user, when there is one, is only the author, as the clone's own commits
   name it; blobs are stored byte for byte (`--no-filters`), whatever conversions or
   filters the config asks for; the clone's hooks don't run on sidedb's push (`--no-verify`), so a hook can't refuse
-  or slow a sync; and git never waits at the terminal (`GIT_TERMINAL_PROMPT=0`). Remotes and credentials stay the
-  user's. The git integration tests run each with a hostile config, and every test runs git with no system or global
-  config (`Makefile.toml`), as on a clean machine.
+  or slow a sync. Remotes and credentials stay the user's. The git integration tests run each with a hostile config,
+  and every test runs git with no system or global config (`Makefile.toml`), as on a clean machine.
+- **git never waits on anyone** (SDB-45): a sync runs in an application's background, a service, or the `sidedb`
+  command, with no one to answer. A credential git lacks, a host key ssh doesn't know, a key's passphrase: each fails
+  the sync, recorded in its status, rather than waits. `GitCommandLine::run`, the one place sidedb starts git, runs it
+  with:
+  - **no console window** on Windows (`CREATE_NO_WINDOW`): git, and the ssh or credential helper it starts, share a
+    console no one sees, so an application without one of its own doesn't flash a window for each git process;
+  - **no terminal prompt** (`GIT_TERMINAL_PROMPT=0`) and **no askpass program** (`GIT_ASKPASS` empty, which git takes
+    as none over `core.askPass` and `SSH_ASKPASS`);
+  - **no Git Credential Manager dialog** (`GCM_INTERACTIVE=never`): it answers from what it stored, or fails;
+  - **ssh in batch mode** (`ssh -o BatchMode=yes`) when the user names no ssh command of their own
+    (`GIT_SSH_COMMAND`, `GIT_SSH`, `core.sshCommand`, read once per transport, before the first command that reaches
+    the remote). One the user names runs as it is, sidedb adding nothing: making it never ask is theirs.
+    `SSH_ASKPASS_REQUIRE=never` keeps OpenSSH from opening a dialog either way.
+
+  What sidedb can't reach: a credential helper other than Git Credential Manager that shows its own dialog (a keychain
+  asking to be unlocked), and a user's own ssh command that asks. A user fixes a credential by running git themselves
+  (`git fetch`), once, then sidedb's next sync uses what the helper stored.
 - **The `sidedb` command** (SDB-21) reads the remote's refs, all of them, not only an application's own. A ref name
   from `git ls-remote` is the remote's: one that isn't under `refs/` with only letters, digits, `-`, `_`, `.` and `/`
   (no `..`, `//`, or trailing `/` or `.lock`) is ignored, and the names kept reach git on stdin, never as arguments.

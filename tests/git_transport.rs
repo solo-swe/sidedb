@@ -174,17 +174,38 @@ fn a_remote_asking_for_credentials_fails_the_sync_without_prompting() {
     });
     let scratch = Scratch::new("credentials");
     let clone = scratch.clone_dir("a");
+    // A program that would ask the user, as a desktop's askpass dialog does: it only leaves a mark here
+    let asked = scratch.0.join("asked");
+    let askpass = scratch.0.join("askpass.sh");
+    std::fs::write(
+        &askpass,
+        format!(
+            "#!/bin/sh\necho asked > '{}'\necho secret\n",
+            asked.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git(
+        &clone,
+        &["config", "core.askPass", askpass.to_str().unwrap()],
+    );
     let mut a = scratch.store("a");
     a.put(Change::create("task").set("title", "T")).unwrap();
     let remote = format!("http://{address}/remote.git");
     let mut transport = GitTransport::new(&clone, &remote, DATA_REF).unwrap();
-    // It fails at once, saying why, instead of waiting at the terminal for a user name
+    // It fails at once, saying why, instead of waiting at the terminal or in a dialog for a user name
     match a.sync(&mut transport) {
         Err(sidedb::Error::Transport(TransportError::Git { stderr, .. })) => {
             assert!(stderr.contains("terminal prompts disabled"), "{stderr}");
         }
         other => panic!("{other:?}"),
     }
+    assert!(!asked.exists(), "the askpass program ran");
 }
 
 #[test]

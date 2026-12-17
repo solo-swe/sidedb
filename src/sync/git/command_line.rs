@@ -5,14 +5,71 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use super::{Git, GitOutput, GitRepository, GitTransport, RefSource};
 use crate::sync::TransportError;
+
+/// The commands that reach the remote, where ssh may run.
+const NETWORK_COMMANDS: [&str; 3] = ["fetch", "push", "ls-remote"];
+
+/// ssh as sidedb runs it when the user named no ssh command of their own: never asking for a host key or a passphrase.
+const BATCH_SSH: &str = "ssh -o BatchMode=yes";
 
 /// The `git` program, run in a clone.
 #[derive(Debug)]
 pub(super) struct GitCommandLine {
     pub(super) repo: PathBuf,
+    /// Whether the user names their own ssh command (`GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand`): read once,
+    /// at the first command that reaches the remote.
+    own_ssh: OnceLock<bool>,
+}
+
+impl GitCommandLine {
+    pub(super) fn new(repo: impl Into<PathBuf>) -> Self {
+        Self {
+            repo: repo.into(),
+            own_ssh: OnceLock::new(),
+        }
+    }
+
+    /// The command git starts, never waiting on anyone (design §5): no console window on Windows (`CREATE_NO_WINDOW`:
+    /// git, and the ssh or credential helper it starts, share a console no one sees), no terminal prompt, no askpass
+    /// program (an empty `GIT_ASKPASS` is git's "none", over `core.askPass` and `SSH_ASKPASS`), no Git Credential
+    /// Manager dialog. A credential helper still answers from what it holds.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new("git");
+        command
+            .current_dir(&self.repo)
+            .env("LC_ALL", "C")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "")
+            .env("GCM_INTERACTIVE", "never")
+            .env("SSH_ASKPASS_REQUIRE", "never");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        command.args(args);
+        command
+    }
+
+    /// Whether the user names their own ssh command, which sidedb runs as it is.
+    fn own_ssh(&self) -> bool {
+        *self.own_ssh.get_or_init(|| {
+            ["GIT_SSH_COMMAND", "GIT_SSH"]
+                .iter()
+                .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+                || self
+                    .command(&["config", "--get", "core.sshCommand"])
+                    .stdin(Stdio::null())
+                    .output()
+                    // A git that can't start fails the command itself, saying why: nothing to choose then
+                    .map_or(true, |output| !output.stdout.trim_ascii().is_empty())
+        })
+    }
 }
 
 impl Git for GitCommandLine {
@@ -22,14 +79,11 @@ impl Git for GitCommandLine {
         input: Option<&[u8]>,
         env: &[(&str, &std::ffi::OsStr)],
     ) -> std::io::Result<GitOutput> {
-        let mut command = Command::new("git");
+        let mut command = self.command(args);
+        if args.first().is_some_and(|c| NETWORK_COMMANDS.contains(c)) && !self.own_ssh() {
+            command.env("GIT_SSH_COMMAND", BATCH_SSH);
+        }
         command
-            .current_dir(&self.repo)
-            .env("LC_ALL", "C")
-            // A credential git lacks fails the command, never asks: a sync may run with no one at the terminal. A
-            // credential helper still answers
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args(args)
             .stdin(if input.is_some() {
                 Stdio::piped()
             } else {
@@ -80,7 +134,7 @@ impl GitTransport {
         data_ref: impl Into<String>,
     ) -> Result<Self, TransportError> {
         Self::with_git(
-            Box::new(GitCommandLine { repo: repo.into() }),
+            Box::new(GitCommandLine::new(repo)),
             remote.into(),
             data_ref.into(),
         )
@@ -96,7 +150,7 @@ impl GitTransport {
     /// [`TransportError::Git`] when `repo` isn't a git repository, git can't read its configuration, or `name` makes no
     /// valid ref.
     pub fn for_database(repo: impl Into<PathBuf>, name: &str) -> Result<Self, TransportError> {
-        Self::for_database_with_git(Box::new(GitCommandLine { repo: repo.into() }), name)
+        Self::for_database_with_git(Box::new(GitCommandLine::new(repo)), name)
     }
 }
 
@@ -121,7 +175,7 @@ impl crate::Store {
         name: &str,
         schema: crate::Schema,
     ) -> crate::Result<Self> {
-        let git = GitCommandLine { repo: repo.into() };
+        let git = GitCommandLine::new(repo);
         let folder = super::store_folder(&git, name)?;
         let store = Self::open_named(&folder, name, schema)?;
         Ok(match super::database_author(&git, name)? {
@@ -142,7 +196,7 @@ impl crate::Store {
         repo: impl Into<PathBuf>,
         name: &str,
     ) -> crate::Result<Self> {
-        let folder = super::store_folder(&GitCommandLine { repo: repo.into() }, name)?;
+        let folder = super::store_folder(&GitCommandLine::new(repo), name)?;
         crate::store::open_read_only_named(&folder, name)
     }
 
@@ -158,7 +212,7 @@ impl crate::Store {
         repo: impl Into<PathBuf>,
         include_deleted: bool,
     ) -> crate::Result<Vec<crate::DatabaseSummary>> {
-        let folder = super::stores_folder(&GitCommandLine { repo: repo.into() })?;
+        let folder = super::stores_folder(&GitCommandLine::new(repo))?;
         let mut found = crate::store::summaries_in(&folder)?;
         found.retain(|summary| include_deleted || !summary.deleted);
         Ok(found)
@@ -173,7 +227,7 @@ impl crate::Store {
     /// [`Error::DatabaseDeleted`](crate::Error::DatabaseDeleted) for a database deleted already; otherwise as
     /// [`Store::open_in_repository`](crate::Store::open_in_repository).
     pub fn delete_in_repository(repo: impl Into<PathBuf>, name: &str) -> crate::Result<usize> {
-        let git = GitCommandLine { repo: repo.into() };
+        let git = GitCommandLine::new(repo);
         let folder = super::store_folder(&git, name)?;
         crate::store::delete_in(&folder, name, super::database_author(&git, name)?.as_ref())
     }
@@ -187,7 +241,7 @@ impl crate::Store {
     /// [`Error::DatabaseNotDeleted`](crate::Error::DatabaseNotDeleted) for a database no deletion is in force for;
     /// otherwise as [`Store::open_in_repository`](crate::Store::open_in_repository).
     pub fn restore_in_repository(repo: impl Into<PathBuf>, name: &str) -> crate::Result<usize> {
-        let git = GitCommandLine { repo: repo.into() };
+        let git = GitCommandLine::new(repo);
         let folder = super::store_folder(&git, name)?;
         crate::store::restore_in(&folder, name, super::database_author(&git, name)?.as_ref())
     }
@@ -206,7 +260,7 @@ impl crate::Store {
         name: &str,
         change: &crate::SchemaChange,
     ) -> crate::Result<crate::VersionId> {
-        let git = GitCommandLine { repo: repo.into() };
+        let git = GitCommandLine::new(repo);
         let folder = super::store_folder(&git, name)?;
         let author = super::database_author(&git, name)?;
         crate::store::set_schema_in(&folder, name, change, author.as_ref())
@@ -227,11 +281,11 @@ impl crate::Store {
         name: &str,
     ) -> crate::Result<crate::SyncReport> {
         let repo = repo.into();
-        let git = GitCommandLine { repo: repo.clone() };
+        let git = GitCommandLine::new(repo.clone());
         let folder = super::store_folder(&git, name)?;
         let author = super::database_author(&git, name)?;
         let mut transport =
-            match super::DatabaseSync::of(Box::new(GitCommandLine { repo }), name)? {
+            match super::DatabaseSync::of(Box::new(GitCommandLine::new(repo)), name)? {
                 super::DatabaseSync::Scheduled(transport)
                 | super::DatabaseSync::Manual(transport) => transport,
                 super::DatabaseSync::NoRemote(remote) => {
@@ -258,9 +312,9 @@ impl crate::Store {
         name: &str,
     ) -> crate::Result<Option<crate::SyncStatus>> {
         let repo = repo.into();
-        let git = GitCommandLine { repo: repo.clone() };
+        let git = GitCommandLine::new(repo.clone());
         let folder = super::store_folder(&git, name)?;
-        match super::DatabaseSync::of(Box::new(GitCommandLine { repo }), name)? {
+        match super::DatabaseSync::of(Box::new(GitCommandLine::new(repo)), name)? {
             super::DatabaseSync::Scheduled(transport) => {
                 let author = super::database_author(&git, name)?;
                 crate::store::sync_if_due(&folder, name, author.as_ref(), transport).map(Some)
@@ -276,7 +330,7 @@ impl crate::Store {
     /// As [`Store::databases_in_repository`]; [`Error::Transport`](crate::Error::Transport) when `origin` can't be
     /// asked.
     pub fn databases_to_sync_in_repository(repo: impl Into<PathBuf>) -> crate::Result<Vec<String>> {
-        let git = GitCommandLine { repo: repo.into() };
+        let git = GitCommandLine::new(repo);
         let mut names: Vec<String> = Self::databases_in_repository(git.repo.clone(), true)?
             .into_iter()
             .map(|summary| summary.name)
@@ -291,7 +345,7 @@ impl crate::Store {
 impl GitRepository {
     /// The databases of the git repository at `repo` (a clone, or any folder in one), read from `source`.
     pub fn new(repo: impl Into<PathBuf>, source: RefSource) -> Self {
-        Self::with_git(Box::new(GitCommandLine { repo: repo.into() }), source)
+        Self::with_git(Box::new(GitCommandLine::new(repo)), source)
     }
 
     /// The history the database `name` of the clone at `repo` shares, as the clone's last sync with its remote (as
@@ -301,6 +355,6 @@ impl GitRepository {
     /// # Errors
     /// [`TransportError::Git`] when `repo` isn't a git repository or git can't read its configuration.
     pub fn last_sync_of(repo: impl Into<PathBuf>, name: &str) -> Result<Self, TransportError> {
-        Self::last_sync_of_with_git(Box::new(GitCommandLine { repo: repo.into() }), name)
+        Self::last_sync_of_with_git(Box::new(GitCommandLine::new(repo)), name)
     }
 }
