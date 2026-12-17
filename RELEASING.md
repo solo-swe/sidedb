@@ -10,22 +10,27 @@ machine. Publishing can't be undone: a version can only be yanked.
 1. **Bump the version** in `Cargo.toml`'s `[workspace.package]`, and the `sidedb` dependency's `version` in
    `crates/sidedb-cli/Cargo.toml` with it. Both crates always share one version. `CHANGELOG.md`'s *Unreleased*
    section takes the version's name and date: it names every break, in the API and in data (the design's §4.3).
-2. **Check it** with `cargo make check` and `cargo publish --workspace --dry-run`. Commit, and push `main`; wait for CI.
-3. **Tag it** on `main` and push the tag:
+2. **Check it** with `cargo make check` and `cargo publish --workspace --dry-run`. Commit, and push `main`.
+3. **Wait for CI to pass on that commit** (`cargo make check` on Linux, macOS and Windows): the release doesn't run it
+   again, it requires it. A job that failed for want of a runner (*not acquired by Runner*) passes when run again
+   (*Re-run failed jobs*).
+4. **Tag it** on `main` and push the tag:
    ```
    git tag v0.2.0
    git push origin v0.2.0
    ```
-4. **The workflow:**
+5. **The workflow:**
    - checks that the tag names both crates' version and is on `main`;
-   - runs CI (`cargo make check` on Linux, macOS and Windows);
+   - checks, with GitHub's API, that CI passed on the tagged commit when it was pushed to `main`: it fails when CI has
+     no run there, hasn't finished, or failed (a pull request's run tests a merge, so it doesn't count);
    - waits in the `release` environment for the maintainer's approval in GitHub (*Actions*, the run, *Review
      deployments*);
    - then dry-runs and publishes `sidedb`, then `sidedb-cli`.
-5. **Approve it** in GitHub once CI has passed.
+6. **Approve it** in GitHub.
 
 A failed run publishes nothing, or only `sidedb`. Fix the cause, and run the workflow's failed jobs again: it skips a
-crate whose version is on crates.io already. A fix that changes the code needs a new patch version and tag.
+crate whose version is on crates.io already. A release that stopped because CI hadn't passed yet goes on the same
+way, once it has. A fix that changes the code needs a new patch version and tag.
 
 ## Setting it up, once
 

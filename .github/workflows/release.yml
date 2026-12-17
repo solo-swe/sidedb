@@ -48,12 +48,39 @@ jobs:
             exit 1
           fi
 
+  # The commit is on main (the `version` job), and every push to main runs CI: its result is asked for, not run again
   ci:
-    name: CI
+    name: CI passed on the tagged commit
     needs: version
-    uses: ./.github/workflows/ci.yml
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
+    steps:
+      - name: Ask GitHub for ci.yml's runs on the commit, pushed to main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # A pull request's run tests a merge, not this commit: only a push to main's run counts
+          runs=$(gh api -X GET "repos/$REPO/actions/workflows/ci.yml/runs" \
+            -f head_sha="$SHA" -f event=push -f branch=main -f per_page=100 \
+            --jq '[.workflow_runs[] | {status, conclusion, url: .html_url}]')
+          # One that succeeded is enough: a later push to main cancels an earlier run, and a run can be run again
+          passed=$(jq -r '[.[] | select(.conclusion == "success")][0].url // ""' <<<"$runs")
+          if [ -n "$passed" ]; then
+            echo "CI passed on $SHA: $passed"
+            exit 0
+          fi
+          case "$(jq -r 'if length == 0 then "none" elif any(.[]; .status != "completed") then "running" else "failed" end' <<<"$runs")" in
+            none) echo "::error::CI has no run on main for $SHA: push it to main and wait for CI before tagging" ;;
+            running) echo "::error::CI hasn't finished on $SHA: run this release's failed jobs again once it passes" ;;
+            *) echo "::error::CI didn't pass on $SHA: $(jq -r '.[0] | "\(.conclusion) \(.url)"' <<<"$runs")" ;;
+          esac
+          exit 1
 
   publish:
     name: publish to crates.io

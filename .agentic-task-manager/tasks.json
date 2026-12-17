@@ -3225,14 +3225,14 @@
       "description": "The release workflow (`.github/workflows/release.yml`) runs all of `ci.yml` again (its `ci` job, through `workflow_call`) before publishing. That isn't needed: the `version` job already requires the tagged commit to be on `main`, and every push to `main` runs CI, so the commit already has a CI result. The rerun only adds time, minutes of jobs plus any wait for a macOS runner.\n\n## Change\n- Replace the `ci` job with one that asks GitHub's API whether `ci.yml` succeeded on the tag's commit (`head_sha`), and fails the release when it didn't, has no run, or hasn't finished. It takes seconds.\n- That job gets the least permission it needs: `actions: read` (and `contents: read`); the publish job's permissions don't change.\n- The `version` job and the publish job stay as they are; publish still needs both jobs.\n- `RELEASING.md` says the release requires CI to have passed on the commit on `main` before the tag is pushed.\n\n## Tests\nCI workflows have no unit tests here: check it on the next release, and say in the review what was checked (a tag on a commit whose CI passed publishes; the check's failure paths read from its script).",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [],
       "files": [
         ".github/workflows/release.yml",
         "RELEASING.md"
       ],
       "created_at": "2026-12-17T08:47:55Z",
-      "updated_at": "2026-12-17T20:14:23Z",
+      "updated_at": "2026-12-17T21:34:57Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 41,
@@ -3242,7 +3242,13 @@
           "from": "2026-12-17T20:14:23Z"
         }
       ],
-      "sprint": "0.2"
+      "sprint": "0.2",
+      "started_at": "2026-12-17T21:34:57Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a28592-6a23-7671-9cd8-30a1739dd96c",
@@ -3519,7 +3525,7 @@
       "description": "From SDB-IN-6 (atm's ATM-1108 spike): atm counts events per sprint, and today puts the sprint's name in `what`, then reads every event of a kind and groups them itself (4 ms for a sprint's counts, growing with the project, not the sprint). `what` was meant as the text a timeline shows (the item's title), so it does two jobs and its name fits neither.\n\n## Change\n- **`group`, a new event field:** one string, indexed, set by an event rule's CEL expression (`EventRule::group(\"item.fields.sprint\")`) or a hook's `Event::group(...)`. The name follows analytics tools (Segment, Amplitude: group; Activity Streams and xAPI call it context).\n- **`EventQuery::group(\"Sprint 4\")`**: only that group's events, from the index; every event query takes it, `event_counts` too, so a sprint's counts and burndown are one indexed query each.\n- **`Store::event_counts_by_group(&EventQuery, width) -> Result<Vec<(String, i64, u64)>>`**: (group, bucket, count), for every group at once.\n- **`what` renamed `subject`** everywhere: `Event`, `EventRule`, the schema's JSON (`\"subject\"`), the index, the JSON export (`export_items_derived`, the `sidedb` command), the docs and guides.\n- **No alias and no lens for `what`:** a breaking change, allowed before 1.0 (the maintainer's decision, SDB-IN-6 triage). Update the encoding policy to say so: AGENTS.md (*Commits and releases*) and the design's §4.3 say that data written before 1.0 may not be readable by a later release; from 1.0 on, it stays readable. The release notes name the break.\n\n## Tests\n- Unit, every case: a group set and not set; the filter alone and with kind, item, actor and time; counts by group, empty, one, many, across buckets; a schema rule with `group` and `subject`, and one with a malformed expression for each; the export's new keys.\n- A bench case for a sprint's counts by group (`benches/index.rs`).",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [],
       "files": [
         "src/derive.rs",
@@ -3536,7 +3542,7 @@
         "benches/index.rs"
       ],
       "created_at": "2026-12-17T20:10:39Z",
-      "updated_at": "2026-12-17T21:25:52Z",
+      "updated_at": "2026-12-17T21:34:56Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 47,
@@ -3555,7 +3561,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "67cda3f6fb0abc0af4c886f545c38824e228d2fd",
+      "code_reviews": [
+        {
+          "id": "01a285ed-fd4c-75e4-9c25-33e0229df437",
+          "ref": "CR-37"
+        }
+      ],
+      "review_requested_at": "2026-12-17T21:34:56Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-17T21:34:56Z",
+          "kind": "review",
+          "text": "CR-37: Events: a group to filter and count by, and what renamed subject",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     },
     {
       "id": "01a285a1-a608-751a-bdd8-f36a1685c957",
