@@ -223,7 +223,9 @@ pub use schema::{
     EventRule, FieldType, Kind, KindSchema, Lens, MalformedVersionId, Mapping, Schema,
     SchemaChange, VersionId,
 };
-pub use store::{DatabaseSummary, Notice, RevertReport, Store, Update, Watch};
+pub use store::{
+    DatabaseSummary, DatabaseSyncStatus, Notice, RevertReport, Store, SyncSchedule, Update, Watch,
+};
 pub use sync::{
     ConcurrentWrite, DataCommit, FolderTransport, GitDatabase, GitRepository, GitTransport,
     PastState, RefSource, Refusal, RefusedItem, RemoteItem, ReplicaRecord, RevisionRefusal,

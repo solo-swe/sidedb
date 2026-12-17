@@ -323,6 +323,27 @@ impl crate::Store {
         }
     }
 
+    /// How the database `name` of the clone at `repo` syncs, and how syncing has gone, as its file records it: what
+    /// `sidedb status` shows. Nothing is synced. The next sync due is the `sidedb` command's schedule
+    /// ([`SyncPolicy::default`](crate::SyncPolicy)); an application that syncs by another policy keeps its own.
+    ///
+    /// # Errors
+    /// [`Error::DatabaseNotFound`](crate::Error::DatabaseNotFound) for a database the clone doesn't hold; otherwise as
+    /// [`Store::open_read_only_in_repository`].
+    pub fn sync_status_in_repository(
+        repo: impl Into<PathBuf>,
+        name: &str,
+    ) -> crate::Result<crate::DatabaseSyncStatus> {
+        let repo = repo.into();
+        let folder = super::store_folder(&GitCommandLine::new(repo.clone()), name)?;
+        let schedule = match super::DatabaseSync::of(Box::new(GitCommandLine::new(repo)), name)? {
+            super::DatabaseSync::Scheduled(_) => crate::SyncSchedule::WhenDue,
+            super::DatabaseSync::Manual(_) => crate::SyncSchedule::WhenAsked,
+            super::DatabaseSync::NoRemote(_) => crate::SyncSchedule::Never,
+        };
+        crate::store::sync_status_in(&folder, name, schedule)
+    }
+
     /// The databases a sync of the whole clone at `repo` takes, by name: those it holds, deleted ones too (their
     /// deletion syncs), and those its `origin` shares that it doesn't hold yet.
     ///

@@ -881,6 +881,12 @@ one takes `--db <name>`; without it the clone's only database is read, and none 
   the clone holds, deleted ones too, and every one its `origin` shares under `refs/sidedb/db/`
   (`Store::databases_to_sync_in_repository`): a new clone gets the shared databases this way. It prints a line per
   database (`synced tasks: 2 items in, 1 item out`), and a refused document on stderr, exiting with 1.
+- `sidedb status [--db <name>]` (SDB-40) shows how syncing goes, a line per database: its last success, a failure
+  since (when, how many in a row, the first line of what the transport said, escaped as `log` escapes it), when it
+  syncs next and whether writes wait. It syncs nothing: it reads what the database's file records
+  (`Store::sync_status_in_repository`, a `DatabaseSyncStatus`: the `SyncStatus` and the clone's `SyncSchedule`, due
+  by `SyncPolicy::default`, asked for only when manual, never without the remote). A failure the backoff keeps quiet
+  shows here. It names no remote, ref or path of its own; a transport's message may, as `sidedb sync`'s does.
 - **Without the application:** the command's sync opens the store with `Schema::merging_only` (crate-internal): the
   database's head, no hook. It merges documents, pushes, applies deletions and restores, and writes the change log
   (so an application waiting on `changes` hears of it), but never writes the index or derives: §2.4 says how the
@@ -1233,7 +1239,8 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   `databases_to_sync_in_repository` and `export_items_derived`, and the errors `DatabaseNotShared` and `NoRemote`
   (§4.4). And (SDB-39) `Author`, `Store::with_author`, `Item::created_by`, `created_at`, `last_updated_by` and
   `last_updated_at`, `Commit::author` and `changed`, `Query::created_by`, `last_updated_by`, `created_between`,
-  `last_updated_between` and `order`, and `Order` (§2.1, §2.4).
+  `last_updated_between` and `order`, and `Order` (§2.1, §2.4). And (SDB-40)
+  `Store::sync_status_in_repository`, `DatabaseSyncStatus` and `SyncSchedule` (§4.4).
 - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
 
 ## 7. Implementation, in order

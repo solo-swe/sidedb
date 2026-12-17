@@ -836,6 +836,92 @@ fn a_command_syncs_when_due_unless_told_manual_and_a_failure_only_warns() {
     );
 }
 
+/// The tab-separated fields of `status`'s one line, its trailing newline checked.
+fn status_fields(clone: &Path) -> Vec<String> {
+    let shown = sidedb(clone, &["status"]);
+    assert!(shown.status.success(), "{}", stderr(&shown));
+    assert_eq!(stderr(&shown), "");
+    let out = stdout(&shown);
+    assert_eq!(out.matches('\n').count(), 1, "{out}");
+    out.trim_end().split('\t').map(str::to_owned).collect()
+}
+
+#[test]
+fn status_shows_the_last_sync_a_failure_since_and_writes_waiting_and_syncs_nothing() {
+    let scratch = Scratch::new("status");
+    let clone = scratch.clone_dir("clone");
+    add(&clone, NAME, &["one"]);
+    // Never synced, the write waiting; and showing it synced nothing
+    let fields = status_fields(&clone);
+    assert_eq!(fields[..2], ["tasks", "never synced"], "{fields:?}");
+    assert!(fields[2].starts_with("next sync "), "{fields:?}");
+    assert_eq!(fields[3], "writes not shared yet");
+    assert_eq!(fields.len(), 4);
+    assert_eq!(remote_head(&scratch), "");
+
+    // Synced: nothing waiting
+    sidedb(&clone, &["sync"]);
+    let fields = status_fields(&clone);
+    assert!(
+        fields[1].starts_with("synced ") && fields[1].ends_with(" UTC"),
+        "{fields:?}"
+    );
+    assert!(fields[2].starts_with("next sync "), "{fields:?}");
+    assert_eq!(fields.len(), 3);
+
+    // Its remote gone: a command's sync fails, and status says when, how often and what git said; the remote's path
+    // is git's own message, not a field of status
+    let gone = scratch.0.join("gone.git");
+    git(
+        &clone,
+        &[
+            "config",
+            &format!("sidedb.{NAME}.remote"),
+            gone.to_str().unwrap(),
+        ],
+    );
+    add(&clone, NAME, &["two"]);
+    let listed = sidedb(&clone, &["listdbs"]);
+    assert!(stderr(&listed).starts_with("warning: tasks didn't sync: "));
+    let fields = status_fields(&clone);
+    assert!(fields[1].starts_with("synced "), "{fields:?}");
+    assert!(
+        fields[2].starts_with("failed ") && fields[2].contains(" UTC (1 in a row): git "),
+        "{fields:?}"
+    );
+    assert!(fields[3].starts_with("next sync "), "{fields:?}");
+    assert_eq!(fields[4], "writes not shared yet");
+    assert_eq!(fields.len(), 5);
+
+    // Synced only when asked
+    manual(&clone, NAME);
+    assert_eq!(status_fields(&clone)[3], "syncs when asked (sidedb sync)");
+
+    // A repository with nothing to sync with, by name
+    let solo = scratch.solo_dir("solo");
+    add(&solo, NAME, &["one"]);
+    let shown = sidedb(&solo, &["status", "--db", NAME]);
+    assert_eq!(
+        stdout(&shown),
+        "tasks\tnever synced\tcan't sync (sidedb sync says why)\twrites not shared yet\n"
+    );
+    // A database the clone doesn't hold, and a clone with none
+    let ghost = sidedb(&solo, &["status", "--db", "ghost"]);
+    assert_eq!(ghost.status.code(), Some(1));
+    assert!(
+        stderr(&ghost).starts_with("Error: reading how ghost syncs: "),
+        "{}",
+        stderr(&ghost)
+    );
+    let empty = scratch.solo_dir("empty");
+    let shown = sidedb(&empty, &["status"]);
+    assert!(shown.status.success());
+    assert_eq!(
+        (stdout(&shown), stderr(&shown)),
+        (String::new(), "no database in this repository\n".to_owned())
+    );
+}
+
 #[test]
 fn a_repository_without_its_remote_syncs_nothing_and_says_so_when_asked() {
     let scratch = Scratch::new("solo");

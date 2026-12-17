@@ -315,7 +315,7 @@ fn a_history_line_is_its_time_author_fields_and_subject() {
 
 #[test]
 fn wrong_arguments_are_refused() {
-    let cases: [&[&str]; 29] = [
+    let cases: [&[&str]; 32] = [
         &["sidedb", "history"],
         &["sidedb", "history", "not-an-id"],
         &["sidedb", "history", "--db"],
@@ -351,8 +351,116 @@ fn wrong_arguments_are_refused() {
         &["sidedb", "log", "--limit", "-1"],
         &["sidedb", "log", "--limit", "many"],
         &["sidedb", "log", "extra"],
+        &["sidedb", "status", "tasks"],
+        &["sidedb", "status", "--db"],
+        &["sidedb", "status", "--remote", "origin"],
     ];
     for args in cases {
         assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+    }
+}
+
+#[test]
+fn status_takes_a_database_or_none() {
+    let cli = Cli::try_parse_from(["sidedb", "status"]).unwrap();
+    assert!(matches!(cli.command, Command::Status { db: None }));
+    let cli = Cli::try_parse_from(["sidedb", "status", "--db", "tasks"]).unwrap();
+    assert!(matches!(cli.command, Command::Status { db: Some(db) } if db == "tasks"));
+}
+
+/// A database's syncing as `status_line` takes it, and the line it gives
+type StatusCase<'a> = (
+    SyncSchedule,
+    Option<i64>,
+    Option<(i64, &'a str, u32)>,
+    Option<i64>,
+    bool,
+    &'a str,
+);
+
+#[test]
+fn a_status_line_is_the_last_sync_a_failure_since_the_next_sync_and_waiting_writes() {
+    const DAY: i64 = 86_400_000;
+    let cases: [StatusCase; 8] = [
+        // Never synced, a write waiting
+        (
+            SyncSchedule::WhenDue,
+            None,
+            None,
+            Some(0),
+            true,
+            "tasks\tnever synced\tnext sync 1970-01-01 00:00:00 UTC\twrites not shared yet",
+        ),
+        // Synced, nothing waiting
+        (
+            SyncSchedule::WhenDue,
+            Some(DAY),
+            None,
+            Some(DAY + 60_000),
+            false,
+            "tasks\tsynced 1970-01-02 00:00:00 UTC\tnext sync 1970-01-02 00:01:00 UTC",
+        ),
+        // Failing after a success: when, how many in a row, and what was said
+        (
+            SyncSchedule::WhenDue,
+            Some(0),
+            Some((DAY, "git push: rejected", 3)),
+            Some(2 * DAY),
+            true,
+            "tasks\tsynced 1970-01-01 00:00:00 UTC\tfailed 1970-01-02 00:00:00 UTC (3 in a row): git push: rejected\t\
+             next sync 1970-01-03 00:00:00 UTC\twrites not shared yet",
+        ),
+        // Failing with no success
+        (
+            SyncSchedule::WhenDue,
+            None,
+            Some((0, "offline", 1)),
+            Some(DAY),
+            false,
+            "tasks\tnever synced\tfailed 1970-01-01 00:00:00 UTC (1 in a row): offline\tnext sync 1970-01-02 00:00:00 UTC",
+        ),
+        // git's stderr is a remote's text: its first line, escaped
+        (
+            SyncSchedule::WhenDue,
+            None,
+            Some((0, "fatal: \u{1b}[2Jgone\tnow\nhint: more", 2)),
+            Some(0),
+            false,
+            "tasks\tnever synced\tfailed 1970-01-01 00:00:00 UTC (2 in a row): fatal: \\u{1b}[2Jgone\\tnow\t\
+             next sync 1970-01-01 00:00:00 UTC",
+        ),
+        // Synced only when asked
+        (
+            SyncSchedule::WhenAsked,
+            Some(0),
+            None,
+            None,
+            true,
+            "tasks\tsynced 1970-01-01 00:00:00 UTC\tsyncs when asked (sidedb sync)\twrites not shared yet",
+        ),
+        // Nothing to sync with
+        (
+            SyncSchedule::Never,
+            None,
+            None,
+            None,
+            false,
+            "tasks\tnever synced\tcan't sync (sidedb sync says why)",
+        ),
+        // Due by the schedule with no time given
+        (
+            SyncSchedule::WhenDue,
+            None,
+            None,
+            None,
+            false,
+            "tasks\tnever synced\tsyncs when due",
+        ),
+    ];
+    for (schedule, success, failure, due, pending, want) in cases {
+        assert_eq!(
+            status_line("tasks", schedule, success, failure, due, pending),
+            want
+        );
     }
 }

@@ -17,6 +17,7 @@ sidedb history 0190f0e0-…                       # an item's changes: time, who
 sidedb log                                      # each sync's commit: ID, time, author, items, message
 sidedb export --json --at v1.2 > then.json      # every item as it was at a tag, or at a commit `log` lists
 sidedb sync                                     # synced tasks: 2 items in, 1 item out
+sidedb status                                   # tasks	synced …	next sync …: how syncing goes
 ```
 
 It runs in a git clone, and never takes a database's path: a database is named. `-C <folder>` runs it in another folder, as git's `-C` does.
@@ -34,6 +35,15 @@ Sync is sidedb's: no application needs to be running for a database to be shared
 - A database syncs with the clone's `origin`; `git config sidedb.<name>.remote <remote>` names another.
   `git config sidedb.<name>.sync manual` turns the syncing before and after commands off, leaving `sidedb sync`. A
   clone without the remote syncs nothing, and `sidedb sync` says why.
+- `sidedb status [--db <name>]` shows how syncing goes, a line per database, separated by tabs: when it last synced
+  (UTC), or `never synced`; the failure since, if one came after it, with how many in a row and the first line of what
+  git said; when it syncs next (`syncs when asked` when manual, `can't sync` without the remote); and
+  `writes not shared yet` when it has writes no sync has pushed. It syncs nothing, so it is where a failure shows that
+  a later command, waiting out the backoff, doesn't warn of again:
+
+  ```
+  tasks	synced 2026-12-17 09:12:04 UTC	failed 2026-12-17 09:40:31 UTC (3 in a row): git ls-remote: fatal: …	next sync 2026-12-17 09:48:31 UTC	writes not shared yet
+  ```
 - The application indexes and derives what the command's sync brought in when it next opens, syncs or looks for
   changes.
 

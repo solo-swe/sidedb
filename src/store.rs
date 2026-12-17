@@ -18,9 +18,10 @@ mod sync;
 mod versions;
 mod watch;
 
-pub use databases::DatabaseSummary;
+pub use databases::{DatabaseSummary, DatabaseSyncStatus, SyncSchedule};
 pub(crate) use databases::{
-    delete_in, open_read_only_named, restore_in, set_schema_in, summaries_in, sync_if_due, sync_now,
+    delete_in, open_read_only_named, restore_in, set_schema_in, summaries_in, sync_if_due,
+    sync_now, sync_status_in,
 };
 pub use revert::RevertReport;
 pub use watch::{Notice, Update, Watch};

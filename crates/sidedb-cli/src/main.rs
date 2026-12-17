@@ -8,7 +8,8 @@
 //! - `sidedb export --json [--db <NAME>] [ID ...]` prints its items; with `--at <commit or tag>`, as they were at a
 //!   commit its syncs shared (§4.5), which `sidedb log [--db <NAME>] [--limit N]` lists;
 //! - `sidedb history [--db <NAME>] <ID>` prints an item's changes: when, who, which fields, and the message;
-//! - `sidedb sync [NAME]` syncs one database now, or every one the clone holds or its remote shares.
+//! - `sidedb sync [NAME]` syncs one database now, or every one the clone holds or its remote shares;
+//! - `sidedb status [--db <NAME>]` shows how syncing goes for each, its last failure included, syncing nothing.
 //!
 //! Before a command reads a database, and after one writes it, the database syncs when a sync is due (§3.5), unless
 //! `git config sidedb.<name>.sync manual`: sync is sidedb's, and a failed one only warns, the command going on with the
@@ -22,7 +23,7 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use sidedb::{
     Author, DatabaseSummary, Error, GitDatabase, GitRepository, ItemId, SchemaChange, Store,
-    SyncReport, SyncStatus,
+    SyncReport, SyncSchedule, SyncStatus,
 };
 
 #[derive(Debug, Parser)]
@@ -106,6 +107,13 @@ enum Command {
     Sync {
         /// The database's name; a database the clone doesn't hold yet is taken from its remote
         name: Option<String>,
+    },
+    /// Show how syncing goes for each database, a line each: when it last synced, its last failure and why, when it
+    /// syncs next, and whether it has writes no sync has shared yet. Syncs nothing
+    Status {
+        /// Only this database, by name
+        #[arg(long, value_name = "NAME")]
+        db: Option<String>,
     },
 }
 
@@ -225,7 +233,85 @@ fn run(folder: &Path, command: Command, out: &mut dyn Write) -> anyhow::Result<E
         }
         Command::History { db, id } => history(folder, db, id, out),
         Command::Sync { name } => sync(folder, name, out),
+        Command::Status { db } => status(folder, db, out),
     }
+}
+
+/// `sidedb status`: how syncing goes for the database `db` names, or for each one the clone holds, from what their
+/// files record. It syncs nothing, so it shows a failure that a later command, waiting out the backoff, says nothing of.
+fn status(folder: &Path, db: Option<String>, out: &mut dyn Write) -> anyhow::Result<ExitCode> {
+    let names = match db {
+        Some(name) => vec![name],
+        None => Store::databases_in_repository(folder, false)
+            .context("listing the databases")?
+            .into_iter()
+            .map(|database| database.name)
+            .collect(),
+    };
+    if names.is_empty() {
+        eprintln!("no database in this repository");
+    }
+    for name in &names {
+        let found = Store::sync_status_in_repository(folder, name)
+            .with_context(|| format!("reading how {name} syncs"))?;
+        let status = &found.status;
+        let failure = status
+            .last_failure
+            .as_ref()
+            .filter(|failure| {
+                status
+                    .last_success
+                    .is_none_or(|success| failure.time > success)
+            })
+            .map(|failure| (failure.time, failure.message.as_str(), status.failures));
+        let line = status_line(
+            name,
+            found.schedule,
+            status.last_success,
+            failure,
+            status.next_due,
+            status.pending_writes,
+        );
+        writeln!(out, "{line}").context("writing to stdout")?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// One line of `status`, separated by tabs: the database's name; when it last synced; its failure since, if any (when,
+/// how many in a row, and what was said, escaped as `log` escapes it: git's stderr is a remote's text too); when it syncs
+/// next; and whether it has writes no sync has shared.
+fn status_line(
+    name: &str,
+    schedule: SyncSchedule,
+    last_success: Option<i64>,
+    failure: Option<(i64, &str, u32)>,
+    next_due: Option<i64>,
+    pending_writes: bool,
+) -> String {
+    let mut parts = vec![
+        name.to_owned(),
+        last_success.map_or_else(
+            || "never synced".to_owned(),
+            |at| format!("synced {}", utc(at)),
+        ),
+    ];
+    if let Some((at, message, in_a_row)) = failure {
+        parts.push(format!(
+            "failed {} ({in_a_row} in a row): {}",
+            utc(at),
+            escaped(message.lines().next().unwrap_or_default())
+        ));
+    }
+    parts.push(match (schedule, next_due) {
+        (SyncSchedule::WhenDue, Some(due)) => format!("next sync {}", utc(due)),
+        (SyncSchedule::WhenDue, None) => "syncs when due".to_owned(),
+        (SyncSchedule::WhenAsked, _) => "syncs when asked (sidedb sync)".to_owned(),
+        (SyncSchedule::Never, _) => "can't sync (sidedb sync says why)".to_owned(),
+    });
+    if pending_writes {
+        parts.push("writes not shared yet".to_owned());
+    }
+    parts.join("\t")
 }
 
 /// `sidedb history`: the item's commits, oldest first, from the clone's copy, synced first when due.

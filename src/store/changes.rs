@@ -264,6 +264,11 @@ mod tests;
 
 impl Store {
     fn sync_status(&self) -> Result<SyncStatus> {
+        self.sync_status_under(self.remote.as_ref().map(|remote| &remote.policy))
+    }
+
+    /// How syncing goes, as the file records it: the next sync due by `policy`, `None` without one.
+    pub(crate) fn sync_status_under(&self, policy: Option<&SyncPolicy>) -> Result<SyncStatus> {
         let (last_success, failure, failures, last_commit) = db::sync_record(&self.conn)?;
         let schedule = db::schedule(&self.conn)?;
         let now = self.clock.now_millis();
@@ -271,9 +276,8 @@ impl Store {
             last_success,
             last_failure: failure.map(|(time, message)| SyncFailure { time, message }),
             failures,
-            next_due: self.remote.as_ref().map(|remote| {
-                changes::next_due(&remote.policy, &schedule, self.replica, false).max(now)
-            }),
+            next_due: policy
+                .map(|policy| changes::next_due(policy, &schedule, self.replica, false).max(now)),
             pending_writes: schedule.pending_since.is_some(),
             last_commit,
         })

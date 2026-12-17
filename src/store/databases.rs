@@ -74,6 +74,41 @@ fn summary_of(database: &Path) -> Result<Option<DatabaseSummary>> {
     }))
 }
 
+/// How a clone syncs one of its databases, as its git config says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncSchedule {
+    /// When a sync is due, by [`SyncPolicy::default`]: as the `sidedb` command syncs it before and after each command.
+    WhenDue,
+    /// Only when asked (`sidedb sync`): `git config sidedb.<name>.sync manual`.
+    WhenAsked,
+    /// Never: the clone has nothing to sync it with, as `sidedb sync` says.
+    Never,
+}
+
+/// A database's syncing, as `sidedb status` shows it: how the clone syncs it, and how syncing has gone, as the
+/// database's file records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DatabaseSyncStatus {
+    pub schedule: SyncSchedule,
+    /// Its `next_due` by [`SyncPolicy::default`] when the schedule is [`SyncSchedule::WhenDue`], `None` otherwise.
+    pub status: SyncStatus,
+}
+
+/// How the database `name` keeps in `folder` syncs by `schedule`, and how syncing has gone: read, nothing synced.
+pub(crate) fn sync_status_in(
+    folder: &Path,
+    name: &str,
+    schedule: SyncSchedule,
+) -> Result<DatabaseSyncStatus> {
+    let store = open_read_only_named(folder, name)?;
+    let policy = (schedule == SyncSchedule::WhenDue).then(SyncPolicy::default);
+    Ok(DatabaseSyncStatus {
+        schedule,
+        status: store.sync_status_under(policy.as_ref())?,
+    })
+}
+
 /// The database `name` keeps in `folder`, opened to write, without its application's schema.
 fn open(folder: &Path, name: &str) -> Result<Connection> {
     let database = database_in(folder);

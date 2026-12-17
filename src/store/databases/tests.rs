@@ -330,6 +330,65 @@ fn a_database_syncs_with_no_application_open_and_its_application_indexes_what_ca
 }
 
 #[test]
+fn a_databases_sync_status_is_read_without_syncing() {
+    use super::{SyncSchedule, sync_status_in};
+    use crate::store::memory_transport_tests::SharedTransport;
+    let stores = tempdir();
+    assert!(matches!(
+        sync_status_in(&stores.join("none"), "tasks", SyncSchedule::WhenDue),
+        Err(Error::DatabaseNotFound(name)) if name == "tasks"
+    ));
+    let (folder, mut app) = named(&stores, "a", "tasks", 1);
+    let remote = SharedTransport::default();
+
+    // Never synced, a write waiting: due now by the default schedule; no next sync on the others
+    for schedule in [
+        SyncSchedule::WhenDue,
+        SyncSchedule::WhenAsked,
+        SyncSchedule::Never,
+    ] {
+        let found = sync_status_in(&folder, "tasks", schedule).unwrap();
+        assert_eq!(found.schedule, schedule);
+        let status = found.status;
+        assert_eq!(
+            (status.last_success, status.last_failure, status.failures),
+            (None, None, 0)
+        );
+        assert!(status.pending_writes);
+        assert_eq!(
+            status.next_due.is_some(),
+            schedule == SyncSchedule::WhenDue,
+            "{schedule:?}"
+        );
+    }
+    // Reading it synced nothing
+    assert_eq!(remote.with(|t| t.lists), 0);
+
+    // Synced: nothing waiting, its time recorded
+    super::sync_if_due(&folder, "tasks", None, remote.clone()).unwrap();
+    let status = sync_status_in(&folder, "tasks", SyncSchedule::WhenDue)
+        .unwrap()
+        .status;
+    assert!(status.last_success.is_some() && !status.pending_writes);
+    assert_eq!((status.last_failure, status.failures), (None, 0));
+
+    // Failing since: the failure, its message, how many in a row, and the write still waiting
+    app.put(Change::create("task").set("title", "offline"))
+        .unwrap();
+    remote.with(|t| t.failing = true);
+    super::sync_if_due(&folder, "tasks", None, remote.clone()).unwrap();
+    let status = sync_status_in(&folder, "tasks", SyncSchedule::WhenDue)
+        .unwrap()
+        .status;
+    let failure = status.last_failure.unwrap();
+    assert!(failure.message.contains("offline"), "{}", failure.message);
+    assert!(failure.time >= status.last_success.unwrap());
+    assert_eq!(status.failures, 1);
+    assert!(status.pending_writes);
+    std::fs::remove_dir_all(stores).unwrap();
+}
+
+#[test]
 fn a_sync_with_no_application_open_runs_when_one_is_due() {
     use crate::store::memory_transport_tests::SharedTransport;
     let stores = tempdir();
