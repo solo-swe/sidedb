@@ -841,3 +841,60 @@ fn a_concurrent_write_is_resolved_by_the_hook_and_pushed() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn the_readmes_derived_data_example_derives_what_it_says() {
+    // As README.md's "Derived data" has it, on a store in memory
+    let schema = Schema::new().kind(
+        "task",
+        KindSchema::new()
+            .field("title", FieldType::Scalar)
+            .field("done", FieldType::Scalar)
+            .field("completed_at", FieldType::Scalar)
+            .link("subtask_of", ["task"])
+            .derived_as(
+                "open_subtasks",
+                "size(neighbors.filter(n, n.edge.rel == 'subtask_of' && n.edge.to == item.id \
+                 && !n.item.deleted && !(has(n.item.fields.done) && n.item.fields.done)))",
+            )
+            .event(
+                "completed",
+                EventRule::new(
+                    "has(item.fields.done) && item.fields.done",
+                    "item.fields.completed_at",
+                )
+                .what("item.fields.title"),
+            ),
+    );
+    let mut store = Store::in_memory(schema).unwrap();
+    let parent = store
+        .put(Change::create("task").set("title", "Move house"))
+        .unwrap();
+    let van = subtask(&mut store, parent);
+    subtask(&mut store, parent);
+    store
+        .put(
+            Change::update(van)
+                .set("done", true)
+                .set("completed_at", 1_797_465_600_i64),
+        )
+        .unwrap();
+
+    let open = store.derived(parent).unwrap();
+    assert_eq!(
+        open,
+        BTreeMap::from([("open_subtasks".to_owned(), Scalar::Int(1))])
+    );
+    let finished = store
+        .query(&Query::kind("task").eq("open_subtasks", 0))
+        .unwrap();
+    assert_eq!(finished.len(), 2, "the two subtasks have none");
+    assert!(!finished.contains(&parent));
+    let timeline = store.events(&EventQuery::new().kind("completed")).unwrap();
+    assert_eq!(timeline.len(), 1);
+    assert_eq!(timeline[0].0, van);
+    assert_eq!(
+        (timeline[0].1.time, timeline[0].1.what.as_str()),
+        (1_797_465_600, "sub")
+    );
+}

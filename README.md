@@ -18,7 +18,10 @@ An application that keeps its data next to a repository (tasks, reviews, notes) 
 - **stay fast as it grows,** without archiving finished items;
 - **survive the application changing:** the people sharing the data upgrade on their own schedules, so for days or
   weeks an old version and a new one edit the same items. Neither may erase what the other wrote, and the data has
-  to move to the new shape on every machine without anyone coordinating it.
+  to move to the new shape on every machine without anyone coordinating it;
+- **derive what it shows from the data,** such as a task's open subtasks or a timeline of what was done when, the
+  same on every machine, by rules that travel with the data, so any program reading it derives the same and not only
+  the application whose code knows them.
 
 ## How
 
@@ -33,9 +36,11 @@ An application that keeps its data next to a repository (tasks, reviews, notes) 
   writes at its own version, and every item is translated as it is read, never rewritten, so an old version and a new
   one share the items and both go on writing them ([below](#changing-the-schema)).
 - **A local SQLite index** (with FTS5 search) answers lists, filters, link lookups and full-text search without
-  loading every item, so 50,000 settled items cost what their index rows cost. Derived fields and events (a task's
-  open subtasks, its completion) are expressions in the schema, which sidedb computes after every change and merge,
-  in any program that opens the database ([the schema guide](docs/SideDBSchemaGuide.md#derived-fields-and-events)).
+  loading every item, so 50,000 settled items cost what their index rows cost.
+- **Derived data is [CEL](https://cel.dev) in the schema:** a derived field (a task's open subtasks) or an event (a
+  task completed, at its time) is an expression over the item and its linked neighbors, which sidedb evaluates after
+  every change and merge, in any program that opens the database, and keeps in the index for queries and timelines
+  ([below](#derived-data)).
 - **Sync goes through a transport:** a **git ref** outside `refs/heads/`, so a repository's data travels with it and
   no branch rule or CI run applies, or a folder, for tests and replicas sharing a disk.
 - **Every push is a commit holding the whole database,** so the ref's history is the database's: `sidedb log` lists
@@ -168,6 +173,65 @@ Without an application, `sidedb setschema tasks change.json` adds a version: `{"
 - what each reader sees;
 - the errors;
 - recommendations, and worked examples.
+
+## Derived data
+
+A task manager shows each task's open subtasks, and a timeline of completions. Neither is stored in a task: both
+follow from the tasks, so the schema says how, in [CEL](https://cel.dev), and sidedb derives them after every write
+and every merge, for each item that changed and the items linked to it.
+
+```rust
+use sidedb::{EventQuery, EventRule, FieldType, KindSchema, Query, Schema, Store};
+
+let schema = Schema::new().kind(
+    "task",
+    KindSchema::new()
+        .field("title", FieldType::Scalar)
+        .field("done", FieldType::Scalar)
+        .field("completed_at", FieldType::Scalar)
+        .link("subtask_of", ["task"])
+        // A field of the index: the subtasks linking here that aren't done
+        .derived_as(
+            "open_subtasks",
+            "size(neighbors.filter(n, n.edge.rel == 'subtask_of' && n.edge.to == item.id \
+             && !n.item.deleted && !(has(n.item.fields.done) && n.item.fields.done)))",
+        )
+        // An event when a task is done, at the time it was, saying which
+        .event(
+            "completed",
+            EventRule::new("has(item.fields.done) && item.fields.done", "item.fields.completed_at")
+                .what("item.fields.title"),
+        ),
+);
+let store = Store::open_in_repository(".", "myapp", schema)?;
+
+let open = store.derived(parent)?;                                 // {"open_subtasks": Int(1)}
+let finished = store.query(&Query::kind("task").eq("open_subtasks", 0))?;
+let timeline = store.events(&EventQuery::new().kind("completed"))?;  // (task, Event { time, what, … })
+```
+
+- **What an expression reads:** `item` (its `id`, `kind`, `deleted` and `fields`, by the schema's names) and
+  `neighbors`, the items one link away either way, each with its link (`edge.rel`, `edge.from`, `edge.to`).
+- **What it gives:** a field keeps a boolean, a number or a string; anything else, or an error, leaves the field out.
+  An event is derived when `when` is true, at `time`, an integer.
+- **The same everywhere:** expressions have no clock, no randomness and no I/O, and they're synced with the schema,
+  so every replica, every rebuild of the index, and every program at that version derives the same.
+- **Checked where they're set:** an expression that doesn't compile, reads a name that isn't `item`, `neighbors` or
+  CEL's, or passes a limit (its size, its nesting, its running time) is refused when the schema is set
+  (`Error::ExpressionRefused`, or `LensRefused` in a lens), before it reaches anyone.
+
+Without an application, a lens adds one; `sidedb setschema tasks subtasks.json` with:
+
+```json
+{"lens": [{"op": "derive", "kind": "task", "field": "subtasks",
+  "expression": "size(neighbors.filter(n, n.edge.rel == 'subtask_of' && n.edge.to == item.id && !n.item.deleted))"}]}
+```
+
+Changing an expression is `underive`, then `derive` with the new one, in one lens; an event's is `drop_event`, then
+`add_event`. What CEL can't say stays the application's: a `Hook` set on the schema derives in Rust, beside the
+expressions. The [schema guide](docs/SideDBSchemaGuide.md#derived-fields-and-events) has the language, the results, the
+limits and more examples; the [task manager](examples/tasks/README.md#derived-data) shows it running, in the app and
+from the command line.
 
 ## Read more
 

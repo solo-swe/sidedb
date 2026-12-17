@@ -7,7 +7,7 @@ They show what an application brings to sidedb and what sidedb does with it:
 |---|---|
 | **Kinds and fields** (a schema) | `task` and `project`, in `model.rs`'s `schema()`: scalar fields, a text field (a task's description), the fields the index keeps for queries (`project`, `priority`, `due`, `done`) |
 | **Links** | a subtask links to its parent with `subtask_of`; a task names its project by ID |
-| **Derived data** | the schema derives each task's open subtasks and a `completed` event, by expressions sidedb evaluates (`OPEN_SUBTASKS` and `COMPLETED` in `model.rs`); both live in the index, so every replica derives the same, with no code of the application's |
+| **Derived data** | the schema derives each task's open subtasks and a `completed` event, by CEL expressions sidedb evaluates ([Derived data](#derived-data)); both live in the index, so every replica derives the same, with no code of the application's |
 | **Search** | `find` runs a full-text query (SQLite FTS5) over titles and descriptions |
 | **History** | every change is a commit: `history` lists a task's, `undo` and `revert` go back |
 | **Sync** | two clones merge through a ref of their remote (or a shared folder), and report what both sides changed |
@@ -210,6 +210,92 @@ process on the clone's tasks shares that schedule: that is `sidedb`'s `Store::sy
 t -C alice --sync add 'Water the plants'    # pushed
 ```
 
+## Derived data
+
+A task's open subtasks and its `completed` events aren't stored in any task: sidedb derives them from the tasks, after
+every write and every sync, by two [CEL](https://cel.dev) expressions in the schema (`model.rs`):
+
+```rust
+/// How many of a task's subtasks are open: those linking to it with `subtask_of`, neither done nor removed.
+pub const OPEN_SUBTASKS: &str = "size(neighbors.filter(n, n.edge.rel == 'subtask_of' && n.edge.to == item.id \
+    && !n.item.deleted && !(has(n.item.fields.done) && n.item.fields.done)))";
+
+/// When a task is done: then it has a `completed` event, at its `completed_at`.
+pub const COMPLETED: &str =
+    "!item.deleted && has(item.fields.done) && item.fields.done && has(item.fields.completed_at)";
+
+Lens::new()
+    .underive(TASK, "open_subtasks")
+    .derive_as(TASK, "open_subtasks", OPEN_SUBTASKS)
+    .add_event(TASK, "completed", EventRule::new(COMPLETED, "item.fields.completed_at").what("item.fields.title"))
+```
+
+An expression reads `item` (its `id`, `kind`, `deleted` and `fields`) and `neighbors`, the items one link away, each
+with the link (`edge.rel`, `edge.from`, `edge.to`). The app reads what sidedb derived from the index:
+`store.derived(id)` for a task's fields, `store.events(&EventQuery::new().kind("completed"))` for the events.
+
+### In the app
+
+```console
+$ t add 'Move house'
+added 219faa68
+$ t add 'Book the van' --parent 219faa68
+added 85f57ae7
+$ t add 'Pack the books' --parent 219faa68
+added 2f1a99c2
+
+$ t show 219faa68
+Move house
+…
+subtasks, 2 open:
+  [ ] 85f57ae7  p4              Book the van
+  [ ] 2f1a99c2  p4              Pack the books
+
+$ t complete 85f57ae7
+completed 85f57ae7
+$ t show 219faa68
+…
+subtasks, 1 open:
+  [x] 85f57ae7  p4              Book the van
+  [ ] 2f1a99c2  p4              Pack the books
+
+$ t log
+2026-12-17  85f57ae7  Book the van
+```
+
+Completing the subtask changed only the subtask: sidedb derived its parent again because the two are linked, and the
+completion became an event. The web app shows the same count beside a task ("1 subtask open") and in its panel
+("Subtasks · 1 of 2 open"). A sync derives again whatever it brought, so another clone shows the same.
+
+### From the command line
+
+`sidedb setschema` adds derived data to the database with no application, in a lens: here, every task's subtasks,
+open or not. The lens goes in a JSON file:
+
+```json
+{"lens": [{"op": "derive", "kind": "task", "field": "subtasks",
+  "expression": "size(neighbors.filter(n, n.edge.rel == 'subtask_of' && n.edge.to == item.id && !n.item.deleted))"}]}
+```
+
+```console
+$ sidedb setschema tasks subtasks.json
+set the schema of tasks: version 52f9ffee…, shared by its next sync
+```
+
+An expression is checked where it's set, so a mistake is refused before it reaches anyone, and nothing is written:
+
+```console
+$ sidedb setschema tasks bad.json      # "expression": "size(subtasks)"
+Error: changing the schema of tasks: schema version 045f1b1d…: the lens's operation 0 is refused: subtasks: subtasks isn't known: an expression reads item and neighbors, with CEL's standard functions
+```
+
+Every program that opens the tasks at that version derives `subtasks`, on every clone, once a sync shares the
+version: a program with that lens in its schema, or one opening at the database's own version
+(`Schema::stored()`). This build of `t` still derives version 2's data: an application changes its version only in its
+code. Other lens operations change an event (`drop_event`, then `add_event`, in one lens) or stop deriving
+(`underive`); the [schema guide](../../docs/SideDBSchemaGuide.md#derived-fields-and-events) has them all, with the
+language, the results kept, and the limits.
+
 ## Changing the schema
 
 The schema lives in the database ([the schema guide](../../docs/SideDBSchemaGuide.md)): `schema()`
@@ -218,16 +304,8 @@ another lens, a list of changes such as `rename_field("task", "due", "deadline")
 `add_field("task", "estimate", FieldType::Scalar, None)`.
 
 Version 2 is one already. Version 1 left the derived data to a hook in the example's code, so only the example could
-derive it; version 2's lens puts it in the schema, as expressions, so every program that opens the tasks derives it:
-
-```rust
-Lens::new()
-    .underive(TASK, "open_subtasks")
-    .derive_as(TASK, "open_subtasks", OPEN_SUBTASKS)
-    .add_event(TASK, "completed", EventRule::new(COMPLETED, "item.fields.completed_at").what("item.fields.title"))
-```
-
-A later build adds its lens the same way:
+derive it; version 2's lens puts it in the schema, as expressions ([Derived data](#derived-data)). A later build adds
+its lens the same way:
 
 ```rust
 model::schema().lens(Lens::new().rename_field("task", "due", "deadline"))
