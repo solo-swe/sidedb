@@ -163,7 +163,11 @@ rules say: a value a rule picks, written as a normal change, or an entry for a p
 - `sidedb setschema`, `Store::set_schema` and an application's schema check every expression they set (§5). Every
   store compiles them with the same limits, once per version, and holds each evaluation to an iteration budget.
 - The index's signature names the engine (`cel 0.16.1`) when the schema has expressions.
-- The schema guide (`docs/SideDBSchemaGuide.md#derived-fields-and-events`) is the user's reference.
+- The derived data guide (`docs/SideDBDerivedDataGuide.md`) is the user's reference: every function, each with an
+  example a unit test runs against the guide's sample.
+- `Expression::check` refuses a call to a function CEL's standard library lacks wherever it is in the expression (by
+  walking the parsed expression), and a name that is neither `item`, `neighbors` nor CEL's when a trial run on an
+  item with no fields reaches it.
 
 ### 2.6 Schema versions
 

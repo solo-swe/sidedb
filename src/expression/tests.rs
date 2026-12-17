@@ -237,18 +237,42 @@ fn brackets_are_counted_outside_strings_and_comments_as_cel_lexes_them() {
 
 #[test]
 fn a_check_refuses_a_name_that_is_neither_an_input_nor_cels() {
-    for source in [
-        "itme.id",
-        "now()",
-        "timestamp('2026-01-01T00:00:00Z')",
-        "matches(item.id, 'a')",
+    let error = Expression::check("itme.id").unwrap_err();
+    assert!(error.starts_with("itme isn't known"), "{error}");
+    // A function the standard library lacks is refused wherever it's called, read or not
+    for (source, function) in [
+        ("now()", "now"),
+        ("timestamp('2026-01-01T00:00:00Z')", "timestamp"),
+        ("matches(item.id, 'a')", "matches"),
+        ("item.fields.title.matches('^a')", "matches"),
+        ("item.fields.title.lowerAscii()", "lowerAscii"),
+        ("'Plan'.lowerAscii()", "lowerAscii"),
+        ("math.greatest(1, 2)", "greatest"),
+        ("optional.nothing()", "nothing"),
+        ("item.deleted ? size(item.id) : now()", "now"),
+        (
+            "neighbors.exists(n, n.item.fields.title.trim() == '')",
+            "trim",
+        ),
+        ("[1, clock()]", "clock"),
+        ("{'a': 1, clock(): 2}", "clock"),
+        ("{'a': clock()}", "clock"),
+        ("T{a: clock()}", "clock"),
     ] {
         let error = Expression::check(source).unwrap_err();
-        assert!(error.contains("isn't known"), "{source}: {error}");
+        assert_eq!(
+            error,
+            format!("{function}() isn't a function: an expression has CEL's standard functions"),
+            "{source}"
+        );
     }
     for source in [
         "item.id",
         "size(neighbors)",
+        "optional.of(1).value()",
+        "optional.none().orValue(1)",
+        "item.fields.?due.orValue(-item.fields.n)",
+        "T{a: 1} == T{a: 1}",
         // An error for a missing field is the data's, not the expression's
         "item.fields.title",
         "neighbors.filter(n, n.unknown_name).size()",
@@ -322,4 +346,146 @@ fn a_store_with_expressions_queries_their_fields_like_indexed_ones() {
         [id]
     );
     assert_eq!(store.derived(ItemId::generate()).unwrap(), BTreeMap::new());
+}
+
+/// The derived data guide (`docs/SideDBDerivedDataGuide.md`): every example in it must give what it says
+const GUIDE: &str = include_str!("../../docs/SideDBDerivedDataGuide.md");
+
+/// The guide's sample: a task with a field of every type, and two subtasks linking to it, one done.
+fn guide_sample() -> (Store, Item, Vec<Neighbor>) {
+    let schema = Schema::new().kind(
+        "task",
+        KindSchema::new()
+            .field("title", FieldType::Scalar)
+            .field("notes", FieldType::Text)
+            .field("tags", FieldType::List)
+            .field("estimate", FieldType::Scalar)
+            .field("spent", FieldType::Counter)
+            .field("done", FieldType::Scalar)
+            .field("priority", FieldType::Scalar)
+            .link("subtask_of", ["task"]),
+    );
+    let mut store = Store::in_memory(schema).unwrap();
+    let id = store
+        .put(
+            Change::create("task")
+                .set("title", "Plan the trip")
+                .set_text("notes", "Book trains, then hotels")
+                .push("tags", "travel")
+                .push("tags", "home")
+                .set("estimate", 3_i64)
+                .increment("spent", 1.5)
+                .set("done", false)
+                .set("priority", 2_i64),
+        )
+        .unwrap();
+    for (title, estimate, done) in [("Book the train", 1_i64, true), ("Pack", 2, false)] {
+        store
+            .put(
+                Change::create("task")
+                    .set("title", title)
+                    .set("estimate", estimate)
+                    .set("done", done)
+                    .link("subtask_of", id),
+            )
+            .unwrap();
+    }
+    let item = store.get(id).unwrap().unwrap();
+    let neighbors = store
+        .links_of(id, None, crate::Direction::Incoming)
+        .unwrap()
+        .into_iter()
+        .map(|edge| Neighbor {
+            item: store.get(edge.from).unwrap().unwrap(),
+            edge,
+        })
+        .collect();
+    (store, item, neighbors)
+}
+
+/// What the guide says an example gives.
+#[derive(Debug, PartialEq)]
+enum GuideResult {
+    Value(Scalar),
+    NoValue,
+    Refused,
+}
+
+/// A result as the guide writes it: `` `literal` ``, "no value", or "refused…".
+fn guide_result(cell: &str) -> Option<GuideResult> {
+    if cell.starts_with("no value") {
+        return Some(GuideResult::NoValue);
+    }
+    if cell.starts_with("refused") {
+        return Some(GuideResult::Refused);
+    }
+    let literal = cell.strip_prefix('`')?.split('`').next()?;
+    Some(GuideResult::Value(match literal {
+        "true" => Scalar::Bool(true),
+        "false" => Scalar::Bool(false),
+        _ if literal.starts_with('\'') => Scalar::String(literal.trim_matches('\'').to_owned()),
+        _ if literal.contains('.') => Scalar::Float(literal.parse().ok()?),
+        _ => Scalar::Int(literal.parse().ok()?),
+    }))
+}
+
+/// The guide's examples: each table row of an expression and what it gives, and each recipe with its result.
+fn guide_examples() -> Vec<(String, GuideResult)> {
+    let mut examples = Vec::new();
+    for line in GUIDE.lines() {
+        let cells: Vec<String> = line
+            .replace("\\|", "\u{0}")
+            .split(" | ")
+            .map(|cell| cell.trim_matches(['|', ' ']).replace('\u{0}', "|"))
+            .collect();
+        let [expression, result] = cells.as_slice() else {
+            continue;
+        };
+        let (Some(expression), Some(result)) = (
+            expression
+                .strip_prefix('`')
+                .and_then(|e| e.strip_suffix('`')),
+            guide_result(result),
+        ) else {
+            continue;
+        };
+        examples.push((expression.to_owned(), result));
+    }
+    for recipe in GUIDE.split("```cel\n").skip(1) {
+        let (source, after) = recipe.split_once("```").unwrap();
+        let said = after
+            .split("On the sample: ")
+            .nth(1)
+            .unwrap_or_else(|| panic!("no result after {source}"));
+        examples.push((
+            source.trim().to_owned(),
+            guide_result(said).unwrap_or_else(|| panic!("{said}")),
+        ));
+    }
+    examples
+}
+
+#[test]
+fn every_example_in_the_derived_data_guide_gives_what_it_says_for_its_sample() {
+    let (_store, item, neighbors) = guide_sample();
+    let input = Input::new(&item, &neighbors);
+    let examples = guide_examples();
+    assert!(examples.len() > 100, "{} examples", examples.len());
+    let wrong: Vec<String> = examples
+        .iter()
+        .filter_map(|(source, said)| {
+            let found = match Expression::check(source) {
+                Err(_) => GuideResult::Refused,
+                Ok(()) => Expression::compile(source)
+                    .unwrap()
+                    .eval(&input)
+                    .ok()
+                    .and_then(scalar_of)
+                    .map_or(GuideResult::NoValue, GuideResult::Value),
+            };
+            (found != *said)
+                .then(|| format!("{source}: the guide says {said:?}, it gives {found:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }

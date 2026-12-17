@@ -708,6 +708,40 @@ fn guide_json_blocks() -> Vec<&'static str> {
 }
 
 #[test]
+fn every_schema_file_in_the_derived_data_guide_reads_and_its_lenses_apply_in_turn() {
+    let guide = include_str!("../../docs/SideDBDerivedDataGuide.md");
+    let blocks: Vec<&str> = guide
+        .split("```json\n")
+        .skip(1)
+        .map(|block| block.split("```").next().unwrap())
+        .collect();
+    assert_eq!(blocks.len(), 4, "the first version and three lenses");
+    // The kinds its lenses start from; each lens applies to the schema the ones before it made, as the guide tells them
+    let mut schema = Schema::new().kind(
+        "task",
+        KindSchema::new()
+            .field("title", FieldType::Scalar)
+            .field("done", FieldType::Scalar)
+            .field("completed_at", FieldType::Scalar)
+            .field("started_at", FieldType::Scalar)
+            .field("owner", FieldType::Scalar)
+            .field("estimate", FieldType::Scalar),
+    );
+    for block in blocks {
+        let change = SchemaChange::from_json(block).unwrap_or_else(|e| panic!("{block}: {e}"));
+        for decl in change.kinds.iter().flat_map(BTreeMap::values) {
+            decl.check_expressions()
+                .unwrap_or_else(|e| panic!("{block}: {e:?}"));
+        }
+        if let Some(lens) = change.lens {
+            lens.check_expressions()
+                .unwrap_or_else(|e| panic!("{block}: {e:?}"));
+            schema = after(schema, lens).unwrap_or_else(|e| panic!("{block}: {e}"));
+        }
+    }
+}
+
+#[test]
 fn every_schema_file_in_the_guide_reads_and_its_lenses_apply() {
     let blocks = guide_json_blocks();
     assert!(blocks.len() >= 10, "{} blocks", blocks.len());

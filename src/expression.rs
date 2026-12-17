@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
+use cel::common::ast::{EntryExpr, Expr, MapExpr, StructExpr};
 use cel::objects::{Key, Map};
 use cel::{Context, Env, ExecutionError, IdedExpr, RuntimeOptions, Value as Cel};
 
@@ -58,10 +59,16 @@ impl Expression {
             })
     }
 
-    /// Compiles `source`, and refuses a name it reads that is neither `item`, `neighbors` nor CEL's: found by
-    /// evaluating it for an item with no fields and no neighbors.
+    /// Compiles `source`, and refuses a function CEL's standard library doesn't have, wherever it's called, and a name
+    /// it reads that is neither `item`, `neighbors` nor CEL's: found by evaluating it for an item with no fields and no
+    /// neighbors.
     pub(crate) fn check(source: &str) -> Result<(), String> {
         let expression = Self::compile(source)?;
+        if let Some(name) = unknown_function(&expression.0) {
+            return Err(format!(
+                "{name}() isn't a function: an expression has CEL's standard functions"
+            ));
+        }
         let blank = Input::blank();
         match expression.eval(&blank) {
             Err(ExecutionError::UndeclaredReference(name)) => Err(format!(
@@ -73,6 +80,64 @@ impl Expression {
 
     fn eval(&self, input: &Input) -> Result<Cel, ExecutionError> {
         Cel::resolve(&self.0, &input.context)
+    }
+}
+
+/// The first function `expr` calls that the standard library doesn't have, by its name. An operator is a call too,
+/// under a name that doesn't start with a letter (`_+_`, `@in`); a call on a qualified name (`optional.of`) may be a
+/// function of that name.
+fn unknown_function(expr: &IdedExpr) -> Option<String> {
+    match &expr.expr {
+        Expr::Call(call) => {
+            let known = !call.func_name.starts_with(char::is_alphabetic)
+                || ENV.function(&call.func_name).is_some()
+                || call
+                    .target
+                    .as_deref()
+                    .and_then(qualified_name)
+                    .is_some_and(|q| ENV.function(&format!("{q}.{}", call.func_name)).is_some());
+            if !known {
+                return Some(call.func_name.clone());
+            }
+            call.target
+                .as_deref()
+                .into_iter()
+                .chain(&call.args)
+                .find_map(unknown_function)
+        }
+        Expr::Comprehension(c) => [
+            &c.iter_range,
+            &c.accu_init,
+            &c.loop_cond,
+            &c.loop_step,
+            &c.result,
+        ]
+        .into_iter()
+        .find_map(unknown_function),
+        Expr::List(list) => list.elements.iter().find_map(unknown_function),
+        Expr::Map(MapExpr { entries }) | Expr::Struct(StructExpr { entries, .. }) => {
+            entries.iter().find_map(|entry| match &entry.expr {
+                EntryExpr::MapEntry(e) => {
+                    unknown_function(&e.key).or_else(|| unknown_function(&e.value))
+                }
+                EntryExpr::StructField(f) => unknown_function(&f.value),
+            })
+        }
+        Expr::Select(select) => unknown_function(&select.operand),
+        Expr::Ident(_) | Expr::Literal(_) | Expr::Unspecified => None,
+    }
+}
+
+/// The dotted name `expr` spells (`optional`, `a.b`), when it's only names.
+fn qualified_name(expr: &IdedExpr) -> Option<String> {
+    match &expr.expr {
+        Expr::Ident(name) => Some(name.clone()),
+        Expr::Select(select) if !select.test => Some(format!(
+            "{}.{}",
+            qualified_name(&select.operand)?,
+            select.field
+        )),
+        _ => None,
     }
 }
 

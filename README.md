@@ -229,13 +229,15 @@ Without an application, a lens adds one; `sidedb setschema tasks subtasks.json` 
 
 Changing an expression is `underive`, then `derive` with the new one, in one lens; an event's is `drop_event`, then
 `add_event`. What CEL can't say stays the application's: a `Hook` set on the schema derives in Rust, beside the
-expressions. The [schema guide](docs/SideDBSchemaGuide.md#derived-fields-and-events) has the language, the results, the
-limits and more examples; the [task manager](examples/tasks/README.md#derived-data) shows it running, in the app and
+expressions. The [derived data guide](docs/SideDBDerivedDataGuide.md) has the language, every function with an
+example, the results, the limits and recipes; the [task manager](examples/tasks/README.md#derived-data) shows it running, in the app and
 from the command line.
 
 ## Read more
 
 - [The schema guide](docs/SideDBSchemaGuide.md): defining a schema, and changing it.
+- [The derived data guide](docs/SideDBDerivedDataGuide.md): derived fields and events, and the CEL they're written
+  in, every function with an example.
 - [The design](docs/design.md), for those working on sidedb: the data model, sync, storage, security, and the plan
   (S1 to S11).
 - [The task manager example](examples/tasks/README.md): how to try it, and what each part of sidedb does in it.

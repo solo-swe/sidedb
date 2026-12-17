@@ -800,7 +800,7 @@ fn setschema_refuses_an_expression_and_writes_nothing() {
     .unwrap();
     let refused = store.set_schema(&lens).unwrap_err();
     assert!(
-        matches!(&refused, Error::LensRefused { op: 1, reason, .. } if reason.contains("clock isn't known")),
+        matches!(&refused, Error::LensRefused { op: 1, reason, .. } if reason.contains("clock() isn't a function")),
         "{refused}"
     );
     // Nothing of the refused lens was written: the head is the first version, and a store opened at it derives by it

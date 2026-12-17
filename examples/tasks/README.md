@@ -293,8 +293,8 @@ Every program that opens the tasks at that version derives `subtasks`, on every 
 version: a program with that lens in its schema, or one opening at the database's own version
 (`Schema::stored()`). This build of `t` still derives version 2's data: an application changes its version only in its
 code. Other lens operations change an event (`drop_event`, then `add_event`, in one lens) or stop deriving
-(`underive`); the [schema guide](../../docs/SideDBSchemaGuide.md#derived-fields-and-events) has them all, with the
-language, the results kept, and the limits.
+(`underive`); the [derived data guide](../../docs/SideDBDerivedDataGuide.md) has them all, with the language, every
+function with an example, the results kept, and the limits.
 
 ## Changing the schema
 

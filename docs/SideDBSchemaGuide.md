@@ -322,47 +322,18 @@ To add one to a schema that has a version already, use a lens:
            "time": "0", "actor": "has(item.fields.owner) ? item.fields.owner : 'nobody'"}]}
 ```
 
-**What an expression reads:**
+An expression reads `item` (its `id`, `kind`, `deleted` and `fields`, by the names the version has) and `neighbors`,
+the items one link away with their links. A derived field keeps a boolean, a number or a string; an event is derived
+when `when` is true, at `time`, an integer. `sidedb setschema`, `Store::set_schema` and an application's own schema
+check every expression they set, and refuse the version with `ExpressionRefused` or `LensRefused`, saying which
+expression and why.
 
-| Name | What it is |
-|---|---|
-| `item.id` | the item's ID, a string |
-| `item.kind` | its kind's name, a string |
-| `item.deleted` | whether it carries the tombstone |
-| `item.fields.<name>` | a field, by its name at the version being read: a scalar as itself, a text as a string, a list as a list, a counter as a double |
-| `neighbors` | the items one link away, either way: a list of `{edge, item}` |
-| `n.edge.rel`, `n.edge.from`, `n.edge.to` | the link's relation and the IDs it goes from and to: `from` is the item being derived for a link it makes, `to` for one made to it |
-| `n.item` | the neighbor, read as `item` is |
+**[The derived data guide](SideDBDerivedDataGuide.md)** has the rest: what an expression reads and gives, the
+language and every function sidedb supports, each with an example, what isn't there, the checks and limits, and
+recipes.
 
-**The language** is CEL with its standard functions: comparisons and logic, `a ? b : c`, arithmetic, `size()`,
-`has()` for a field that may be missing, the list macros `filter`, `map`, `exists`, `exists_one` and `all`, string
-`contains`, `startsWith`, `endsWith` and `+`, and the conversions `int()`, `double()`, `string()`. There is no clock,
-no randomness, no regular expressions and no reading past one link: every replica derives the same from the same
-items.
-
-**What a derived field holds:** the result, when it's a boolean, a number or a string. A null, a list, a map or an
-error (a field read without `has()` that the item doesn't have, a division by zero) gives the field no value for that
-item. A boolean reads back as 0 or 1, as the index keeps it.
-
-**An event** is derived when `when` gives `true` and `time` an integer (milliseconds since the epoch, by convention):
-its kind is the event's name, `what` its text, `actor` who did it, each when they give a string.
-
-**What is checked, and where.** `sidedb setschema`, `Store::set_schema` and an application's own schema check every
-expression they set, and refuse the version, saying which expression and why:
-- it doesn't compile;
-- it reads a name that is neither `item`, `neighbors` nor CEL's (`now()`, a misspelt `itme`);
-- it's over 4,096 bytes, or its brackets nest more than 8 deep, or its operators chain more than 32 deep.
-
-Every evaluation is also held to 100,000 steps of `filter`, `map`, `exists` and `all` together. Past that, the field
-has no value for that item.
-
-**Things to know:**
-- **A rename doesn't rewrite an expression.** An expression names fields as its version has them. When a lens renames a
-  field an expression reads, `underive` and `derive` the field again in the same lens, with the new name.
-- **A map's keys come in no fixed order.** `item.fields.exists(k, ...)` and `size(...)` are fine; a list built from a
-  map's keys with `map` may be in another order on another machine. Don't let a result depend on it.
-- **An application's hook** (`Schema::hook`) still works, for a rule CEL can't say. A field with an expression is
-  sidedb's: the hook's value for it is ignored. Only applications with the hook derive the hook's fields.
+**A rename doesn't rewrite an expression.** An expression names fields as its version has them. When a lens renames a
+field an expression reads, `underive` and `derive` the field again in the same lens, with the new name.
 
 ## The schema file
 

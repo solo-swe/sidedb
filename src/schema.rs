@@ -154,10 +154,10 @@ pub struct KindSchema {
 }
 
 /// An event sidedb derives for an item (ADR-005): when `when`, a CEL expression, is true, an event at `time`, an
-/// integer expression, with `what` and `actor` when they give strings. The [schema guide] says what an expression
-/// reads.
+/// integer expression, with `what` and `actor` when they give strings. The [derived data guide] says what an
+/// expression reads, and has every function it may call.
 ///
-/// [schema guide]: https://github.com/solo-swe/sidedb/blob/main/docs/SideDBSchemaGuide.md#derived-fields-and-events
+/// [derived data guide]: https://github.com/solo-swe/sidedb/blob/main/docs/SideDBDerivedDataGuide.md
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventRule {
@@ -261,9 +261,10 @@ impl KindSchema {
     }
 
     /// A field sidedb derives itself, from `expression` in CEL (ADR-005), wherever the database is opened: as
-    /// [`KindSchema::derived`], with no [`Hook`]. The [schema guide] says what an expression reads.
+    /// [`KindSchema::derived`], with no [`Hook`]. The [derived data guide] says what an expression reads, and has every
+    /// function it may call.
     ///
-    /// [schema guide]: https://github.com/solo-swe/sidedb/blob/main/docs/SideDBSchemaGuide.md#derived-fields-and-events
+    /// [derived data guide]: https://github.com/solo-swe/sidedb/blob/main/docs/SideDBDerivedDataGuide.md
     #[must_use]
     pub fn derived_as(mut self, field: impl Into<String>, expression: impl Into<String>) -> Self {
         let field = field.into();
