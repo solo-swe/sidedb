@@ -46,9 +46,9 @@
 //!   what each reader sees, recommendations and examples.
 //! - **A [`Change`]** is one commit: its fields, links and an optional message, kept in the item's [`History`].
 //! - **Derived data**: fields and [`Event`]s computed from an item and its linked neighbors, after every write and
-//!   merge, by CEL expressions the schema holds ([`KindSchema::derived_as`], [`KindSchema::event`]), which sidedb
-//!   evaluates wherever the database is opened; or by a [`Hook`] the application sets, for what an expression can't
-//!   say. They're stored in the index, never in the document, so every replica derives the same.
+//!   merge, by CEL expressions the schema holds ([`KindSchema::derived`], [`KindSchema::event`]), which sidedb
+//!   evaluates wherever the database is opened. They're stored in the index, never in the document, so every replica
+//!   derives the same.
 //!
 //! # The merge
 //!
@@ -59,9 +59,10 @@
 //!   that it is the item it's stored as. A bad one is refused and reported in [`SyncReport::refused`], and the sync
 //!   goes on.
 //! - Two replicas' changes always merge. Where both wrote the same scalar field since they last agreed, one value is
-//!   kept (Loro's choice: the later Lamport time, then the higher peer). The other is reported as a
-//!   [`ConcurrentWrite`], and the hook's [`Hook::resolve`] may write the application's answer, which is pushed like
-//!   any change.
+//!   kept (Loro's choice: the later Lamport time, then the higher peer). A rule in the schema
+//!   ([`KindSchema::resolve`]) may settle it, by choosing one of the values: the replica that finds the clash writes
+//!   the choice as its own change, which is pushed like any other. One no rule settles is reported as a
+//!   [`ConcurrentWrite`].
 //! - Each store writes as a new random Loro peer each time it opens. Two writers sharing a peer would corrupt a
 //!   document.
 //!
@@ -214,7 +215,8 @@ pub use changes::{
     ChangeSource, Changes, Cursor, ItemChange, MalformedCursor, Since, SyncFailure, SyncPolicy,
     SyncStatus,
 };
-pub use derive::{DerivedData, Event, EventQuery, Hook, Neighbor};
+pub(crate) use derive::{DerivedData, Neighbor};
+pub use derive::{Event, EventQuery};
 pub use error::{Error, Result};
 pub use history::{Commit, CommitId, History, MalformedCommitId};
 pub use item::{Item, ItemId, Link, LinkId, ReplicaId};

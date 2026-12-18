@@ -20,14 +20,16 @@ use super::index;
 use crate::changes::{ChangeSource, Schedule};
 use crate::encoding::{LORO_VERSION, is_newer_loro};
 use crate::{
-    ConcurrentWrite, Error, Item, ItemId, Kind, KindSchema, Refusal, ReplicaId, Result, Scalar,
+    CommitId, ConcurrentWrite, Error, Item, ItemId, Kind, KindSchema, Refusal, ReplicaId, Result,
+    Scalar,
 };
 
 /// The file's format, in SQLite's `user_version`; a later sidedb that changes it migrates from every earlier one.
 /// 2 added `meta`, with the replica's ID; 3 added `remigrate`; 4 added the change log and the sync schedule; 5 added
 /// `set_aside`, for deleting a database (design §3.6); 6 dropped `remigrate` and the change log's `version`, which
-/// only the code migrations ADR-004 replaced used.
-pub(crate) const FORMAT: i64 = 6;
+/// only the code migrations ADR-004 replaced used; 7 added the commits that wrote each value of a concurrent write
+/// (ADR-006).
+pub(crate) const FORMAT: i64 = 7;
 
 /// The most rows the change log keeps: a write past it drops the oldest.
 pub(crate) const LOG_ROWS: i64 = 10_000;
@@ -116,6 +118,13 @@ const NO_MIGRATIONS: &str = "
     ALTER TABLE change_log DROP COLUMN version;
 ";
 
+/// Format 7's addition (ADR-006): the commits that wrote each value of a concurrent write, `<peer>:<counter>`; `NULL`
+/// in a row an older sidedb logged.
+const CONFLICT_COMMITS: &str = "
+    ALTER TABLE change_conflicts ADD COLUMN our_commit TEXT;
+    ALTER TABLE change_conflicts ADD COLUMN their_commit TEXT;
+";
+
 /// Opens the connection's database, creating the tables in an empty one.
 pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -127,9 +136,17 @@ pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let found: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     match found {
-        0..=5 => {
+        0..=6 => {
             // Each format's changes, from the file's on
-            let additions = [SCHEMA, META, REMIGRATE, CHANGES, SET_ASIDE, NO_MIGRATIONS];
+            let additions = [
+                SCHEMA,
+                META,
+                REMIGRATE,
+                CHANGES,
+                SET_ASIDE,
+                NO_MIGRATIONS,
+                CONFLICT_COMMITS,
+            ];
             let from = usize::try_from(found).unwrap_or(0);
             for sql in &additions[from..] {
                 tx.execute_batch(sql)?;
@@ -204,14 +221,9 @@ pub(crate) fn newer_loro(conn: &Connection) -> Result<Option<String>> {
 }
 
 /// Replaces the item's stored document with `doc` whole, its pending updates folded in: how a trimmed document
-/// replaces the full one (design §4.2). The index is unchanged, the item's state being the same; a store that keeps it
-/// records that its rows hold for the new version too.
-pub(crate) fn replace_document(
-    tx: &Transaction<'_>,
-    id: ItemId,
-    doc: &LoroDoc,
-    keeps_index: bool,
-) -> Result<()> {
+/// replaces the full one (design §4.2). The index is unchanged, the item's state being the same: it records that its
+/// rows hold for the new version too.
+pub(crate) fn replace_document(tx: &Transaction<'_>, id: ItemId, doc: &LoroDoc) -> Result<()> {
     let key = id.to_string();
     let before: Vec<u8> = tx.query_row("SELECT version FROM items WHERE id = ?1", [&key], |r| {
         r.get(0)
@@ -223,10 +235,7 @@ pub(crate) fn replace_document(
         "UPDATE items SET version = ?2, snapshot = ?3 WHERE id = ?1",
         params![key, version, snapshot],
     )?;
-    if keeps_index {
-        index::carry_version(tx, id, &before, &version)?;
-    }
-    Ok(())
+    index::carry_version(tx, id, &before, &version)
 }
 
 /// The item's document as it stands: its snapshot with its pending updates imported. `None` when there's no such item.
@@ -392,23 +401,6 @@ pub(crate) struct ItemRow<'a> {
     pub source: ChangeSource,
     /// When it was written, in milliseconds since the epoch, by the store's clock.
     pub time: i64,
-    /// Whether the store keeps the index ([`Schema::keeps_index`](crate::Schema)): one that doesn't leaves the item's
-    /// rows behind its document, and marks the file as having such items.
-    pub keeps_index: bool,
-}
-
-/// The `meta` key set while the file has items a store that doesn't index merged: the application's store indexes them
-/// again, and clears it.
-const UNINDEXED: &str = "unindexed";
-
-/// Whether a store that doesn't index wrote items since the application's store last indexed them again.
-pub(crate) fn has_unindexed(conn: &Connection) -> Result<bool> {
-    Ok(meta(conn, UNINDEXED)?.is_some())
-}
-
-pub(crate) fn clear_unindexed(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute("DELETE FROM meta WHERE key = ?1", [UNINDEXED])?;
-    Ok(())
 }
 
 /// Writes the item's document, its index rows and its change log row: the changes since it was loaded as one pending
@@ -445,12 +437,7 @@ pub(crate) fn write(tx: &Transaction<'_>, row: &ItemRow<'_>) -> Result<Vec<ItemI
             )?;
         }
     }
-    if row.keeps_index {
-        index::write(tx, row.item, row.schema, &version)
-    } else {
-        set_meta(tx, UNINDEXED, "1")?;
-        Ok(Vec::new())
-    }
+    index::write(tx, row.item, row.schema, &version)
 }
 
 /// Adds a change log row for the item as it now is, dropping the oldest past [`LOG_ROWS`]; its sequence number.
@@ -519,15 +506,19 @@ pub(crate) fn log_conflicts(
         |r| r.get(0),
     )?;
     let encode = |value: &Option<Scalar>| value.as_ref().map(Scalar::encode);
+    let commit = |commit: &Option<CommitId>| commit.map(|c| c.to_string());
     for write in writes {
         tx.execute(
-            "INSERT INTO change_conflicts (seq, field, ours, theirs, kept) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO change_conflicts (seq, field, ours, theirs, kept, our_commit, their_commit)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 seq,
                 write.field,
                 encode(&write.ours),
                 encode(&write.theirs),
-                encode(&write.kept)
+                encode(&write.kept),
+                commit(&write.our_commit),
+                commit(&write.their_commit)
             ],
         )?;
     }
@@ -620,23 +611,32 @@ pub(crate) fn conflicts_after(
     after: i64,
 ) -> Result<Vec<(i64, ConcurrentWrite)>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT c.seq, l.item, c.field, c.ours, c.theirs, c.kept FROM change_conflicts c
-         JOIN change_log l ON l.seq = c.seq WHERE c.seq > ?1 ORDER BY c.rowid",
+        "SELECT c.seq, l.item, c.field, c.ours, c.theirs, c.kept, c.our_commit, c.their_commit
+         FROM change_conflicts c JOIN change_log l ON l.seq = c.seq WHERE c.seq > ?1 ORDER BY c.rowid",
     )?;
     let rows = stmt.query_map([after], |r| {
         Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, Option<Vec<u8>>>(3)?,
-            r.get::<_, Option<Vec<u8>>>(4)?,
-            r.get::<_, Option<Vec<u8>>>(5)?,
+            (
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ),
+            (
+                r.get::<_, Option<Vec<u8>>>(3)?,
+                r.get::<_, Option<Vec<u8>>>(4)?,
+                r.get::<_, Option<Vec<u8>>>(5)?,
+            ),
+            (
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ),
         ))
     })?;
     let decode = |bytes: Option<Vec<u8>>| bytes.and_then(|b| Scalar::decode(&b));
+    let commit = |text: Option<String>| text.and_then(|t| t.parse().ok());
     let mut found = Vec::new();
     for row in rows {
-        let (seq, item, field, ours, theirs, kept) = row?;
+        let ((seq, item, field), (ours, theirs, kept), (our_commit, their_commit)) = row?;
         if let Ok(item) = item.parse() {
             found.push((
                 seq,
@@ -646,6 +646,8 @@ pub(crate) fn conflicts_after(
                     ours: decode(ours),
                     theirs: decode(theirs),
                     kept: decode(kept),
+                    our_commit: commit(our_commit),
+                    their_commit: commit(their_commit),
                 },
             ));
         }

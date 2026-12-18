@@ -275,7 +275,8 @@ subtasks, 1 open:
   [ ] 7e9ac430  p4              Book the van
 ```
 
-`sidedb` merges the tasks without `t`'s code; `t` indexes them and derives the open subtasks when it next runs.
+`sidedb` merges the tasks without `t`'s code, and indexes them and derives the open subtasks by the schema the
+database holds.
 `git config sidedb.tasks.sync manual` leaves the syncing to `sidedb sync` alone.
 
 ## Derived data
@@ -292,10 +293,10 @@ pub const OPEN_SUBTASKS: &str = "size(neighbors.filter(n, n.edge.rel == 'subtask
 pub const COMPLETED: &str =
     "!item.deleted && has(item.fields.done) && item.fields.done && has(item.fields.completed_at)";
 
-Lens::new()
-    .underive(TASK, "open_subtasks")
-    .derive_as(TASK, "open_subtasks", OPEN_SUBTASKS)
-    .add_event(TASK, "completed", EventRule::new(COMPLETED, "item.fields.completed_at").subject("item.fields.title"))
+KindSchema::new()
+    // …
+    .derived("open_subtasks", OPEN_SUBTASKS)
+    .event("completed", EventRule::new(COMPLETED, "item.fields.completed_at").subject("item.fields.title"))
 ```
 
 An expression reads `item` (its `id`, `kind`, `deleted` and `fields`) and `neighbors`, the items one link away, each

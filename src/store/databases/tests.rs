@@ -206,37 +206,17 @@ fn a_deleted_database_is_opened_empty_and_a_restore_comes_back_at_the_next_open(
     assert_eq!(app.query(&crate::Query::kind("task")).unwrap().len(), 2);
 }
 
-/// What the application derives with its own code: the title in capitals.
-#[derive(Debug)]
-struct Shouting;
-
-impl crate::Hook for Shouting {
-    fn version(&self) -> &'static str {
-        "shouting-1"
-    }
-
-    fn derive(&self, item: &crate::Item, _neighbors: &[crate::Neighbor]) -> crate::DerivedData {
-        let title = match item.field("title") {
-            Some(crate::Value::Scalar(crate::Scalar::String(title))) => title.to_uppercase(),
-            _ => String::new(),
-        };
-        crate::DerivedData::new().field("loud", title)
-    }
-}
-
-/// An application with an indexed field, a field its hook derives and one an expression derives.
+/// An application with an indexed field and two derived ones.
 fn deriving_app() -> Schema {
-    Schema::new()
-        .kind(
-            "task",
-            KindSchema::new()
-                .field("title", FieldType::Scalar)
-                .field("done", FieldType::Scalar)
-                .index("title")
-                .derived("loud")
-                .derived_as("finished", "has(item.fields.done) && item.fields.done"),
-        )
-        .hook(Shouting)
+    Schema::new().kind(
+        "task",
+        KindSchema::new()
+            .field("title", FieldType::Scalar)
+            .field("done", FieldType::Scalar)
+            .index("title")
+            .derived("loud", "item.fields.title + '!'")
+            .derived("finished", "has(item.fields.done) && item.fields.done"),
+    )
 }
 
 /// The tasks a query on the application's index finds.
@@ -246,7 +226,7 @@ fn found(app: &Store, field: &str, value: impl Into<crate::Scalar>) -> Vec<crate
 }
 
 #[test]
-fn a_database_syncs_with_no_application_open_and_its_application_indexes_what_came_in() {
+fn a_database_syncs_with_no_application_open_and_indexes_what_came_in() {
     use crate::store::memory_transport_tests::SharedTransport;
     let stores = tempdir();
     let remote = SharedTransport::default();
@@ -276,13 +256,13 @@ fn a_database_syncs_with_no_application_open_and_its_application_indexes_what_ca
         summaries_in(&stores).unwrap()[1],
         summary("tasks", 1, false, 0)
     );
-    // Its application, opening it, indexes it and derives it with its own hook and expressions
+    // Indexed and derived by the sync itself, with the schema's expressions
     let mut here = Store::open_named(&folder, "tasks", deriving_app()).unwrap();
     assert_eq!(found(&here, "title", "pack"), vec![id]);
-    assert_eq!(found(&here, "loud", "PACK"), vec![id]);
+    assert_eq!(found(&here, "loud", "pack!"), vec![id]);
     assert_eq!(found(&here, "finished", false), vec![id]);
 
-    // A change synced while the application is open: its index stays as it was until it looks for changes
+    // A change synced while the application is open: in its index at once, and in its changes
     elsewhere
         .put(
             Change::update(id)
@@ -298,15 +278,13 @@ fn a_database_syncs_with_no_application_open_and_its_application_indexes_what_ca
             .pulled,
         vec![id]
     );
-    assert_eq!(found(&here, "title", "pack"), vec![id]);
+    assert_eq!(found(&here, "title", "pack bags"), vec![id]);
+    assert_eq!(found(&here, "loud", "pack bags!"), vec![id]);
+    assert_eq!(found(&here, "finished", true), vec![id]);
     let changes = here.changes(Since::After(since), Duration::ZERO).unwrap();
     assert_eq!(changes.items.len(), 1);
-    assert_eq!(found(&here, "title", "pack bags"), vec![id]);
-    assert_eq!(found(&here, "loud", "PACK BAGS"), vec![id]);
-    assert_eq!(found(&here, "finished", true), vec![id]);
-    assert!(!super::db::has_unindexed(&here.conn).unwrap());
 
-    // One synced while it is closed: indexed when it opens
+    // One synced while it is closed: there when it opens
     drop(here);
     elsewhere
         .put(Change::update(id).set("title", "unpack"))
@@ -316,8 +294,7 @@ fn a_database_syncs_with_no_application_open_and_its_application_indexes_what_ca
     let ada = crate::Author::new("Ada").email("ada@example.com");
     super::sync_now(&folder, "tasks", Some(&ada), &mut remote.clone()).unwrap();
     let mut here = Store::open_named(&folder, "tasks", deriving_app()).unwrap();
-    assert_eq!(found(&here, "loud", "UNPACK"), vec![id]);
-    assert!(!super::db::has_unindexed(&here.conn).unwrap());
+    assert_eq!(found(&here, "loud", "unpack!"), vec![id]);
 
     // What the application wrote, the sync pushes
     let new = here
@@ -326,7 +303,7 @@ fn a_database_syncs_with_no_application_open_and_its_application_indexes_what_ca
     let report = super::sync_now(&folder, "tasks", None, &mut remote.clone()).unwrap();
     assert_eq!(report.pushed, vec![new]);
     elsewhere.sync(&mut remote.clone()).unwrap();
-    assert_eq!(found(&elsewhere, "loud", "REST"), vec![new]);
+    assert_eq!(found(&elsewhere, "loud", "rest!"), vec![new]);
 }
 
 #[test]

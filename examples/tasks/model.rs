@@ -17,8 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use sidedb::{
-    Change, Direction, EventQuery, EventRule, FieldType, Item, ItemId, KindSchema, Lens, Query,
-    Scalar, Schema, Store, Value,
+    Change, Direction, EventQuery, EventRule, FieldType, Item, ItemId, KindSchema, Query, Scalar,
+    Schema, Store, Value,
 };
 
 pub const TASK: &str = "task";
@@ -35,25 +35,9 @@ pub const OPEN_SUBTASKS: &str = "size(neighbors.filter(n, n.edge.rel == 'subtask
 pub const COMPLETED: &str =
     "!item.deleted && has(item.fields.done) && item.fields.done && has(item.fields.completed_at)";
 
-/// The task manager's schema: its kinds, and a lens for each version since. A later build adds a lens, and the builds
-/// before and after it read each other's tasks (the README's "Changing the schema").
+/// The task manager's schema: its kinds, the schema's first version. A later build adds a lens to it with
+/// [`Schema::lens`], and the builds before and after it read each other's tasks (the README's "Changing the schema").
 pub fn schema() -> Schema {
-    first_version().lens(
-        // Version 2: the derived data, which version 1 left to a hook in this code, is the schema's own, so sidedb
-        // derives it in every program that opens the tasks
-        Lens::new()
-            .underive(TASK, "open_subtasks")
-            .derive_as(TASK, "open_subtasks", OPEN_SUBTASKS)
-            .add_event(
-                TASK,
-                "completed",
-                EventRule::new(COMPLETED, "item.fields.completed_at").subject("item.fields.title"),
-            ),
-    )
-}
-
-/// The task manager's kinds: the schema's first version.
-fn first_version() -> Schema {
     Schema::new()
         .kind(
             TASK,
@@ -74,7 +58,12 @@ fn first_version() -> Schema {
                 // One value holding the list, so a label can be taken off: a list field is only appended to
                 .field("labels", FieldType::Scalar)
                 .link(SUBTASK_OF, [TASK])
-                .derived("open_subtasks"),
+                .derived("open_subtasks", OPEN_SUBTASKS)
+                .event(
+                    "completed",
+                    EventRule::new(COMPLETED, "item.fields.completed_at")
+                        .subject("item.fields.title"),
+                ),
         )
         .kind(
             PROJECT,

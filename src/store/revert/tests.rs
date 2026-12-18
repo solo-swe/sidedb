@@ -4,11 +4,10 @@ use loro::{ExportMode, LoroDoc};
 
 use super::{LIST_DIFF_CELLS, Step, align, list_ops, past_of};
 use crate::change::FieldOp;
-use crate::derive::{DerivedData, Neighbor};
 use crate::item::ITEM;
 use crate::{
-    Change, CommitId, Error, FieldType, Hook, Item, ItemId, Kind, KindSchema, Lens, PastState,
-    Refusal, RefusedItem, RevertReport, Scalar, Schema, Store, Value,
+    Change, CommitId, Error, FieldType, Item, ItemId, Kind, KindSchema, Lens, PastState, Refusal,
+    RefusedItem, RevertReport, Scalar, Schema, Store, Value,
 };
 
 /// A task kind with a field of each type and a link relation
@@ -20,30 +19,16 @@ fn task() -> KindSchema {
         .field("description", FieldType::Text)
         .field("notes", FieldType::List)
         .field("votes", FieldType::Counter)
-        .derived("summary")
+        // Derived from the title, so a revert can be seen to derive again
+        .derived(
+            "summary",
+            "has(item.fields.title) ? 'task: ' + item.fields.title : null",
+        )
         .link("blocks", Vec::<Kind>::new())
 }
 
-/// Derives `summary` from the title, so a revert can be seen to derive again
-#[derive(Debug)]
-struct Summary;
-
-impl Hook for Summary {
-    fn version(&self) -> &'static str {
-        "1"
-    }
-
-    fn derive(&self, item: &Item, _: &[Neighbor]) -> DerivedData {
-        let mut data = DerivedData::new();
-        if let Some(Value::Scalar(Scalar::String(title))) = item.field("title") {
-            data = data.field("summary", format!("task: {title}"));
-        }
-        data
-    }
-}
-
 fn schema() -> Schema {
-    Schema::new().kind("task", task()).hook(Summary)
+    Schema::new().kind("task", task())
 }
 
 fn store() -> Store {

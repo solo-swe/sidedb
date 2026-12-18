@@ -641,7 +641,7 @@ fn setschema_adds_derived_fields_that_every_store_derives_and_refuses_a_bad_expr
     let events = stored.events(&sidedb::EventQuery::new()).unwrap();
     // And an application whose code has the same lens is at the same version, and derives the same
     let same = Lens::new()
-        .derive_as("task", "length", "size(item.fields.title)")
+        .derive("task", "length", "size(item.fields.title)")
         .add_event(
             "task",
             "named",

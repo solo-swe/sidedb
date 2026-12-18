@@ -98,7 +98,7 @@ const SPRINT_TASKS: usize = 2_000;
 fn sprint(linked: bool, sprint_derives: Option<&str>) -> (Store, Vec<ItemId>) {
     let mut sprint = KindSchema::new().field("name", FieldType::Scalar);
     if let Some(expression) = sprint_derives {
-        sprint = sprint.derived_as("derived", expression);
+        sprint = sprint.derived("derived", expression);
     }
     let schema = Schema::new()
         .kind(
@@ -106,7 +106,7 @@ fn sprint(linked: bool, sprint_derives: Option<&str>) -> (Store, Vec<ItemId>) {
             KindSchema::new()
                 .field("status", FieldType::Scalar)
                 .link("in", ["sprint"])
-                .derived_as("done", "item.fields.status == 'done'"),
+                .derived("done", "item.fields.status == 'done'"),
         )
         .kind("sprint", sprint);
     let mut store = Store::in_memory(schema).unwrap();

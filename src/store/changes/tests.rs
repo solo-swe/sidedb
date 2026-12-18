@@ -7,10 +7,7 @@ use rusqlite::Connection;
 use crate::changes::{ChangeSource, Since, SyncPolicy};
 use crate::clock::{Clock, FakeClock};
 use crate::store::memory_transport_tests::SharedTransport;
-use crate::{
-    Change, ConcurrentWrite, DerivedData, Error, FieldType, Hook, Item, KindSchema, Neighbor,
-    Refusal, Scalar, Schema, Store,
-};
+use crate::{Change, Error, FieldType, KindSchema, Refusal, Scalar, Schema, Store};
 
 const START: u64 = 1_765_000_000_000;
 /// The clock's start, as the status gives a time
@@ -362,25 +359,15 @@ fn conflicts_a_merge_found_are_seen_by_another_store_on_the_file() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A hook whose answer to a concurrent write of the owner is "both"
-#[derive(Debug)]
-struct Both;
-
-impl Hook for Both {
-    fn version(&self) -> &'static str {
-        "both"
-    }
-
-    fn derive(&self, _: &Item, _: &[Neighbor]) -> DerivedData {
-        DerivedData::default()
-    }
-
-    fn resolve(&self, writes: &[ConcurrentWrite]) -> Vec<Change> {
-        writes
-            .iter()
-            .map(|w| Change::update(w.item).set("owner", "both"))
-            .collect()
-    }
+/// The schema, with a rule that keeps the first of the owners written concurrently, in the rule's order
+fn first_owner_wins() -> Schema {
+    Schema::new().kind(
+        "task",
+        KindSchema::new()
+            .field("title", FieldType::Scalar)
+            .field("owner", FieldType::Scalar)
+            .resolve("owner", "values[0]"),
+    )
 }
 
 #[test]
@@ -390,7 +377,7 @@ fn a_pull_and_a_resolve_are_changes_with_their_source() {
     let mut elsewhere = attached(&clock, &remote);
     let id = add(&mut elsewhere, "Shared");
     elsewhere.sync_if_due().unwrap();
-    let mut store = Store::in_memory(schema().hook(Both))
+    let mut store = Store::in_memory(first_owner_wins())
         .unwrap()
         .with_clock(clock.clone());
     store
@@ -408,19 +395,22 @@ fn a_pull_and_a_resolve_are_changes_with_their_source() {
         .changes(Since::After(crate::Cursor { seq: 0, ..since }), NOW)
         .unwrap();
     assert_eq!(all.items[0].sources, [ChangeSource::Pull]);
-    // Both write the owner; the hook's answer is this store's own change
+    // Both write the owner, this store twice so the merge keeps its own; the rule keeps the other, written as this
+    // store's own change, and the clash is settled: none is reported
     let since = all.cursor;
     elsewhere
         .put(Change::update(id).set("owner", "ada"))
         .unwrap();
+    store.put(Change::update(id).set("owner", "bo")).unwrap();
     store.put(Change::update(id).set("owner", "cy")).unwrap();
     elsewhere.sync_if_due().unwrap();
     store.sync_if_due().unwrap();
     let resolved = store.changes(Since::After(since), NOW).unwrap();
     assert_eq!(resolved.items[0].sources[0], ChangeSource::Resolve);
+    assert_eq!(resolved.items[0].concurrent_writes, []);
     assert_eq!(
         store.get(id).unwrap().unwrap().field("owner"),
-        Some(&crate::Value::Scalar("both".into()))
+        Some(&crate::Value::Scalar("ada".into()))
     );
 }
 
@@ -443,52 +433,6 @@ fn what_a_sync_refused_is_reported_and_the_other_items_merge() {
     assert_eq!(changes.refused[0].item, broken);
     assert_eq!(changes.refused[0].reason, Refusal::Corrupt);
     assert!(!changes.is_empty());
-}
-
-/// A hook whose answer to a concurrent write is a change the schema refuses: the application's bug
-#[derive(Debug)]
-struct WrongAnswer;
-
-impl Hook for WrongAnswer {
-    fn version(&self) -> &'static str {
-        "wrong"
-    }
-
-    fn derive(&self, _: &Item, _: &[Neighbor]) -> DerivedData {
-        DerivedData::default()
-    }
-
-    fn resolve(&self, writes: &[ConcurrentWrite]) -> Vec<Change> {
-        writes
-            .iter()
-            .map(|w| Change::update(w.item).set("nowhere", 1))
-            .collect()
-    }
-}
-
-#[test]
-fn the_stores_own_error_in_a_scheduled_sync_fails_the_call_and_is_no_remote_failure() {
-    let clock = clock();
-    let remote = SharedTransport::default();
-    let mut elsewhere = attached(&clock, &remote);
-    let id = add(&mut elsewhere, "Shared");
-    elsewhere.sync_if_due().unwrap();
-    let mut store = Store::in_memory(schema().hook(WrongAnswer))
-        .unwrap()
-        .with_clock(clock.clone());
-    store
-        .sync_through(remote.clone(), SyncPolicy::default())
-        .unwrap();
-    store.sync_if_due().unwrap();
-    elsewhere
-        .put(Change::update(id).set("owner", "ada"))
-        .unwrap();
-    store.put(Change::update(id).set("owner", "cy")).unwrap();
-    elsewhere.sync_if_due().unwrap();
-    let error = store.sync_if_due().unwrap_err();
-    assert!(matches!(error, Error::UnknownField { .. }), "{error:?}");
-    let status = store.changes(Since::Now, STAYS).unwrap().sync;
-    assert_eq!((status.failures, status.last_failure), (0, None));
 }
 
 #[test]

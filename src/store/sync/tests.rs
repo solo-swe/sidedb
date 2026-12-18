@@ -247,6 +247,164 @@ fn an_unset_against_a_write_is_concurrent() {
 }
 
 #[test]
+fn a_concurrent_write_names_the_commits_that_wrote_each_value() {
+    let mut transport = MemoryTransport::default();
+    let mut a = store();
+    let id = task(&mut a, "T");
+    a.sync(&mut transport).unwrap();
+    let mut b = store();
+    b.sync(&mut transport).unwrap();
+    a.put(Change::update(id).set("status", "doing")).unwrap();
+    b.put(Change::update(id).set("status", "done")).unwrap();
+    b.sync(&mut transport).unwrap();
+    let [write] = a
+        .sync(&mut transport)
+        .unwrap()
+        .concurrent_writes
+        .try_into()
+        .unwrap();
+    let history = a.history(id).unwrap().unwrap();
+    // The last commit of each: a's first created the item
+    let ours = history.commits.iter().rfind(|c| c.peer == a.peer).unwrap();
+    let theirs = history.commits.iter().rfind(|c| c.peer == b.peer).unwrap();
+    // Each the commit its history lists: what a revert names
+    assert_eq!(write.our_commit, Some(ours.id));
+    assert_eq!(write.their_commit, Some(theirs.id));
+
+    // The other replica takes the merge, which holds its own write: no clash there
+    let report = b.sync(&mut transport).unwrap();
+    assert_eq!(report.concurrent_writes, []);
+}
+
+/// The task schema, with `rule` settling a concurrent write to the status.
+fn ruled(rule: &str) -> Schema {
+    Schema::new().kind(
+        "task",
+        KindSchema::new()
+            .field("title", FieldType::Scalar)
+            .field("status", FieldType::Scalar)
+            .resolve("status", rule),
+    )
+}
+
+/// `base` with the status set to `value` by peer `peer`, in a commit with `message`
+fn status_by(base: &[u8], peer: u64, value: &str, message: Option<&str>) -> Vec<u8> {
+    let doc = LoroDoc::new();
+    doc.import(base).unwrap();
+    doc.set_peer_id(peer).unwrap();
+    doc.get_map("fields").insert("status", value).unwrap();
+    if let Some(message) = message {
+        doc.set_next_commit_message(message);
+    }
+    doc.commit();
+    doc.export(loro::ExportMode::snapshot()).unwrap()
+}
+
+/// A store with the rule pulls an item another replica wrote, then two replicas' concurrent writes of its status,
+/// "one" and "two", in commits with the messages given: the merge keeps "two", the larger peer's. The clashes the
+/// second pull reports, and the store.
+fn clash(rule: &str, messages: [Option<&str>; 2]) -> (Vec<crate::ConcurrentWrite>, Store, ItemId) {
+    let mut transport = MemoryTransport::default();
+    let mut writer = store();
+    let id = task(&mut writer, "T");
+    writer.sync(&mut transport).unwrap();
+    let mut store = Store::in_memory(ruled(rule)).unwrap();
+    store.sync(&mut transport).unwrap();
+    let base = transport.items[&id].0.clone();
+    transport.plant(id, status_by(&base, 1001, "one", messages[0]));
+    assert_eq!(store.sync(&mut transport).unwrap().concurrent_writes, []);
+    transport.plant(id, status_by(&base, 1002, "two", messages[1]));
+    let unsettled = store.sync(&mut transport).unwrap().concurrent_writes;
+    (unsettled, store, id)
+}
+
+#[test]
+fn a_rule_settles_a_concurrent_write_with_one_of_its_values_or_declines() {
+    let plain = [None, None];
+    // (the rule, the status it leaves, whether the clash is reported)
+    let cases = [
+        // The first value, in the rule's order: the store writes it, as its own change
+        ("values[0]", "one", false),
+        // The value the merge kept: nothing to write
+        ("values[1]", "two", false),
+        ("values[size(values) - 1]", "two", false),
+        // By the item's data
+        ("item.fields.title == 'T' ? values[0] : null", "one", false),
+        ("item.fields.title == 'U' ? values[0] : null", "two", true),
+        // Declined: null, a value of neither side, another type, a failed evaluation
+        ("null", "two", true),
+        ("'three'", "two", true),
+        ("1", "two", true),
+        ("values[5]", "two", true),
+    ];
+    for (rule, status, reported) in cases {
+        let (writes, store, id) = clash(rule, plain);
+        assert_eq!(writes.len(), usize::from(reported), "{rule}: {writes:?}");
+        assert_eq!(scalar(&store, id, "status"), Some(status.into()), "{rule}");
+        let last = store.history(id).unwrap().unwrap().commits.pop().unwrap();
+        let wrote = last.message.as_deref() == Some(super::RESOLUTION);
+        assert_eq!(wrote, status == "one", "{rule}: {last:?}");
+        if wrote {
+            assert_eq!(last.peer, store.peer, "{rule}");
+        }
+    }
+}
+
+#[test]
+fn a_clash_between_two_settlements_is_left_to_the_merge() {
+    let settled = Some(super::RESOLUTION);
+    let (writes, store, id) = clash("values[0]", [settled, settled]);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(scalar(&store, id, "status"), Some("two".into()));
+    // One settlement against a write isn't: the rule settles it
+    for messages in [[settled, None], [None, settled]] {
+        let (writes, store, id) = clash("values[0]", messages);
+        assert_eq!(writes, [], "{messages:?}");
+        assert_eq!(scalar(&store, id, "status"), Some("one".into()));
+    }
+}
+
+#[test]
+fn replicas_whose_rules_disagree_converge_and_stop() {
+    let mut transport = MemoryTransport::default();
+    let (mut a, mut b) = (
+        Store::in_memory(ruled("values[0]")).unwrap(),
+        Store::in_memory(ruled("values[1]")).unwrap(),
+    );
+    let id = a.put(Change::create("task").set("status", "todo")).unwrap();
+    a.sync(&mut transport).unwrap();
+    b.sync(&mut transport).unwrap();
+    a.put(Change::update(id).set("status", "doing")).unwrap();
+    b.put(Change::update(id).set("status", "done")).unwrap();
+    for _ in 0..3 {
+        a.sync(&mut transport).unwrap();
+        b.sync(&mut transport).unwrap();
+    }
+    // Each settles once at most: then nothing more to pull, and both agree
+    for store in [&mut a, &mut b] {
+        assert_eq!(store.sync(&mut transport).unwrap().pulled, []);
+    }
+    assert_eq!(a.get(id).unwrap(), b.get(id).unwrap());
+}
+
+#[test]
+fn a_rule_on_a_field_that_isnt_a_scalar_is_refused() {
+    let schema = Schema::new().kind(
+        "task",
+        KindSchema::new()
+            .field("notes", FieldType::List)
+            .resolve("notes", "values[0]"),
+    );
+    let refused = Store::in_memory(schema).unwrap_err();
+    assert!(
+        matches!(&refused, Error::ExpressionRefused { name, reason, .. } if name == "notes" && reason.contains("isn't a scalar")),
+        "{refused}"
+    );
+    let missing = Schema::new().kind("task", KindSchema::new().resolve("nowhere", "values[0]"));
+    assert!(Store::in_memory(missing).is_err());
+}
+
+#[test]
 fn text_edited_on_both_sides_merges_without_a_concurrent_write() {
     let mut transport = MemoryTransport::default();
     let mut a = store();

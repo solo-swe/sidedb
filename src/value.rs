@@ -102,6 +102,40 @@ impl Scalar {
         })
     }
 
+    /// One order of every scalar, the same on every replica (ADR-006: a rule's `values`): by type (null, false, true,
+    /// numbers, strings, lists, maps), a number by its value (an integer before a float of the same value), a string by
+    /// its bytes, a list or a map by its encoding.
+    pub(crate) fn order(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let rank = |s: &Self| match s {
+            Self::Null => 0,
+            Self::Bool(false) => 1,
+            Self::Bool(true) => 2,
+            Self::Int(_) | Self::Float(_) => 3,
+            Self::String(_) => 4,
+            Self::List(_) => 5,
+            Self::Map(_) => 6,
+        };
+        // An integer as a float only to compare it with one: equal ones then go by type
+        #[allow(clippy::cast_precision_loss)]
+        let number = |s: &Self| match s {
+            Self::Int(i) => Some((*i as f64, 0)),
+            Self::Float(f) => Some((*f, 1)),
+            _ => None,
+        };
+        rank(self)
+            .cmp(&rank(other))
+            .then_with(|| match (self, other) {
+                (Self::Int(a), Self::Int(b)) => a.cmp(b),
+                (Self::String(a), Self::String(b)) => a.as_bytes().cmp(b.as_bytes()),
+                _ => match (number(self), number(other)) {
+                    (Some((a, ta)), Some((b, tb))) => a.total_cmp(&b).then(ta.cmp(&tb)),
+                    _ => Ordering::Equal,
+                },
+            })
+            .then_with(|| self.encode().cmp(&other.encode()))
+    }
+
     /// The scalar as bytes, as the store's change log keeps a concurrent write's values: a tag, then the value's
     /// bytes (little-endian numbers; a string, a list and a map prefixed with their length).
     pub(crate) fn encode(&self) -> Vec<u8> {
@@ -215,6 +249,44 @@ impl Scalar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalars_are_in_one_order_by_type_then_value() {
+        // Ascending: each before every one after it
+        let ascending = [
+            Scalar::Null,
+            Scalar::Bool(false),
+            Scalar::Bool(true),
+            Scalar::Float(f64::NEG_INFINITY),
+            Scalar::Int(i64::MIN),
+            Scalar::Int(-1),
+            Scalar::Float(-0.5),
+            // The same value: the integer first
+            Scalar::Int(0),
+            Scalar::Float(0.0),
+            Scalar::Float(0.5),
+            Scalar::Int(2),
+            Scalar::Int(i64::MAX),
+            Scalar::Float(f64::INFINITY),
+            Scalar::Float(f64::NAN),
+            // By bytes: a shorter prefix first, whatever the length
+            Scalar::String(String::new()),
+            Scalar::String("a".into()),
+            Scalar::String("ab".into()),
+            Scalar::String("b".into()),
+            Scalar::List(vec![]),
+            Scalar::List(vec![Scalar::Int(1)]),
+            Scalar::Map(BTreeMap::new()),
+            Scalar::Map(BTreeMap::from([("k".to_owned(), Scalar::Null)])),
+        ];
+        for (i, a) in ascending.iter().enumerate() {
+            assert_eq!(a.order(a), std::cmp::Ordering::Equal, "{a:?}");
+            for b in &ascending[i + 1..] {
+                assert_eq!(a.order(b), std::cmp::Ordering::Less, "{a:?} {b:?}");
+                assert_eq!(b.order(a), std::cmp::Ordering::Greater, "{b:?} {a:?}");
+            }
+        }
+    }
 
     #[test]
     fn every_scalar_survives_the_round_trip_through_loro() {

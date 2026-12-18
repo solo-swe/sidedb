@@ -1241,9 +1241,18 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   brackets nested at most 8 deep, counted outside strings and comments before cel's parser runs (it overflowed a debug
   build's 2 MiB stack at 12); the parser at most 32 deep; each evaluation at most 100,000 steps of the list macros;
   values given to it nested at most 16 deep. An expression that doesn't compile derives nothing; one that errors or
-  runs out of steps gives no value. A long-running expression can still slow every write by up to its budget, as an
-  application's own hook could. The fuzz target `schema_record` forges versions holding any expression under their
-  true name, past `setschema`.
+  runs out of steps gives no value. A long-running expression can still slow every write and every merge by up to its
+  budget. The fuzz target `schema_record` forges versions holding any expression under their true name, past
+  `setschema`.
+- **The rules that settle concurrent writes** (ADR-006, §3.3) are such expressions too, with the same checks and
+  limits; a rule reads `item` and `values`, never `neighbors`. A rule is set only for a scalar field the kind has
+  (`setschema`, `Store::set_schema`, an application's schema and every lens check it). What it may do: choose one of
+  the two values the replicas wrote, which the replica that found the clash writes as its own change, at its version
+  and as its author. It can't write any other value or field: a result that isn't one of the values declines. A
+  forged version's rule on a field that isn't a scalar is skipped. A settling write is marked by its commit's message
+  (`sidedb: settle a concurrent write`), which anyone who can push can write: a write so marked is never settled
+  against another so marked, so a forger gains only a clash that is reported instead of settled. Two replicas whose
+  rules disagree settle once each at most, then report.
 - **Who wrote an item** (SDB-39, §2.1) is a claim, not a proof: the author is the name and email the writing replica's
   git configuration or application gave, nothing checks them, and anyone who can push can write any author, or a
   document's `created` and `updated` values or a commit's stamp line by hand. They are data, as item text is: a

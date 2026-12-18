@@ -2,8 +2,7 @@
 //! was built for another schema's indexed and searched fields.
 //!
 //! - `item_index`: each item's kind and tombstone, as the schema's version reads them (ADR-004), and the version of its
-//!   document they were read from: a store that merges without indexing (the `sidedb` command's sync) leaves a row
-//!   behind its document, which the application's store finds and indexes again ([`stale`]);
+//!   document they were read from;
 //! - `field_index`: one row per indexed field with a value;
 //! - `link_index`: each link, looked up from either end;
 //! - `search`: FTS5, contentless: it keeps the words' index but not the text, which the documents hold. Measured on
@@ -137,38 +136,6 @@ pub(crate) fn ensure(
     Ok(indexed)
 }
 
-/// Creates the index's tables, empty and built for no schema, when the file has none: a store that merges without
-/// indexing still removes an item's rows when a deletion sets it aside. The application's store builds them.
-pub(crate) fn create_missing(tx: &Transaction<'_>) -> Result<()> {
-    let present: bool = tx.query_row(
-        "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'index_meta'",
-        [],
-        |r| r.get(0),
-    )?;
-    if !present {
-        tx.execute_batch(TABLES)?;
-    }
-    Ok(())
-}
-
-/// The items whose rows weren't read from the document the store now holds: merged by a store that doesn't index, or
-/// with none yet. In ID order, each with its document's version as the store keeps it.
-pub(crate) fn stale(conn: &Connection) -> Result<Vec<(ItemId, Vec<u8>)>> {
-    let mut stmt = conn.prepare(
-        "SELECT d.id, d.version FROM items d LEFT JOIN item_index i ON i.id = d.id
-         WHERE i.id IS NULL OR i.version != d.version ORDER BY d.id",
-    )?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
-    let mut stale = Vec::new();
-    for row in rows {
-        let (id, version) = row?;
-        if let Ok(id) = id.parse() {
-            stale.push((id, version));
-        }
-    }
-    Ok(stale)
-}
-
 /// Records that the item's rows were read from the document at `version` as well, when they were read from the one at
 /// `before`: a trim changes the document's version, not what it holds (design §4.2).
 pub(crate) fn carry_version(
@@ -292,7 +259,7 @@ pub(crate) fn write_derived(
         // written) has no value from now on
         let mut delete =
             tx.prepare_cached("DELETE FROM field_index WHERE item = ?1 AND field = ?2")?;
-        for field in schema.derived.iter().filter(|f| schema.is_derived(f)) {
+        for field in schema.derived_fields() {
             delete.execute(params![key, field])?;
         }
         let mut insert =

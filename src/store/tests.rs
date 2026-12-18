@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::clock::FakeClock;
-use crate::{FieldType, Lens, LinkId, Mapping, Scalar, Value};
+use crate::{FieldType, Lens, LinkId, Mapping, Scalar, Since, Value};
 
 fn schema() -> Schema {
     Schema::new()
@@ -379,17 +379,26 @@ fn a_store_keeps_its_replica_across_opens_and_each_file_has_its_own() {
 #[test]
 fn a_store_of_an_earlier_format_is_migrated() {
     // What each format had or lacked: 1 had no meta table, 2 no remigrate table, 3 no change log or sync schedule, 4
-    // no set-aside documents; 3 to 5 had the remigrate table and 4 and 5 the change log's version, which 6 dropped
+    // no set-aside documents; 3 to 5 had the remigrate table and 4 and 5 the change log's version, which 6 dropped;
+    // 4 to 6 had no commits in a concurrent write's row, which 7 added
     const REMIGRATE: &str = "CREATE TABLE remigrate (item TEXT PRIMARY KEY REFERENCES items (id), \
                              from_version INTEGER NOT NULL) STRICT;";
     const VERSION: &str = "ALTER TABLE change_log ADD COLUMN version INTEGER NOT NULL DEFAULT 0;";
+    const COMMITS: &str = "ALTER TABLE change_conflicts DROP COLUMN our_commit; \
+                           ALTER TABLE change_conflicts DROP COLUMN their_commit;";
     const CHANGES: &str = "DROP TABLE set_aside; DROP TABLE change_conflicts; DROP TABLE change_log; \
                            DROP TABLE sync_state;";
     let earlier = [
-        (5, format!("{REMIGRATE} {VERSION} PRAGMA user_version = 5;")),
+        (6, format!("{COMMITS} PRAGMA user_version = 6;")),
+        (
+            5,
+            format!("{COMMITS} {REMIGRATE} {VERSION} PRAGMA user_version = 5;"),
+        ),
         (
             4,
-            format!("{REMIGRATE} {VERSION} DROP TABLE set_aside; PRAGMA user_version = 4;"),
+            format!(
+                "{COMMITS} {REMIGRATE} {VERSION} DROP TABLE set_aside; PRAGMA user_version = 4;"
+            ),
         ),
         (
             1,
@@ -431,6 +440,15 @@ fn a_store_of_an_earlier_format_is_migrated() {
             )
             .unwrap();
         assert_eq!(gone, 0, "format {format}");
+        let commits: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('change_conflicts')
+                 WHERE name IN ('our_commit', 'their_commit')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(commits, 2, "format {format}");
         // A log made by the migration starts empty, one of format 4 or 5 keeps its write; no sync yet either way
         let (logged, attempt): (i64, Option<i64>) = conn
             .query_row(
@@ -1457,6 +1475,52 @@ fn a_database_with_a_version_this_sidedb_cant_read_is_read_and_never_written() {
         Err(Error::NewerSchema(1))
     ));
     drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_store_at_the_databases_head_follows_a_head_another_store_added() {
+    let dir = tempdir();
+    let path = dir.join("db");
+    let mut app = Store::open(&path, first_version()).unwrap();
+    let id = app
+        .put(Change::create("task").set("status", "todo"))
+        .unwrap();
+    let mut stored = Store::open(&path, Schema::stored()).unwrap();
+    let first = stored.schema_version().cloned();
+    // Another store on the file adds a version that indexes the status: the store at the head takes it in when it
+    // next looks, and its index has what it had
+    let lens = Lens::new().index("task", "status");
+    let next = app.set_schema(&SchemaChange::new(lens)).unwrap();
+    assert_eq!(stored.schema_version().cloned(), first);
+    stored.changes(Since::Now, Duration::ZERO).unwrap();
+    assert_eq!(stored.schema_version(), Some(&next));
+    assert_eq!(
+        stored
+            .query(&Query::kind("task").eq("status", "todo"))
+            .unwrap(),
+        [id]
+    );
+    // An application's store stays at its own version
+    app.changes(Since::Now, Duration::ZERO).unwrap();
+    assert_eq!(app.schema_version().cloned(), first);
+
+    // A later sidedb's version: the store at the head may no longer write, as one opened then
+    let tx = Transaction::new_unchecked(&app.conn, TransactionBehavior::Immediate).unwrap();
+    let json = r#"{"parent":null,"lens":[{"op":"split_field"}]}"#;
+    let name = VersionId::of(json.as_bytes());
+    deletion::write_record(&tx, app.committer(), "later", |fields| {
+        fields.insert(&format!("schema:{name}"), json)?;
+        Ok(())
+    })
+    .unwrap();
+    tx.commit().unwrap();
+    stored.changes(Since::Now, Duration::ZERO).unwrap();
+    assert!(matches!(
+        stored.put(Change::update(id).set("status", "done")),
+        Err(Error::NewerSchema(1))
+    ));
+    drop((app, stored));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

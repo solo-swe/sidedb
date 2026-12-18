@@ -108,11 +108,20 @@ pub(crate) enum LensOp {
     Derive {
         kind: String,
         field: String,
-        /// CEL (ADR-005): sidedb derives the field itself. Without it, the application's hook does.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        expression: Option<String>,
+        /// CEL (ADR-005).
+        expression: String,
     },
     Underive {
+        kind: String,
+        field: String,
+    },
+    Resolve {
+        kind: String,
+        field: String,
+        /// CEL (ADR-006): reads `item` and `values`, gives the value to keep or `null`.
+        expression: String,
+    },
+    Unresolve {
         kind: String,
         field: String,
     },
@@ -278,30 +287,39 @@ impl Lens {
         })
     }
 
-    /// As [`KindSchema::derived`].
+    /// As [`KindSchema::derived`]: to change a derived field's expression, `underive` it first in the same lens.
     #[must_use]
-    pub fn derive(self, kind: &str, field: &str) -> Self {
+    pub fn derive(self, kind: &str, field: &str, expression: &str) -> Self {
         self.with(LensOp::Derive {
             kind: kind.into(),
             field: field.into(),
-            expression: None,
+            expression: expression.into(),
         })
     }
 
-    /// As [`KindSchema::derived_as`]: to change a derived field's expression, `underive` it first in the same lens.
-    #[must_use]
-    pub fn derive_as(self, kind: &str, field: &str, expression: &str) -> Self {
-        self.with(LensOp::Derive {
-            kind: kind.into(),
-            field: field.into(),
-            expression: Some(expression.into()),
-        })
-    }
-
-    /// The field is no longer derived, by the hook or by its expression; what the index kept of it goes.
+    /// The field is no longer derived; what the index kept of it goes.
     #[must_use]
     pub fn underive(self, kind: &str, field: &str) -> Self {
         self.with(LensOp::Underive {
+            kind: kind.into(),
+            field: field.into(),
+        })
+    }
+
+    /// As [`KindSchema::resolve`]: to change a field's rule, `unresolve` it first in the same lens.
+    #[must_use]
+    pub fn resolve(self, kind: &str, field: &str, expression: &str) -> Self {
+        self.with(LensOp::Resolve {
+            kind: kind.into(),
+            field: field.into(),
+            expression: expression.into(),
+        })
+    }
+
+    /// A concurrent write to the field is no longer settled by a rule: every clash on it is left unsettled.
+    #[must_use]
+    pub fn unresolve(self, kind: &str, field: &str) -> Self {
+        self.with(LensOp::Unresolve {
             kind: kind.into(),
             field: field.into(),
         })
@@ -336,10 +354,12 @@ impl Lens {
         for (at, op) in self.0.iter().enumerate() {
             match op {
                 LensOp::Derive {
-                    field,
-                    expression: Some(source),
-                    ..
-                } => Expression::check(source)
+                    field, expression, ..
+                } => Expression::check(expression)
+                    .map_err(|reason| (at, format!("{field}: {reason}")))?,
+                LensOp::Resolve {
+                    field, expression, ..
+                } => Expression::check_resolve(expression)
                     .map_err(|reason| (at, format!("{field}: {reason}")))?,
                 LensOp::AddEvent {
                     event,
@@ -525,13 +545,17 @@ impl VersionKinds {
                 kind,
                 field,
                 expression,
-            } => self.derive(kind, field, expression.as_ref())?,
+            } => insert_new(&mut self.kind_mut(kind)?.expressions, field, expression)?,
             LensOp::Underive { kind, field } => {
-                let schema = self.kind_mut(kind)?;
-                if !schema.derived.remove(field) {
-                    return Err(format!("{field} isn't so"));
-                }
-                schema.expressions.remove(field);
+                remove_held(&mut self.kind_mut(kind)?.expressions, field)?;
+            }
+            LensOp::Resolve {
+                kind,
+                field,
+                expression,
+            } => self.resolve(kind, field, expression)?,
+            LensOp::Unresolve { kind, field } => {
+                remove_held(&mut self.kind_mut(kind)?.resolve, field)?;
             }
             LensOp::AddEvent {
                 kind,
@@ -551,25 +575,6 @@ impl VersionKinds {
                     return Err(format!("kind {kind} has no event {event}"));
                 }
             }
-        }
-        Ok(())
-    }
-
-    /// A derived field: by its expression, or by the hook without one.
-    fn derive(
-        &mut self,
-        kind: &str,
-        field: &str,
-        expression: Option<&String>,
-    ) -> Result<(), String> {
-        let schema = self.kind_mut(kind)?;
-        if !schema.derived.insert(field.to_owned()) {
-            return Err(format!("{field} is so already"));
-        }
-        if let Some(expression) = expression {
-            schema
-                .expressions
-                .insert(field.to_owned(), expression.clone());
         }
         Ok(())
     }
@@ -597,6 +602,10 @@ impl VersionKinds {
             if set.remove(from) {
                 set.insert(to.to_owned());
             }
+        }
+        // Its rule follows it; an expression isn't rewritten (the schema guide)
+        if let Some(rule) = schema.resolve.remove(from) {
+            schema.resolve.insert(to.to_owned(), rule);
         }
         Ok(())
     }
@@ -669,6 +678,7 @@ impl VersionKinds {
         }
         schema.indexed.remove(field);
         schema.searched.remove(field);
+        schema.resolve.remove(field);
         let physical = schema.physical(&Kind::from(kind));
         if let Some(default) = backwards_default {
             self.dropped.insert((physical, spec.key), default.0.clone());
@@ -704,10 +714,46 @@ impl VersionKinds {
         });
         spec.ty = ty;
         if ty != FieldType::Scalar {
+            // A default and a rule are for a scalar
             spec.default = None;
+            schema.resolve.remove(field);
         }
         Ok(())
     }
+
+    fn resolve(&mut self, kind: &str, field: &str, expression: &str) -> Result<(), String> {
+        let schema = self.kind_mut(kind)?;
+        match schema.field_type(field) {
+            None => return Err(format!("kind {kind} has no field {field}")),
+            Some(FieldType::Scalar) => {}
+            Some(_) => {
+                return Err(format!(
+                    "{field} isn't a scalar field: a rule settles a scalar"
+                ));
+            }
+        }
+        insert_new(&mut schema.resolve, field, expression)
+    }
+}
+
+/// Adds a field's expression to `map`, refused when it has one.
+fn insert_new(
+    map: &mut BTreeMap<String, String>,
+    field: &str,
+    expression: &str,
+) -> Result<(), String> {
+    if map.contains_key(field) {
+        return Err(format!("{field} is so already"));
+    }
+    map.insert(field.to_owned(), expression.to_owned());
+    Ok(())
+}
+
+/// Takes a field's expression from `map`, refused when it has none.
+fn remove_held(map: &mut BTreeMap<String, String>, field: &str) -> Result<(), String> {
+    map.remove(field)
+        .map(drop)
+        .ok_or_else(|| format!("{field} isn't so"))
 }
 
 /// The set of field names an index or search operation changes.

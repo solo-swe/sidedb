@@ -1,5 +1,5 @@
-//! Deriving (design §2.5): the schema's expressions, and the application's hook, run after a write or a merge, in its
-//! transaction, for each item it changed and the items one link away from them, before or after it.
+//! Deriving (design §2.5): the schema's expressions run after a write or a merge, in its transaction, for each item it
+//! changed and the items one link away from them, before or after it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,11 +20,10 @@ pub(crate) struct ChangedItems {
     pub(crate) alone: BTreeSet<ItemId>,
 }
 
-/// Derives again the items `changed` names, and the neighbors of those written, and writes what the hook and the
-/// expressions give into the index: an expression's field takes the place of the hook's. Nothing without either, nor
-/// in a store that doesn't keep the index: the application's store derives what it merged.
+/// Derives again the items `changed` names, and the neighbors of those written, and writes what the expressions give
+/// into the index. Nothing when no kind has an expression.
 pub(crate) fn refresh(tx: &Transaction<'_>, schema: &Schema, changed: &ChangedItems) -> Result<()> {
-    if !schema.derives() || !schema.keeps_index() {
+    if !schema.derives() {
         return Ok(());
     }
     let mut targets = changed.alone.clone();
@@ -56,20 +55,18 @@ pub(crate) fn refresh(tx: &Transaction<'_>, schema: &Schema, changed: &ChangedIt
 /// What deriving an item of a kind reads, beyond the item itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeriveScope {
-    /// Nothing: neither the hook nor an expression derives anything for the kind.
+    /// Nothing: no expression derives anything for the kind.
     Nothing,
-    /// The item alone: the kind's expressions don't read `neighbors`, and the hook doesn't derive for it.
+    /// The item alone: the kind's expressions don't read `neighbors`.
     Item,
-    /// The item and its neighbors: the hook derives for the kind, or an expression reads them.
+    /// The item and its neighbors: an expression reads them.
     Neighbors,
 }
 
 impl DeriveScope {
     fn of(schema: &Schema, kind: &Kind) -> Self {
         let rules = schema.rules(kind);
-        if schema.derive_hook().is_some_and(|hook| hook.derives(kind))
-            || rules.is_some_and(KindRules::reads_neighbors)
-        {
+        if rules.is_some_and(KindRules::reads_neighbors) {
             Self::Neighbors
         } else if rules.is_some_and(|rules| !rules.is_empty()) {
             Self::Item
@@ -79,13 +76,9 @@ impl DeriveScope {
     }
 }
 
-/// What the hook, when it derives for the item's kind, and then the expressions derive for `item`.
+/// What the expressions derive for `item`.
 fn derive(schema: &Schema, item: &Item, neighbors: &[Neighbor]) -> DerivedData {
-    let mut derived = schema
-        .derive_hook()
-        .filter(|hook| hook.derives(item.kind()))
-        .map(|hook| hook.derive(item, neighbors))
-        .unwrap_or_default();
+    let mut derived = DerivedData::default();
     if let Some(rules) = schema.rules(item.kind()) {
         rules.apply(item, neighbors, &mut derived);
     }
@@ -93,7 +86,7 @@ fn derive(schema: &Schema, item: &Item, neighbors: &[Neighbor]) -> DerivedData {
 }
 
 /// Every item the store holds, read at the schema's version, with the links between them: derived from the documents
-/// alone, never the index, which a sync with no application open leaves behind them. What an export derives with.
+/// alone, never the index. What reading the past (`db.at`) derives with.
 pub(crate) struct Graph {
     items: BTreeMap<ItemId, Item>,
     /// The links to each item, by the item they point to: in the order of the items they're from.
@@ -122,8 +115,7 @@ impl Graph {
         Ok(Self { items, incoming })
     }
 
-    /// What the schema derives for `item`, as [`refresh`] does: the hook's, then the expressions'; only the fields its
-    /// kind declares.
+    /// What the schema's expressions derive for `item`, as [`refresh`] does: only the fields its kind declares.
     pub(crate) fn derive(&self, schema: &Schema, item: &Item) -> DerivedData {
         let outgoing = item.links().map(|(link, to)| Edge {
             link,

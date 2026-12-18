@@ -170,18 +170,14 @@ impl Store {
         Ok(store)
     }
 
-    /// Brings the store in line with its database's record (design §3.6): sets aside what a deletion in force names,
-    /// and brings back what a restore gave back, logged as `source`'s. Most calls find nothing to do, without the write
-    /// lock.
-    fn reconcile(&self, source: ChangeSource) -> Result<()> {
+    /// Brings the store in line with its database's record (design §3.6): a store at the database's head takes in a
+    /// head another replica or process added; then it sets aside what a deletion in force names, and brings back what a
+    /// restore gave back, logged as `source`'s. Most calls find nothing to do, without the write lock.
+    fn reconcile(&mut self, source: ChangeSource) -> Result<()> {
+        self.follow_head()?;
+        // Also one the head it took in made read-only
         if self.read_only.is_some() {
             return Ok(());
-        }
-        // What a store that doesn't index merged since (the `sidedb` command's sync), into this one's index
-        if self.schema.keeps_index() && db::has_unindexed(&self.conn)? {
-            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-            index_merged(&tx, &self.schema)?;
-            tx.commit()?;
         }
         if !deletion::due(&self.conn)? {
             return Ok(());
@@ -191,6 +187,39 @@ impl Store {
         let back = deletion::apply(&tx, &self.schema, committer, source)?;
         deletion::bring_back(&tx, &self.schema, &back, source, committer.millis)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// A store opened at the database's head ([`Schema::stored`]) reads, writes and indexes at the head the record holds
+    /// now: one a sync pulled, or another process set, since it opened. Its index is rebuilt when what it keeps
+    /// changed. A head this sidedb can't read makes the store read-only, as opening it would.
+    fn follow_head(&mut self) -> Result<()> {
+        if !self.schema.is_stored() || self.read_only.is_some() {
+            return Ok(());
+        }
+        // Read without the write lock first: the head seldom moves
+        let settled = versions::settle(&self.conn, Schema::stored())?;
+        if settled.unreadable > 0 {
+            self.read_only = Some(ReadOnlyCause::NewerSchema(settled.unreadable));
+            return Ok(());
+        }
+        if settled.schema.version() == self.schema.version() {
+            return Ok(());
+        }
+        let schema = settled.schema;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let indexed = index::ensure(&tx, &schema, |conn, id| {
+            db::load(conn, id)?
+                .map(|doc| schema.read(id, &doc))
+                .transpose()
+        })?;
+        let rebuilt = derive::ChangedItems {
+            alone: indexed.into_iter().collect(),
+            ..derive::ChangedItems::default()
+        };
+        derive::refresh(&tx, &schema, &rebuilt)?;
+        tx.commit()?;
+        self.schema = schema;
         Ok(())
     }
 
@@ -222,23 +251,18 @@ impl Store {
             (None, unreadable) => Some(ReadOnlyCause::NewerSchema(unreadable)),
         };
         let schema = settled.schema;
-        if schema.keeps_index() {
-            let indexed = index::ensure(&tx, &schema, |conn, id| {
-                db::load(conn, id)?
-                    .map(|doc| schema.read(id, &doc))
-                    .transpose()
-            })?;
-            let rebuilt = derive::ChangedItems {
-                alone: indexed.into_iter().collect(),
-                ..derive::ChangedItems::default()
-            };
-            derive::refresh(&tx, &schema, &rebuilt)?;
-            index_merged(&tx, &schema)?;
-        } else {
-            index::create_missing(&tx)?;
-        }
+        let indexed = index::ensure(&tx, &schema, |conn, id| {
+            db::load(conn, id)?
+                .map(|doc| schema.read(id, &doc))
+                .transpose()
+        })?;
+        let rebuilt = derive::ChangedItems {
+            alone: indexed.into_iter().collect(),
+            ..derive::ChangedItems::default()
+        };
+        derive::refresh(&tx, &schema, &rebuilt)?;
         tx.commit()?;
-        let store = Self {
+        let mut store = Self {
             schema,
             peer,
             replica,
@@ -298,7 +322,7 @@ impl Store {
     /// Opens the store kept in `folder` (as [`Store::open`] keeps one) to read it, at the database's own schema
     /// ([`Schema::stored`]), without its application's: [`Store::get`], [`Store::history`], [`Store::export`] and the
     /// index's queries work, and nothing in the store changes, not even its index. A write or a sync is refused with
-    /// [`Error::ReadOnly`]; [`Store::derived`] is empty, the hook being the application's.
+    /// [`Error::ReadOnly`].
     ///
     /// # Errors
     /// - [`Error::Sqlite`] when the folder holds no store, or it can't be opened;
@@ -393,8 +417,8 @@ impl Store {
     }
 
     /// [`Store::export_items`], each item with what the store's schema derives for it, under `derived`: its
-    /// expressions' fields and events (ADR-005), from the items as the store holds them. A [`Hook`]'s are its
-    /// application's, and are there only in a store opened with it. What `sidedb export --derived` prints.
+    /// expressions' fields and events (ADR-005), from the items as the store holds them. What `sidedb export --derived`
+    /// prints.
     ///
     /// # Errors
     /// As [`Store::export_items`].
@@ -582,8 +606,9 @@ impl Store {
         Ok(report)
     }
 
-    /// The item's derived fields (design §2.5): those its kind declares with [`KindSchema::derived`], as the
-    /// schema's [`Hook`](crate::Hook) last derived them. Empty for an item this replica doesn't have.
+    /// The item's derived fields (design §2.5): those its kind declares with [`KindSchema::derived`], as their
+    /// expressions last gave them; a field an expression gave no value for is left out. Empty for an item this replica
+    /// doesn't have.
     ///
     /// # Errors
     /// [`Error::Sqlite`] when the store can't be read.
@@ -597,7 +622,7 @@ impl Store {
         }
     }
 
-    /// The events the query matches, by time, then item, then the order the hook gave them in.
+    /// The events the query matches, by time, then item, then the order the kind's rules give them in.
     ///
     /// # Errors
     /// [`Error::Sqlite`] when the store can't be read.
@@ -688,26 +713,6 @@ impl Store {
         }
         Ok(merged)
     }
-}
-
-/// Indexes, and derives again, the items a store that doesn't index merged since this file's index last caught up
-/// ([`index::stale`]), read at `schema`'s version with its hook; then clears the file's mark. Nothing without the mark.
-fn index_merged(tx: &Transaction<'_>, schema: &Schema) -> Result<()> {
-    if !db::has_unindexed(tx)? {
-        return Ok(());
-    }
-    let mut changed = derive::ChangedItems::default();
-    for (id, version) in index::stale(tx)? {
-        if let Some(doc) = db::load(tx, id)? {
-            let item = schema.read(id, &doc)?;
-            changed
-                .alone
-                .extend(index::write(tx, &item, schema.get(item.kind()), &version)?);
-            changed.written.insert(id);
-        }
-    }
-    derive::refresh(tx, schema, &changed)?;
-    db::clear_unindexed(tx)
 }
 
 /// Writes every change, then derives again what they changed, in the caller's transaction.
@@ -817,7 +822,6 @@ fn put_in(
             schema: Some(kind_schema),
             source,
             time: committer.millis,
-            keeps_index: schema.keeps_index(),
         },
     )?;
     changed.written.insert(id);

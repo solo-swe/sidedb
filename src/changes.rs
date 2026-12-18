@@ -96,7 +96,8 @@ pub enum ChangeSource {
     Write,
     /// A merge of another replica's changes, from a sync.
     Pull,
-    /// The hook's answer to concurrent writes ([`Hook::resolve`](crate::Hook::resolve)).
+    /// This replica's write of the value a rule chose for a concurrent write
+    /// ([`KindSchema::resolve`](crate::KindSchema::resolve)), in the sync that found it.
     Resolve,
 }
 

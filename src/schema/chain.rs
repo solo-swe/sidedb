@@ -94,15 +94,15 @@ pub(crate) struct KindDecl {
     index: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     search: BTreeSet<String>,
-    /// The fields the application's hook derives.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    derived: BTreeSet<String>,
-    /// The fields sidedb derives itself, each by its CEL expression (ADR-005).
+    /// The derived fields, each by its CEL expression (ADR-005).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     derive: BTreeMap<String, String>,
-    /// The events sidedb derives itself, by the event's kind.
+    /// The events sidedb derives, by the event's kind.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     events: BTreeMap<String, EventRule>,
+    /// The rules that settle a concurrent write, by field, each a CEL expression (ADR-006).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    resolve: BTreeMap<String, String>,
 }
 
 impl KindDecl {
@@ -125,34 +125,22 @@ impl KindDecl {
                 .collect(),
             index: schema.indexed.clone(),
             search: schema.searched.clone(),
-            derived: schema
-                .derived
-                .iter()
-                .filter(|field| !schema.expressions.contains_key(*field))
-                .cloned()
-                .collect(),
             derive: schema.expressions.clone(),
             events: schema.events.clone(),
+            resolve: schema.resolve.clone(),
         }
     }
 
     /// Why one of its expressions is refused: the field's or event's name, and the reason.
     pub(crate) fn check_expressions(&self) -> Result<(), (String, String)> {
-        let mut schema = KindSchema::new();
-        schema.expressions.clone_from(&self.derive);
-        schema.events.clone_from(&self.events);
-        schema.check_expressions()
+        self.schema(Kind::from("")).check_expressions()
     }
-}
 
-/// The kinds a first version declares: every field's physical key its name.
-pub(crate) fn first_kinds(declared: &BTreeMap<String, KindDecl>) -> VersionKinds {
-    let mut kinds = VersionKinds::default();
-    for (name, decl) in declared {
-        let physical = Kind::from(name.as_str());
+    /// The kind it declares, kept under `physical`: every field's physical key its name.
+    fn schema(&self, physical: Kind) -> KindSchema {
         let mut schema = KindSchema::new();
-        schema.key = Some(physical.clone());
-        for (field, ty) in &decl.fields {
+        schema.key = Some(physical);
+        for (field, ty) in &self.fields {
             schema.fields.insert(
                 field.clone(),
                 FieldSpec {
@@ -163,7 +151,7 @@ pub(crate) fn first_kinds(declared: &BTreeMap<String, KindDecl>) -> VersionKinds
                 },
             );
         }
-        schema.links = decl
+        schema.links = self
             .links
             .iter()
             .map(|(rel, targets)| {
@@ -173,12 +161,21 @@ pub(crate) fn first_kinds(declared: &BTreeMap<String, KindDecl>) -> VersionKinds
                 )
             })
             .collect();
-        schema.indexed.clone_from(&decl.index);
-        schema.searched.clone_from(&decl.search);
-        schema.derived.clone_from(&decl.derived);
-        schema.derived.extend(decl.derive.keys().cloned());
-        schema.expressions.clone_from(&decl.derive);
-        schema.events.clone_from(&decl.events);
+        schema.indexed.clone_from(&self.index);
+        schema.searched.clone_from(&self.search);
+        schema.expressions.clone_from(&self.derive);
+        schema.events.clone_from(&self.events);
+        schema.resolve.clone_from(&self.resolve);
+        schema
+    }
+}
+
+/// The kinds a first version declares: every field's physical key its name.
+pub(crate) fn first_kinds(declared: &BTreeMap<String, KindDecl>) -> VersionKinds {
+    let mut kinds = VersionKinds::default();
+    for (name, decl) in declared {
+        let physical = Kind::from(name.as_str());
+        let schema = decl.schema(physical.clone());
         kinds.used_kinds.insert(name.clone());
         kinds
             .used_keys

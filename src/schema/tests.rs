@@ -14,7 +14,7 @@ fn task() -> KindSchema {
         .field("votes", FieldType::Counter)
         .index("title")
         .search("notes")
-        .derived("summary")
+        .derived("summary", "'a task'")
         .link("blocks", ["task"])
         .link("mentions", Vec::<Kind>::new())
 }
@@ -51,7 +51,7 @@ fn a_kind_schema_answers_for_its_fields_and_relations() {
     assert!(schema.is_searched("notes") && !schema.is_searched("title"));
     assert!(schema.is_derived("summary"));
     // A derived name the kind also has as a field is the field's
-    assert!(!task().derived("title").is_derived("title"));
+    assert!(!task().derived("title", "1").is_derived("title"));
     assert_eq!(
         schema.link_targets("blocks"),
         Some(&BTreeSet::from([Kind::new("task")]))
@@ -130,7 +130,7 @@ fn every_lens_operation_changes_the_kinds_as_it_says() {
             .unsearch("task", "notes")
             .search("note", "body")
             .underive("task", "summary")
-            .derive("note", "digest"),
+            .derive("note", "digest", "size(item.fields.body)"),
     )
     .unwrap();
     let task = schema.get(&Kind::new("task")).unwrap();
@@ -274,10 +274,29 @@ fn a_lens_operation_that_doesnt_apply_is_refused_with_its_position() {
         (Lens::new().index("task", "title"), "title is so already"),
         (Lens::new().unsearch("task", "title"), "title isn't so"),
         (
-            Lens::new().derive("task", "summary"),
+            Lens::new().derive("task", "summary", "1"),
             "summary is so already",
         ),
         (Lens::new().underive("task", "x"), "x isn't so"),
+        (
+            Lens::new().resolve("task", "x", "values[0]"),
+            "kind task has no field x",
+        ),
+        (
+            Lens::new().resolve("task", "notes", "values[0]"),
+            "notes isn't a scalar field: a rule settles a scalar",
+        ),
+        (
+            Lens::new()
+                .resolve("task", "title", "values[0]")
+                .resolve("task", "title", "values[1]"),
+            "title is so already",
+        ),
+        (Lens::new().unresolve("task", "title"), "title isn't so"),
+        (
+            Lens::new().resolve("nowhere", "title", "values[0]"),
+            "no kind nowhere",
+        ),
     ];
     for (lens, reason) in cases {
         // The last operation is the one refused
@@ -658,8 +677,10 @@ fn every_lens_operation_reads_back_from_its_json() {
         .unindex("todo", "due")
         .search("todo", "due")
         .unsearch("todo", "due")
-        .derive("todo", "x")
-        .underive("todo", "x");
+        .derive("todo", "x", "1")
+        .underive("todo", "x")
+        .resolve("todo", "name", "values[0]")
+        .unresolve("todo", "name");
     let json = serde_json::to_string(&lens).unwrap();
     let read: Lens = serde_json::from_str(&json).unwrap();
     assert_eq!(read, lens);
@@ -784,7 +805,7 @@ fn every_operation_in_the_guides_table_reads_as_its_rust_builds_it() {
             )
         })
         .collect();
-    assert_eq!(rows.len(), 20);
+    assert_eq!(rows.len(), 21);
     let built = [
         Lens::new().add_kind("note"),
         Lens::new().drop_kind("note"),
@@ -807,9 +828,10 @@ fn every_operation_in_the_guides_table_reads_as_its_rust_builds_it() {
         Lens::new().unindex("task", "due"),
         Lens::new().search("task", "notes"),
         Lens::new().unsearch("task", "notes"),
-        Lens::new().derive_as("task", "late", "item.fields.status == 'late'"),
-        Lens::new().derive("task", "overdue"),
-        Lens::new().underive("task", "overdue"),
+        Lens::new().derive("task", "late", "item.fields.status == 'late'"),
+        Lens::new().underive("task", "late"),
+        Lens::new().resolve("task", "status", "values[0]"),
+        Lens::new().unresolve("task", "status"),
         Lens::new().add_event(
             "task",
             "estimated",
@@ -1047,58 +1069,126 @@ fn a_version_an_earlier_sidedb_wrote_with_an_events_what_doesnt_read() {
 }
 
 #[test]
-fn derived_fields_and_events_change_by_lens_and_each_op_is_refused_for_what_it_cant_be() {
-    let with = first().lens(
-        Lens::new()
-            .derive_as("task", "tagged", "size(item.fields.tags) > 0")
-            .derive("task", "hooked")
-            .add_event("task", "seen", EventRule::new("true", "1").actor("'ann'")),
-    );
+fn derived_fields_events_and_rules_change_by_lens() {
+    let with = with_rules();
     let kind = with.get(&Kind::new("task")).unwrap();
-    assert!(kind.is_derived("tagged") && kind.is_derived("hooked"));
+    assert!(kind.is_derived("tagged") && !kind.is_derived("title"));
     assert_eq!(
         kind.expressions,
-        BTreeMap::from([("tagged".to_owned(), "size(item.fields.tags) > 0".to_owned())])
+        BTreeMap::from([
+            ("summary".to_owned(), "'a task'".to_owned()),
+            ("tagged".to_owned(), "size(item.fields.tags) > 0".to_owned())
+        ])
+    );
+    assert_eq!(
+        kind.resolve,
+        BTreeMap::from([("title".to_owned(), "values[0]".to_owned())])
     );
     assert_eq!(
         kind.events["seen"],
         EventRule::new("true", "1").actor("'ann'")
     );
     assert!(with.derives() && with.rules(&Kind::new("task")).is_some());
-    assert!(!first().derives());
+    assert!(!Schema::new().kind("task", KindSchema::new()).derives());
 
-    // Changing an expression is underive, then derive again; changing an event, drop it and add it
+    // Changing an expression is underive, then derive again; changing an event, drop it and add it; a rule, unresolve
+    // and resolve
     let changed = after(
         with.clone(),
         Lens::new()
             .underive("task", "tagged")
-            .derive_as("task", "tagged", "true")
+            .derive("task", "tagged", "true")
             .drop_event("task", "seen")
-            .add_event("task", "seen", EventRule::new("false", "2")),
+            .add_event("task", "seen", EventRule::new("false", "2"))
+            .unresolve("task", "title")
+            .resolve("task", "title", "values[1]"),
     )
     .unwrap();
     let kind = changed.get(&Kind::new("task")).unwrap();
     assert_eq!(kind.expressions["tagged"], "true");
     assert_eq!(kind.events["seen"], EventRule::new("false", "2"));
+    assert_eq!(kind.resolve["title"], "values[1]");
     let gone = after(
         with.clone(),
         Lens::new()
             .underive("task", "tagged")
-            .drop_event("task", "seen"),
+            .underive("task", "summary")
+            .drop_event("task", "seen")
+            .unresolve("task", "title"),
     )
     .unwrap();
     let kind = gone.get(&Kind::new("task")).unwrap();
     assert!(kind.expressions.is_empty() && kind.events.is_empty() && !kind.is_derived("tagged"));
+    assert!(kind.resolve.is_empty());
     assert!(gone.rules(&Kind::new("task")).is_none());
+}
 
+/// The first version with a derived field, an event and a rule, as a lens adds them.
+fn with_rules() -> Schema {
+    first().lens(
+        Lens::new()
+            .derive("task", "tagged", "size(item.fields.tags) > 0")
+            .add_event("task", "seen", EventRule::new("true", "1").actor("'ann'"))
+            .resolve("task", "title", "values[0]"),
+    )
+}
+
+#[test]
+fn a_kind_that_only_settles_derives_nothing_and_has_rules() {
+    let settles = after(
+        with_rules(),
+        Lens::new()
+            .underive("task", "tagged")
+            .underive("task", "summary")
+            .drop_event("task", "seen"),
+    )
+    .unwrap();
+    assert!(!settles.derives() && settles.rules(&Kind::new("task")).is_some());
+}
+
+#[test]
+fn a_rule_follows_its_field_through_a_rename_and_goes_with_a_drop_or_a_conversion() {
+    let rule = |lens: Lens| {
+        let schema = after(with_rules(), lens).unwrap();
+        schema.get(&Kind::new("task")).unwrap().resolve.clone()
+    };
+    let renamed = rule(Lens::new().rename_field("task", "title", "name"));
+    assert_eq!(
+        renamed,
+        BTreeMap::from([("name".to_owned(), "values[0]".to_owned())])
+    );
+    assert_eq!(
+        rule(Lens::new().drop_field("task", "title", None)),
+        BTreeMap::new()
+    );
+    assert_eq!(
+        rule(Lens::new().convert_field(
+            "task",
+            "title",
+            FieldType::List,
+            Mapping::Wrap,
+            Mapping::Head
+        )),
+        BTreeMap::new()
+    );
+    // Another field's change leaves it
+    let other = rule(Lens::new().drop_field("task", "votes", None));
+    assert_eq!(other.len(), 1);
+}
+
+#[test]
+fn a_lens_of_derived_fields_events_and_rules_is_refused_for_what_it_cant_be() {
+    let with = with_rules();
     for (lens, reason) in [
         (
-            Lens::new().derive_as("task", "tagged", "1"),
+            Lens::new().derive("task", "tagged", "1"),
             "tagged is so already",
         ),
+        (Lens::new().derive("nowhere", "x", "1"), "no kind nowhere"),
+        (Lens::new().resolve("task", "title", "values["), "title: "),
         (
-            Lens::new().derive_as("nowhere", "x", "1"),
-            "no kind nowhere",
+            Lens::new().resolve("task", "title", "values[0]"),
+            "title is so already",
         ),
         (
             Lens::new().add_event("task", "seen", EventRule::new("true", "1")),
@@ -1113,7 +1203,7 @@ fn derived_fields_and_events_change_by_lens_and_each_op_is_refused_for_what_it_c
             Lens::new().underive("task", "untagged"),
             "untagged isn't so",
         ),
-        (Lens::new().derive_as("task", "bad", "("), "bad: "),
+        (Lens::new().derive("task", "bad", "("), "bad: "),
         (
             Lens::new().add_event("task", "e", EventRule::new("true", "1").actor("who")),
             "e: actor: who isn't known",
@@ -1140,8 +1230,7 @@ fn a_kinds_expressions_go_into_its_versions_json_and_back() {
     let declared = Schema::new().kind(
         "task",
         task()
-            .derived("hooked")
-            .derived_as("tagged", "size(item.fields.tags)")
+            .derived("tagged", "size(item.fields.tags)")
             .event(
                 "seen",
                 EventRule::new("true", "1")
@@ -1149,17 +1238,19 @@ fn a_kinds_expressions_go_into_its_versions_json_and_back() {
                     .group("'g'")
                     .actor("'a'"),
             )
-            .event("bare", EventRule::new("false", "2")),
+            .event("bare", EventRule::new("false", "2"))
+            .resolve("title", "values[0]"),
     );
     let (_, entry) = &declared.entries().unwrap()[0];
     let json = entry.json();
     // A part not set isn't written
     assert!(
-        json.contains(r#""derived":["hooked","summary"]"#)
-            && json.contains(r#""derive":{"tagged":"size(item.fields.tags)"}"#)
+        json.contains(r#""derive":{"summary":"'a task'","tagged":"size(item.fields.tags)"}"#)
             && json.contains(
                 r#""events":{"bare":{"when":"false","time":"2"},"seen":{"when":"true","time":"1","subject":"'w'","group":"'g'","actor":"'a'"}}"#
-            ),
+            )
+            && json.contains(r#""resolve":{"title":"values[0]"}"#)
+            && !json.contains(r#""derived""#),
         "{json}"
     );
     let chain = chain_of(&stored(&declared));
@@ -1173,10 +1264,25 @@ fn a_kinds_expressions_go_into_its_versions_json_and_back() {
         task.events,
         declared.get(&Kind::new("task")).unwrap().events
     );
-    assert!(task.is_derived("tagged") && task.is_derived("hooked"));
-    // A version with none of them is named as before: its JSON has neither key
-    let json = first().entries().unwrap()[0].1.json();
-    assert!(!json.contains(r#""derive""#) && !json.contains(r#""events""#));
+    assert_eq!(
+        task.resolve,
+        declared.get(&Kind::new("task")).unwrap().resolve
+    );
+    assert!(task.is_derived("tagged") && task.is_derived("summary"));
+    // A version with none of them has none of their keys
+    let plain = Schema::new().kind("task", KindSchema::new().field("t", FieldType::Scalar));
+    let json = plain.entries().unwrap()[0].1.json();
+    assert!(
+        !json.contains(r#""derive""#)
+            && !json.contains(r#""events""#)
+            && !json.contains(r#""resolve""#),
+        "{json}"
+    );
+    // A kind with `derived`, the key for a hook's fields before 0.2, is refused: no alias
+    assert!(matches!(
+        SchemaChange::from_json(r#"{"kinds":{"task":{"derived":["n"]}}}"#),
+        Err(Error::MalformedSchema(_))
+    ));
     // A part an event doesn't know is refused: `what` too, `subject`'s name before 0.2, with no alias
     for part in ["why", "what"] {
         assert!(
@@ -1192,8 +1298,8 @@ fn a_kinds_expressions_go_into_its_versions_json_and_back() {
     // An expression a forged version holds that doesn't compile derives nothing: the rest of the kind's do
     let forged = KindDecl::of(
         &KindSchema::new()
-            .derived_as("bad", "(")
-            .derived_as("good", "1")
+            .derived("bad", "(")
+            .derived("good", "1")
             .event("bad", EventRule::new("(", "1"))
             .event("bad_actor", EventRule::new("true", "1").actor("(")),
     );
@@ -1224,12 +1330,26 @@ fn a_lens_with_expressions_is_written_as_the_fuzz_target_forges_it() {
 
 #[test]
 fn the_index_signature_names_the_expressions_engine_only_with_expressions() {
-    let with = Schema::new().kind("task", task().derived_as("n", "1"));
+    let with = Schema::new().kind("task", task().derived("n", "1"));
     assert!(
         with.index_signature()
             .ends_with(&format!("expressions {}", expression::ENGINE))
     );
-    assert!(!first().index_signature().contains("expressions"));
+    let plain = Schema::new().kind("task", KindSchema::new().field("t", FieldType::Scalar));
+    assert!(!plain.index_signature().contains("expressions"));
+    // A rule that only settles doesn't change the index
+    let settles = Schema::new().kind(
+        "task",
+        KindSchema::new()
+            .field("t", FieldType::Scalar)
+            .resolve("t", "values[0]"),
+    );
+    // The same but for the version, the first line
+    let kept = |schema: &Schema| {
+        let signature = schema.index_signature();
+        signature.split_once('\n').unwrap().1.to_owned()
+    };
+    assert_eq!(kept(&settles), kept(&plain));
 }
 
 #[test]

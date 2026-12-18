@@ -3,79 +3,46 @@ use std::num::NonZeroU64;
 
 use super::DeriveScope;
 use crate::query::Direction;
+use crate::store::index;
+use crate::store::memory_transport_tests::SharedTransport;
 use crate::{
-    Change, ConcurrentWrite, DerivedData, Error, Event, EventQuery, EventRule, FieldType,
-    FolderTransport, Hook, Item, ItemId, KindSchema, Lens, Neighbor, Query, Scalar, Schema,
-    SchemaChange, Store, Value,
+    Change, DerivedData, Error, Event, EventQuery, EventRule, FieldType, Item, ItemId, KindSchema,
+    Lens, Query, Scalar, Schema, SchemaChange, Store, Value,
 };
 
-/// A test kind's rules: a task is ready when every task it depends on is done; it counts the tasks depending on it;
-/// each of its transitions (`"<time> <status> <actor>"`) is an event. A concurrent write to `status` resolves to the
-/// status later in the alphabet, as a stand-in for an application's rule.
-#[derive(Debug)]
-struct Rules {
-    version: &'static str,
+/// The tasks a task depends on that aren't done and aren't deleted.
+const WAITING: &str = "neighbors.filter(n, n.edge.from == item.id && n.edge.rel == 'depends_on' \
+    && !n.item.deleted && !(has(n.item.fields.status) && n.item.fields.status == 'done'))";
+
+/// A test kind's rules: a task is ready when every task it depends on is done; it counts the tasks depending on it; a
+/// task done is an event. A concurrent write to `status` settles on the status later in the alphabet, as a stand-in
+/// for an application's rule.
+fn kind() -> KindSchema {
+    KindSchema::new()
+        .field("status", FieldType::Scalar)
+        .link("depends_on", ["task"])
+        .derived("ready", format!("size({WAITING}) == 0"))
+        .derived("waiting_on", format!("size({WAITING})"))
+        .derived(
+            "dependents",
+            "size(neighbors.filter(n, n.edge.to == item.id && n.edge.rel == 'depends_on'))",
+        )
+        .event(
+            "finished",
+            EventRule::new(
+                "has(item.fields.status) && item.fields.status == 'done'",
+                "1",
+            )
+            .subject("'status'"),
+        )
+        .resolve(
+            "status",
+            "size(values) == 2 ? (values[0] > values[1] ? values[0] : values[1]) : null",
+        )
 }
 
-impl Hook for Rules {
-    fn version(&self) -> &str {
-        self.version
-    }
-
-    fn derive(&self, item: &Item, neighbors: &[Neighbor]) -> DerivedData {
-        let dependencies = neighbors
-            .iter()
-            .filter(|n| n.edge.from == item.id() && n.edge.rel == "depends_on");
-        let waiting = dependencies
-            .filter(|n| status(&n.item) != Some("done") && !n.item.is_deleted())
-            .count();
-        let dependents = neighbors
-            .iter()
-            .filter(|n| n.edge.to == item.id() && n.edge.rel == "depends_on")
-            .count();
-        let mut derived = DerivedData::new()
-            .field("ready", waiting == 0)
-            .field("waiting_on", i64::try_from(waiting).unwrap())
-            .field("dependents", i64::try_from(dependents).unwrap())
-            .field("undeclared", "dropped");
-        if let Some(Value::List(transitions)) = item.field("transitions") {
-            for transition in transitions {
-                let Scalar::String(transition) = transition else {
-                    continue;
-                };
-                let mut parts = transition.split(' ');
-                let (Some(time), Some(status), Some(actor)) =
-                    (parts.next(), parts.next(), parts.next())
-                else {
-                    continue;
-                };
-                // A fourth part, when there is one, is the event's group
-                let mut event = Event::new(time.parse().unwrap(), status)
-                    .actor(actor)
-                    .subject("status");
-                if let Some(group) = parts.next() {
-                    event = event.group(group);
-                }
-                derived = derived.event(event);
-            }
-        }
-        derived
-    }
-
-    fn resolve(&self, writes: &[ConcurrentWrite]) -> Vec<Change> {
-        writes
-            .iter()
-            .filter(|w| w.field == "status")
-            .filter_map(|w| {
-                let (Some(Scalar::String(ours)), Some(Scalar::String(theirs))) =
-                    (&w.ours, &w.theirs)
-                else {
-                    return None;
-                };
-                Some(Change::update(w.item).set("status", ours.max(theirs).as_str()))
-            })
-            .collect()
-    }
+fn schema() -> Schema {
+    Schema::new().kind("task", kind())
 }
 
 fn status(item: &Item) -> Option<&str> {
@@ -83,22 +50,6 @@ fn status(item: &Item) -> Option<&str> {
         Some(Value::Scalar(Scalar::String(s))) => Some(s),
         _ => None,
     }
-}
-
-fn kind() -> KindSchema {
-    KindSchema::new()
-        .field("status", FieldType::Scalar)
-        .field("transitions", FieldType::List)
-        .link("depends_on", ["task"])
-        .derived("ready")
-        .derived("waiting_on")
-        .derived("dependents")
-}
-
-fn schema() -> Schema {
-    Schema::new()
-        .kind("task", kind())
-        .hook(Rules { version: "1" })
 }
 
 fn store() -> Store {
@@ -141,13 +92,6 @@ fn an_item_is_derived_when_written() {
 }
 
 #[test]
-fn a_field_the_kind_doesnt_declare_isnt_kept() {
-    let mut store = store();
-    let id = task(&mut store, "todo");
-    assert!(!derived(&store, id).contains_key("undeclared"));
-}
-
-#[test]
 fn a_change_cant_write_a_derived_field() {
     let mut store = store();
     let id = task(&mut store, "todo");
@@ -160,12 +104,10 @@ fn a_change_cant_write_a_derived_field() {
 
 #[test]
 fn a_field_of_the_kind_wins_over_a_derived_one_of_its_name() {
-    let schema = Schema::new()
-        .kind(
-            "task",
-            kind().field("ready", FieldType::Scalar).index("ready"),
-        )
-        .hook(Rules { version: "1" });
+    let schema = Schema::new().kind(
+        "task",
+        kind().field("ready", FieldType::Scalar).index("ready"),
+    );
     let mut store = Store::in_memory(schema).unwrap();
     let id = store
         .put(Change::create("task").set("ready", "written"))
@@ -201,7 +143,7 @@ fn a_dependency_done_makes_its_dependent_ready() {
 }
 
 #[test]
-fn a_deleted_dependency_is_the_hooks_to_judge() {
+fn a_deleted_dependency_is_the_rules_to_judge() {
     let mut store = store();
     let dependency = task(&mut store, "todo");
     let dependent = store
@@ -262,17 +204,46 @@ fn a_derived_field_is_queried_like_an_indexed_one() {
     );
 }
 
+/// A store whose schema derives nothing, so the events [`transitions`] writes stay as they are
+fn events_store() -> Store {
+    Store::in_memory(
+        Schema::new().kind("task", KindSchema::new().field("status", FieldType::Scalar)),
+    )
+    .unwrap()
+}
+
+/// Writes the item's events into the index, in place of those it had, as deriving it would: one per entry,
+/// `"<time> <kind> <actor> [<group>]"`. The event queries' tests, many events an item, more than a rule gives.
 fn transitions(store: &mut Store, id: ItemId, entries: &[&str]) {
-    let mut change = Change::update(id);
-    for entry in entries {
-        change = change.push("transitions", *entry);
-    }
-    store.put(change).unwrap();
+    let events = entries
+        .iter()
+        .map(|entry| {
+            let mut parts = entry.split(' ');
+            let (Some(time), Some(kind), Some(actor)) = (parts.next(), parts.next(), parts.next())
+            else {
+                panic!("{entry}")
+            };
+            let event = Event::new(time.parse().unwrap(), kind)
+                .actor(actor)
+                .subject("status");
+            match parts.next() {
+                Some(group) => event.group(group),
+                None => event,
+            }
+        })
+        .collect();
+    let derived = DerivedData {
+        fields: BTreeMap::new(),
+        events,
+    };
+    let tx = store.conn.transaction().unwrap();
+    index::write_derived(&tx, id, None, &derived).unwrap();
+    tx.commit().unwrap();
 }
 
 #[test]
-fn events_come_from_the_items_data_and_are_queried() {
-    let mut store = store();
+fn events_are_queried() {
+    let mut store = events_store();
     let (a, b) = (task(&mut store, "todo"), task(&mut store, "todo"));
     transitions(
         &mut store,
@@ -313,7 +284,7 @@ fn events_come_from_the_items_data_and_are_queried() {
 
 #[test]
 fn events_of_a_group_are_queried_alone_and_with_every_other_condition() {
-    let mut store = store();
+    let mut store = events_store();
     let (a, b) = (task(&mut store, "todo"), task(&mut store, "todo"));
     transitions(
         &mut store,
@@ -365,17 +336,45 @@ fn events_of_a_group_are_queried_alone_and_with_every_other_condition() {
 }
 
 #[test]
-fn events_are_replaced_when_the_item_changes() {
+fn an_items_events_are_replaced_when_it_is_derived_again() {
+    let mut store = events_store();
+    let (id, other) = (task(&mut store, "todo"), task(&mut store, "todo"));
+    transitions(&mut store, other, &["500 todo bob"]);
+    transitions(&mut store, id, &["1000 todo ann"]);
+    transitions(&mut store, id, &["1000 todo ann", "2000 done ann"]);
+    let kinds: Vec<(ItemId, String)> = store
+        .events(&EventQuery::new())
+        .unwrap()
+        .into_iter()
+        .map(|(item, e)| (item, e.kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (other, "todo".to_owned()),
+            (id, "todo".to_owned()),
+            (id, "done".to_owned())
+        ]
+    );
+}
+
+#[test]
+fn an_items_events_follow_its_rule_as_it_changes() {
     let mut store = store();
     let id = task(&mut store, "todo");
-    transitions(&mut store, id, &["1000 todo ann"]);
-    transitions(&mut store, id, &["2000 done ann"]);
-    assert_eq!(store.events(&EventQuery::new()).unwrap().len(), 2);
+    assert_eq!(store.events(&EventQuery::new()).unwrap(), []);
+    store.put(Change::update(id).set("status", "done")).unwrap();
+    assert_eq!(
+        store.events(&EventQuery::new()).unwrap(),
+        [(id, Event::new(1, "finished").subject("status"))]
+    );
+    store.put(Change::update(id).set("status", "todo")).unwrap();
+    assert_eq!(store.events(&EventQuery::new()).unwrap(), []);
 }
 
 #[test]
 fn events_are_counted_in_buckets() {
-    let mut store = store();
+    let mut store = events_store();
     let id = task(&mut store, "todo");
     transitions(
         &mut store,
@@ -412,7 +411,7 @@ fn events_are_counted_in_buckets() {
 
 #[test]
 fn a_bucket_is_counted_at_each_end_of_time_and_at_the_widest_width() {
-    let mut store = store();
+    let mut store = events_store();
     let id = task(&mut store, "todo");
     let (min, max) = (i64::MIN, i64::MAX);
     let times = [min, min + 1, -1, 0, max];
@@ -461,7 +460,7 @@ fn a_bucket_is_counted_at_each_end_of_time_and_at_the_widest_width() {
 
 #[test]
 fn events_are_counted_by_group_in_buckets() {
-    let mut store = store();
+    let mut store = events_store();
     let (a, b) = (task(&mut store, "todo"), task(&mut store, "todo"));
     transitions(
         &mut store,
@@ -527,10 +526,9 @@ fn events_are_counted_by_group_in_buckets() {
 }
 
 #[test]
-fn without_a_hook_nothing_is_derived() {
-    let mut store = Store::in_memory(Schema::new().kind("task", kind())).unwrap();
-    let id = task(&mut store, "todo");
-    transitions(&mut store, id, &["1000 todo ann"]);
+fn without_a_rule_nothing_is_derived() {
+    let mut store = events_store();
+    let id = task(&mut store, "done");
     assert_eq!(derived(&store, id), BTreeMap::new());
     assert_eq!(store.events(&EventQuery::new()).unwrap(), []);
     assert_eq!(store.derived(ItemId::generate()).unwrap(), BTreeMap::new());
@@ -561,16 +559,15 @@ fn two_replicas_derive_the_same() {
     let dependent = a
         .put(Change::create("task").link("depends_on", dependency))
         .unwrap();
-    transitions(&mut a, dependency, &["1000 todo ann"]);
     let mut b = store();
     for id in [dependent, dependency] {
         b.merge(id, &a.snapshot(id)).unwrap().unwrap();
     }
     // Each side changes something, then they exchange documents
-    transitions(&mut b, dependency, &["4000 done bob"]);
     b.put(Change::update(dependency).set("status", "done"))
         .unwrap();
-    transitions(&mut a, dependent, &["3000 started ann"]);
+    a.put(Change::update(dependent).set("status", "doing"))
+        .unwrap();
     for id in [dependency, dependent] {
         let (from_a, from_b) = (a.snapshot(id), b.snapshot(id));
         a.merge(id, &from_b).unwrap().unwrap();
@@ -578,7 +575,7 @@ fn two_replicas_derive_the_same() {
     }
     assert_eq!(everything(&a), everything(&b));
     assert_eq!(ready(&a, dependent), Some(Scalar::Int(1)));
-    assert_eq!(a.events(&EventQuery::new()).unwrap().len(), 3);
+    assert_eq!(a.events(&EventQuery::new()).unwrap().len(), 1);
 }
 
 #[test]
@@ -591,52 +588,32 @@ fn a_rebuilt_index_derives_the_same() {
         store
             .put(Change::create("task").link("depends_on", dependency))
             .unwrap();
-        transitions(&mut store, dependency, &["1000 todo ann", "2000 done ann"]);
         store
             .put(Change::update(dependency).set("status", "done"))
             .unwrap();
         everything(&store)
     };
-    // Another version of the rules: the index is rebuilt and everything derived again
-    let schema = Schema::new()
-        .kind("task", kind())
-        .hook(Rules { version: "2" });
+    // Another index: rebuilt, and everything derived again
+    let schema = schema().lens(Lens::new().index("task", "status"));
     let store = Store::open(&path, schema).unwrap();
     assert_eq!(everything(&store), before);
+    assert_eq!(before.events.len(), 1);
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A hook that derives a field of each scalar type for every item, and leaves concurrent writes to the application.
-#[derive(Debug)]
-struct EveryType;
-
-impl Hook for EveryType {
-    fn version(&self) -> &'static str {
-        "every-type-1"
-    }
-
-    fn derive(&self, item: &Item, _neighbors: &[Neighbor]) -> DerivedData {
-        DerivedData::new()
-            .field("score", 2.5)
-            .field("label", item.kind().as_str())
-            .field("nothing", Scalar::Null)
-            .field("flag", true)
-    }
-}
-
+/// Derives a field of each scalar type for every item, and settles no concurrent write.
 fn every_type_schema() -> Schema {
-    Schema::new()
-        .kind(
-            "task",
-            KindSchema::new()
-                .field("status", FieldType::Scalar)
-                .derived("score")
-                .derived("label")
-                .derived("nothing")
-                .derived("flag"),
-        )
-        .hook(EveryType)
+    Schema::new().kind(
+        "task",
+        KindSchema::new()
+            .field("status", FieldType::Scalar)
+            .derived("score", "2.5")
+            .derived("count", "size(item.fields)")
+            .derived("label", "item.kind")
+            .derived("nothing", "null")
+            .derived("flag", "true"),
+    )
 }
 
 #[test]
@@ -647,8 +624,9 @@ fn derived_fields_of_every_scalar_type_read_back() {
         derived(&store, id),
         BTreeMap::from([
             ("score".to_owned(), Scalar::Float(2.5)),
+            ("count".to_owned(), Scalar::Int(1)),
             ("label".to_owned(), Scalar::String("task".into())),
-            ("nothing".to_owned(), Scalar::Null),
+            // Null is no value: nothing kept
             // SQLite keeps a boolean as an integer
             ("flag".to_owned(), Scalar::Int(1)),
         ])
@@ -656,26 +634,23 @@ fn derived_fields_of_every_scalar_type_read_back() {
 }
 
 #[test]
-fn a_hook_without_a_resolve_leaves_concurrent_writes_to_the_application() {
-    let dir = tempdir();
-    let mut transport = FolderTransport::new(dir.join("shared"));
-    let schema = || every_type_schema();
+fn a_kind_without_a_rule_leaves_concurrent_writes_unsettled() {
+    let transport = SharedTransport::default();
     let (mut a, mut b) = (
-        Store::in_memory(schema()).unwrap(),
-        Store::in_memory(schema()).unwrap(),
+        Store::in_memory(every_type_schema()).unwrap(),
+        Store::in_memory(every_type_schema()).unwrap(),
     );
     let id = task(&mut a, "todo");
-    a.sync(&mut transport).unwrap();
-    b.sync(&mut transport).unwrap();
+    a.sync(&mut transport.clone()).unwrap();
+    b.sync(&mut transport.clone()).unwrap();
     a.put(Change::update(id).set("status", "done")).unwrap();
     b.put(Change::update(id).set("status", "blocked")).unwrap();
-    a.sync(&mut transport).unwrap();
+    a.sync(&mut transport.clone()).unwrap();
     let before = b.history(id).unwrap().unwrap().commits.len();
-    let report = b.sync(&mut transport).unwrap();
+    let report = b.sync(&mut transport.clone()).unwrap();
     assert_eq!(report.concurrent_writes.len(), 1);
     // Nothing written of its own: the history holds the two replicas' writes only
     assert_eq!(b.history(id).unwrap().unwrap().commits.len(), before + 1);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -709,7 +684,7 @@ fn expression_kind() -> KindSchema {
         .field("done", FieldType::Scalar)
         .field("completed_at", FieldType::Scalar)
         .link("subtask_of", ["task"])
-        .derived_as("open_subtasks", OPEN_SUBTASKS)
+        .derived("open_subtasks", OPEN_SUBTASKS)
         .event("completed", completed())
 }
 
@@ -733,7 +708,7 @@ fn open_subtasks(store: &Store, id: ItemId) -> Option<Scalar> {
 }
 
 #[test]
-fn the_schemas_expressions_derive_without_a_hook_after_writes_to_the_item_and_its_neighbors() {
+fn the_schemas_expressions_derive_after_writes_to_the_item_and_its_neighbors() {
     let mut store = Store::in_memory(expression_schema()).unwrap();
     let parent = store
         .put(Change::create("task").set("title", "Trip"))
@@ -775,35 +750,6 @@ fn the_schemas_expressions_derive_without_a_hook_after_writes_to_the_item_and_it
 }
 
 #[test]
-fn an_expressions_field_takes_the_place_of_the_hooks_and_the_hooks_others_stay() {
-    // The hook derives ready, waiting_on and dependents; the schema says how ready is derived
-    let schema = Schema::new()
-        .kind(
-            "task",
-            kind()
-                .derived_as("ready", "item.fields.status == 'todo'")
-                .event(
-                    "seen",
-                    EventRule::new("true", "5").subject("'by the schema'"),
-                ),
-        )
-        .hook(Rules { version: "1" });
-    let mut store = Store::in_memory(schema).unwrap();
-    let id = task(&mut store, "doing");
-    transitions(&mut store, id, &["1000 todo ann"]);
-    let fields = derived(&store, id);
-    assert_eq!(fields["ready"], Scalar::Int(0));
-    assert_eq!(fields["waiting_on"], Scalar::Int(0));
-    let kinds: Vec<String> = store
-        .events(&EventQuery::new())
-        .unwrap()
-        .into_iter()
-        .map(|(_, e)| e.kind)
-        .collect();
-    assert_eq!(kinds, ["seen", "todo"]);
-}
-
-#[test]
 fn a_lens_changes_an_expression_and_drops_an_event_and_the_index_follows() {
     let path_dir = tempdir();
     let path = path_dir.join("store");
@@ -825,7 +771,7 @@ fn a_lens_changes_an_expression_and_drops_an_event_and_the_index_follows() {
     let changed = expression_schema().lens(
         Lens::new()
             .underive("task", "open_subtasks")
-            .derive_as("task", "open_subtasks", "size(neighbors) * 10")
+            .derive("task", "open_subtasks", "size(neighbors) * 10")
             .drop_event("task", "completed")
             .add_event(
                 "task",
@@ -909,7 +855,7 @@ fn two_replicas_derive_the_same_from_expressions() {
 
 #[test]
 fn an_application_schema_with_a_refused_expression_doesnt_open() {
-    let bad_field = Schema::new().kind("task", KindSchema::new().derived_as("n", "now()"));
+    let bad_field = Schema::new().kind("task", KindSchema::new().derived("n", "now()"));
     let refused = Store::in_memory(bad_field.clone()).unwrap_err();
     assert!(
         matches!(&refused, Error::ExpressionRefused { kind, name, reason } if kind == "task" && name == "n" && reason.contains("now")),
@@ -946,10 +892,14 @@ fn an_application_schema_with_a_refused_expression_doesnt_open() {
     // In a lens, by the operation's position; the lenses after it aren't applied
     for (lens, reason) in [
         (
+            Lens::new().index("task", "title").derive("task", "n", "("),
+            "n: ",
+        ),
+        (
             Lens::new()
                 .index("task", "title")
-                .derive_as("task", "n", "("),
-            "n: ",
+                .resolve("task", "title", "values["),
+            "title: ",
         ),
         (
             Lens::new().index("task", "title").add_event(
@@ -1017,24 +967,23 @@ fn setschema_refuses_an_expression_and_writes_nothing() {
 }
 
 #[test]
-fn a_concurrent_write_is_resolved_by_the_hook_and_pushed() {
-    let dir = tempdir();
-    let mut transport = FolderTransport::new(dir.join("shared"));
+fn a_concurrent_write_is_settled_by_the_rule_and_pushed() {
+    let transport = SharedTransport::default();
     let (mut a, mut b) = (store(), store());
     let id = task(&mut a, "todo");
-    a.sync(&mut transport).unwrap();
-    b.sync(&mut transport).unwrap();
+    a.sync(&mut transport.clone()).unwrap();
+    b.sync(&mut transport.clone()).unwrap();
     a.put(Change::update(id).set("status", "done")).unwrap();
     b.put(Change::update(id).set("status", "blocked")).unwrap();
-    a.sync(&mut transport).unwrap();
-    let report = b.sync(&mut transport).unwrap();
-    assert_eq!(report.concurrent_writes.len(), 1);
-    a.sync(&mut transport).unwrap();
+    a.sync(&mut transport.clone()).unwrap();
+    // Settled where it is found: nothing to report
+    let report = b.sync(&mut transport.clone()).unwrap();
+    assert_eq!(report.concurrent_writes, []);
+    a.sync(&mut transport.clone()).unwrap();
     for store in [&a, &b] {
         let item = store.get(id).unwrap().unwrap();
         assert_eq!(status(&item), Some("done"));
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1047,7 +996,7 @@ fn the_readmes_derived_data_example_derives_what_it_says() {
             .field("done", FieldType::Scalar)
             .field("completed_at", FieldType::Scalar)
             .link("subtask_of", ["task"])
-            .derived_as(
+            .derived(
                 "open_subtasks",
                 "size(neighbors.filter(n, n.edge.rel == 'subtask_of' && n.edge.to == item.id \
                  && !n.item.deleted && !(has(n.item.fields.done) && n.item.fields.done)))",
@@ -1102,12 +1051,18 @@ fn export_line(json: &str, id: ItemId) -> &str {
 }
 
 #[test]
-fn a_derived_export_gives_what_the_hook_and_the_expressions_derive_from_the_documents() {
+fn a_derived_export_gives_what_the_expressions_derive_from_the_documents() {
     let blocked = "neighbors.exists(n, n.edge.from == item.id && n.edge.rel == 'depends_on' \
         && !(has(n.item.fields.status) && n.item.fields.status == 'done'))";
-    let schema = Schema::new()
-        .kind("task", kind().derived_as("blocked", blocked))
-        .hook(Rules { version: "1" });
+    let schema = Schema::new().kind(
+        "task",
+        kind().derived("blocked", blocked).event(
+            "doing",
+            EventRule::new("item.fields.status == 'doing'", "5")
+                .subject("'status'")
+                .actor("'ada'"),
+        ),
+    );
     let mut store = Store::in_memory(schema).unwrap();
     let a = task(&mut store, "done");
     let b = store
@@ -1117,7 +1072,6 @@ fn a_derived_export_gives_what_the_hook_and_the_expressions_derive_from_the_docu
                 .link("depends_on", a),
         )
         .unwrap();
-    transitions(&mut store, b, &["5 doing ada"]);
     let c = store
         .put(
             Change::create("task")
@@ -1128,7 +1082,7 @@ fn a_derived_export_gives_what_the_hook_and_the_expressions_derive_from_the_docu
     let mut out = Vec::new();
     store.export_items_derived(&[], &mut out).unwrap();
     let json = String::from_utf8(out).unwrap();
-    // The hook's declared fields (not its undeclared one), the expression's, and the hook's events with their actor
+    // The expressions' fields, and the events with their actor
     assert!(
         export_line(&json, b).ends_with(
             r#""derived":{"fields":{"blocked":false,"dependents":1,"ready":true,"waiting_on":0},"events":[{"event":"doing","time":5,"subject":"status","group":null,"actor":"ada"}]}},"#
@@ -1157,8 +1111,8 @@ fn a_derived_export_gives_what_the_hook_and_the_expressions_derive_from_the_docu
 
 #[test]
 fn a_derived_export_reads_what_a_sync_with_no_application_open_merged() {
-    // A store that merges without indexing leaves the index behind: the export derives from the documents
-    let remote = crate::store::memory_transport_tests::SharedTransport::default();
+    // A store at the database's head, as the sidedb command opens one, syncs: it indexes and derives what it merged
+    let remote = SharedTransport::default();
     let mut writer = Store::in_memory(expression_schema()).unwrap();
     let parent = writer
         .put(Change::create("task").set("title", "Trip"))
@@ -1166,13 +1120,13 @@ fn a_derived_export_reads_what_a_sync_with_no_application_open_merged() {
     subtask(&mut writer, parent);
     writer.sync(&mut remote.clone()).unwrap();
     let folder = tempdir();
-    Store::open(&folder, Schema::merging_only())
+    Store::open(&folder, Schema::stored())
         .unwrap()
         .sync(&mut remote.clone())
         .unwrap();
-    // Read at the database's head, as `sidedb` reads it: its index has nothing, its documents everything
     let reader = Store::open_read_only(&folder).unwrap();
-    assert_eq!(reader.query(&Query::kind("task")).unwrap(), []);
+    assert_eq!(reader.query(&Query::kind("task")).unwrap().len(), 2);
+    assert_eq!(open_subtasks(&reader, parent), Some(Scalar::Int(1)));
     let mut out = Vec::new();
     reader.export_items_derived(&[parent], &mut out).unwrap();
     let json = String::from_utf8(out).unwrap();
@@ -1180,48 +1134,31 @@ fn a_derived_export_reads_what_a_sync_with_no_application_open_merged() {
         json.contains(r#""derived":{"fields":{"open_subtasks":1},"events":[]}"#),
         "{json}"
     );
+    drop(reader);
+    std::fs::remove_dir_all(folder).unwrap();
 }
 
-/// A hook that derives only for the kinds it names, and records each item it is asked to derive, by kind, with how
-/// many neighbors it is given.
-#[derive(Debug, Default)]
-struct Recording {
-    kinds: Option<&'static [&'static str]>,
-    calls: std::sync::Arc<std::sync::Mutex<Vec<(String, usize)>>>,
-}
-
-impl Hook for Recording {
-    fn version(&self) -> &'static str {
-        "recording-1"
-    }
-
-    fn derive(&self, item: &Item, neighbors: &[Neighbor]) -> DerivedData {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((item.kind().as_str().to_owned(), neighbors.len()));
-        DerivedData::new()
-            .field("neighbors", i64::try_from(neighbors.len()).unwrap())
-            .event(Event::new(1, "derived"))
-    }
-
-    fn derives(&self, kind: &crate::Kind) -> bool {
-        self.kinds
-            .is_none_or(|kinds| kinds.contains(&kind.as_str()))
-    }
-}
-
-fn sprint_schema(hook: Recording) -> Schema {
+/// Tasks in sprints: a task counts its neighbors; a sprint, when `sprint_derives`, counts its tasks done, and is an
+/// event once one is.
+fn sprint_schema(sprint_derives: bool) -> Schema {
+    let done =
+        "size(neighbors.filter(n, has(n.item.fields.status) && n.item.fields.status == 'done'))";
+    let sprint = if sprint_derives {
+        KindSchema::new()
+            .derived("done", done)
+            .event("progress", EventRule::new(format!("{done} > 0"), "1"))
+    } else {
+        KindSchema::new()
+    };
     Schema::new()
         .kind(
             "task",
             KindSchema::new()
                 .field("status", FieldType::Scalar)
                 .link("in", ["sprint"])
-                .derived("neighbors"),
+                .derived("neighbors", "size(neighbors)"),
         )
-        .kind("sprint", KindSchema::new().derived("neighbors"))
-        .hook(hook)
+        .kind("sprint", sprint)
 }
 
 /// A sprint, and `tasks` tasks in it.
@@ -1242,138 +1179,85 @@ fn sprint(store: &mut Store, tasks: usize) -> (ItemId, Vec<ItemId>) {
 }
 
 #[test]
-fn a_neighbor_of_a_kind_the_hook_doesnt_derive_for_isnt_derived() {
-    let hook = Recording {
-        kinds: Some(&["task"]),
-        ..Recording::default()
-    };
-    let calls = std::sync::Arc::clone(&hook.calls);
-    let mut store = Store::in_memory(sprint_schema(hook)).unwrap();
+fn a_neighbor_of_a_kind_without_rules_has_nothing_derived() {
+    let mut store = Store::in_memory(sprint_schema(false)).unwrap();
     let (sprint, tasks) = sprint(&mut store, 3);
-    calls.lock().unwrap().clear();
-
     store
         .put(Change::update(tasks[0]).set("status", "done"))
         .unwrap();
-    // The task alone, with its one neighbor: the sprint and its other tasks are never derived nor read
-    assert_eq!(*calls.lock().unwrap(), [("task".to_owned(), 1)]);
     assert_eq!(derived(&store, sprint), BTreeMap::new());
     assert_eq!(store.events(&EventQuery::new().item(sprint)).unwrap(), []);
     assert_eq!(derived(&store, tasks[0])["neighbors"], Scalar::Int(1));
 }
 
 #[test]
-fn a_hook_that_names_no_kinds_derives_for_every_kind_as_before() {
-    let hook = Recording::default();
-    let calls = std::sync::Arc::clone(&hook.calls);
-    let mut store = Store::in_memory(sprint_schema(hook)).unwrap();
+fn a_write_derives_its_neighbors_with_rules_again() {
+    let mut store = Store::in_memory(sprint_schema(true)).unwrap();
     let (sprint, tasks) = sprint(&mut store, 3);
-    calls.lock().unwrap().clear();
-
+    assert_eq!(derived(&store, sprint)["done"], Scalar::Int(0));
     store
         .put(Change::update(tasks[0]).set("status", "done"))
         .unwrap();
-    let mut calls = calls.lock().unwrap().clone();
-    calls.sort();
-    assert_eq!(calls, [("sprint".to_owned(), 3), ("task".to_owned(), 1)]);
-    assert_eq!(derived(&store, sprint)["neighbors"], Scalar::Int(3));
+    assert_eq!(derived(&store, sprint)["done"], Scalar::Int(1));
+    assert_eq!(
+        store.events(&EventQuery::new().item(sprint)).unwrap(),
+        [(sprint, Event::new(1, "progress"))]
+    );
 }
 
 #[test]
-fn a_merged_change_derives_the_item_and_its_neighbors_and_no_further() {
-    let remote = crate::store::memory_transport_tests::SharedTransport::default();
-    let mut writer = Store::in_memory(sprint_schema(Recording::default())).unwrap();
+fn a_merged_change_derives_the_item_and_its_neighbors_again() {
+    let remote = SharedTransport::default();
+    let mut writer = Store::in_memory(sprint_schema(true)).unwrap();
     let (sprint, tasks) = sprint(&mut writer, 3);
     writer.sync(&mut remote.clone()).unwrap();
-    let hook = Recording::default();
-    let calls = std::sync::Arc::clone(&hook.calls);
-    let mut reader = Store::in_memory(sprint_schema(hook)).unwrap();
+    let mut reader = Store::in_memory(sprint_schema(true)).unwrap();
     reader.sync(&mut remote.clone()).unwrap();
-    calls.lock().unwrap().clear();
-
+    assert_eq!(derived(&reader, sprint)["done"], Scalar::Int(0));
     writer
         .put(Change::update(tasks[0]).set("status", "done"))
         .unwrap();
     writer.sync(&mut remote.clone()).unwrap();
     reader.sync(&mut remote.clone()).unwrap();
-    // The task, and the sprint one link away with its tasks as neighbors: the other tasks, two links away, aren't
-    let mut calls = calls.lock().unwrap().clone();
-    calls.sort();
-    assert_eq!(calls, [("sprint".to_owned(), 3), ("task".to_owned(), 1)]);
-    assert_eq!(derived(&reader, sprint)["neighbors"], Scalar::Int(3));
+    // The sprint, one link away from the task merged, is derived again
+    assert_eq!(derived(&reader, sprint)["done"], Scalar::Int(1));
+    assert_eq!(everything(&reader), everything(&writer));
 }
 
 #[test]
-fn what_deriving_a_kind_reads_follows_the_hook_and_the_expressions() {
+fn what_deriving_a_kind_reads_follows_its_expressions() {
     let by_neighbors = "size(neighbors)";
     let by_item = "size(item.fields)";
-    let hook_for = |kinds: &'static [&'static str]| Recording {
-        kinds: Some(kinds),
-        ..Recording::default()
-    };
     let cases = [
-        // (the kind's expressions, the hook, what deriving it reads)
-        (KindSchema::new(), None, DeriveScope::Nothing),
+        // (the kind's rules, what deriving it reads)
+        (KindSchema::new(), DeriveScope::Nothing),
+        // A rule that settles concurrent writes derives nothing
         (
-            KindSchema::new().derived("by_hook"),
-            None,
+            KindSchema::new()
+                .field("s", FieldType::Scalar)
+                .resolve("s", "values[0]"),
             DeriveScope::Nothing,
         ),
-        (KindSchema::new(), Some(hook_for(&[])), DeriveScope::Nothing),
-        (
-            KindSchema::new(),
-            Some(hook_for(&["sprint"])),
-            DeriveScope::Neighbors,
-        ),
-        (
-            KindSchema::new(),
-            Some(Recording::default()),
-            DeriveScope::Neighbors,
-        ),
-        (
-            KindSchema::new().derived_as("n", by_item),
-            None,
-            DeriveScope::Item,
-        ),
+        (KindSchema::new().derived("n", by_item), DeriveScope::Item),
         (
             KindSchema::new().event("e", EventRule::new("true", "1")),
-            None,
             DeriveScope::Item,
         ),
         (
-            KindSchema::new().derived_as("n", by_item),
-            Some(hook_for(&[])),
-            DeriveScope::Item,
-        ),
-        (
-            KindSchema::new().derived_as("n", by_neighbors),
-            None,
+            KindSchema::new().derived("n", by_neighbors),
             DeriveScope::Neighbors,
         ),
         (
             KindSchema::new()
-                .derived_as("n", by_item)
+                .derived("n", by_item)
                 .event("e", EventRule::new("size(neighbors) > 0", "1")),
-            Some(hook_for(&[])),
-            DeriveScope::Neighbors,
-        ),
-        (
-            KindSchema::new().derived_as("n", by_item),
-            Some(hook_for(&["sprint"])),
             DeriveScope::Neighbors,
         ),
         // An expression that doesn't compile derives nothing
-        (
-            KindSchema::new().derived_as("n", "("),
-            None,
-            DeriveScope::Nothing,
-        ),
+        (KindSchema::new().derived("n", "("), DeriveScope::Nothing),
     ];
-    for (i, (kind, hook, scope)) in cases.into_iter().enumerate() {
-        let mut schema = Schema::new().kind("sprint", kind);
-        if let Some(hook) = hook {
-            schema = schema.hook(hook);
-        }
+    for (i, (kind, scope)) in cases.into_iter().enumerate() {
+        let schema = Schema::new().kind("sprint", kind);
         assert_eq!(
             DeriveScope::of(&schema, &"sprint".into()),
             scope,
@@ -1392,7 +1276,7 @@ fn a_kind_whose_expressions_dont_read_neighbors_derives_the_same_without_them() 
             KindSchema::new()
                 .field("status", FieldType::Scalar)
                 .link("in", ["sprint"])
-                .derived_as(
+                .derived(
                     "done",
                     "has(item.fields.status) && item.fields.status == 'done'",
                 ),
@@ -1401,7 +1285,7 @@ fn a_kind_whose_expressions_dont_read_neighbors_derives_the_same_without_them() 
             "sprint",
             KindSchema::new()
                 .field("name", FieldType::Scalar)
-                .derived_as("label", "'Sprint ' + item.fields.name")
+                .derived("label", "'Sprint ' + item.fields.name")
                 .event("named", EventRule::new("has(item.fields.name)", "1")),
         );
     let mut store = Store::in_memory(schema).unwrap();
@@ -1430,12 +1314,8 @@ fn a_kind_whose_expressions_dont_read_neighbors_derives_the_same_without_them() 
 }
 
 #[test]
-fn a_derived_export_leaves_out_a_kind_the_hook_doesnt_derive_for() {
-    let hook = Recording {
-        kinds: Some(&["task"]),
-        ..Recording::default()
-    };
-    let mut store = Store::in_memory(sprint_schema(hook)).unwrap();
+fn a_derived_export_gives_nothing_derived_for_a_kind_without_rules() {
+    let mut store = Store::in_memory(sprint_schema(false)).unwrap();
     let (sprint, tasks) = sprint(&mut store, 2);
     let mut out = Vec::new();
     store
@@ -1459,7 +1339,7 @@ fn a_neighbors_derived_field_that_no_longer_has_a_value_is_gone() {
         "task",
         KindSchema::new()
             .link("depends_on", ["task"])
-            .derived_as("depended_on", "size(neighbors) > 0 ? 'yes' : null"),
+            .derived("depended_on", "size(neighbors) > 0 ? 'yes' : null"),
     );
     let mut store = Store::in_memory(schema).unwrap();
     let target = store.put(Change::create("task")).unwrap();

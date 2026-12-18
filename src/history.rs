@@ -184,6 +184,22 @@ pub(crate) fn changed_in(
     Some(changed.into_iter().collect())
 }
 
+/// The commit that holds the operation `op` of `doc`, and its message as the application wrote it; `None` when the
+/// document lacks it.
+pub(crate) fn commit_of(doc: &LoroDoc, op: ID) -> Option<(CommitId, Option<String>)> {
+    let change = doc.get_change(op)?;
+    let len = i32::try_from(change.len).unwrap_or(i32::MAX);
+    let id = CommitId {
+        peer: op.peer,
+        counter: change.id.counter.saturating_add(len.saturating_sub(1)),
+    };
+    let message = change.message.as_deref().and_then(|message| {
+        let (_, own) = crate::author::Stamp::of_message(message);
+        unstamped(own).map(str::to_owned)
+    });
+    Some((id, message))
+}
+
 /// The first line sidedb wrote in a commit's message before ADR-004, followed by the writer's kind version.
 const STAMP: &str = "sidedb:v";
 

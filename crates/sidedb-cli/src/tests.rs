@@ -228,6 +228,8 @@ fn a_sync_line_says_what_came_in_and_went_out_and_what_is_left() {
         ours: None,
         theirs: None,
         kept: None,
+        our_commit: None,
+        their_commit: None,
     };
     report.concurrent_writes = vec![write.clone()];
     report.deferred = vec![id(), id(), id()];

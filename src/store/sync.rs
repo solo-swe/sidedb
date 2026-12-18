@@ -3,19 +3,20 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use loro::{
-    ContainerID, ContainerType, ExportMode, JsonMapOp, JsonOpContent, LoroDoc, VersionVector,
+    ContainerID, ContainerType, ExportMode, ID, JsonMapOp, JsonOpContent, LoroDoc, VersionVector,
 };
 use rusqlite::{Transaction, TransactionBehavior};
 
 use super::deletion::{self, DeletionRecord};
 use super::{Committer, Store, db, derive, put_in_all};
 use crate::changes::ChangeSource;
+use crate::history::commit_of;
 use crate::item::FIELDS;
 use crate::sync::{
     ConcurrentWrite, Refusal, RefusedItem, ReplicaRecord, SyncLimits, SyncReport, Transport,
     TransportError, Version,
 };
-use crate::{Item, ItemId, KindSchema, Result, Scalar, Schema, Value};
+use crate::{Change, CommitId, FieldType, Item, ItemId, KindSchema, Result, Scalar, Schema, Value};
 
 /// How many times a sync pulls and pushes again when another replica's push beats its own.
 const PUSH_ATTEMPTS: u32 = 3;
@@ -126,30 +127,13 @@ impl Store {
                 tx.commit()?;
                 report.pulled.push(id);
             }
-            Err(reason) => report.refused.push(RefusedItem { item: id, reason }),
+            Err(reason) => {
+                drop(tx);
+                report.refused.push(RefusedItem { item: id, reason });
+            }
         }
         if id == ItemId::DATABASE {
             self.reconcile(ChangeSource::Pull)?;
-        }
-        Ok(())
-    }
-
-    /// The application's answer to the concurrent writes, written as this store's own changes and pushed with them.
-    fn resolve(&mut self, writes: &[ConcurrentWrite]) -> Result<()> {
-        if let Some(hook) = self.schema.derive_hook()
-            && !writes.is_empty()
-        {
-            let resolutions = hook.resolve(writes);
-            if !resolutions.is_empty() {
-                let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-                put_in_all(
-                    &tx,
-                    &self.schema,
-                    (self.committer(), ChangeSource::Resolve),
-                    resolutions,
-                )?;
-                tx.commit()?;
-            }
         }
         Ok(())
     }
@@ -227,7 +211,6 @@ impl Store {
         tx.commit()?;
         self.unpublished.clear();
         self.log_refusals(&report.refused)?;
-        self.resolve(&report.concurrent_writes)?;
         let merged_all = report.refused.is_empty() && report.deferred.is_empty();
 
         for (id, ours) in db::synced_versions(&self.conn)? {
@@ -252,7 +235,7 @@ impl Store {
                 if let Some(trimmed) = trimmed_document(transport, &doc, id, forget_before)? {
                     let tx =
                         Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-                    db::replace_document(&tx, id, &trimmed, self.schema.keeps_index())?;
+                    db::replace_document(&tx, id, &trimmed)?;
                     tx.commit()?;
                     snapshot = trimmed.export(ExportMode::snapshot())?;
                     doc = trimmed;
@@ -349,7 +332,7 @@ pub(crate) fn merge_document(
         loaded = None;
     }
     let item = schema.read(id, &doc)?;
-    let writes = match &before {
+    let clashes = match &before {
         Some(before) if !before.includes_vv(&theirs) && !theirs.includes_vv(before) => {
             concurrent_writes(&doc, &item, schema.get(item.kind()), before, &theirs)?
         }
@@ -364,16 +347,67 @@ pub(crate) fn merge_document(
             schema: schema.get(item.kind()),
             source: ChangeSource::Pull,
             time: committer.millis,
-            keeps_index: schema.keeps_index(),
         },
     )?;
-    db::log_conflicts(tx, id, &writes)?;
     let changed = derive::ChangedItems {
         written: BTreeSet::from([id]),
         alone: former_targets.into_iter().collect(),
     };
     derive::refresh(tx, schema, &changed)?;
-    Ok(Ok(writes))
+    let (resolutions, unsettled) = settle(schema, &item, clashes);
+    if !resolutions.is_empty() {
+        put_in_all(tx, schema, (committer, ChangeSource::Resolve), resolutions)?;
+    }
+    db::log_conflicts(tx, id, &unsettled)?;
+    Ok(Ok(unsettled))
+}
+
+/// The commit message of a write that settles a concurrent write (ADR-006): a clash between two such writes is left to
+/// the merge, so two replicas whose rules differ never settle each other's choice back and forth.
+pub(crate) const RESOLUTION: &str = "sidedb: settle a concurrent write";
+
+/// A concurrent write found, before a rule settles it.
+struct Clash {
+    write: ConcurrentWrite,
+    /// Whether both values came from writes that settled an earlier clash.
+    between_resolutions: bool,
+}
+
+/// Settles the clashes the item's kind has a rule for (ADR-006): the changes that write each choice the merge didn't
+/// keep already, and the clashes left unsettled.
+fn settle(
+    schema: &Schema,
+    item: &Item,
+    clashes: Vec<Clash>,
+) -> (Vec<Change>, Vec<ConcurrentWrite>) {
+    let rules = schema.rules(item.kind());
+    let kind = schema.get(item.kind());
+    let mut resolutions = Vec::new();
+    let mut unsettled = Vec::new();
+    for clash in clashes {
+        let mut values: Vec<Scalar> = [&clash.write.ours, &clash.write.theirs]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        // One order on every replica, whichever side is its own
+        values.sort_by(Scalar::order);
+        // A choice is written as a scalar: a field the version holds as another type is left to the merge
+        let scalar = kind.and_then(|k| k.field_type(&clash.write.field)) == Some(FieldType::Scalar);
+        let chosen = rules
+            .filter(|_| scalar && !clash.between_resolutions)
+            .and_then(|rules| rules.settle(&clash.write.field, item, &values));
+        match chosen {
+            Some(value) if clash.write.kept.as_ref() == Some(&value) => {}
+            Some(value) => resolutions.push(
+                Change::update(item.id())
+                    .set(clash.write.field.clone(), value)
+                    .message(RESOLUTION),
+            ),
+            None => unsettled.push(clash.write),
+        }
+    }
+    (resolutions, unsettled)
 }
 
 /// The scalar fields both sides wrote since they last agreed (design §3.3), to different values: one side's changes are
@@ -386,14 +420,14 @@ fn concurrent_writes(
     kind: Option<&KindSchema>,
     ours: &VersionVector,
     theirs: &VersionVector,
-) -> Result<Vec<ConcurrentWrite>> {
+) -> Result<Vec<Clash>> {
     let our_writes = field_writes(doc, theirs, ours)?;
     let their_writes = field_writes(doc, ours, theirs)?;
     Ok(our_writes
         .into_iter()
-        .filter_map(|(key, our_value)| {
-            let their_value = their_writes.get(&key)?.clone();
-            if their_value == our_value {
+        .filter_map(|(key, ours)| {
+            let theirs = their_writes.get(&key)?.clone();
+            if theirs.value == ours.value {
                 return None;
             }
             let field = match kind {
@@ -408,27 +442,43 @@ fn concurrent_writes(
                 Some(Value::Scalar(scalar)) => Some(scalar.clone()),
                 _ => None,
             };
-            Some(ConcurrentWrite {
-                item: item.id(),
-                field,
-                ours: our_value,
-                theirs: their_value,
-                kept,
+            Some(Clash {
+                between_resolutions: ours.resolution && theirs.resolution,
+                write: ConcurrentWrite {
+                    item: item.id(),
+                    field,
+                    ours: ours.value,
+                    theirs: theirs.value,
+                    kept,
+                    our_commit: ours.commit,
+                    their_commit: theirs.commit,
+                },
             })
         })
         .collect())
 }
 
-/// Each scalar field the changes in `end` but not in `start` wrote, with the last value written (`None`: unset).
+/// The last write one side made to a field.
+#[derive(Debug, Clone)]
+struct FieldWrite {
+    /// `None`: unset.
+    value: Option<Scalar>,
+    commit: Option<CommitId>,
+    /// Whether it settled an earlier clash ([`RESOLUTION`]).
+    resolution: bool,
+}
+
+/// Each scalar field the changes in `end` but not in `start` wrote, with the last write.
 fn field_writes(
     doc: &LoroDoc,
     start: &VersionVector,
     end: &VersionVector,
-) -> Result<BTreeMap<String, Option<Scalar>>> {
+) -> Result<BTreeMap<String, FieldWrite>> {
     let fields = ContainerID::new_root(FIELDS, ContainerType::Map);
     let mut writes = BTreeMap::new();
     let json = doc.export_json_updates_without_peer_compression(start, end)?;
     for change in json.changes {
+        let peer = change.id.peer;
         for op in change.ops {
             if op.container != fields {
                 continue;
@@ -438,7 +488,17 @@ fn field_writes(
                     JsonMapOp::Insert { key, value } => (key, Scalar::from_loro(&value)),
                     JsonMapOp::Delete { key } => (key, None),
                 };
-                writes.insert(key, value);
+                let commit = commit_of(doc, ID::new(peer, op.counter));
+                writes.insert(
+                    key,
+                    FieldWrite {
+                        value,
+                        resolution: commit
+                            .as_ref()
+                            .is_some_and(|(_, message)| message.as_deref() == Some(RESOLUTION)),
+                        commit: commit.map(|(id, _)| id),
+                    },
+                );
             }
         }
     }

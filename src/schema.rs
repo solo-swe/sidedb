@@ -10,7 +10,6 @@ mod lens;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +18,7 @@ pub use chain::{MalformedVersionId, SchemaChange, VersionId};
 pub use lens::{Lens, Mapping};
 
 use crate::expression::{self, Expression, KindRules};
-use crate::{Error, Hook, Item, ItemId, Result, Scalar, Value};
+use crate::{Error, Item, ItemId, Result, Scalar, Value};
 
 /// The application's name for what an item is (atm: `task`, `review`): set when the item is created, never changed.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -144,9 +143,10 @@ pub struct KindSchema {
     pub(crate) links: BTreeMap<String, BTreeSet<Kind>>,
     pub(crate) indexed: BTreeSet<String>,
     pub(crate) searched: BTreeSet<String>,
-    pub(crate) derived: BTreeSet<String>,
-    /// The derived fields sidedb computes itself, by name: each one's CEL expression. Each is in `derived` too.
+    /// The derived fields, by name: each one's CEL expression (ADR-005).
     pub(crate) expressions: BTreeMap<String, String>,
+    /// The rules that settle a concurrent write (ADR-006), by field: each one's CEL expression.
+    pub(crate) resolve: BTreeMap<String, String>,
     /// The events sidedb derives itself, by the event's kind.
     pub(crate) events: BTreeMap<String, EventRule>,
     /// The name its items record, which a rename keeps; `None` until a version resolves it.
@@ -262,25 +262,24 @@ impl KindSchema {
         self
     }
 
-    /// A field the schema's [`Hook`] derives: kept in the index, where [`Store::query`](crate::Store::query) filters
-    /// on it like an indexed field, and read with [`Store::derived`](crate::Store::derived). A change can't write it,
-    /// and a name the kind also has as a field is the field's.
-    #[must_use]
-    pub fn derived(mut self, field: impl Into<String>) -> Self {
-        self.derived.insert(field.into());
-        self
-    }
-
-    /// A field sidedb derives itself, from `expression` in CEL (ADR-005), wherever the database is opened: as
-    /// [`KindSchema::derived`], with no [`Hook`]. The [derived data guide] says what an expression reads, and has every
-    /// function it may call.
+    /// A field sidedb derives from `expression` in CEL (ADR-005), wherever the database is opened: kept in the index,
+    /// where a query filters on it like an indexed field, and part of every item read. A change can't write it, and a
+    /// name the kind also has as a field is the field's. The [derived data guide] says what an expression reads, and
+    /// has every function it may call.
     ///
     /// [derived data guide]: https://github.com/solo-swe/sidedb/blob/main/docs/SideDBDerivedDataGuide.md
     #[must_use]
-    pub fn derived_as(mut self, field: impl Into<String>, expression: impl Into<String>) -> Self {
-        let field = field.into();
-        self.derived.insert(field.clone());
-        self.expressions.insert(field, expression.into());
+    pub fn derived(mut self, field: impl Into<String>, expression: impl Into<String>) -> Self {
+        self.expressions.insert(field.into(), expression.into());
+        self
+    }
+
+    /// How a concurrent write to `field` is settled (ADR-006): `expression`, in CEL, reads `item` and `values`, the
+    /// values written concurrently in one order every replica sees, and gives the one to keep, or `null` to leave the
+    /// clash unsettled. The sync that finds the clash writes the choice as this replica's own change.
+    #[must_use]
+    pub fn resolve(mut self, field: impl Into<String>, expression: impl Into<String>) -> Self {
+        self.resolve.insert(field.into(), expression.into());
         self
     }
 
@@ -299,12 +298,30 @@ impl KindSchema {
         for (name, rule) in &self.events {
             rule.check().map_err(|reason| (name.clone(), reason))?;
         }
+        for (field, source) in &self.resolve {
+            // A rule's choice is written as a scalar (ADR-006)
+            if self.field_type(field) != Some(FieldType::Scalar) {
+                return Err((
+                    field.clone(),
+                    format!("{field} isn't a scalar field: a rule settles a scalar"),
+                ));
+            }
+            Expression::check_resolve(source).map_err(|reason| (field.clone(), reason))?;
+        }
         Ok(())
     }
 
     #[must_use]
     pub fn is_derived(&self, field: &str) -> bool {
-        self.derived.contains(field) && !self.fields.contains_key(field)
+        self.expressions.contains_key(field) && !self.fields.contains_key(field)
+    }
+
+    /// The derived fields, by name: those of `expressions` the kind doesn't also have as a field.
+    pub(crate) fn derived_fields(&self) -> impl Iterator<Item = &str> {
+        self.expressions
+            .keys()
+            .map(String::as_str)
+            .filter(|field| !self.fields.contains_key(*field))
     }
 
     #[must_use]
@@ -382,8 +399,8 @@ pub(crate) struct VersionKinds {
     pub(crate) dropped: BTreeMap<(Kind, String), Scalar>,
 }
 
-/// Every kind an application registers, the lenses that changed them since, and its hook. [The schema guide] says how
-/// to define one and change it.
+/// Every kind an application registers, and the lenses that changed them since. [The schema guide] says how to define
+/// one and change it.
 ///
 /// [The schema guide]: https://github.com/solo-swe/sidedb/blob/main/docs/SideDBSchemaGuide.md
 ///
@@ -393,12 +410,8 @@ pub(crate) struct VersionKinds {
 pub struct Schema {
     declared: BTreeMap<Kind, KindSchema>,
     lenses: Vec<Lens>,
-    hook: Option<Arc<dyn Hook>>,
     /// [`Schema::stored`]: the database's own head, whatever it is.
     stored: bool,
-    /// A store opened with it merges documents and leaves the index to its application's store, which indexes them
-    /// again when it next opens, syncs or looks for changes: what the `sidedb` command syncs with, having no hook.
-    merges_only: bool,
     /// The kinds at [`Schema::version`], by name.
     kinds: BTreeMap<Kind, KindSchema>,
     version: Option<VersionId>,
@@ -406,7 +419,8 @@ pub struct Schema {
     entries: Vec<(VersionId, VersionEntry)>,
     /// Why a lens or an expression was refused, when one was.
     refused: Option<SchemaRefusal>,
-    /// The expressions at [`Schema::version`], compiled, by kind name: kinds with none are left out.
+    /// The rules at [`Schema::version`] (derived fields, events, and what settles a concurrent write), compiled, by kind
+    /// name: kinds with none are left out.
     rules: BTreeMap<Kind, KindRules>,
     /// Each kind's name by the name its items record.
     by_key: BTreeMap<Kind, Kind>,
@@ -423,7 +437,8 @@ impl Schema {
     }
 
     /// The schema the database keeps: its head, as its last `setschema` or application left it. What the `sidedb`
-    /// command opens a database with; an application adds its [`Hook`] with [`Schema::hook`].
+    /// command opens a database with. A store opened with it follows the head: one a sync pulls, or another process
+    /// sets, it reads, writes and indexes at from then on.
     #[must_use]
     pub fn stored() -> Self {
         Self {
@@ -460,33 +475,8 @@ impl Schema {
         self.version.as_ref()
     }
 
-    /// The application's [`Hook`]: what it derives from its items, and what it writes about concurrent writes.
-    #[must_use]
-    pub fn hook(mut self, hook: impl Hook + 'static) -> Self {
-        self.hook = Some(Arc::new(hook));
-        self
-    }
-
-    pub(crate) fn derive_hook(&self) -> Option<&dyn Hook> {
-        self.hook.as_deref()
-    }
-
     pub(crate) fn is_stored(&self) -> bool {
         self.stored
-    }
-
-    /// [`Schema::stored`], for a store that merges documents and never writes the index: the application's store
-    /// indexes what it merged, with its own hook, at its own version.
-    pub(crate) fn merging_only() -> Self {
-        Self {
-            merges_only: true,
-            ..Self::stored()
-        }
-    }
-
-    /// Whether a store opened with it keeps the index: every store but one [`Schema::merging_only`] opens.
-    pub(crate) fn keeps_index(&self) -> bool {
-        !self.merges_only
     }
 
     /// The versions it declares, first to last, or why one of its lenses or expressions is refused.
@@ -512,9 +502,9 @@ impl Schema {
         }
     }
 
-    /// Whether a store derives anything for its items: with a hook, or with expressions.
+    /// Whether a store derives anything for its items: whether any kind has a derived field or an event.
     pub(crate) fn derives(&self) -> bool {
-        self.hook.is_some() || !self.rules.is_empty()
+        self.rules.values().any(|rules| !rules.is_empty())
     }
 
     /// The expressions of the kind called `kind` here, compiled.
@@ -599,7 +589,7 @@ impl Schema {
         self.rules = kinds
             .iter()
             .map(|(name, schema)| (name.clone(), KindRules::compile(schema)))
-            .filter(|(_, rules)| !rules.is_empty())
+            .filter(|(_, rules)| !rules.is_empty() || rules.settles())
             .collect();
         self.kinds = kinds;
         self.version = id;
@@ -676,7 +666,7 @@ impl Schema {
     }
 
     /// What the index's contents depend on: the version the items are read at, the indexed, searched and derived
-    /// fields of every kind, and the hook's version. The index is rebuilt when a store is opened with a schema whose
+    /// fields of every kind, and the expression engine. The index is rebuilt when a store is opened with a schema whose
     /// signature differs from the one it was built with.
     pub(crate) fn index_signature(&self) -> String {
         use std::fmt::Write as _;
@@ -687,26 +677,16 @@ impl Schema {
         for (kind, schema) in &self.kinds {
             // Lengths first, so no name can run into the next
             let _ = write!(signature, "{}:{kind}", kind.as_str().len());
-            for (mark, fields) in [
-                ("i", &schema.indexed),
-                ("s", &schema.searched),
-                ("d", &schema.derived),
-            ] {
-                for field in fields {
-                    let _ = write!(signature, ";{mark}{}:{field}", field.len());
-                }
+            let marked = [("i", &schema.indexed), ("s", &schema.searched)]
+                .into_iter()
+                .flat_map(|(mark, fields)| fields.iter().map(move |f| (mark, f.as_str())))
+                .chain(schema.expressions.keys().map(|f| ("d", f.as_str())));
+            for (mark, field) in marked {
+                let _ = write!(signature, ";{mark}{}:{field}", field.len());
             }
             signature.push('\n');
         }
-        if let Some(hook) = &self.hook {
-            let _ = write!(
-                signature,
-                "hook {}:{}",
-                hook.version().len(),
-                hook.version()
-            );
-        }
-        if !self.rules.is_empty() {
+        if self.derives() {
             let _ = write!(signature, "\nexpressions {}", expression::ENGINE);
         }
         signature

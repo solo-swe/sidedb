@@ -1,9 +1,10 @@
-//! The schema's expressions (ADR-005): CEL, for the fields and events sidedb derives itself wherever it opens a
-//! database. `sidedb setschema` and an application's schema check each one ([`Expression::check`]); every store
+//! The schema's expressions: CEL, for the fields and events sidedb derives wherever it opens a database (ADR-005), and
+//! the rules that settle a concurrent write (ADR-006). Setting a schema checks each one ([`Expression::check`],
+//! [`Expression::check_resolve`]); every store
 //! compiles them with the same limits, so none takes more than its share of the stack, and each evaluation is held to
 //! [`MAX_ITERATIONS`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock};
 
 use cel::common::ast::{EntryExpr, Expr, MapExpr, StructExpr};
@@ -63,16 +64,31 @@ impl Expression {
     /// it reads that is neither `item`, `neighbors` nor CEL's: found by evaluating it for an item with no fields and no
     /// neighbors.
     pub(crate) fn check(source: &str) -> Result<(), String> {
+        Self::check_against(
+            source,
+            &Input::blank(),
+            "an expression reads item and neighbors",
+        )
+    }
+
+    /// As [`Expression::check`], for a rule that settles a concurrent write (ADR-006): it reads `item` and `values`.
+    pub(crate) fn check_resolve(source: &str) -> Result<(), String> {
+        let input = Input::settling(Input::blank_item(), &[]);
+        Self::check_against(source, &input, "a rule reads item and values")
+    }
+
+    /// Compiles `source`, and refuses a function CEL's standard library doesn't have and a name `input` doesn't have;
+    /// `reads` says what it may read.
+    fn check_against(source: &str, input: &Input, reads: &str) -> Result<(), String> {
         let expression = Self::compile(source)?;
         if let Some(name) = unknown_function(&expression.0) {
             return Err(format!(
                 "{name}() isn't a function: an expression has CEL's standard functions"
             ));
         }
-        let blank = Input::blank();
-        match expression.eval(&blank) {
+        match expression.eval(input) {
             Err(ExecutionError::UndeclaredReference(name)) => Err(format!(
-                "{name} isn't known: an expression reads item and neighbors, with CEL's standard functions"
+                "{name} isn't known: {reads}, with CEL's standard functions"
             )),
             _ => Ok(()),
         }
@@ -258,19 +274,36 @@ impl Input {
 
     /// An item with no ID, kind or fields, and no neighbors.
     fn blank() -> Self {
-        let item = map([
+        Self::of(Self::blank_item(), Cel::List(Arc::new(Vec::new())))
+    }
+
+    /// An item with no ID, kind or fields.
+    fn blank_item() -> Cel {
+        map([
             ("id", Cel::from(String::new())),
             ("kind", Cel::from(String::new())),
             ("deleted", Cel::Bool(false)),
             ("fields", map::<&str>([])),
-        ]);
-        Self::of(item, Cel::List(Arc::new(Vec::new())))
+        ])
     }
 
     fn of(item: Cel, neighbors: Cel) -> Self {
         let mut context = Context::with_env(Arc::clone(&ENV));
         context.add_variable_from_value("item", item);
         context.add_variable_from_value("neighbors", neighbors);
+        Self { context }
+    }
+
+    /// What a rule that settles a concurrent write reads: `item`, and `values`, the values written concurrently.
+    fn settling(item: Cel, values: &[Scalar]) -> Self {
+        let mut context = Context::with_env(Arc::clone(&ENV));
+        context.add_variable_from_value("item", item);
+        context.add_variable_from_value(
+            "values",
+            Cel::List(Arc::new(
+                values.iter().map(|v| scalar_value(v, 0)).collect(),
+            )),
+        );
         Self { context }
     }
 }
@@ -375,6 +408,8 @@ fn scalar_of(value: Cel) -> Option<Scalar> {
 pub(crate) struct KindRules {
     fields: Vec<(String, Expression)>,
     events: Vec<(String, EventExpressions)>,
+    /// The rules that settle a concurrent write, by field (ADR-006).
+    resolve: BTreeMap<String, Expression>,
     /// Whether any of its expressions may read `neighbors`.
     reads_neighbors: bool,
 }
@@ -406,15 +441,42 @@ impl KindRules {
             .map(|(_, e)| e)
             .chain(events.iter().flat_map(|(_, e)| e.expressions()))
             .any(Expression::reads_neighbors);
+        let resolve = schema
+            .resolve
+            .iter()
+            .filter_map(|(field, source)| Some((field.clone(), Expression::compile(source).ok()?)))
+            .collect();
         Self {
             fields,
             events,
+            resolve,
             reads_neighbors,
         }
     }
 
+    /// Whether it derives nothing: no derived field and no event.
     pub(crate) fn is_empty(&self) -> bool {
         self.fields.is_empty() && self.events.is_empty()
+    }
+
+    /// Whether it has a rule that settles a concurrent write.
+    pub(crate) fn settles(&self) -> bool {
+        !self.resolve.is_empty()
+    }
+
+    /// The value `field`'s rule keeps of `values`, written concurrently to `item` (ADR-006): the one equal to what the
+    /// rule gives. `None` when the field has no rule, or the rule declines (`null`, an error, or a value that isn't one
+    /// of them).
+    pub(crate) fn settle(&self, field: &str, item: &Item, values: &[Scalar]) -> Option<Scalar> {
+        let rule = self.resolve.get(field)?;
+        let chosen = rule.eval(&Input::settling(item_value(item), values)).ok()?;
+        if chosen == Cel::Null {
+            return None;
+        }
+        values
+            .iter()
+            .find(|value| scalar_value(value, 0) == chosen)
+            .cloned()
     }
 
     /// Whether any of them may read `neighbors`: without, an item derives the same with none given.
@@ -422,8 +484,8 @@ impl KindRules {
         self.reads_neighbors
     }
 
-    /// Adds what the expressions derive for `item` to `derived`: a field's value takes the place of the hook's, and a
-    /// field whose expression gives no value (an error, null, a list or a map) has none.
+    /// Adds what the expressions derive for `item` to `derived`: a field whose expression gives no value (an error,
+    /// null, a list or a map) has none.
     pub(crate) fn apply(&self, item: &Item, neighbors: &[Neighbor], derived: &mut DerivedData) {
         let input = Input::new(item, neighbors);
         for (field, expression) in &self.fields {

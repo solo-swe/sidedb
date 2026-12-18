@@ -10,6 +10,7 @@ version. For the reasons behind the model, see
 - [Every operation](#every-operation)
 - [Converting a field](#converting-a-field)
 - [Derived fields and events](#derived-fields-and-events)
+- [Settling concurrent writes](#settling-concurrent-writes)
 - [The schema file](#the-schema-file)
 - [What each reader sees](#what-each-reader-sees)
 - [Errors](#errors)
@@ -22,8 +23,8 @@ version. For the reasons behind the model, see
   - fields, each of one of four types;
   - link relations to other items;
   - the fields the index answers queries and searches on;
-  - derived fields and events, which sidedb computes from the items by expressions the schema holds (or an
-    application's hook computes).
+  - derived fields and events, which sidedb computes from the items by expressions the schema holds;
+  - rules that settle two replicas' concurrent writes of a field.
 - **The schema lives in the database** and syncs with it, like the items. Every clone of the database has the same
   schema.
 - **The schema is a chain of versions.**
@@ -80,13 +81,14 @@ fn schema() -> Schema {
 let mut store = Store::open_in_repository(".", "tasks", schema())?;
 ```
 
-- **`.derived_as("field", "expression")`** is a field sidedb derives from the item and its neighbors, by an expression
+- **`.derived("field", "expression")`** is a field sidedb derives from the item and its neighbors, by an expression
   in CEL, wherever the database is opened; **`.event("kind", EventRule::new(when, time))`** is an event it derives.
   See [Derived fields and events](#derived-fields-and-events).
-- **`.derived("field")`** names a field the application's hook computes (`Schema::hook`), for a rule an expression
-  can't say. Only that application derives it.
 - A derived field is kept in the index, where `Store::query` filters on it, and read with `Store::derived`. A change
   can't write it.
+- **`.resolve("field", "expression")`** settles two replicas' concurrent writes of a scalar field: the expression
+  reads `item` and `values`, the values written, and gives the one to keep, or `null` to leave the clash to the
+  merge and report it. See [Settling concurrent writes](#settling-concurrent-writes).
 - **Opening the store** adds nothing yet. The application's first write, or its first sync, adds the version to the
   database. That sync then shares it with every clone.
 
@@ -110,7 +112,7 @@ sidedb setschema tasks first.json
 ```
 
 A kind's JSON may have `fields`, `links`, `index`, `search`, `derive` (derived fields by their expressions), `events`
-and `derived` (fields the hook computes). Every one is optional, and any other key is refused.
+and `resolve` (the rules that settle concurrent writes, by field). Every one is optional, and any other key is refused.
 
 ## Changing the schema
 
@@ -178,9 +180,10 @@ earlier operation of the same lens left it.
 | Stop indexing it | `unindex("task", "due")` | `{"op": "unindex", "kind": "task", "field": "due"}` |
 | Search a field | `search("task", "notes")` | `{"op": "search", "kind": "task", "field": "notes"}` |
 | Stop searching it | `unsearch("task", "notes")` | `{"op": "unsearch", "kind": "task", "field": "notes"}` |
-| Derive a field by an expression | `derive_as("task", "late", "item.fields.status == 'late'")` | `{"op": "derive", "kind": "task", "field": "late", "expression": "item.fields.status == 'late'"}` |
-| Derive a field by the hook | `derive("task", "overdue")` | `{"op": "derive", "kind": "task", "field": "overdue"}` |
-| Stop deriving it | `underive("task", "overdue")` | `{"op": "underive", "kind": "task", "field": "overdue"}` |
+| Derive a field | `derive("task", "late", "item.fields.status == 'late'")` | `{"op": "derive", "kind": "task", "field": "late", "expression": "item.fields.status == 'late'"}` |
+| Stop deriving it | `underive("task", "late")` | `{"op": "underive", "kind": "task", "field": "late"}` |
+| Settle concurrent writes of a field | `resolve("task", "status", "values[0]")` | `{"op": "resolve", "kind": "task", "field": "status", "expression": "values[0]"}` |
+| Stop settling them | `unresolve("task", "status")` | `{"op": "unresolve", "kind": "task", "field": "status"}` |
 | Derive an event | `add_event("task", "estimated", EventRule::new("has(item.fields.estimate)", "0").subject("item.fields.title").group("item.fields.sprint"))` | `{"op": "add_event", "kind": "task", "event": "estimated", "when": "has(item.fields.estimate)", "time": "0", "subject": "item.fields.title", "group": "item.fields.sprint"}` |
 | Stop deriving it | `drop_event("task", "estimated")` | `{"op": "drop_event", "kind": "task", "event": "estimated"}` |
 
@@ -293,7 +296,7 @@ let schema = Schema::new().kind(
         .field("done", FieldType::Scalar)
         .field("completed_at", FieldType::Scalar)
         .link("subtask_of", ["task"])
-        .derived_as("open_subtasks", open_subtasks)
+        .derived("open_subtasks", open_subtasks)
         .event(
             "completed",
             EventRule::new("!item.deleted && has(item.fields.done) && item.fields.done && has(item.fields.completed_at)",
@@ -335,6 +338,36 @@ recipes.
 
 **A rename doesn't rewrite an expression.** An expression names fields as its version has them. When a lens renames a
 field an expression reads, `underive` and `derive` the field again in the same lens, with the new name.
+
+## Settling concurrent writes
+
+Two replicas that write the same scalar field before they sync clash: the merge keeps one of the values, the same on
+every replica, and the sync reports the clash (`ConcurrentWrite`, with the commits that wrote each value). A rule in
+the schema can settle it instead, by the application's own logic, wherever the database is opened:
+
+```rust
+let task = KindSchema::new()
+    .field("status", FieldType::Scalar)
+    // The status further along wins; any other clash is left to the merge
+    .resolve("status", "'done' in values ? 'done' : null");
+```
+
+```json
+{"kinds": {"task": {"fields": {"status": "scalar"},
+                    "resolve": {"status": "'done' in values ? 'done' : null"}}}}
+```
+
+- The rule reads `item`, as a derived field's expression does, and `values`: the values the two sides wrote, set ones
+  only, in one order on every replica (by type, then a number by its value and a string by its bytes).
+- **It chooses** by giving one of `values`; the replica that finds the clash writes that value as its own change, in
+  the sync that found it, and the sync pushes it. When the merge kept that value already, nothing is written.
+- **It declines** by giving `null`, or anything that isn't one of `values`: the clash is left to the merge, and
+  reported.
+- A clash between two such settling writes (two replicas whose rules disagree) is never settled again: it is
+  reported, so replicas never settle each other's choices back and forth.
+- `resolve` is refused for a field the kind doesn't have, or one that isn't a scalar. A lens adds one with `resolve`
+  and removes it with `unresolve`. A rename takes the rule with the field (its expression isn't rewritten); dropping
+  the field, or converting it to another type than a scalar, drops its rule.
 
 ## The schema file
 
@@ -410,8 +443,8 @@ Any other key is refused, and so is a file that is neither form.
   it. Without one, an item without the field has none.
 - **Give a dropped scalar a backwards default when older builds need a value.** Items created after the drop never
   have the field, and older builds read the default for them.
-- **Derive with expressions rather than a hook.** sidedb then derives the same wherever the database is opened, the
-  `sidedb` command included, and a schema change carries the rule with it. Keep a hook for what CEL can't say.
+- **Settle a clash by a rule only where one value is plainly right** (a status further along, a later date). Leave
+  the rest to the merge, and show the reported clashes to the people who can decide.
 - **Choose a field's type for how it merges.** It is hard to change later: text and counters can't be converted.
 - **Keep every lens in the application's code**, in order, from the first version. Never edit a lens that has shipped:
   that is another version, and the old one stays in the database.

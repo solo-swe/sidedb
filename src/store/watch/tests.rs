@@ -304,37 +304,6 @@ fn a_flag_set_before_ends_a_watch_before_its_first_update() {
     assert!(watch.starts_with("Watch {"), "{watch}");
 }
 
-/// A hook whose answer to concurrent writes is a change the schema refuses
-#[derive(Debug)]
-struct Rules;
-
-impl crate::Hook for Rules {
-    fn version(&self) -> &'static str {
-        "rules"
-    }
-
-    fn derive(&self, _: &crate::Item, _: &[crate::Neighbor]) -> crate::DerivedData {
-        crate::DerivedData::default()
-    }
-
-    fn resolve(&self, writes: &[crate::ConcurrentWrite]) -> Vec<Change> {
-        writes
-            .iter()
-            .map(|w| Change::update(w.item).set("nowhere", 1))
-            .collect()
-    }
-}
-
-fn ruled(clock: &Arc<FakeClock>, remote: &SharedTransport) -> Store {
-    let mut store = Store::in_memory(schema(false).hook(Rules))
-        .unwrap()
-        .with_clock(clock.clone());
-    store
-        .sync_through(remote.clone(), SyncPolicy::default())
-        .unwrap();
-    store
-}
-
 #[test]
 fn an_item_an_older_version_wrote_is_shown_at_the_watchers_version() {
     let clock = clock();
@@ -356,34 +325,6 @@ fn an_item_an_older_version_wrote_is_shown_at_the_watchers_version() {
         .unwrap();
     // Not a newer version's: no notice
     assert_eq!(lines, ["reset", "status", "show Old we0", "status"]);
-}
-
-#[test]
-fn only_the_stores_own_error_ends_a_watch_without_a_flag() {
-    let clock = clock();
-    let remote = SharedTransport::default();
-    let mut elsewhere = attached(&clock, &remote, false);
-    let id = add(&mut elsewhere, "task", "Shared (v1)");
-    elsewhere.sync_if_due().unwrap();
-    let mut watcher = ruled(&clock, &remote);
-    watcher.sync_if_due().unwrap();
-    // Both write the title; the watcher's hook answers with a change the schema refuses
-    elsewhere
-        .put(Change::update(id).set("title", "Theirs (v1)"))
-        .unwrap();
-    elsewhere.sync_if_due().unwrap();
-    watcher
-        .put(Change::update(id).set("title", "Ours (v1)"))
-        .unwrap();
-    let mut lines = Vec::new();
-    let error = watcher
-        .watch(|update| lines.push(line(&update, &HashMap::new())))
-        .unwrap_err();
-    assert!(
-        matches!(error, crate::Error::UnknownField { .. }),
-        "{error:?}"
-    );
-    assert_eq!(lines, ["reset", "show Ours (v1) w-0"]);
 }
 
 #[test]

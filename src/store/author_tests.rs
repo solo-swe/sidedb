@@ -490,15 +490,15 @@ fn expressions_read_who_wrote_an_item_and_when() {
         KindSchema::new()
             .field("title", FieldType::Scalar)
             .field("done", FieldType::Scalar)
-            .derived_as(
+            .derived(
                 "creator",
                 "has(item.created_by) ? item.created_by.name : 'nobody'",
             )
-            .derived_as(
+            .derived(
                 "mailed",
                 "has(item.last_updated_by) && has(item.last_updated_by.email) ? 'yes' : 'no'",
             )
-            .derived_as(
+            .derived(
                 "age",
                 "has(item.last_updated_at) ? item.last_updated_at - item.created_at : -1",
             )

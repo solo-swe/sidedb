@@ -1,79 +1,25 @@
-//! Derived data and events (design §2.5): the application's hook, run after every write and merge, writes into the
-//! index, never into the documents.
+//! Derived data and events (design §2.5): what the schema's expressions give for an item, after every write and merge,
+//! written into the index, never into the documents.
 
 use std::collections::BTreeMap;
-use std::fmt;
 
 use crate::query::Edge;
-use crate::{Change, ConcurrentWrite, Item, ItemId, Kind, Scalar};
-
-/// The application's rules for what is derived from its items.
-///
-/// [`Hook::derive`] must be a function of what it's given, and nothing else (no clock, no randomness, nothing read
-/// from elsewhere): every replica, and every rebuild of the index, must derive the same.
-pub trait Hook: fmt::Debug + Send + Sync {
-    /// Names the rules: the index is rebuilt, and every item derived again, when a store is opened with a hook whose
-    /// version differs from the one its index was built with. Change it whenever [`Hook::derive`] changes.
-    fn version(&self) -> &str;
-
-    /// An item's derived fields and events, from the item and its neighbors: the items it links to and those linking
-    /// to it, one link away. Called for every item a write or a merge changed, and for their neighbors, also when the
-    /// item has the tombstone: only those of a kind [`Hook::derives`] says it derives for.
-    fn derive(&self, item: &Item, neighbors: &[Neighbor]) -> DerivedData;
-
-    /// Whether [`Hook::derive`] may give anything for items of `kind`: every kind by default. Saying `false` for a
-    /// kind it derives nothing for spares a write the cost of deriving those items: one linked to many others (a
-    /// sprint of thousands of tasks) is otherwise derived again, with all its neighbors, whenever one of them is
-    /// written. It is part of the rules: change [`Hook::version`] when it changes.
-    fn derives(&self, kind: &Kind) -> bool {
-        let _ = kind;
-        true
-    }
-
-    /// What to write about a sync's concurrent writes (design §3.3): changes the store writes as its own, in one
-    /// transaction, before it pushes. A rule that picks a value must pick the same one on every replica. None by
-    /// default: the writes are in the [`SyncReport`](crate::SyncReport) for the application.
-    fn resolve(&self, writes: &[ConcurrentWrite]) -> Vec<Change> {
-        let _ = writes;
-        Vec::new()
-    }
-}
+use crate::{Item, ItemId, Scalar};
 
 /// An item one link away from the one being derived, and the link between them: its `from` is the item being derived
 /// for an outgoing link, its `to` for an incoming one.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Neighbor {
-    pub edge: Edge,
-    pub item: Item,
+pub(crate) struct Neighbor {
+    pub(crate) edge: Edge,
+    pub(crate) item: Item,
 }
 
-/// What [`Hook::derive`] gives for one item.
+/// What the expressions give for one item: its derived fields, as the index keeps values (a bool reads back as an
+/// integer, a list or a map isn't kept), and its events.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct DerivedData {
-    pub fields: BTreeMap<String, Scalar>,
-    pub events: Vec<Event>,
-}
-
-impl DerivedData {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// A derived field: kept only when the kind declares it with
-    /// [`KindSchema::derived`](crate::KindSchema::derived), and as the index keeps values: a bool reads back as an
-    /// integer (0 or 1), and a list or a map isn't kept.
-    #[must_use]
-    pub fn field(mut self, name: impl Into<String>, value: impl Into<Scalar>) -> Self {
-        self.fields.insert(name.into(), value.into());
-        self
-    }
-
-    #[must_use]
-    pub fn event(mut self, event: Event) -> Self {
-        self.events.push(event);
-        self
-    }
+pub(crate) struct DerivedData {
+    pub(crate) fields: BTreeMap<String, Scalar>,
+    pub(crate) events: Vec<Event>,
 }
 
 /// A fact a timeline or a statistic is built from (atm: a task started). Its time is the application's, read from the

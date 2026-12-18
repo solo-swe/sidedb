@@ -232,20 +232,24 @@ mod tests {
 
     #[test]
     fn derived_data_is_its_fields_by_name_and_its_events_in_order() {
-        let none = DerivedData::new();
+        let none = DerivedData::default();
         assert_eq!(
             json(|out| write_derived(out, &none)),
             r#","derived":{"fields":{},"events":[]}"#
         );
-        let derived = DerivedData::new()
-            .field("ready", true)
-            .field("count", 2_i64)
-            .event(crate::Event::new(7, "done").subject("a \"quoted\" title"))
-            .event(
+        let derived = DerivedData {
+            fields: [
+                ("ready".to_owned(), crate::Scalar::Bool(true)),
+                ("count".to_owned(), crate::Scalar::Int(2)),
+            ]
+            .into(),
+            events: vec![
+                crate::Event::new(7, "done").subject("a \"quoted\" title"),
                 crate::Event::new(-1, "started")
                     .actor("ada")
                     .group("Sprint \"4\""),
-            );
+            ],
+        };
         assert_eq!(
             json(|out| write_derived(out, &derived)),
             r#","derived":{"fields":{"count":2,"ready":true},"events":[{"event":"done","time":7,"subject":"a \"quoted\" title","group":null,"actor":null},{"event":"started","time":-1,"subject":"","group":"Sprint \"4\"","actor":"ada"}]}"#

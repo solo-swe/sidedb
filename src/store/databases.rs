@@ -167,7 +167,7 @@ fn committer<'a>(author: Option<&'a Author>, clock: &dyn Clock) -> Committer<'a>
 
 /// The store `name` keeps in `folder`, opened to merge without its application, writing as `author`.
 fn merging(folder: &Path, name: &str, author: Option<&Author>) -> Result<Store> {
-    let store = Store::open_named(folder, name, Schema::merging_only())?;
+    let store = Store::open_named(folder, name, Schema::stored())?;
     Ok(match author {
         Some(author) => store.with_author(author.clone()),
         None => store,

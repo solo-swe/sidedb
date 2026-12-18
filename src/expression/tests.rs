@@ -284,12 +284,50 @@ fn a_check_refuses_a_name_that_is_neither_an_input_nor_cels() {
 }
 
 #[test]
+fn a_rule_that_settles_reads_item_and_values_and_cels_functions() {
+    for source in [
+        "values[0]",
+        "'done' in values ? 'done' : null",
+        "size(values) == 2 ? (values[0] > values[1] ? values[0] : values[1]) : null",
+        "item.fields.title == 'T' ? values[0] : null",
+        "has(item.fields.owner) ? values[0] : null",
+        "null",
+    ] {
+        assert_eq!(Expression::check_resolve(source), Ok(()), "{source}");
+    }
+    let refused = [
+        (
+            "size(neighbors) > 0 ? values[0] : null",
+            "neighbors isn't known: a rule reads item and values, with CEL's standard functions",
+        ),
+        (
+            "now()",
+            "now() isn't a function: an expression has CEL's standard functions",
+        ),
+    ];
+    for (source, reason) in refused {
+        assert_eq!(
+            Expression::check_resolve(source),
+            Err(reason.to_owned()),
+            "{source}"
+        );
+    }
+    assert!(Expression::check_resolve("values[").is_err());
+    // A derived field's expression doesn't read values
+    assert!(
+        Expression::check("values[0]")
+            .unwrap_err()
+            .starts_with("values isn't known")
+    );
+}
+
+#[test]
 fn a_kinds_rules_leave_out_what_doesnt_compile_and_derive_the_rest() {
     let (store, item, neighbors) = task();
     let kind = KindSchema::new()
-        .derived_as("good", "size(item.fields.tags)")
-        .derived_as("broken", "(")
-        .derived_as("missing", "item.fields.due")
+        .derived("good", "size(item.fields.tags)")
+        .derived("broken", "(")
+        .derived("missing", "item.fields.due")
         .event(
             "planned",
             EventRule::new("!item.fields.done", "42")
@@ -314,16 +352,15 @@ fn a_kinds_rules_leave_out_what_doesnt_compile_and_derive_the_rest() {
     assert!(!rules.is_empty());
     assert!(KindRules::compile(&KindSchema::new()).is_empty());
 
-    let mut derived = DerivedData::new()
-        .field("missing", "the hook's")
-        .field("hook", 1_i64);
+    // A field a rule declines (missing) has no value, whatever was there
+    let mut derived = DerivedData {
+        fields: [("missing".to_owned(), Scalar::from("before"))].into(),
+        events: Vec::new(),
+    };
     rules.apply(&item, &neighbors, &mut derived);
     assert_eq!(
         derived.fields,
-        BTreeMap::from([
-            ("good".to_owned(), Scalar::Int(2)),
-            ("hook".to_owned(), Scalar::Int(1)),
-        ])
+        BTreeMap::from([("good".to_owned(), Scalar::Int(2))])
     );
     assert_eq!(
         derived.events,
@@ -374,10 +411,10 @@ fn a_kinds_rules_read_neighbors_when_any_of_its_expressions_does() {
     assert!(!reads(KindSchema::new()));
     assert!(!reads(
         KindSchema::new()
-            .derived_as("n", "size(item.fields.tags)")
+            .derived("n", "size(item.fields.tags)")
             .event("e", EventRule::new("true", "1").subject("'w'").actor("'a'"))
     ));
-    assert!(reads(KindSchema::new().derived_as("n", "size(neighbors)")));
+    assert!(reads(KindSchema::new().derived("n", "size(neighbors)")));
     for rule in [
         EventRule::new("size(neighbors) > 0", "1"),
         EventRule::new("true", "size(neighbors)"),
@@ -391,7 +428,7 @@ fn a_kinds_rules_read_neighbors_when_any_of_its_expressions_does() {
         );
     }
     // One that doesn't compile derives nothing, so it reads nothing
-    assert!(!reads(KindSchema::new().derived_as("n", "size(neighbors")));
+    assert!(!reads(KindSchema::new().derived("n", "size(neighbors")));
 }
 
 #[test]
@@ -400,7 +437,7 @@ fn a_store_with_expressions_queries_their_fields_like_indexed_ones() {
         "task",
         KindSchema::new()
             .field("tags", FieldType::List)
-            .derived_as("tag_count", "size(item.fields.tags)"),
+            .derived("tag_count", "size(item.fields.tags)"),
     );
     let mut store = Store::in_memory(schema).unwrap();
     let id = store

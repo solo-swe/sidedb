@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use loro::{LoroDoc, VersionVector};
 
-use crate::{Item, ItemId, ReplicaId, Scalar};
+use crate::{CommitId, Item, ItemId, ReplicaId, Scalar};
 
 pub use folder::FolderTransport;
 pub use git::{DataCommit, GitDatabase, GitRepository, GitTransport, PastState, RefSource};
@@ -241,8 +241,9 @@ pub struct SyncReport {
     pub dropped_replicas: Vec<ReplicaId>,
 }
 
-/// A field both replicas wrote concurrently, with each side's value and the one the merge kept; `None` is a field
-/// unset.
+/// A field both replicas wrote concurrently that no rule settled (ADR-006), with each side's value, the commit that
+/// wrote it, and the value the merge kept; `None` is a field unset. The item, the field and the two commits name the
+/// clash on every replica: two replicas that each find it report the same ones, the sides swapped.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConcurrentWrite {
     pub item: ItemId,
@@ -250,6 +251,10 @@ pub struct ConcurrentWrite {
     pub ours: Option<Scalar>,
     pub theirs: Option<Scalar>,
     pub kept: Option<Scalar>,
+    /// The commit that wrote `ours`; `None` in a clash an older sidedb logged.
+    pub our_commit: Option<CommitId>,
+    /// The commit that wrote `theirs`; `None` in a clash an older sidedb logged.
+    pub their_commit: Option<CommitId>,
 }
 
 /// An item a sync didn't import.
