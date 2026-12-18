@@ -767,8 +767,8 @@ store's path. It is the API's tree: a group is a handle, a subcommand its method
 parsed by the library's `cli` module. It prints what the method returns: a line each, one value in full for `show`, and
 JSON with `--json`, a line per item or entry. A user works with a database and its sync, never with remotes or refs.
 - **Its commands:** `sidedb db list|show|create|update|delete|restore|revert|set-default|show-default|clear-default`;
-  `sidedb item list|search|show|links|create|update|delete|restore|import|history|revert|trim` (and `undo`, proposed
-  in ADR-007);
+  `sidedb item list|search|show|links|create|update|delete|restore|import|history|revert|trim` (and
+  `revert-commit`, proposed in ADR-007);
   `sidedb schema list|show|update`; `sidedb event list|count`; and `sidedb sync`, `status`, `log` and `changes`. Reads
   take `--at <commit or tag>` (`Database::at`) and `--schema-version <V>` (`Database::at_schema`).
 - **A database by name:** a command about one database takes `--db <name>`, or uses the clone's default
@@ -907,26 +907,29 @@ db.items().revert(&[id], &to)?;          // `sidedb item revert <ID> --to 1234:5
   concurrently with it isn't in that state, so the revert undoes it too; the application shows the commits in order
   (by Lamport time) so a person sees what they go back past.
 
-#### Undoing one commit (ADR-007, proposed)
+#### Reverting one commit (ADR-007, proposed)
 
-A revert goes back to a state, undoing every later commit; an undo takes back one commit and keeps the rest, another
-replica's concurrent one included, as a document editor's Undo does.
+A revert to a commit goes back to a state, undoing every later commit; reverting a commit takes back that commit
+alone and keeps the rest, another replica's concurrent one included, as `git revert` does. It is no undo step: an
+application's undo and redo, in its own units, are the application's.
 
 ```rust
-let commit: CommitId = "1234:56".parse()?;   // one of the item's commits, from `Items::history`
-let report = db.items().undo(id, commit)?;    // `sidedb item undo <ID> 1234:56`
-let item = db.items().show_at(id, commit)?;   // `sidedb item show <ID> --at 1234:56`
+let commit: CommitId = "1234:56".parse()?;            // one of the item's commits, from `Items::history`
+let report = db.items().revert_commit(id, commit)?;    // `sidedb item revert-commit <ID> 1234:56`
 ```
 
 - **Before and after:** `B` is the item at the commit's dependencies (`LoroDoc::get_change(..).deps`, forked), `A` the
   item right after it; both read at the store's version. The commits after it are those not in its causal past: on
   top of it or concurrent with it.
-- **What is taken back:** a scalar, a link and the tombstone are set back to `B`'s unless a later commit wrote them
-  (kept, `UndoReport::kept_later`); a counter is incremented by `B − A`; a text or list by element: what the commit
-  inserted and is still there is deleted, what it deleted is inserted back by its old neighbors (Loro cursors at `B`,
-  resolved now). A commit that created the item gives it the tombstone. Stamps and the schema version aren't undone.
-- **The undo is one commit,** `undo <peer>:<counter>`, by the database's author, synced like any write and undoable in
-  turn. With nothing left to undo, nothing is written.
+- **What is taken back:** a scalar, a link and the tombstone are set back to `B`'s unless a later commit changed them
+  (left, `RevertCommitReport::kept_later`); a counter is incremented by `B − A`; a text or list by element: what the
+  commit inserted and is still there is deleted, what it deleted is inserted back by its old neighbors (Loro cursors
+  at `B`, resolved now). A commit that created the item gives it the tombstone. Stamps and the schema version aren't
+  reverted.
+- **One commit,** `revert <peer>:<counter>`, by the database's author, synced like any write and revertible in turn.
+  With nothing left to take back, nothing is written.
+- **Loro folds a peer's commits again** (with one message, within 1,000 s): a commit may hold several writes, and
+  every replica's history reads the same. A write that must stay a commit of its own gets its own message.
 - Loro's `UndoManager` isn't used: it undoes only this process's own operations since it was created.
 
 **In the command too:** `sidedb db revert --to <commit or tag>` and `sidedb item revert <ID>... --to <rev>`, since the
@@ -958,7 +961,7 @@ they claim to be. A `rev` from the user reaches git after `--end-of-options`, re
 - **Commits fold less:** Loro folds a peer's consecutive commits with one message, locally within 1,000 s by default.
   sidedb turns that off on every document it loads, so a later write is a commit of its own and can be gone back past.
   Loro's import still folds those with one message written in the same second; an application that wants each write
-  apart gives each its own message.
+  apart gives each its own message. (ADR-007 proposes turning Loro's folding back on.)
 - **`refused` past items** are left alone, never deleted as if created since.
 - **The task manager example:** `undo` and `revert`, and `history` prints each commit's ID.
 
@@ -1138,7 +1141,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `at_schema(&VersionId)`, `log`, `changes(&ChangesQuery)`, `with_author`, `sync(&SyncOptions)`, `status`, and its
     handles `items()`, `schema()` and `events()`); `Items` (`list(&Query)`, `search`, `show(&[ItemId])`, `links`,
     `history`, `create(&Kind, &Change)`, `update(id, &Change)`, `delete`, `restore`, `import`,
-    `revert(ids, &Revision)`, `trim`; proposed in ADR-007: `undo(id, CommitId)`, `show_at(id, CommitId)`); `Schema`,
+    `revert(ids, &Revision)`, `trim`; proposed in ADR-007: `revert_commit(id, CommitId)`); `Schema`,
     the schema handle (`list`, `show(Option<&VersionId>)`,
     `update(&SchemaChange)`); `Events` (`list(&EventQuery)`, `count(&EventQuery, Width)`). A list returns an iterator,
     each entry loading as it's reached.

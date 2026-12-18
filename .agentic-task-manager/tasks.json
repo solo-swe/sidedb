@@ -3824,14 +3824,14 @@
       "description": "From SDB-IN-3 (atm's ATM-1108 spike). atm wants an Undo for an item, as a document editor has: take back one commit while keeping every later change, a concurrent one from another replica included. Today `Store::revert_item` and `revert_to` set whole items back, undoing later changes too, and `history` holds only the names of the fields a commit changed.\n\nWrite the ADR (`docs/adr/ADR-006-...md`) with the maintainer, deciding:\n- **How one commit is inverted over later ones:** Loro's diff between the commit's versions applied as its inverse to the current state, against what Loro's `UndoManager` does (it undoes local operations only); texts and lists rebased so others' edits around the change stay.\n- **Scalars a later commit set again:** keep the later value and report the field (`UndoReport::kept_later`), as the item proposes, or another rule.\n- **Links and the tombstone:** a link added is removed, one removed is added back, a delete undone.\n- **The undo itself:** one new commit, by the store's author, with a message naming the commit undone; synced like any write, so every replica ends the same; undoable in turn.\n- **Reading an item at a commit** (`get_at`), and whether `history` gains each scalar's before and after values instead or as well.\n- The API: `Store::undo(id, commit) -> Result<UndoReport>`, `Store::get_at(id, commit) -> Result<Option<Item>>`.\n\nThe ADR follows the template of the existing ones (status, context, decision, consequences). The design (§6, the public API) is updated in the same change.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [],
       "files": [
         "docs/design.md",
-        "docs/adr/ADR-007-undo-one-commit.md"
+        "docs/adr/ADR-007-revert-one-commit.md"
       ],
       "created_at": "2026-12-17T20:11:33Z",
-      "updated_at": "2026-12-18T07:14:17Z",
+      "updated_at": "2026-12-18T07:46:02Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "with": "user",
@@ -3851,7 +3851,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "dda3dd92ce5c387e94e6f87a560bb03204c28407",
+      "code_reviews": [
+        {
+          "id": "01a28800-a979-74a2-9d05-6480c9306a6f",
+          "ref": "CR-43"
+        }
+      ],
+      "review_requested_at": "2026-12-18T07:14:34Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-18T07:14:34Z",
+          "kind": "review",
+          "text": "CR-43: ADR-007: undo one commit, keeping the commits after it",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     },
     {
       "id": "01a285a1-a608-751a-bdd8-f36b4e5bd254",
