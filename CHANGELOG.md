@@ -3,7 +3,7 @@
 What each release of sidedb and sidedb-cli changed. Before 1.0, a release may break the API and the data an earlier one
 wrote (the design's §4.3); each break is named here under **Breaking**.
 
-## Unreleased
+## 0.2.0 (2026-12-18)
 
 ### Breaking
 - **One shape for the API and the command** ([ADR-006](docs/adr/ADR-006-one-shape-for-the-api-and-the-command.md)).
@@ -51,6 +51,12 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
   both what to do for a later sidedb's (upgrade) and for one from before a format change (create the database again).
 
 ### Added
+- **`sidedb status`** shows how each database's syncing goes, a line per database: when it last synced, a failure
+  since (when, how many in a row, the first line of what git said), when it syncs next, and whether writes wait to be
+  shared. It syncs nothing, so a failure the backoff keeps quiet shows there.
+- **Guides:** [what you get from a local-first database](docs/SideDBConsistencyGuide.md), what holds across copies and
+  what an application keeps right itself, and the derived data guide's *Aggregates*. `FieldType::Counter`'s docs say
+  what a counter is for: facts each replica adds on its own, not counts of items' state.
 - **`db show` says why writes are refused:** `DatabaseInfo::unreadable_schema_versions` counts the schema versions this
   sidedb can't read, and `db show` prints `writes: refused, …` when there are any.
 - **An event's group:** `EventRule::group` (an expression), indexed. `EventQuery::group` narrows any event query to
@@ -64,6 +70,16 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
   made apart counts once. Read and queried as a derived field. The index is rebuilt once, for its new table.
 
 ### Changed
+- **git never waits on anyone, on any system** (SDB-45): no console window on Windows, no terminal prompt, no askpass
+  program, no Git Credential Manager dialog, and ssh in batch mode unless the user names their own ssh command. A
+  credential git lacks, an unknown host key or a key's passphrase fails the sync, recorded in its status, rather than
+  waits.
+- **A push is one `git fast-import`** from memory (SDB-42): the documents, `store.json`, the replicas file and the
+  commit in one pack, with no temporary files. A first push of 10,000 items takes about 1 s on Windows, down from 39 to
+  64 s, and 0.38 s on Linux, down from 1.05 s.
+- **A small sync is cheaper** (SDB-46): a push records its own blobs' versions, so the next sync reads none of what this
+  replica wrote back; what it does read comes in one `git cat-file --batch`, and git's configuration is read once, not
+  one key at a time. A damaged clone missing an item's blob now fails the sync instead of stopping the process.
 - **A write derives again only what it can change** (SDB-43, SDB-44). A neighbor is derived again only when its kind's
   expressions read `neighbors` and what they read of one changed: a link, its tombstone, a field they read by name, or
   when it was last written. A task's title written in a sprint of 2,000 that counts its tasks done takes as long as an
