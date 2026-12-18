@@ -829,7 +829,7 @@ pub(crate) fn store_folder(git: &dyn Git, name: &str) -> Result<PathBuf, Transpo
 }
 
 /// The ref the database `name` syncs through, on every remote: sidedb's to choose, never the application's.
-fn database_ref(name: &str) -> String {
+pub(crate) fn database_ref(name: &str) -> String {
     format!("refs/sidedb/db/{name}")
 }
 
@@ -1144,7 +1144,7 @@ fn check_store_json(bytes: &[u8]) -> Result<Option<String>, TransportError> {
 
 /// The version a blob's header names. A blob whose header doesn't read lists with an empty version: nothing to pull,
 /// and a replica that has the item pushes its own copy over it.
-fn version_of_blob(bytes: &[u8]) -> Version {
+pub(crate) fn version_of_blob(bytes: &[u8]) -> Version {
     LoroDoc::decode_import_blob_meta(bytes, true).map_or_else(
         |_| Version(loro::VersionVector::new()),
         |meta| Version(meta.partial_end_vv),
@@ -1171,7 +1171,7 @@ fn text(output: &GitOutput) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-fn fnv1a(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
     })

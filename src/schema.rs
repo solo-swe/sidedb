@@ -413,6 +413,8 @@ pub struct Schema {
     lenses: Vec<Lens>,
     /// [`Schema::stored`]: the database's own head, whatever it is.
     stored: bool,
+    /// [`Schema::stored_at`]: one version the database keeps, whatever its head.
+    pinned: Option<VersionId>,
     /// The kinds at [`Schema::version`], by name.
     kinds: BTreeMap<Kind, KindSchema>,
     version: Option<VersionId>,
@@ -446,6 +448,20 @@ impl Schema {
             stored: true,
             ..Self::default()
         }
+    }
+
+    /// The version `version` the database keeps, as the database keeps it: a store opened with it reads and writes
+    /// at that version through the lenses, and never follows the head.
+    pub(crate) fn stored_at(version: VersionId) -> Self {
+        Self {
+            pinned: Some(version),
+            ..Self::default()
+        }
+    }
+
+    /// The version [`Schema::stored_at`] opens at.
+    pub(crate) fn pinned(&self) -> Option<&VersionId> {
+        self.pinned.as_ref()
     }
 
     /// A kind of the first version.

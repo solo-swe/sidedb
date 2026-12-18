@@ -229,7 +229,7 @@ pub use changes::{
 pub(crate) use derive::{DerivedData, Neighbor};
 pub use derive::{Event, EventQuery, Width};
 pub use error::{Error, Result};
-pub use history::{Commit, CommitId, History, MalformedCommitId};
+pub use history::{Commit, CommitId, History, MalformedCommitId, Revision};
 pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
 pub use query::{Direction, Edge, Order, Query};
 pub use schema::{

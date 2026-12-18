@@ -247,6 +247,217 @@ impl std::io::Read for Unreadable {
 }
 
 #[test]
+fn the_log_lists_each_sync_newest_first_with_who_why_and_which_items() {
+    let repo = InMemoryRepository::new().with_author(Author::new("Ada"));
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    // Nothing synced yet
+    assert_eq!(db.log(None).unwrap().count(), 0);
+    let page = db.items().create(&task(), &titled("Page")).unwrap();
+    db.sync(&SyncOptions::new().message("first\n")).unwrap();
+    // A sync with nothing to push makes no commit
+    db.sync(&SyncOptions::new()).unwrap();
+    let form = db.items().create(&task(), &titled("Form")).unwrap();
+    db.sync(&SyncOptions::new()).unwrap();
+
+    let log: Vec<crate::DataCommit> = db.log(None).unwrap().map(Result::unwrap).collect();
+    assert_eq!(log.len(), 2);
+    assert_eq!(
+        (log[0].message.as_str(), log[1].message.as_str()),
+        ("sidedb sync", "first")
+    );
+    // The database's own record is never an item
+    assert_eq!((&log[0].items, &log[1].items), (&vec![form], &vec![page]));
+    assert_eq!(log[1].author.as_ref().map(|a| a.name.as_str()), Some("Ada"));
+    assert!(
+        log.iter()
+            .all(|commit| commit.id.len() == 40 && commit.time % 1000 == 0)
+    );
+    assert_ne!(log[0].id[..8], log[1].id[..8]);
+    assert_eq!(db.log(Some(1)).unwrap().next().unwrap().unwrap(), log[0]);
+    // Another replica reads the same history
+    let other = repo.replica().database(Some("tasks")).unwrap();
+    assert_eq!(other.log(None).unwrap().count(), 2);
+}
+
+#[test]
+fn the_past_is_read_as_a_sync_left_it_and_never_written() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let page = db
+        .items()
+        .create(&task(), &titled("Page").set("status", "done"))
+        .unwrap();
+    db.sync(&SyncOptions::new()).unwrap();
+    let first: crate::Revision = db.log(None).unwrap().next().unwrap().unwrap().id[..8]
+        .parse()
+        .unwrap();
+    db.items().update(page, &titled("Page, again")).unwrap();
+    db.items().create(&task(), &titled("Form")).unwrap();
+    db.sync(&SyncOptions::new()).unwrap();
+
+    let past = db.at(&first).unwrap();
+    assert_eq!(titles(past.items().list(&Query::all()).unwrap()), ["Page"]);
+    assert_eq!(titles(past.items().search("page").unwrap()), ["Page"]);
+    assert_eq!(past.items().history(page).unwrap().commits.len(), 1);
+    assert_eq!(
+        past.schema().show(None).unwrap().version,
+        db.schema().show(None).unwrap().version
+    );
+    assert_eq!(past.events().list(&EventQuery::new()).unwrap().count(), 1);
+    // Read-only: a write, a sync, a settings change
+    assert!(matches!(
+        past.items().create(&task(), &titled("New")),
+        Err(Error::ReadOnly)
+    ));
+    assert!(matches!(
+        past.sync(&SyncOptions::new()),
+        Err(Error::ReadOnly)
+    ));
+    assert!(matches!(
+        past.update(&Settings::new()),
+        Err(Error::ReadOnly)
+    ));
+    assert_eq!(past.show().unwrap().sync, SyncMode::Manual);
+    drop(past);
+    // The database itself is as it is
+    assert_eq!(db.items().list(&Query::all()).unwrap().count(), 2);
+
+    // What names no sync, or an item's commit
+    for rev in ["0123abcd", "zz"] {
+        assert!(
+            matches!(
+                db.at(&rev.parse().unwrap()),
+                Err(Error::Transport(crate::TransportError::Revision { .. }))
+            ),
+            "{rev}"
+        );
+    }
+    assert!(matches!(
+        db.at(&"1:0".parse().unwrap()),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn a_revert_sets_every_item_or_some_back_to_a_sync_or_an_items_commit() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let items = db.items();
+    let page = items.create(&task(), &titled("Page")).unwrap();
+    db.sync(&SyncOptions::new()).unwrap();
+    let first = crate::Revision::Database(db.log(None).unwrap().next().unwrap().unwrap().id);
+    items.update(page, &titled("Page, again")).unwrap();
+    let form = items.create(&task(), &titled("Form")).unwrap();
+    db.sync(&SyncOptions::new()).unwrap();
+    let second = crate::Revision::Database(db.log(None).unwrap().next().unwrap().unwrap().id);
+
+    // Every item: the one created since gets the tombstone
+    let report = db.revert(&first).unwrap();
+    assert_eq!((report.changed, report.deleted), (vec![page], vec![form]));
+    assert_eq!(titles(items.list(&Query::all()).unwrap()), ["Page"]);
+    // Some items
+    let report = items.revert(&[page], &second).unwrap();
+    assert_eq!((report.changed, report.deleted), (vec![page], vec![]));
+    assert_eq!(titles(items.show(&[page]).unwrap()), ["Page, again"]);
+    assert_eq!(items.list(&Query::all()).unwrap().count(), 1);
+    // One item, to its own commit
+    let created = items.history(page).unwrap().commits[0].id;
+    let report = items
+        .revert(&[page], &crate::Revision::Item(created))
+        .unwrap();
+    assert_eq!(report.changed, [page]);
+    assert_eq!(titles(items.show(&[page]).unwrap()), ["Page"]);
+    // An item's commit with other than one item; an item's commit to a database
+    for ids in [vec![], vec![page, form]] {
+        assert!(matches!(
+            items.revert(&ids, &crate::Revision::Item(created)),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+    assert!(matches!(
+        db.revert(&crate::Revision::Item(created)),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn a_database_opens_at_a_schema_version_it_keeps_and_reads_and_writes_through_the_lenses() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let first = db.schema().show(None).unwrap().version.unwrap();
+    let page = db.items().create(&task(), &titled("Page")).unwrap();
+    let second = db
+        .schema()
+        .update(
+            &SchemaChange::new(Lens::new().rename_field("task", "title", "name"))
+                .parent(first.clone()),
+        )
+        .unwrap();
+
+    let old = db.at_schema(&first).unwrap();
+    assert_eq!(
+        old.schema().show(None).unwrap().version,
+        Some(first.clone())
+    );
+    assert_eq!(titles(old.items().show(&[page]).unwrap()), ["Page"]);
+    old.items().update(page, &titled("Page, renamed")).unwrap();
+    // The head reads it under its own name; the database stays at its head
+    let item = db.items().show(&[page]).unwrap().next().unwrap().unwrap();
+    assert_eq!(
+        item.field("name"),
+        Some(&Value::Scalar(Scalar::String("Page, renamed".into())))
+    );
+    assert_eq!(db.schema().show(None).unwrap().version, Some(second));
+
+    let unknown: VersionId = "0123456789abcdef0123456789abcdef".parse().unwrap();
+    assert!(matches!(
+        db.at_schema(&unknown),
+        Err(Error::UnknownSchemaVersion(found)) if found == unknown
+    ));
+    // The past stays read-only at any version
+    db.sync(&SyncOptions::new()).unwrap();
+    let synced = crate::Revision::Database(db.log(None).unwrap().next().unwrap().unwrap().id);
+    let past = db.at(&synced).unwrap().at_schema(&first).unwrap();
+    assert_eq!(
+        titles(past.items().show(&[page]).unwrap()),
+        ["Page, renamed"]
+    );
+    assert!(matches!(
+        past.items().update(page, &titled("No")),
+        Err(Error::ReadOnly)
+    ));
+}
+
+#[test]
+fn a_revision_is_read_from_text() {
+    use crate::Revision;
+    assert_eq!(
+        "abc123".parse::<Revision>().unwrap(),
+        Revision::Database("abc123".into())
+    );
+    assert_eq!(
+        "v1.0".parse::<Revision>().unwrap(),
+        Revision::Database("v1.0".into())
+    );
+    let item: Revision = "12:3".parse().unwrap();
+    assert_eq!(
+        item,
+        Revision::Item(crate::CommitId {
+            peer: 12,
+            counter: 3
+        })
+    );
+    assert_eq!(item.to_string(), "12:3");
+    assert_eq!(Revision::Database("v1".into()).to_string(), "v1");
+    for text in ["", "a:b", "1:", ":1"] {
+        assert!(
+            matches!(text.parse::<Revision>(), Err(Error::InvalidArgument(_))),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn a_schema_version_the_database_keeps_adds_nothing() {
     let repo = InMemoryRepository::new();
     let db = repo.create("tasks", None).unwrap();
@@ -369,6 +580,94 @@ fn a_clones_database_syncs_through_its_ref_on_the_remote_its_configuration_names
         origin.transport("tasks", None, None).unwrap(),
         Err(remote) if remote == "origin"
     ));
+    git.assert_done();
+}
+
+#[test]
+fn a_clones_database_reads_its_past_from_the_last_sync() {
+    use crate::sync::git::scripted::{Answer, ScriptedGit, prints, tree};
+    let git = ScriptedGit::default();
+    let origin = super::Origin::Git(std::sync::Arc::new(git.clone()));
+    let refs = format!("refs/sidedb/{:016x}", crate::sync::git::fnv1a(b"origin"));
+    let listing = [
+        "for-each-ref",
+        "--format=%(objectname) %(refname)",
+        "--",
+        &refs,
+    ];
+    // A clone that never synced it: no history, no past
+    for _ in 0..2 {
+        git.expect(&["config", "--list", "-z"], prints(""));
+        git.expect(&listing, prints(""));
+    }
+    assert_eq!(origin.log("tasks", 10).unwrap(), []);
+    assert!(matches!(
+        origin.documents_at("tasks", "abc123"),
+        Err(Error::Transport(crate::TransportError::Revision { .. }))
+    ));
+    git.assert_done();
+
+    // One that did: its log, and its documents at a commit of it
+    let commit = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+    let synced = |git: &ScriptedGit| {
+        git.expect(&["config", "--list", "-z"], prints(""));
+        git.expect(
+            &listing,
+            prints(&format!("{commit} {refs}/sidedb/db/tasks\n")),
+        );
+        let store_json = git.object(b"{\"format\":1}");
+        git.expect(
+            &["ls-tree", "-r", "-z", commit, "--", "items", "store.json"],
+            tree(&[("store.json", &store_json)]),
+        );
+        git.expect(&["cat-file", "--batch"], Answer::Objects);
+    };
+    synced(&git);
+    git.expect(
+        &[
+            "log",
+            "--format=%H%x00%ct%x00%an%x00%ae%x00%B",
+            "-z",
+            "--raw",
+            "--root",
+            "--no-renames",
+            "--no-relative",
+            "--no-follow",
+            "--no-show-signature",
+            "--max-count=10",
+            "--end-of-options",
+            commit,
+            "--",
+            "items",
+        ],
+        prints(""),
+    );
+    assert_eq!(origin.log("tasks", 10).unwrap(), []);
+    synced(&git);
+    git.expect(
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{commit}^{{commit}}"),
+        ],
+        prints(&format!("{commit}\n")),
+    );
+    git.expect(&["merge-base", "--is-ancestor", commit, commit], prints(""));
+    let store_json = git.object(b"{\"format\":1}");
+    git.expect(
+        &["ls-tree", "-r", "-z", commit, "--", "items", "store.json"],
+        tree(&[("store.json", &store_json)]),
+    );
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    // An empty tree: no blob to read
+    git.expect(&["ls-tree", "-r", "-z", commit, "--", "items"], tree(&[]));
+    let snapshot = origin.documents_at("tasks", commit).unwrap();
+    assert_eq!(
+        (snapshot.commit.as_str(), snapshot.documents.len()),
+        (commit, 0)
+    );
     git.assert_done();
 }
 

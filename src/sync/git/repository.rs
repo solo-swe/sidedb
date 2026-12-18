@@ -104,12 +104,22 @@ impl PastState {
     #[cfg(test)]
     pub(crate) fn of(
         commit: &str,
+        items: Vec<(ItemId, LoroDoc, Item)>,
+        refused: Vec<RefusedItem>,
+    ) -> Self {
+        Self::from_documents("refs/sidedb/data", commit, items, refused)
+    }
+
+    /// The database `data_ref` names at `commit`: these documents, which passed the checks, and those refused.
+    pub(crate) fn from_documents(
+        data_ref: &str,
+        commit: &str,
         mut items: Vec<(ItemId, LoroDoc, Item)>,
         refused: Vec<RefusedItem>,
     ) -> Self {
         items.sort_by_key(|(id, ..)| *id);
         Self {
-            data_ref: "refs/sidedb/data".to_owned(),
+            data_ref: data_ref.to_owned(),
             commit: commit.to_owned(),
             items,
             refused,
@@ -470,6 +480,24 @@ impl GitRepository {
             items,
             refused,
         })
+    }
+
+    /// Every document of the database at its commit as it is in the tree, the database's record among them, unchecked:
+    /// what a sync from it would fetch, and check.
+    ///
+    /// # Errors
+    /// [`Error::Transport`] for a store of a format this sidedb doesn't read, or when git fails.
+    pub(crate) fn documents(&self, database: &GitDatabase) -> Result<Vec<(ItemId, Vec<u8>)>> {
+        database.store.check()?;
+        let tree = self.git(&["ls-tree", "-r", "-z", &database.commit, "--", "items"])?;
+        let listing = TreeListing::parse(&tree.stdout);
+        let oids: Vec<&str> = listing.items.iter().map(|(_, oid)| oid.as_str()).collect();
+        let blobs: HashMap<String, Vec<u8>> = cat_blobs(&*self.git, &oids)?.into_iter().collect();
+        Ok(listing
+            .items
+            .iter()
+            .filter_map(|(id, oid)| Some((*id, blobs.get(oid)?.clone())))
+            .collect())
     }
 
     /// The commit `rev` names in the clone, peeling a tag; `None` when it names none.

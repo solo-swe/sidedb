@@ -2,19 +2,24 @@
 //! its items, schema and events.
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::memory::DefaultName;
 use super::{
     Database, DatabaseInfo, DatabaseStatus, EventCount, Events, Items, Schema, SyncOptions,
 };
 use crate::change::ChangeTarget;
+use crate::schema::Schema as KindsAtVersion;
 use crate::store::{DatabaseSettings, Store};
-use crate::sync::git::{GitConfig, GitHandle, database_transport, synced_remote};
-use crate::sync::{MemoryTransport, RemoteHandle, Transport};
+use crate::sync::git::{
+    GitConfig, GitHandle, GitRepository as GitReader, database_transport, synced_remote,
+};
+use crate::sync::{CommitSnapshot, MemoryRemote, MemoryTransport, RemoteHandle, Transport};
 use crate::{
-    Author, Change, Direction, Edge, Error, Event, EventQuery, History, Item, ItemId, Kind, Query,
-    Result, SchemaChange, SchemaDescription, SchemaVersion, Settings, SyncMode, SyncReport,
-    SyncSchedule, VersionId, Width,
+    Author, Change, DataCommit, Direction, Edge, Error, Event, EventQuery, History, Item, ItemId,
+    Kind, Query, Result, RevertReport, Revision, SchemaChange, SchemaDescription, SchemaVersion,
+    Settings, SyncMode, SyncReport, SyncSchedule, VersionId, Width,
 };
 
 /// A database's copy in one repository: its items as Loro documents, indexed in SQLite with full-text search (design
@@ -26,6 +31,8 @@ use crate::{
 #[derive(Debug)]
 pub struct LoroSqliteDatabase {
     name: String,
+    /// Where its store is: a file, or one of SQLite's `file:` URIs in memory.
+    location: PathBuf,
     store: RefCell<Store>,
     origin: Origin,
     /// Who it writes as, whole: its writes record as much of it as its author mode says.
@@ -74,9 +81,47 @@ impl Origin {
                     },
                 )
             }
-            Self::Memory { remote, .. } => {
-                Ok(Ok(Box::new(MemoryTransport::new(remote.clone(), name))))
+            Self::Memory { remote, .. } => Ok(Ok(Box::new(
+                MemoryTransport::new(remote.clone(), name)
+                    .authored_by(author.cloned())
+                    .with_message(message),
+            ))),
+        }
+    }
+
+    /// The database `name`'s syncs, newest first, at most `limit` of them: none before its first.
+    fn log(&self, name: &str, limit: usize) -> Result<Vec<DataCommit>> {
+        match self {
+            Self::Git(git) => {
+                let reader = GitReader::last_sync_of_with_git(Box::new(git.clone()), name)?;
+                Ok(match reader.database(name)? {
+                    Some(database) => reader.log(&database, limit)?,
+                    None => Vec::new(),
+                })
             }
+            Self::Memory { remote, .. } => Ok(lock(remote).log(name, limit)),
+        }
+    }
+
+    /// The commit `rev` names in the database `name`'s history, and every document as it left them, unchecked.
+    fn documents_at(&self, name: &str, rev: &str) -> Result<CommitSnapshot> {
+        match self {
+            Self::Git(git) => {
+                let reader = GitReader::last_sync_of_with_git(Box::new(git.clone()), name)?;
+                let database =
+                    reader
+                        .database(name)?
+                        .ok_or_else(|| crate::TransportError::Revision {
+                            rev: rev.to_owned(),
+                            reason: crate::RevisionRefusal::Unknown,
+                        })?;
+                let at = reader.database_at(&database, rev)?;
+                Ok(CommitSnapshot {
+                    documents: reader.documents(&at)?,
+                    commit: at.commit().to_owned(),
+                })
+            }
+            Self::Memory { remote, .. } => Ok(lock(remote).documents_at(name, rev)?),
         }
     }
 
@@ -100,16 +145,77 @@ impl Origin {
     }
 }
 
+/// The remote, whole: a replica that panicked mid-sync left it so, every push landing under one lock.
+fn lock(remote: &RemoteHandle) -> std::sync::MutexGuard<'_, MemoryRemote> {
+    remote.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl LoroSqliteDatabase {
-    /// The database `name` kept in `store`, writing as `author` as its author mode says.
-    pub(crate) fn new(name: &str, store: Store, origin: Origin, author: Option<Author>) -> Self {
+    /// The database `name` kept in `store`, which opened at `location`, writing as `author` as its author mode says.
+    pub(crate) fn new(
+        name: &str,
+        location: PathBuf,
+        store: Store,
+        origin: Origin,
+        author: Option<Author>,
+    ) -> Self {
         Self {
             name: name.to_owned(),
+            location,
             store: RefCell::new(store),
             origin,
             author,
             no_remote: Cell::new(false),
         }
+    }
+
+    /// The database as the documents `documents` hold it, synced into a store of its own in memory, read-only: each
+    /// document checked as any sync checks what it pulls (design §5). Also the documents it refused.
+    fn past(&self, documents: Vec<(ItemId, Vec<u8>)>) -> Result<(Self, Vec<crate::RefusedItem>)> {
+        let remote: RemoteHandle =
+            Arc::new(Mutex::new(MemoryRemote::holding(&self.name, documents)));
+        let location = PathBuf::from(super::memory::memory_uri());
+        let mut store =
+            Store::open_named_database(&location, &self.name, KindsAtVersion::stored())?;
+        // Every document at once, each checked (its size, its header, that it is the item it's stored as): the clone
+        // holds them all already, as the past state read them before (design §5)
+        let limits = crate::SyncLimits {
+            pull_bytes: usize::MAX,
+            ..crate::SyncLimits::default()
+        };
+        let mut transport = MemoryTransport::new(remote.clone(), &self.name);
+        let refused = store.sync_with(&mut transport, limits)?.refused;
+        // It syncs only when asked, and then refuses: the past is read
+        store.update_settings(&Settings::new().sync(SyncMode::Manual))?;
+        let origin = Origin::Memory {
+            remote,
+            default: DefaultName::default(),
+        };
+        Ok((
+            Self::new(&self.name, location, store.into_read_only(), origin, None),
+            refused,
+        ))
+    }
+
+    /// The database as it was at `revision`, a database revision, and the documents it refused; also the commit it
+    /// names.
+    fn past_at(&self, revision: &Revision) -> Result<(Self, Vec<crate::RefusedItem>, String)> {
+        let Revision::Database(rev) = revision else {
+            return Err(Error::InvalidArgument(format!(
+                "{revision} is an item's commit: a database goes back to a sync's ID or a tag"
+            )));
+        };
+        let snapshot = self.origin.documents_at(&self.name, rev)?;
+        let (past, refused) = self.past(snapshot.documents)?;
+        Ok((past, refused, snapshot.commit))
+    }
+
+    /// Every item as it was at `revision`, a database revision: what a revert sets items back to.
+    fn past_state(&self, revision: &Revision) -> Result<crate::PastState> {
+        let (past, refused, commit) = self.past_at(revision)?;
+        let data_ref = crate::sync::git::database_ref(&self.name);
+        let store = past.store.borrow();
+        store.past_state(&data_ref, &commit, refused)
     }
 
     /// Its name in its repository.
@@ -213,6 +319,37 @@ impl Database for LoroSqliteDatabase {
 
     fn restore(&self) -> Result<usize> {
         self.store()?.restore_database(&self.name)
+    }
+
+    fn revert(&self, to: &Revision) -> Result<RevertReport> {
+        let past = self.past_state(to)?;
+        self.store()?.revert_to(&past, None)
+    }
+
+    fn at(&self, revision: &Revision) -> Result<Self> {
+        Ok(self.past_at(revision)?.0)
+    }
+
+    fn at_schema(&self, version: &VersionId) -> Result<Self> {
+        let read_only = self.store.borrow().is_read_only();
+        let mut store =
+            Store::open_database(&self.location, KindsAtVersion::stored_at(version.clone()))?;
+        if read_only {
+            store = store.into_read_only();
+        }
+        Ok(Self::new(
+            &self.name,
+            self.location.clone(),
+            store,
+            self.origin.clone(),
+            self.author.clone(),
+        ))
+    }
+
+    fn log(&self, limit: Option<usize>) -> Result<impl Iterator<Item = Result<DataCommit>>> {
+        // As many as git counts
+        let limit = limit.unwrap_or(i32::MAX as usize);
+        Ok(self.origin.log(&self.name, limit)?.into_iter().map(Ok))
     }
 
     fn with_author(mut self, author: Author) -> Self {
@@ -342,6 +479,23 @@ impl Items for DatabaseItems<'_> {
             parsed.push(Change::from_json_at(&line, Some(n + 1))?);
         }
         self.0.store()?.put_all(parsed)
+    }
+
+    fn revert(&self, ids: &[ItemId], to: &Revision) -> Result<RevertReport> {
+        match to {
+            Revision::Item(commit) => {
+                let [id] = ids else {
+                    return Err(Error::InvalidArgument(format!(
+                        "{commit} is one item's commit: revert that item alone"
+                    )));
+                };
+                self.0.store()?.revert_item(*id, *commit)
+            }
+            Revision::Database(_) => {
+                let past = self.0.past_state(to)?;
+                self.0.store()?.revert_to(&past, Some(ids))
+            }
+        }
     }
 
     fn trim(&self, id: ItemId) -> Result<()> {

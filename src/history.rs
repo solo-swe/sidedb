@@ -88,6 +88,50 @@ impl FromStr for CommitId {
     }
 }
 
+/// A point in a database's past (ADR-006), read from text: what [`Database::at`](crate::api::Database::at),
+/// [`Database::revert`](crate::api::Database::revert) and [`Items::revert`](crate::api::Items::revert) go back to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Revision {
+    /// One of the database's syncs, as [`Database::log`](crate::api::Database::log) lists them, by its ID (hex digits,
+    /// abbreviated or not), or a tag's name: every item as that sync left them.
+    Database(String),
+    /// One of an item's history commits ([`Items::history`](crate::api::Items::history)), `<peer>:<counter>`: that item
+    /// right after it. A tag's name never holds a `:`.
+    Item(CommitId),
+}
+
+impl fmt::Display for Revision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Database(rev) => f.write_str(rev),
+            Self::Item(commit) => commit.fmt(f),
+        }
+    }
+}
+
+impl FromStr for Revision {
+    type Err = crate::Error;
+
+    /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for empty text, or text with a `:` that isn't an item's
+    /// commit.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.is_empty() {
+            return Err(crate::Error::InvalidArgument(
+                "a revision is a sync's ID, a tag's name or an item's <peer>:<counter>".into(),
+            ));
+        }
+        if s.contains(':') {
+            return s
+                .parse()
+                .map(Self::Item)
+                .map_err(|e: MalformedCommitId| crate::Error::InvalidArgument(e.to_string()));
+        }
+        Ok(Self::Database(s.to_owned()))
+    }
+}
+
 /// A [`CommitId`]'s text that isn't `<peer>:<counter>`, both decimal, in range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("not a commit ID: expected <peer>:<counter>")]

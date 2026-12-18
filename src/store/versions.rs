@@ -91,7 +91,13 @@ pub(crate) fn settle(conn: &Connection, mut schema: Schema) -> Result<SettledSch
     let chain = stored(conn)?;
     let declared = schema.entries()?.to_vec();
     let mut missing = Vec::new();
-    if schema.is_stored() {
+    if let Some(version) = schema.pinned().cloned() {
+        let kinds = chain
+            .kinds_at(&version)
+            .ok_or_else(|| Error::UnknownSchemaVersion(version.clone()))?;
+        let known = chain.lineage(&version);
+        schema.set_kinds(Some(version), kinds.kinds.clone(), known);
+    } else if schema.is_stored() {
         // Every version the chain keeps has its kinds
         if let Some(head) = chain.heads().pop()
             && let Some(kinds) = chain.kinds_at(&head)

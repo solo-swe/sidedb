@@ -79,6 +79,7 @@ impl GitRepository {
         };
         Ok(LoroSqliteDatabase::new(
             name,
+            crate::store::database_in(folder),
             store,
             Origin::Git(self.git.clone()),
             author,

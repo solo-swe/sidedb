@@ -19,7 +19,7 @@ use crate::{CommitId, Item, ItemId, ReplicaId, Scalar};
 
 pub use folder::FolderTransport;
 pub use git::{DataCommit, GitDatabase, GitRepository, GitTransport, PastState, RefSource};
-pub(crate) use memory::{MemoryTransport, RemoteHandle};
+pub(crate) use memory::{CommitSnapshot, MemoryRemote, MemoryTransport, RemoteHandle};
 /// The document `bytes` hold, read on its own, and its item: every document from a transport is checked so before it's
 /// merged or read (design §5). Its size is checked first, by the caller, against [`SyncLimits::document_bytes`].
 pub(crate) fn checked_document(id: ItemId, bytes: &[u8]) -> Result<(LoroDoc, Item), Refusal> {

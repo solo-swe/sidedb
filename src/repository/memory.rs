@@ -17,6 +17,16 @@ use crate::{Author, DatabaseSummary, Error, Result, SchemaChange, SyncReport};
 /// Each in-memory database's name among SQLite's shared in-memory databases, unique in the process.
 static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
 
+/// A new name among SQLite's shared in-memory databases: each connection opening it shares one database, which lives
+/// as long as one of them does.
+pub(crate) fn memory_uri() -> String {
+    format!(
+        "file:sidedb-memory-{}-{}?mode=memory&cache=shared",
+        std::process::id(),
+        NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 /// A repository's default database, shared with the databases it opens: deleting the default clears it.
 pub(crate) type DefaultName = Arc<Mutex<Option<String>>>;
 
@@ -79,11 +89,7 @@ impl InMemoryRepository {
         let uri = if let Some(uri) = kept {
             uri
         } else {
-            let uri = format!(
-                "file:sidedb-memory-{}-{}?mode=memory&cache=shared",
-                std::process::id(),
-                NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
-            );
+            let uri = memory_uri();
             let keeper = Connection::open(&uri)?;
             self.databases
                 .borrow_mut()
@@ -93,6 +99,7 @@ impl InMemoryRepository {
         let store = Store::open_named_database(&uri, name, KindsAtVersion::stored())?;
         Ok(LoroSqliteDatabase::new(
             name,
+            uri.into(),
             store,
             Origin::Memory {
                 remote: self.remote.clone(),

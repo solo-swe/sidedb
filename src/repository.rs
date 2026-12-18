@@ -17,9 +17,10 @@ pub use git::GitRepository;
 pub use memory::InMemoryRepository;
 
 use crate::{
-    Author, AuthorMode, Change, DatabaseSummary, Direction, Edge, Event, EventQuery, History, Item,
-    ItemId, Kind, Query, ReplicaId, Result, SchemaChange, SchemaDescription, SchemaVersion,
-    Settings, SyncMode, SyncPolicy, SyncReport, SyncSchedule, SyncStatus, VersionId, Width,
+    Author, AuthorMode, Change, DataCommit, DatabaseSummary, Direction, Edge, Event, EventQuery,
+    History, Item, ItemId, Kind, Query, ReplicaId, Result, RevertReport, Revision, SchemaChange,
+    SchemaDescription, SchemaVersion, Settings, SyncMode, SyncPolicy, SyncReport, SyncSchedule,
+    SyncStatus, VersionId, Width,
 };
 
 /// A place databases are kept, each by its name, and synced from.
@@ -91,7 +92,7 @@ pub trait Repository {
 
 /// One database of a repository. Each method syncs first when a sync is due, by the database's schedule: the
 /// application never syncs it itself (ADR-006).
-pub trait Database {
+pub trait Database: Sized {
     /// The database as this replica holds it: its items, replica, schema version, settings and syncing.
     ///
     /// # Errors
@@ -120,6 +121,37 @@ pub trait Database {
     /// # Errors
     /// [`Error::DatabaseNotDeleted`](crate::Error::DatabaseNotDeleted) for a database no deletion is in force for.
     fn restore(&self) -> Result<usize>;
+
+    /// Sets every item back to what it was at `to`, a database revision ([`Revision::Database`]), as one forward change
+    /// each (design §4.5): `revert to <commit>`, merging with every replica's newer changes like any edit. An item
+    /// created since gets the tombstone; one this copy lacks is brought back as it was. One transaction.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for an item's commit;
+    /// [`Error::Transport`](crate::Error::Transport) for a revision the database's history doesn't hold
+    /// ([`TransportError::Revision`](crate::TransportError::Revision)).
+    fn revert(&self, to: &Revision) -> Result<RevertReport>;
+
+    /// The database as it was at `revision`, a database revision: every read works on it, items, search, links,
+    /// history, the schema and events, each document checked as a sync checks what it pulls (design §5); a write or a
+    /// sync fails with [`Error::ReadOnly`](crate::Error::ReadOnly). It reads the history the last sync brought in.
+    ///
+    /// # Errors
+    /// As [`Database::revert`].
+    fn at(&self, revision: &Revision) -> Result<Self>;
+
+    /// The database read and written at the schema version `version`, one it keeps, whatever its head: an older build
+    /// of an application opens at its own version, and reads and writes through the lenses (ADR-004).
+    ///
+    /// # Errors
+    /// [`Error::UnknownSchemaVersion`](crate::Error::UnknownSchemaVersion) for a version the database doesn't keep.
+    fn at_schema(&self, version: &VersionId) -> Result<Self>;
+
+    /// The database's syncs, newest first, at most `limit` of them: as far as the last sync brought them in.
+    ///
+    /// # Errors
+    /// [`Error::Transport`](crate::Error::Transport) when the history can't be read.
+    fn log(&self, limit: Option<usize>) -> Result<impl Iterator<Item = Result<DataCommit>>>;
 
     /// The database, writing as `author` (SDB-39): each change records it, with its time.
     #[must_use]
@@ -222,6 +254,16 @@ pub trait Items {
     /// written; [`Error::Io`](crate::Error::Io) when `changes` can't be read; as [`Items::create`] and
     /// [`Items::update`] for a change the schema refuses.
     fn import(&self, changes: &mut dyn std::io::Read) -> Result<Vec<ItemId>>;
+
+    /// Sets the items `ids` back to what they were at `to`, as [`Database::revert`] does for every item: a database
+    /// revision, or one of an item's history commits ([`Revision::Item`]) for that one item alone, which undoes every
+    /// later commit, a concurrent one another replica made included.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for an item's commit with other than one item;
+    /// [`Error::ItemNotFound`](crate::Error::ItemNotFound) or [`Error::UnknownCommit`](crate::Error::UnknownCommit) for
+    /// an item's commit its item doesn't hold; as [`Database::revert`] otherwise.
+    fn revert(&self, ids: &[ItemId], to: &Revision) -> Result<RevertReport>;
 
     /// Asks the next sync to trim the item's history, as far as every replica the remote has recorded holds, never
     /// further (design §4.2).

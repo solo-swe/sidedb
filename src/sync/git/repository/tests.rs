@@ -1178,6 +1178,38 @@ fn a_past_state_holds_every_item_that_passes_a_syncs_checks() {
 }
 
 #[test]
+fn every_document_is_read_as_the_tree_holds_it_the_record_too_unchecked() {
+    let git = ScriptedGit::default();
+    let mut stored = items(2);
+    stored[1].1 = b"not loro".to_vec();
+    stored.push((ItemId::DATABASE, b"the record".to_vec()));
+    let database = one_database(&git, &stored);
+    let mut entries: Vec<(String, String)> = stored
+        .iter()
+        .map(|(id, bytes)| (super::super::path_of_item(*id), git.object(bytes)))
+        .collect();
+    entries.push(("items/README".into(), git.object(b"notes")));
+    let entries: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|(p, o)| (p.as_str(), o.as_str()))
+        .collect();
+    git.expect(&["ls-tree", "-r", "-z", C1, "--", "items"], tree(&entries));
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    let mut documents = remote(&git).documents(&database).unwrap();
+    git.assert_done();
+    documents.sort();
+    stored.sort();
+    assert_eq!(documents, stored);
+    // A store of a later format: nothing read
+    let later = GitDatabase {
+        store: StoreJson::parse(b"{\"format\":2}"),
+        ..database
+    };
+    assert!(remote(&git).documents(&later).is_err());
+    git.assert_done();
+}
+
+#[test]
 fn an_empty_database_has_an_empty_past_state_and_a_later_format_none() {
     let git = ScriptedGit::default();
     let database = one_database(&git, &[]);

@@ -368,6 +368,40 @@ impl Store {
         })
     }
 
+    /// The store, refusing every write and sync from now on with [`Error::ReadOnly`].
+    pub(crate) fn into_read_only(mut self) -> Self {
+        self.read_only.get_or_insert(ReadOnlyCause::Opened);
+        self
+    }
+
+    /// Whether it refuses writes, for whatever cause.
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only.is_some()
+    }
+
+    /// Every item it holds, each with its document, in ID order, as a past state at `commit` of the database
+    /// `data_ref` names: what [`Store::revert_to`] sets another store back to.
+    pub(crate) fn past_state(
+        &self,
+        data_ref: &str,
+        commit: &str,
+        refused: Vec<crate::RefusedItem>,
+    ) -> Result<crate::PastState> {
+        // The items it lists, each with its document; the database's record is kept apart, never listed (design §3.6)
+        let items = db::versions(&self.conn)?
+            .into_iter()
+            .filter_map(|(id, _)| db::load(&self.conn, id).transpose().map(|doc| (id, doc)))
+            .map(|(id, doc)| {
+                let doc = doc?;
+                let item = self.schema.read(id, &doc)?;
+                Ok((id, doc, item))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(crate::PastState::from_documents(
+            data_ref, commit, items, refused,
+        ))
+    }
+
     /// Refuses a write to a store opened read-only, or one a later Loro wrote: its documents may be in an encoding
     /// this one can't write back.
     fn writable(&self) -> Result<()> {
