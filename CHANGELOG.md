@@ -3,6 +3,18 @@
 What each release of sidedb and sidedb-cli changed. Before 1.0, a release may break the API and the data an earlier one
 wrote (the design's §4.3); each break is named here under **Breaking**.
 
+## Unreleased
+
+### Fixed
+- **A call costs the same whatever the database's size.** In 0.2.0 every call, a read of one item too, cost time in
+  proportion to the database's items: what each call does first, bringing the store in line with the database's
+  record and looking for a sync that's due, read every item's version, decoded the record twice, and read the sync
+  schedule of a database synced only when asked. A read of one item took 2.1 ms at 10,000 items and 5.3 ms at 30,000
+  (Linux, in memory); it now takes 0.04 ms at both. After a deletion and a restore, whose record names every item set
+  aside, it took 12 ms and 60 ms; it now takes 0.02 ms. The record is decoded again only when it changed, the sync's
+  schedule is read only when a sync can be made, and the first write a sync hasn't pushed is found from the last push
+  up. A deleted database's calls still read the IDs of what it set aside.
+
 ## 0.2.0 (2026-12-18)
 
 ### Breaking

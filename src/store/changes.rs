@@ -158,27 +158,34 @@ impl Store {
             return Ok(None);
         };
         let policy = remote.policy;
-        let result = self.sync_due_through(&policy, immediate, |_| {
-            Ok(Some(Box::new(&mut *remote.transport)))
-        });
+        let transport: &mut (dyn Transport + Send) = &mut *remote.transport;
+        let result = self.sync_due_through(
+            &policy,
+            immediate,
+            Some(move |_: &Self| Ok(Some(Box::new(transport) as Box<dyn Transport + Send>))),
+        );
         self.remote = Some(remote);
         result
     }
 
     /// Syncs through the transport `transport` makes when a sync is due by `policy` (at once for a write no sync
     /// pushed, with `immediate`), after bringing the store in line with its database's record: the transport is made
-    /// only then, so a call with nothing due starts no git. `transport` gives `None` when there is nothing to sync with.
-    /// Reported as [`Store::sync_due`] reports.
+    /// only then, so a call with nothing due starts no git. `transport` gives `None` when there is nothing to sync with;
+    /// with no `transport` at all (a database synced only when asked), the schedule isn't read either. Reported as
+    /// [`Store::sync_due`] reports.
     pub(crate) fn sync_due_through<'t>(
         &mut self,
         policy: &SyncPolicy,
         immediate: bool,
-        transport: impl FnOnce(&Self) -> Result<Option<Box<dyn Transport + Send + 't>>>,
+        transport: Option<impl FnOnce(&Self) -> Result<Option<Box<dyn Transport + Send + 't>>>>,
     ) -> Result<Option<SyncReport>> {
         if self.read_only.is_some() {
             return Ok(None);
         }
         self.reconcile(crate::changes::ChangeSource::Write)?;
+        let Some(transport) = transport else {
+            return Ok(None);
+        };
         // Read first without the write lock, and before starting git: a waiting store passes here at every other
         // store's commit, and most calls find nothing due
         let now = self.clock.now_millis();

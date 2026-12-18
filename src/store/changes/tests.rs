@@ -223,6 +223,92 @@ fn a_sync_is_taken_by_each_due_rule_and_not_otherwise() {
     assert_eq!(clock.now_millis(), T0 + 99_000);
 }
 
+/// A transport maker for [`Store::sync_due_through`]: none to sync with.
+type NoTransport = fn(&Store) -> crate::Result<Option<Box<dyn crate::sync::Transport + Send>>>;
+
+#[test]
+fn a_call_with_nothing_to_sync_through_reads_no_schedule() {
+    let mut store = store_at(&clock());
+    add(&mut store, "One");
+    // A schedule that can't be read: a call that reads it fails
+    store.conn.execute_batch("DROP TABLE sync_state").unwrap();
+    let policy = SyncPolicy::default();
+    let synced_by_hand: Option<NoTransport> = None;
+    assert!(
+        store
+            .sync_due_through(&policy, true, synced_by_hand)
+            .unwrap()
+            .is_none()
+    );
+    let syncing: Option<NoTransport> = Some(|_| Ok(None));
+    assert!(matches!(
+        store.sync_due_through(&policy, true, syncing),
+        Err(Error::Sqlite(_))
+    ));
+}
+
+#[test]
+fn the_pending_write_is_the_first_of_the_stores_own_after_the_last_push() {
+    let store = store_at(&clock());
+    let log = |source: &str, time: i64| {
+        store
+            .conn
+            .execute(
+                "INSERT INTO change_log (item, kind, deleted, source, time) VALUES ('i', 'task', 0, ?1, ?2)",
+                rusqlite::params![source, time],
+            )
+            .unwrap();
+    };
+    let pending = || {
+        crate::store::db::schedule(&store.conn)
+            .unwrap()
+            .pending_since
+    };
+    assert_eq!(pending(), None, "an empty log");
+    log("pull", 5);
+    assert_eq!(pending(), None, "none of the store's own");
+    // A merge first, then writes, the later one at an earlier time (a clock set back): the first write counts
+    log("write", 30);
+    log("write", 20);
+    assert_eq!(pending(), Some(30));
+    // Pushed through the first write: the next one is pending, and a migration or a resolve counts as one
+    store
+        .conn
+        .execute("UPDATE sync_state SET pushed_through = 2", [])
+        .unwrap();
+    assert_eq!(pending(), Some(20));
+    store
+        .conn
+        .execute("UPDATE sync_state SET pushed_through = 3", [])
+        .unwrap();
+    assert_eq!(pending(), None);
+    for (source, time) in [("migration", 40), ("resolve", 50)] {
+        log(source, time);
+        assert_eq!(pending(), Some(40));
+    }
+}
+
+#[test]
+fn the_pending_write_is_read_up_the_log_from_the_last_push_never_all_of_it() {
+    let store = store_at(&clock());
+    let plan: Vec<String> = store
+        .conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::store::db::PENDING_SINCE
+        ))
+        .unwrap()
+        .query_map([0], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        plan,
+        ["SEARCH change_log USING INTEGER PRIMARY KEY (rowid>?)"],
+        "no sort, no scan"
+    );
+}
+
 #[test]
 fn failures_back_off_keep_local_changes_and_a_success_resets_them() {
     let clock = clock();

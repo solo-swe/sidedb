@@ -294,5 +294,54 @@ fn events(c: &mut Criterion) {
     );
 }
 
-criterion_group!(benches, queries, writes, events);
+/// A read of one item and a write of one, in databases of 1,000 to 30,000 tasks: what every call costs before its own
+/// work (bringing the store in line with its record, the sync schedule) doesn't grow with the database (SDB-59)
+fn calls(c: &mut Criterion) {
+    for size in [1_000, 10_000, 30_000] {
+        let db = database(
+            &SchemaChange::first()
+                .kind("task", KindSchema::new().field("status", FieldType::Scalar)),
+        );
+        let mut ids = Vec::new();
+        for _ in 0..size / 1_000 {
+            ids.extend(import(
+                &db,
+                (0..1_000).map(|_| {
+                    json!({"create": "task", "ops": [{"op": "set", "field": "status", "value": "todo"}]})
+                }),
+            ));
+        }
+        let items = db.items();
+        let one = [ids[ids.len() / 2]];
+        c.bench_function(&format!("a read of one item, of {size}"), |b| {
+            b.iter(|| black_box(items.show(&one).unwrap().count()));
+        });
+        // Each write to the next item in turn: one item written over and over would measure its growing history
+        let mut next =
+            (0..).map(|n: usize| (ids[n % ids.len()], (n / ids.len()).is_multiple_of(2)));
+        c.bench_function(&format!("a write of one item, of {size}"), |b| {
+            b.iter(|| {
+                let (id, done) = next.next().unwrap();
+                let value = if done { "done" } else { "todo" };
+                items
+                    .update(id, &Change::new().set("status", value))
+                    .unwrap();
+            });
+        });
+        // The database's record names every item a deletion set aside, restored or not
+        db.delete().unwrap();
+        c.bench_function(&format!("a read of one item, of {size} deleted"), |b| {
+            b.iter(|| black_box(items.show(&one).unwrap().count()));
+        });
+        db.restore().unwrap();
+        c.bench_function(
+            &format!("a read of one item, of {size} deleted and restored"),
+            |b| {
+                b.iter(|| black_box(items.show(&one).unwrap().count()));
+            },
+        );
+    }
+}
+
+criterion_group!(benches, queries, writes, events, calls);
 criterion_main!(benches);

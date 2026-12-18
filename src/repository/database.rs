@@ -243,14 +243,17 @@ impl LoroSqliteDatabase {
     fn sync_due_with(&self, immediate: bool, message: Option<&str>) -> Result<Option<SyncReport>> {
         let mut store = self.store.borrow_mut();
         let settings = self.settle(&mut store)?;
-        store.sync_due_through(&settings.policy, immediate, |store| {
-            if self.no_remote.get() || settings.sync == SyncMode::Manual {
-                return Ok(None);
-            }
-            let transport = self.origin.transport(&self.name, store.author(), message)?;
-            self.no_remote.set(transport.is_err());
-            Ok(transport.ok())
-        })
+        // Nothing to sync with, or synced only when asked: the schedule isn't read at all
+        let syncs = !self.no_remote.get() && settings.sync != SyncMode::Manual;
+        store.sync_due_through(
+            &settings.policy,
+            immediate,
+            syncs.then_some(|store: &Store| {
+                let transport = self.origin.transport(&self.name, store.author(), message)?;
+                self.no_remote.set(transport.is_err());
+                Ok(transport.ok())
+            }),
+        )
     }
 
     /// The database's settings, its writes from now on recording as much of its author as they say.

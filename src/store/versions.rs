@@ -16,11 +16,15 @@ const PREFIX: &str = "schema:";
 
 /// The chain the database's record holds.
 pub(crate) fn stored(conn: &Connection) -> Result<SchemaChain> {
-    let Some(doc) = db::load_set_aside(conn, ItemId::DATABASE)? else {
-        return Ok(SchemaChain::default());
-    };
-    let Ok(record) = crate::Item::read(ItemId::DATABASE, &doc) else {
-        return Ok(SchemaChain::default());
+    Ok(db::load_set_aside(conn, ItemId::DATABASE)?
+        .map(|doc| chain_of(&doc))
+        .unwrap_or_default())
+}
+
+/// The chain the record `doc` holds. It came from a replica, maybe another's: a record that doesn't read holds none.
+pub(crate) fn chain_of(doc: &loro::LoroDoc) -> SchemaChain {
+    let Ok(record) = crate::Item::read(ItemId::DATABASE, doc) else {
+        return SchemaChain::default();
     };
     let versions: Vec<(&str, &str)> = record
         .fields()
@@ -31,7 +35,7 @@ pub(crate) fn stored(conn: &Connection) -> Result<SchemaChain> {
             _ => None,
         })
         .collect();
-    Ok(SchemaChain::of(versions))
+    SchemaChain::of(versions)
 }
 
 impl super::Store {
@@ -87,8 +91,12 @@ pub(crate) struct SettledSchema {
 ///   are the missing ones.
 ///
 /// Either way, the schema learns what every field the chain drops reads as for an older version.
-pub(crate) fn settle(conn: &Connection, mut schema: Schema) -> Result<SettledSchema> {
-    let chain = stored(conn)?;
+pub(crate) fn settle(conn: &Connection, schema: Schema) -> Result<SettledSchema> {
+    settle_on(&stored(conn)?, schema)
+}
+
+/// [`settle`] against `chain`, decoded already.
+pub(crate) fn settle_on(chain: &SchemaChain, mut schema: Schema) -> Result<SettledSchema> {
     let declared = schema.entries()?.to_vec();
     let mut missing = Vec::new();
     if let Some(version) = schema.pinned().cloned() {

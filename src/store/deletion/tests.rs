@@ -304,11 +304,72 @@ fn an_item_a_deletion_in_force_names_is_set_aside_again_wherever_it_turns_up() {
     let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
     super::bring_back(&tx, &store.schema, &[item], ChangeSource::Write, 0).unwrap();
     tx.commit().unwrap();
-    assert!(super::due(&store.conn).unwrap());
+    assert!(due(&store));
     store.reconcile(ChangeSource::Write).unwrap();
     assert_eq!(visible(&store), BTreeSet::new());
     assert_eq!(set_aside_count(&store), 1);
-    assert!(!super::due(&store.conn).unwrap());
+    assert!(!due(&store));
+}
+
+/// Writes to the record by hand, in its own transaction.
+fn write_record(store: &Store, edit: impl FnOnce(&loro::LoroMap) -> crate::Result<()>) {
+    let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
+    super::write_record(&tx, store.committer(), "by hand", edit).unwrap();
+    tx.commit().unwrap();
+}
+
+#[test]
+fn the_store_is_out_of_line_with_its_record_in_each_way_and_otherwise_not() {
+    let mut store = store();
+    assert!(!due(&store), "no record");
+    let (a, b) = (add(&mut store, "a"), add(&mut store, "b"));
+    assert!(!due(&store), "items, never deleted");
+    // A deletion in force this replica hasn't applied: as one a sync brings
+    let deletion = ItemId::generate().to_string();
+    write_record(&store, |fields| {
+        fields.insert(&format!("deletion:{deletion}"), 1_i64)?;
+        Ok(())
+    });
+    assert!(due(&store));
+    store.reconcile(ChangeSource::Write).unwrap();
+    assert!(
+        !due(&store),
+        "applied: the record names both, both set aside"
+    );
+    assert_eq!(set_aside_count(&store), 2);
+    // A deleted database holding an item written since, which no deletion names: in line
+    add(&mut store, "c");
+    assert!(!due(&store));
+    // An item it names held again (as no step of sidedb's leaves it): among no more held than named, each held item
+    // is looked for among the named; among more, each named one among the held
+    let held_again = |store: &mut Store| {
+        let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
+        super::bring_back(&tx, &store.schema, &[a], ChangeSource::Write, 0).unwrap();
+        tx.commit().unwrap();
+        assert!(due(store));
+        store.reconcile(ChangeSource::Write).unwrap();
+        assert!(!due(store));
+    };
+    held_again(&mut store);
+    for title in ["d", "e", "f"] {
+        add(&mut store, title);
+    }
+    held_again(&mut store);
+    // Restored: what it set aside is named by no deletion in force
+    assert_eq!(restore(&store), Some(2));
+    assert!(due(&store));
+    store.reconcile(ChangeSource::Write).unwrap();
+    assert!(!due(&store));
+    assert_eq!(visible(&store).len(), 6);
+    assert!(visible(&store).contains(&b));
+}
+
+/// Whether the store is out of line with its record, as it reads now.
+fn due(store: &Store) -> bool {
+    let record = crate::store::record::RecordCache::default()
+        .get(&store.conn)
+        .unwrap();
+    super::due(&store.conn, &record).unwrap()
 }
 
 #[test]

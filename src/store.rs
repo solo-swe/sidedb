@@ -13,6 +13,7 @@ mod index;
 mod memory_transport_tests;
 #[cfg(test)]
 mod merge_props;
+mod record;
 mod revert;
 mod settings;
 mod sync;
@@ -79,6 +80,10 @@ pub struct Store {
     /// Who its writes are by (SDB-39): [`Store::with_author`], or the clone's git user for
     /// [`Store::open_in_repository`].
     author: Option<Author>,
+    /// The database's record as last read (SDB-59).
+    record: record::RecordCache,
+    /// The record whose head the store last followed: the head is settled again only once the record changed.
+    followed: Option<Arc<record::DatabaseRecord>>,
 }
 
 /// Who writes a commit, and when: the store's peer, the time in seconds Loro keeps, and in milliseconds for the change
@@ -185,7 +190,8 @@ impl Store {
         if self.read_only.is_some() {
             return Ok(());
         }
-        if !deletion::due(&self.conn)? {
+        let record = self.record.get(&self.conn)?;
+        if !deletion::due(&self.conn, &record)? {
             return Ok(());
         }
         let committer = self.committer();
@@ -203,13 +209,23 @@ impl Store {
         if !self.schema.is_stored() || self.read_only.is_some() {
             return Ok(());
         }
-        // Read without the write lock first: the head seldom moves
-        let settled = versions::settle(&self.conn, Schema::stored())?;
+        // Read without the write lock first: the head seldom moves, and the record it is in is decoded again only when
+        // it changed
+        let record = self.record.get(&self.conn)?;
+        if self
+            .followed
+            .as_ref()
+            .is_some_and(|followed| Arc::ptr_eq(followed, &record))
+        {
+            return Ok(());
+        }
+        let settled = versions::settle_on(&record.chain, Schema::stored())?;
         if settled.unreadable > 0 {
             self.read_only = Some(ReadOnlyCause::UnreadableSchema(settled.unreadable));
             return Ok(());
         }
         if settled.schema.version() == self.schema.version() {
+            self.followed = Some(record);
             return Ok(());
         }
         let schema = settled.schema;
@@ -226,6 +242,7 @@ impl Store {
         derive::refresh(&tx, &schema, &rebuilt)?;
         tx.commit()?;
         self.schema = schema;
+        self.followed = Some(record);
         Ok(())
     }
 
@@ -280,6 +297,8 @@ impl Store {
             remote: None,
             unpublished: settled.missing,
             author: None,
+            record: record::RecordCache::default(),
+            followed: None,
         };
         if store.read_only.is_none() {
             store.reconcile(ChangeSource::Write)?;
@@ -370,6 +389,8 @@ impl Store {
             remote: None,
             unpublished: Vec::new(),
             author: None,
+            record: record::RecordCache::default(),
+            followed: None,
         })
     }
 

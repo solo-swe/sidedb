@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use loro::{LoroDoc, LoroMap};
 use rusqlite::{Connection, Transaction};
 
+use super::record::DatabaseRecord;
 use super::{Committer, db, derive};
 use crate::changes::ChangeSource;
 use crate::item::{FIELDS, ITEM};
@@ -50,7 +51,7 @@ impl DeletionRecord {
     }
 
     /// The record a document holds. It came from a replica, maybe another's: a field that doesn't read is left out.
-    fn of(doc: &LoroDoc) -> Self {
+    pub(crate) fn of(doc: &LoroDoc) -> Self {
         let mut record = Self::default();
         let Ok(item) = Item::read(ItemId::DATABASE, doc) else {
             return record;
@@ -196,23 +197,42 @@ fn applied(conn: &Connection) -> Result<BTreeSet<String>> {
 }
 
 /// Whether the store is out of line with its record: a deletion in force it hasn't applied, an item a deletion in
-/// force set aside, or a set-aside item none does. Read without the write lock: most passes find nothing to do.
-pub(crate) fn due(conn: &Connection) -> Result<bool> {
-    let record = DeletionRecord::read(conn)?;
+/// force set aside, or a set-aside item none does, by the store's `record`. Read without the write lock: most passes
+/// find nothing to do. Every call makes it, so it reads only what the record names and what is set aside, never every
+/// item (SDB-59).
+pub(crate) fn due(conn: &Connection, record: &DatabaseRecord) -> Result<bool> {
     let applied = applied(conn)?;
-    if record.in_force().any(|(id, _)| !applied.contains(id)) {
-        return Ok(true);
-    }
-    let set_aside = record.set_aside();
-    if db::versions(conn)?
-        .iter()
-        .any(|(id, _)| set_aside.contains(id))
+    if record
+        .deletions
+        .in_force()
+        .any(|(id, _)| !applied.contains(id))
     {
         return Ok(true);
     }
-    Ok(db::set_aside_versions(conn)?
+    if holds_any(conn, &record.set_aside)? {
+        return Ok(true);
+    }
+    Ok(db::set_aside_ids(conn)?
         .iter()
-        .any(|(id, _)| *id != ItemId::DATABASE && !set_aside.contains(id)))
+        .any(|id| *id != ItemId::DATABASE && !record.set_aside.contains(id)))
+}
+
+/// Whether the store holds any of the items `ids` among its items, by the fewer of them and what it holds: a deleted
+/// database names many and holds none, one in use holds many and none is named.
+fn holds_any(conn: &Connection, ids: &BTreeSet<ItemId>) -> Result<bool> {
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let held = db::item_ids(conn, ids.len() + 1)?;
+    if held.len() <= ids.len() {
+        return Ok(held.iter().any(|id| ids.contains(id)));
+    }
+    for id in ids {
+        if db::holds(conn, *id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Brings the store in line with its record: for each deletion in force it hasn't applied, the record names every item

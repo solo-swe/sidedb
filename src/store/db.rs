@@ -296,6 +296,44 @@ pub(crate) fn set_aside_versions(conn: &Connection) -> Result<Vec<(ItemId, Versi
     versions_in(conn, "SELECT id, version FROM set_aside ORDER BY id")
 }
 
+/// Every set-aside document's ID, in order, without its version.
+pub(crate) fn set_aside_ids(conn: &Connection) -> Result<Vec<ItemId>> {
+    ids_in(conn, "SELECT id FROM set_aside ORDER BY id", [])
+}
+
+/// The IDs a query lists, in its order; one that doesn't parse is left out.
+fn ids_in(conn: &Connection, query: &str, params: impl rusqlite::Params) -> Result<Vec<ItemId>> {
+    let mut stmt = conn.prepare_cached(query)?;
+    let ids = stmt.query_map(params, |row| row.get::<_, String>(0))?;
+    let mut parsed = Vec::new();
+    for id in ids {
+        if let Ok(id) = id?.parse() {
+            parsed.push(id);
+        }
+    }
+    Ok(parsed)
+}
+
+/// The set-aside document `id`'s version as kept, encoded; `None` when there's none.
+pub(crate) fn set_aside_version(conn: &Connection, id: ItemId) -> Result<Option<Vec<u8>>> {
+    let mut stmt = conn.prepare_cached("SELECT version FROM set_aside WHERE id = ?1")?;
+    Ok(stmt
+        .query_row([id.to_string()], |row| row.get(0))
+        .optional()?)
+}
+
+/// The IDs of the items it holds, at most `limit` of them, in no order.
+pub(crate) fn item_ids(conn: &Connection, limit: usize) -> Result<Vec<ItemId>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    ids_in(conn, "SELECT id FROM items LIMIT ?1", [limit])
+}
+
+/// Whether the store holds the item `id` among its items.
+pub(crate) fn holds(conn: &Connection, id: ItemId) -> Result<bool> {
+    let mut stmt = conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM items WHERE id = ?1)")?;
+    Ok(stmt.query_row([id.to_string()], |row| row.get(0))?)
+}
+
 /// The set-aside document `id`, `None` when there's none.
 pub(crate) fn load_set_aside(conn: &Connection, id: ItemId) -> Result<Option<LoroDoc>> {
     let Some(snapshot) = conn
@@ -652,10 +690,14 @@ pub(crate) fn conflicts_after(
     Ok(found)
 }
 
-/// Sources of a store's own commits, which a sync pushes.
-const LOCAL_SOURCES: &str = "('write', 'migration', 'resolve')";
+/// The first write no sync has pushed, logged after `pushed_through`: read up the log from there, its first of the
+/// store's own commits (a write, a migration, a resolve: what a sync pushes) ends the read. A sync moves `pushed_through` to the log's end, so what follows it is the store's own writes, seldom
+/// anything else: a call never reads every write it holds (SDB-59).
+pub(crate) const PENDING_SINCE: &str =
+    "SELECT time FROM change_log WHERE seq > ?1 AND source IN ('write', 'migration', 'resolve')
+     ORDER BY seq LIMIT 1";
 
-/// The sync schedule as the file keeps it, with the oldest write no sync has pushed.
+/// The sync schedule as the file keeps it, with the time of the first write no sync has pushed.
 pub(crate) fn schedule(conn: &Connection) -> Result<Schedule> {
     let (last_attempt, attempts, failures, pushed_through): (Option<i64>, u32, u32, i64) = one(
         conn,
@@ -663,12 +705,10 @@ pub(crate) fn schedule(conn: &Connection) -> Result<Schedule> {
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
-    let pending_since = one(
-        conn,
-        &format!("SELECT min(time) FROM change_log WHERE seq > ?1 AND source IN {LOCAL_SOURCES}"),
-        [pushed_through],
-        |r| r.get(0),
-    )?;
+    let pending_since = conn
+        .prepare_cached(PENDING_SINCE)?
+        .query_row([pushed_through], |r| r.get(0))
+        .optional()?;
     Ok(Schedule {
         last_attempt,
         attempts,
