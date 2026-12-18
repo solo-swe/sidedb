@@ -5,6 +5,7 @@
 //! rename keeps. A conversion gives the field a new key and keeps the old one written too, so replicas on either
 //! version read the latest write; nothing is ever rewritten.
 
+mod aggregate;
 mod chain;
 mod lens;
 
@@ -13,12 +14,14 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) use chain::{KindDecl, SchemaChain, VersionEntry};
+pub use aggregate::Aggregate;
+pub(crate) use aggregate::{Combination, check_all as check_aggregates};
+pub(crate) use chain::{KindDecl, SchemaChain, VersionEntry, first_kinds};
 pub use chain::{MalformedVersionId, SchemaChange, SchemaDescription, SchemaVersion, VersionId};
 pub(crate) use lens::JsonScalar;
 pub use lens::{Lens, Mapping};
 
-use crate::expression::{self, Expression, KindRules};
+use crate::expression::{self, Expression, KindRules, PartRule};
 use crate::{Error, Item, ItemId, Result, Scalar, Value};
 
 /// The application's name for what an item is (atm: `task`, `review`): set when the item is created, never changed.
@@ -151,6 +154,8 @@ pub struct KindSchema {
     pub(crate) resolve: BTreeMap<String, String>,
     /// The events sidedb derives itself, by the event's kind.
     pub(crate) events: BTreeMap<String, EventRule>,
+    /// The aggregates over the items linking to its items (ADR-008), by name.
+    pub(crate) aggregates: BTreeMap<String, Aggregate>,
     /// The name its items record, which a rename keeps; `None` until a version resolves it.
     pub(crate) key: Option<Kind>,
 }
@@ -292,10 +297,21 @@ impl KindSchema {
         self
     }
 
-    /// Why one of its expressions is refused: the field's or event's name, and the reason.
+    /// A count or a sum, `name`, over the items linking to this kind's (ADR-008): kept in the index from each linking
+    /// item's part, read and queried like a derived field. Its name can't be a field's or a derived field's of the kind.
+    #[must_use]
+    pub fn aggregate(mut self, name: impl Into<String>, aggregate: Aggregate) -> Self {
+        self.aggregates.insert(name.into(), aggregate);
+        self
+    }
+
+    /// Why one of its expressions is refused: the field's, event's or aggregate's name, and the reason.
     pub(crate) fn check_expressions(&self) -> Result<(), (String, String)> {
         for (field, source) in &self.expressions {
             Expression::check(source).map_err(|reason| (field.clone(), reason))?;
+        }
+        for (name, aggregate) in &self.aggregates {
+            aggregate.check().map_err(|reason| (name.clone(), reason))?;
         }
         for (name, rule) in &self.events {
             rule.check().map_err(|reason| (name.clone(), reason))?;
@@ -313,9 +329,12 @@ impl KindSchema {
         Ok(())
     }
 
+    /// Whether the index holds `field` for the kind's items, from an expression or an aggregate, and the kind has no
+    /// field of the name.
     #[must_use]
     pub fn is_derived(&self, field: &str) -> bool {
-        self.expressions.contains_key(field) && !self.fields.contains_key(field)
+        (self.expressions.contains_key(field) || self.aggregates.contains_key(field))
+            && !self.fields.contains_key(field)
     }
 
     /// The derived fields, by name: those of `expressions` the kind doesn't also have as a field.
@@ -426,6 +445,9 @@ pub struct Schema {
     /// The rules at [`Schema::version`] (derived fields, events, and what settles a concurrent write), compiled, by kind
     /// name: kinds with none are left out.
     rules: BTreeMap<Kind, KindRules>,
+    /// The parts the items of each kind give to aggregates (ADR-008), compiled, by the linking kind's name: kinds that
+    /// give none are left out.
+    parts: BTreeMap<Kind, Vec<PartRule>>,
     /// Each kind's name by the name its items record.
     by_key: BTreeMap<Kind, Kind>,
     /// What a dropped field reads as for an older version, by the kind's and the field's physical names.
@@ -521,14 +543,28 @@ impl Schema {
         }
     }
 
-    /// Whether a store derives anything for its items: whether any kind has a derived field or an event.
+    /// Whether a store derives anything for its items: whether any kind has a derived field, an event or an aggregate.
     pub(crate) fn derives(&self) -> bool {
         self.rules.values().any(|rules| !rules.is_empty())
+            || self
+                .kinds
+                .values()
+                .any(|schema| !schema.aggregates.is_empty())
     }
 
     /// The expressions of the kind called `kind` here, compiled.
     pub(crate) fn rules(&self, kind: &Kind) -> Option<&KindRules> {
         self.rules.get(kind)
+    }
+
+    /// The parts an item of the kind called `kind` gives to aggregates (ADR-008); none for most kinds.
+    pub(crate) fn parts_of(&self, kind: &Kind) -> &[PartRule] {
+        self.parts.get(kind).map_or(&[], Vec::as_slice)
+    }
+
+    /// The aggregate `name` of the kind called `kind`.
+    pub(crate) fn aggregate(&self, kind: &Kind, name: &str) -> Option<&Aggregate> {
+        self.kinds.get(kind)?.aggregates.get(name)
     }
 
     /// Resolves the declared kinds and lenses into the versions they make, and the kinds at the last. Run after a kind
@@ -562,6 +598,11 @@ impl Schema {
                 reason,
             });
         }
+        if self.refused.is_none()
+            && let Err((kind, name, reason)) = aggregate::check_all(&kinds.kinds)
+        {
+            self.refused = Some(SchemaRefusal::Expression { kind, name, reason });
+        }
         for lens in &self.lenses {
             if self.refused.is_some() {
                 break;
@@ -576,7 +617,13 @@ impl Schema {
                 .check_expressions()
                 .and_then(|()| lens.apply(&kinds, next_id.as_str()))
             {
-                Ok(next) => kinds = next,
+                Ok(next) => {
+                    if let Err((kind, name, reason)) = aggregate::check_all(&next.kinds) {
+                        self.refused = Some(SchemaRefusal::Expression { kind, name, reason });
+                        break;
+                    }
+                    kinds = next;
+                }
                 Err((op, reason)) => {
                     // At the last version that applied: the open refuses it all the same
                     self.refused = Some(SchemaRefusal::Lens {
@@ -605,6 +652,7 @@ impl Schema {
             .map(|(name, schema)| (name.clone(), KindRules::compile(schema)))
             .filter(|(_, rules)| !rules.is_empty() || rules.settles())
             .collect();
+        self.parts = PartRule::compile_all(&kinds);
         self.kinds = kinds;
         self.version = id;
     }
@@ -688,7 +736,8 @@ impl Schema {
             let marked = [("i", &schema.indexed), ("s", &schema.searched)]
                 .into_iter()
                 .flat_map(|(mark, fields)| fields.iter().map(move |f| (mark, f.as_str())))
-                .chain(schema.expressions.keys().map(|f| ("d", f.as_str())));
+                .chain(schema.expressions.keys().map(|f| ("d", f.as_str())))
+                .chain(schema.aggregates.keys().map(|a| ("a", a.as_str())));
             for (mark, field) in marked {
                 let _ = write!(signature, ";{mark}{}:{field}", field.len());
             }

@@ -152,8 +152,8 @@ function of the data and must never conflict. There are three levels:
    indexes (by time, item, actor, kind, group) (atm: throughput, cycle times, burndown, the project and agent
    timelines). `Events::count` counts the events a query matches in time buckets; with `EventQuery::by_group` it
    counts every group's at once, so a sprint's counts and its burndown are one indexed query each. A count or a sum
-   over the items linking to an item, kept as a field of it, is an aggregate (decided in
-   [ADR-008](adr/ADR-008-aggregates-over-linking-items.md)). Measured on Linux
+   over the items linking to an item, kept as a field of it, is an aggregate
+   ([ADR-008](adr/ADR-008-aggregates-over-linking-items.md), below). Measured on Linux
    (`cargo bench --bench index`, "events"), 10,000 tasks in ten sprints, 5,000 of them done: one sprint's done a day,
    84 µs; every sprint's at once, 1.1 ms; one sprint's read whole and grouped by the caller, as before, 1.7 ms.
 
@@ -189,6 +189,17 @@ a normal change; one no rule settles comes out of the changes feed (`Update::Cla
   them, and every `Item` carries them as the index holds them (`"derived"`, a bool as 0 or 1).
 - Events are replaced whole for each item derived again. `Events::list` and `Events::count` (fixed-width buckets) read
   them.
+- **Aggregates (SDB-51, [ADR-008](adr/ADR-008-aggregates-over-linking-items.md)):** a kind's count or sum over the
+  items of one kind linking to its items by one relation (`KindSchema::aggregate`, `Aggregate::count`,
+  `Aggregate::sum`, `.when`; `"aggregates"` in a kind's JSON; `add_aggregate` and `drop_aggregate` in a lens). Each
+  linking item derived gives its parts, read from it alone, into the index's `aggregate_parts` table, replacing its
+  earlier ones (one per target, however many links; none when deleted). The totals of every target whose parts
+  changed, before or after, are summed again in SQL from the table's index and written into the field table, where
+  they read and query as derived fields; a target derived for itself has its totals too, 0 with no parts, and one
+  this replica doesn't have yet waits with its parts. The target is never derived again for an aggregate. An integer
+  sum too large for 64 bits is a double rather than a failed write. Measured (`cargo bench --bench index`, a sprint
+  of 2,000): a task's status change with five counts, 1.17 ms; with one count over `neighbors`, 28 ms; with nothing
+  kept, 0.92 ms.
 
 **Expressions in the schema (SDB-38, [ADR-005](adr/ADR-005-derived-fields-as-expressions-in-the-schema.md)):**
 - A kind's derived fields and events are [CEL](https://cel.dev) expressions the schema holds (`KindSchema::derived`,
@@ -1100,6 +1111,11 @@ on real git: a revert synced to a second replica that edited concurrently, both 
   (`sidedb: settle a concurrent write`), which anyone who can push can write: a write so marked is never settled
   against another so marked, so a forger gains only a clash that is reported instead of settled. Two replicas whose
   rules disagree settle once each at most, then report.
+- **Aggregates' expressions** (ADR-008, §2.5) are such expressions too, with the same checks and limits; each reads
+  `item`, the linking item, never `neighbors`, and `Schema::update` refuses one naming its kind, relation or name
+  wrongly. Each item gives at most one part per aggregate and per item it links to, so the parts table grows with the
+  links the index holds already. A sum's parts are whatever numbers the items hold: an integer sum past 64 bits is
+  summed again as a double rather than failing the write, so no item can make writes fail through an aggregate.
 - **Who wrote an item** (SDB-39, §2.1) is a claim, not a proof: the author is the name and email the writing replica's
   git configuration or application gave, nothing checks them, and anyone who can push can write any author, or a
   document's `created` and `updated` values or a commit's stamp line by hand. They are data, as item text is: a
@@ -1136,7 +1152,8 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     out `LoroSqliteDatabase`.
   - **The schema:** `SchemaChange::first().kind("task", KindSchema::new()...)` for a first schema, and
     `SchemaChange::new(Lens::new()...)` for a lens from the head (`SchemaChange::parent`, `SchemaChange::from_json`);
-    `KindSchema` (`derived`, `event`, `resolve`), `FieldType`, `Lens`, `Mapping`, `EventRule`, `VersionId`,
+    `KindSchema` (`derived`, `event`, `resolve`, `aggregate`), `FieldType`, `Lens`, `Mapping`, `EventRule`,
+    `Aggregate` (`count`, `sum`, `when`; ADR-008), `VersionId`,
     `SchemaVersion`, `SchemaDescription` (§2.3, §2.5, §2.6).
   - **Writes and reads:** `Change::new().set(..).set_text(..)` and the other operations, given to `Items::create` or
     `Items::update`; `Query`, `Order`, `Direction`, `Edge`; `Item`, `ItemId`, `Kind`, `Link`, `LinkId`, `Scalar`,

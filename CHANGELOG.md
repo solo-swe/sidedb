@@ -57,6 +57,11 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
   one group, and `EventQuery::by_group` makes `Events::count` count every group's events in time buckets at once.
 - **A clash names its revisions:** `ConcurrentWrite::our_revision` and `their_revision`, so the same clash found on two
   replicas reads as the same.
+- **Aggregates** ([ADR-008](docs/adr/ADR-008-aggregates-over-linking-items.md)): a count or a sum over the items
+  linking to an item, kept as a field of it (`KindSchema::aggregate`, `Aggregate::count`, `Aggregate::sum`,
+  `Aggregate::when`; `"aggregates"` in a kind's JSON; `add_aggregate` and `drop_aggregate` in a lens). Each linking
+  item's part is read from it alone and kept in the index, so a write reads no other item, and a change two replicas
+  made apart counts once. Read and queried as a derived field. The index is rebuilt once, for its new table.
 
 ### Changed
 - **A write derives again only what it can change** (SDB-43, SDB-44). A neighbor is derived again only when its kind's

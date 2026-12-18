@@ -1,6 +1,6 @@
 //! The schema's expressions: CEL, for the fields and events sidedb derives wherever it opens a database (ADR-005), and
-//! the rules that settle a concurrent write (ADR-006). Setting a schema checks each one ([`Expression::check`],
-//! [`Expression::check_resolve`]); every store
+//! the rules that settle a concurrent write (ADR-006), and aggregates' parts (ADR-008). Setting a schema checks each one
+//! ([`Expression::check`], [`Expression::check_resolve`], [`Expression::check_part`]); every store
 //! compiles them with the same limits, so none takes more than its share of the stack, and each evaluation is held to
 //! [`MAX_ITERATIONS`].
 
@@ -13,7 +13,10 @@ use cel::common::ast::{
 use cel::objects::{Key, Map};
 use cel::{Context, Env, ExecutionError, IdedExpr, RuntimeOptions, Value as Cel};
 
-use crate::{Author, DerivedData, Event, EventRule, Item, KindSchema, Neighbor, Scalar, Value};
+use crate::schema::Combination;
+use crate::{
+    Author, DerivedData, Event, EventRule, Item, Kind, KindSchema, Neighbor, Scalar, Value,
+};
 
 /// The most bytes an expression may have.
 pub(crate) const MAX_SOURCE_BYTES: usize = 4096;
@@ -77,6 +80,17 @@ impl Expression {
     pub(crate) fn check_resolve(source: &str) -> Result<(), String> {
         let input = Input::settling(Input::blank_item(), &[]);
         Self::check_against(source, &input, "a rule reads item and values")
+    }
+
+    /// As [`Expression::check`], for an aggregate's part (ADR-008): it reads `item`, the linking item, alone. One that
+    /// names `neighbors` anywhere is refused, reached or not.
+    pub(crate) fn check_part(source: &str) -> Result<(), String> {
+        let reads = "an aggregate's expression reads item, the linking item, alone";
+        let expression = Self::compile(source)?;
+        if expression.reads_neighbors() {
+            return Err(format!("neighbors isn't known: {reads}"));
+        }
+        Self::check_against(source, &Input::part(Input::blank_item()), reads)
     }
 
     /// Compiles `source`, and refuses a function CEL's standard library doesn't have and a name `input` doesn't have;
@@ -521,6 +535,13 @@ impl Input {
         Self { context }
     }
 
+    /// What an aggregate's part reads: `item`, the linking item, alone.
+    fn part(item: Cel) -> Self {
+        let mut context = Context::with_env(Arc::clone(&ENV));
+        context.add_variable_from_value("item", item);
+        Self { context }
+    }
+
     /// What a rule that settles a concurrent write reads: `item`, and `values`, the values written concurrently.
     fn settling(item: Cel, values: &[Scalar]) -> Self {
         let mut context = Context::with_env(Arc::clone(&ENV));
@@ -737,6 +758,82 @@ impl KindRules {
             }
         }
     }
+}
+
+/// What the items of one kind give to one aggregate of another (ADR-008), compiled.
+#[derive(Debug, Clone)]
+pub(crate) struct PartRule {
+    /// The kind that holds the aggregate.
+    pub(crate) target: Kind,
+    /// The aggregate's name.
+    pub(crate) aggregate: String,
+    /// The relation of the linking item's links that count.
+    pub(crate) rel: String,
+    when: Option<Expression>,
+    /// A sum's value; `None` for a count.
+    value: Option<Expression>,
+}
+
+impl PartRule {
+    /// Every kind's parts, by the linking kind's name. An aggregate whose expression doesn't compile (written past a
+    /// schema update's check) gives no parts.
+    pub(crate) fn compile_all(kinds: &BTreeMap<Kind, KindSchema>) -> BTreeMap<Kind, Vec<Self>> {
+        let mut parts: BTreeMap<Kind, Vec<Self>> = BTreeMap::new();
+        for (target, schema) in kinds {
+            for (name, aggregate) in &schema.aggregates {
+                let compile = |source: Option<&str>| match source {
+                    Some(source) => Expression::compile(source).ok().map(Some),
+                    None => Some(None),
+                };
+                let (Some(when), Some(value)) = (
+                    compile(aggregate.when_source()),
+                    compile(aggregate.value_source()),
+                ) else {
+                    continue;
+                };
+                parts
+                    .entry(Kind::from(aggregate.kind()))
+                    .or_default()
+                    .push(Self {
+                        target: target.clone(),
+                        aggregate: name.clone(),
+                        rel: aggregate.rel().to_owned(),
+                        when,
+                        value: value.filter(|_| aggregate.combination() == Combination::Sum),
+                    });
+            }
+        }
+        parts
+    }
+
+    /// The part `item` gives: 1 for a count, a sum's value when it's a number, when `when` holds (or there is none).
+    /// `None` when it gives none: `when` isn't true, or the value isn't a number. A deleted item gives none.
+    pub(crate) fn part(&self, item: &Item) -> Option<PartValue> {
+        if item.is_deleted() {
+            return None;
+        }
+        let input = Input::part(item_value(item));
+        if let Some(when) = &self.when
+            && !matches!(when.eval(&input), Ok(Cel::Bool(true)))
+        {
+            return None;
+        }
+        let Some(value) = &self.value else {
+            return Some(PartValue::Int(1));
+        };
+        match value.eval(&input).ok().and_then(scalar_of) {
+            Some(Scalar::Int(n)) => Some(PartValue::Int(n)),
+            Some(Scalar::Float(n)) => Some(PartValue::Float(n)),
+            _ => None,
+        }
+    }
+}
+
+/// A part an item gives to an aggregate: a number, as the index keeps it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum PartValue {
+    Int(i64),
+    Float(f64),
 }
 
 impl EventExpressions {

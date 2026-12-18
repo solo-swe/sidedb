@@ -10,8 +10,8 @@ use std::num::NonZeroU64;
 use criterion::{Criterion, criterion_group, criterion_main};
 use serde_json::{Value, json};
 use sidedb::{
-    Change, Direction, EventQuery, EventRule, FieldType, ItemId, Kind, KindSchema, Query, Scalar,
-    SchemaChange, Width,
+    Aggregate, Change, Direction, EventQuery, EventRule, FieldType, ItemId, Kind, KindSchema,
+    Query, Scalar, SchemaChange, Width,
 };
 use sidedb::{Database, Events, InMemoryRepository, Items, LoroSqliteDatabase, Repository};
 
@@ -111,12 +111,29 @@ fn queries(c: &mut Criterion) {
 
 const SPRINT_TASKS: usize = 2_000;
 
+/// What a sprint keeps of its tasks.
+#[derive(Clone, Copy)]
+enum SprintRules {
+    Nothing,
+    /// A derived field, by this expression.
+    Derived(&'static str),
+    /// Counts of its tasks by status, as aggregates (ADR-008).
+    Aggregates,
+}
+
 /// A sprint of 2,000 tasks, each linked to it unless `linked` is false, and its tasks. Each task derives whether it's
-/// done; the sprint derives `sprint_derives`, an expression, or nothing.
-fn sprint(linked: bool, sprint_derives: Option<&str>) -> (LoroSqliteDatabase, Vec<ItemId>) {
+/// done; the sprint keeps `rules`.
+fn sprint(linked: bool, rules: SprintRules) -> (LoroSqliteDatabase, Vec<ItemId>) {
     let mut sprint = KindSchema::new().field("name", FieldType::Scalar);
-    if let Some(expression) = sprint_derives {
-        sprint = sprint.derived("summary", expression);
+    match rules {
+        SprintRules::Nothing => {}
+        SprintRules::Derived(expression) => sprint = sprint.derived("summary", expression),
+        SprintRules::Aggregates => {
+            for status in ["todo", "in_progress", "in_review", "blocked", "done"] {
+                let when = format!("item.fields.status == '{status}'");
+                sprint = sprint.aggregate(status, Aggregate::count("task", "in").when(when));
+            }
+        }
     }
     let db = database(
         &SchemaChange::first()
@@ -150,33 +167,51 @@ fn sprint(linked: bool, sprint_derives: Option<&str>) -> (LoroSqliteDatabase, Ve
 }
 
 fn writes(c: &mut Criterion) {
-    let counts_done = "size(neighbors.filter(n, n.item.fields.status == 'done'))";
-    // (the case, whether the tasks are linked to the sprint, what the sprint derives, the field each write changes)
+    let counts_done =
+        SprintRules::Derived("size(neighbors.filter(n, n.item.fields.status == 'done'))");
+    // (the case, whether the tasks are linked to the sprint, what the sprint keeps, the field each write changes)
     let cases = [
-        ("no task linked to it", false, None, "status"),
-        ("the sprint derives nothing", true, None, "status"),
+        (
+            "no task linked to it",
+            false,
+            SprintRules::Nothing,
+            "status",
+        ),
+        (
+            "the sprint derives nothing",
+            true,
+            SprintRules::Nothing,
+            "status",
+        ),
         (
             "the sprint derives from itself",
             true,
-            Some("'Sprint ' + item.fields.name"),
+            SprintRules::Derived("'Sprint ' + item.fields.name"),
             "status",
         ),
         (
             "the sprint counts its done tasks",
             true,
-            Some(counts_done),
+            counts_done,
             "status",
         ),
         // The sprint doesn't read a task's title, so it isn't derived again (SDB-44)
         (
             "the sprint counts its done tasks",
             true,
-            Some(counts_done),
+            counts_done,
             "title",
         ),
+        // Five counts by status, each task's part kept in the index (ADR-008)
+        (
+            "the sprint keeps five counts as aggregates",
+            true,
+            SprintRules::Aggregates,
+            "status",
+        ),
     ];
-    for (name, linked, sprint_derives, field) in cases {
-        let (db, tasks) = sprint(linked, sprint_derives);
+    for (name, linked, rules, field) in cases {
+        let (db, tasks) = sprint(linked, rules);
         let items = db.items();
         // Each write to the next task in turn: one task written over and over would measure its growing history
         let mut next =

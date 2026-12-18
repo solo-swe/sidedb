@@ -101,13 +101,15 @@ With aggregates, the same write runs this, in its transaction:
    expressions run too, over the `Item` already read: one CEL evaluation each, a few microseconds.
 2. **Its parts are replaced:** the targets it had parts for are read from `aggregate_parts` (by item), its rows deleted,
    and its new parts inserted, for the targets its links name now. A handful of rows.
-3. **The totals of the targets whose parts changed are summed again,** in SQL, from an index on
-   `aggregate_parts (target, aggregate, item, value)`: `SELECT count(*), sum(value) ... WHERE target = ? AND aggregate = ?`.
-   SQLite reads the index's entries, one per part, without loading a document or building a Rust value per row.
+3. **The totals of the targets whose parts changed are summed again,** in SQL, from the table's key,
+   `(target, kind, aggregate, item)`, which holds each part's value beside it (`WITHOUT ROWID`):
+   `SELECT count(*)` or `sum(value) ... WHERE target = ? AND kind = ? AND aggregate = ?`. SQLite reads the key's
+   entries, one per part, without loading a document or building a Rust value per row. The target's kind is in the
+   key so that two kinds' aggregates of one name never share parts.
 4. **Each total is written into `field_index`,** as a derived field's value, one row per target and aggregate.
 
-The sprint is never read, nor are its other tasks. A rebuild runs step 1 and 2 for every item, then one
-`GROUP BY target, aggregate` over the table for every total at once.
+The sprint is never read, nor are its other tasks. A rebuild runs step 1 and 2 for every item, then sums each
+target's totals once.
 
 The parts table also makes a constant-cost total possible later: the part a write replaces is read from the table, so
 the difference applied (`total += new - old`) is exact, unlike a difference computed from a document's earlier state
@@ -115,19 +117,20 @@ the difference applied (`total += new - old`) is exact, unlike a difference comp
 
 ### What it costs
 
-Measured today on Linux (`cargo bench --bench index`, a sprint of 2,000 tasks, this machine, shared):
+Measured on Linux (`cargo bench --bench index`, a sprint of 2,000 tasks, one shared machine; two runs, before and
+after SDB-51 built it):
 
-| A task's status change, in a sprint of 2,000 | Today |
-|---|---|
-| The sprint derives nothing | 0.86 ms |
-| The sprint counts its done tasks over `neighbors` | 21 ms |
+| A task's status change, in a sprint of 2,000 | Before | After |
+|---|---|---|
+| The sprint derives nothing | 0.86 ms | 0.92 ms |
+| The sprint counts its done tasks over `neighbors` | 21 ms | 28 ms |
+| The sprint keeps five counts by status, as aggregates | | **1.17 ms** |
 
 The first line is the floor: the task's own write, its index rows and its own derivation, which aggregates keep. What
-aggregates add to it is steps 1 to 4: a part expression, a few row writes, and an indexed sum over the sprint's 2,000
-parts. That sum hasn't been measured yet; SQLite sums index entries in well under a microsecond each, so it should be
-tens to a few hundred microseconds. **Expected: about 1 ms a status change, from 21 ms here, about 20 times less; in
-atm's spike's setup, from 175 ms to a few.** SDB-51 adds the case to the benchmark, with a target of 1.5 ms, and the
-ADR is corrected if it misses.
+five aggregates add to it, steps 1 to 4 (five part expressions, a few row writes, five indexed sums over the sprint's
+2,000 parts), is about 0.25 ms. **A status change costs about 24 times less than one count over `neighbors`**, within
+the 1.5 ms SDB-51 aimed at; in atm's spike's setup, 175 ms would be a few. The two runs differ by the machine's load,
+not by a change: the two runs of today's cases moved together.
 
 How each cost grows:
 - **A write, today:** with the number of the target's linking items, in documents loaded (O(n) decodes).
@@ -136,7 +139,7 @@ How each cost grows:
 - **A read:** the same as a derived field, one row of `field_index`, in both.
 - **Storage:** one row per linking item, target and aggregate: atm's 2,000 tasks with four counts each are 8,000 rows,
   a few hundred KiB.
-- **A rebuild:** each item's parts as it's derived, then one grouped sum for every total.
+- **A rebuild:** each item's parts as it's derived, then each target's totals summed once.
 
 ### Which aggregates, and adding one
 
@@ -180,17 +183,19 @@ no use case needs it yet, and the fixed list covers the ones known.
 ## Consequences
 
 - atm reads a sprint's counts as fields, filters sprints by them, and a status change under a sprint of 2,000 tasks
-  costs the task's own derivation plus an indexed sum (*What it costs*). SDB-51 builds it, with that case in the
-  benchmark (target: 1.5 ms) and tests that check every aggregate against a rebuild after random writes and merges, as
-  the merge's property tests do.
+  costs the task's own derivation plus an indexed sum (*What it costs*). SDB-51 built it, with that case in the
+  benchmark and tests that check every aggregate against a rebuild after random writes and merges, as the merge's
+  property tests do.
 - `count` and `sum` first; `min`, `max` and `avg` are each a variant and an SQL function away (*Which aggregates*).
-- The index gains a table, `aggregate_parts (target, aggregate, item, value)`, and its format goes up: every index is
-  rebuilt once. The documents, and so the stored data, don't change.
+- The index gains a table, `aggregate_parts (target, kind, aggregate, item, value)`, and its format goes up: every
+  index is rebuilt once. The documents, and so the stored data, don't change.
+- A sum's parts come from remote data, and SQLite's integer `sum` fails on an overflow: an integer sum too large for
+  64 bits is summed again as a double (`total`), so no write fails for it.
 - The schema gains `aggregates` on a kind, in Rust (`KindSchema::aggregate`, `Aggregate`), in its JSON, and in a
   lens (`add_aggregate`, `drop_aggregate`). Like ADR-005's expressions, an aggregate names fields as its version has
   them: a lens that renames a field an aggregate reads changes the aggregate too.
 - §5: aggregates' expressions are checked where the schema is set, with ADR-005's limits, and evaluated with its
   iteration budget; the parts table holds at most one row per link the index already holds. No new source of data,
   and no check loosened.
-- The derived data guide gains a section on aggregates, with a recipe for a sprint's counts, when SDB-51 builds them;
-  until then it and the consistency guide's *Counting* point to this ADR.
+- The derived data guide has a section on aggregates, with a sprint's counts; the consistency guide's *Counting*
+  points to it.

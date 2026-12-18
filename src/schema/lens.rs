@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Conversion, EventRule, FieldSpec, KindSchema, VersionKinds};
+use super::aggregate::{self, AggregateRule, CountRule, SumRule};
+use super::{Aggregate, Conversion, EventRule, FieldSpec, KindSchema, VersionKinds};
 use crate::expression::Expression;
 use crate::{FieldType, Kind, Scalar, Value};
 
@@ -140,6 +141,19 @@ pub(crate) enum LensOp {
     DropEvent {
         kind: String,
         event: String,
+    },
+    /// An aggregate (ADR-008): a `count` or a `sum`, one of the two, as a kind's `aggregates` hold it.
+    AddAggregate {
+        kind: String,
+        aggregate: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<CountRule>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sum: Option<SumRule>,
+    },
+    DropAggregate {
+        kind: String,
+        aggregate: String,
     },
 }
 
@@ -348,6 +362,31 @@ impl Lens {
         })
     }
 
+    /// As [`KindSchema::aggregate`](crate::KindSchema::aggregate): to change an aggregate, drop it first in the same
+    /// lens.
+    #[must_use]
+    pub fn add_aggregate(self, kind: &str, name: &str, aggregate: Aggregate) -> Self {
+        let (count, sum) = match aggregate.0 {
+            AggregateRule::Count(count) => (Some(count), None),
+            AggregateRule::Sum(sum) => (None, Some(sum)),
+        };
+        self.with(LensOp::AddAggregate {
+            kind: kind.into(),
+            aggregate: name.into(),
+            count,
+            sum,
+        })
+    }
+
+    /// sidedb no longer keeps the aggregate; its totals and parts go from the index.
+    #[must_use]
+    pub fn drop_aggregate(self, kind: &str, name: &str) -> Self {
+        self.with(LensOp::DropAggregate {
+            kind: kind.into(),
+            aggregate: name.into(),
+        })
+    }
+
     /// The first of its expressions refused (ADR-005), by its operation's position, and why: checked where a schema is
     /// set, by a schema update, never when a database's versions are read.
     pub(crate) fn check_expressions(&self) -> Result<(), (usize, String)> {
@@ -372,6 +411,14 @@ impl Lens {
                 } => event_rule(when, time, subject.as_ref(), group.as_ref(), actor.as_ref())
                     .check()
                     .map_err(|reason| (at, format!("{event}: {reason}")))?,
+                LensOp::AddAggregate {
+                    aggregate,
+                    count,
+                    sum,
+                    ..
+                } => aggregate::from_parts(count.as_ref(), sum.as_ref())
+                    .and_then(|rule| rule.check())
+                    .map_err(|reason| (at, format!("{aggregate}: {reason}")))?,
                 _ => {}
             }
         }
@@ -478,15 +525,7 @@ impl VersionKinds {
 
     fn apply(&mut self, op: &LensOp, version: &str) -> Result<(), String> {
         match op {
-            LensOp::AddKind { kind } => {
-                if self.kinds.contains_key(&Kind::from(kind.as_str())) {
-                    return Err(format!("kind {kind} exists"));
-                }
-                let physical = self.fresh_kind(kind, version)?;
-                let mut schema = KindSchema::new();
-                schema.key = Some(physical);
-                self.kinds.insert(Kind::from(kind.as_str()), schema);
-            }
+            LensOp::AddKind { kind } => self.add_kind(kind, version)?,
             LensOp::DropKind { kind } => {
                 self.kind_mut(kind)?;
                 self.kinds.remove(&Kind::from(kind.as_str()));
@@ -511,16 +550,7 @@ impl VersionKinds {
                 forward,
                 backward,
             } => self.convert_field(kind, field, *ty, (forward, backward), version)?,
-            LensOp::AddLink { kind, rel, targets } => {
-                let schema = self.kind_mut(kind)?;
-                if schema.links.contains_key(rel) {
-                    return Err(format!("kind {kind} has a link relation {rel}"));
-                }
-                schema.links.insert(
-                    rel.clone(),
-                    targets.iter().map(|t| Kind::from(t.as_str())).collect(),
-                );
-            }
+            LensOp::AddLink { kind, rel, targets } => self.add_link(kind, rel, targets)?,
             LensOp::DropLink { kind, rel } => {
                 if self.kind_mut(kind)?.links.remove(rel).is_none() {
                     return Err(format!("kind {kind} has no link relation {rel}"));
@@ -575,6 +605,65 @@ impl VersionKinds {
                     return Err(format!("kind {kind} has no event {event}"));
                 }
             }
+            LensOp::AddAggregate {
+                kind,
+                aggregate,
+                count,
+                sum,
+            } => self.add_aggregate(kind, aggregate, count.as_ref(), sum.as_ref())?,
+            LensOp::DropAggregate { kind, aggregate } => self.drop_aggregate(kind, aggregate)?,
+        }
+        Ok(())
+    }
+
+    fn add_kind(&mut self, kind: &str, version: &str) -> Result<(), String> {
+        if self.kinds.contains_key(&Kind::from(kind)) {
+            return Err(format!("kind {kind} exists"));
+        }
+        let physical = self.fresh_kind(kind, version)?;
+        let mut schema = KindSchema::new();
+        schema.key = Some(physical);
+        self.kinds.insert(Kind::from(kind), schema);
+        Ok(())
+    }
+
+    fn add_link(
+        &mut self,
+        kind: &str,
+        rel: &str,
+        targets: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        let schema = self.kind_mut(kind)?;
+        if schema.links.contains_key(rel) {
+            return Err(format!("kind {kind} has a link relation {rel}"));
+        }
+        schema.links.insert(
+            rel.to_owned(),
+            targets.iter().map(|t| Kind::from(t.as_str())).collect(),
+        );
+        Ok(())
+    }
+
+    /// An `add_aggregate` (ADR-008): its `count` or its `sum`, one of the two.
+    fn add_aggregate(
+        &mut self,
+        kind: &str,
+        name: &str,
+        count: Option<&CountRule>,
+        sum: Option<&SumRule>,
+    ) -> Result<(), String> {
+        let rule = aggregate::from_parts(count, sum)?;
+        let schema = self.kind_mut(kind)?;
+        if schema.aggregates.contains_key(name) {
+            return Err(format!("kind {kind} has an aggregate {name}"));
+        }
+        schema.aggregates.insert(name.to_owned(), rule);
+        Ok(())
+    }
+
+    fn drop_aggregate(&mut self, kind: &str, name: &str) -> Result<(), String> {
+        if self.kind_mut(kind)?.aggregates.remove(name).is_none() {
+            return Err(format!("kind {kind} has no aggregate {name}"));
         }
         Ok(())
     }
@@ -620,12 +709,15 @@ impl VersionKinds {
             .remove(&from)
             .ok_or_else(|| format!("no kind {from}"))?;
         self.kinds.insert(to.clone(), schema);
-        // Links name their targets' kinds by name
+        // Links name their targets' kinds by name, and aggregates the kinds linking to theirs
         for schema in self.kinds.values_mut() {
             for targets in schema.links.values_mut() {
                 if targets.remove(&from) {
                     targets.insert(to.clone());
                 }
+            }
+            for aggregate in schema.aggregates.values_mut() {
+                aggregate.rename_kind(from.as_str(), to.as_str());
             }
         }
         Ok(())

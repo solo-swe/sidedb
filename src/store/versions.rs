@@ -7,7 +7,7 @@
 use rusqlite::{Connection, Transaction};
 
 use super::{Committer, db, deletion};
-use crate::schema::KindDecl;
+use crate::schema::{KindDecl, check_aggregates, first_kinds};
 use crate::schema::{Schema, SchemaChain, VersionEntry};
 use crate::{Error, ItemId, Result, Scalar, SchemaChange, Value, VersionId};
 
@@ -122,6 +122,11 @@ pub(crate) fn settle(conn: &Connection, mut schema: Schema) -> Result<SettledSch
     })
 }
 
+/// An aggregate a schema update refuses (ADR-008), by its kind's name, its own, and why.
+fn aggregate_refused((kind, name, reason): (String, String, String)) -> Error {
+    Error::ExpressionRefused { kind, name, reason }
+}
+
 /// Adds `change` to the database's chain, as one commit of `committer`'s; the version it names.
 pub(crate) fn set(
     tx: &Transaction<'_>,
@@ -156,6 +161,8 @@ pub(crate) fn set(
                     reason,
                 })?;
         }
+        check_aggregates(&first_kinds(&change.kinds.clone().unwrap_or_default()).kinds)
+            .map_err(aggregate_refused)?;
         publish(tx, committer, &[(id.clone(), entry)])?;
         return Ok(id);
     };
@@ -189,6 +196,7 @@ pub(crate) fn set(
             op,
             reason,
         })?;
+    check_aggregates(&to.kinds).map_err(aggregate_refused)?;
     if let Some(expected) = &change.kinds {
         let reached: std::collections::BTreeMap<String, KindDecl> = to
             .kinds

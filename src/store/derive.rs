@@ -7,6 +7,7 @@ use rusqlite::{Connection, Transaction};
 
 use super::{db, index};
 use crate::expression::KindRules;
+use crate::expression::PartValue;
 use crate::query::Direction;
 use crate::schema::Schema;
 use crate::{DerivedData, Item, ItemId, Kind, Neighbor, Result};
@@ -31,25 +32,66 @@ impl ChangedItems {
 }
 
 /// Derives again the items `changed` names, and the neighbors of those written that may derive differently, and
-/// writes what the expressions give into the index. Nothing when no kind has an expression.
+/// writes what the expressions give into the index; then the totals of the aggregates whose parts changed (ADR-008).
+/// Nothing when no kind has an expression or an aggregate.
 pub(crate) fn refresh(tx: &Transaction<'_>, schema: &Schema, changed: &ChangedItems) -> Result<()> {
     if !schema.derives() {
         return Ok(());
     }
+    let mut totals = BTreeSet::new();
     for id in targets(tx, schema, changed)? {
         let Some(item) = read(tx, schema, id)? else {
             continue;
         };
         let neighbors = match DeriveScope::of(schema, item.kind()) {
             // Nothing is derived for it, so nothing it had derived can change: the index was rebuilt with these rules
-            DeriveScope::Nothing => continue,
-            DeriveScope::Item => Vec::new(),
-            DeriveScope::Neighbors => neighbors(tx, schema, id)?,
+            DeriveScope::Nothing => None,
+            DeriveScope::Item => Some(Vec::new()),
+            DeriveScope::Neighbors => Some(neighbors(tx, schema, id)?),
         };
-        let derived = derive(schema, &item, &neighbors);
-        index::write_derived(tx, id, schema.get(item.kind()), &derived)?;
+        if let Some(neighbors) = neighbors {
+            let derived = derive(schema, &item, &neighbors);
+            index::write_derived(tx, id, schema.get(item.kind()), &derived)?;
+        }
+        if !schema.parts_of(item.kind()).is_empty() {
+            totals.extend(index::replace_parts(tx, id, &parts(schema, &item))?);
+        }
+        // Its own write took its totals from the index: they're written again, 0 with no parts
+        for name in schema
+            .get(item.kind())
+            .into_iter()
+            .flat_map(|k| k.aggregates.keys())
+        {
+            totals.insert((id, item.kind().clone(), name.clone()));
+        }
+    }
+    for (target, kind, name) in totals {
+        // A target this replica doesn't have, or one of another kind, has no total: its parts wait for it. The parts
+        // name only the schema's aggregates: an index built for another schema was rebuilt, parts and all
+        let here = index::kind_of(tx, target)?.as_ref() == Some(&kind);
+        if let Some(aggregate) = schema.aggregate(&kind, &name).filter(|_| here) {
+            index::write_total(tx, target, &kind, &name, aggregate.combination())?;
+        }
     }
     Ok(())
+}
+
+/// The parts `item` gives to aggregates (ADR-008): one per aggregate and target it links to by the aggregate's relation,
+/// however many links of it point there.
+fn parts(schema: &Schema, item: &Item) -> BTreeMap<index::PartKey, PartValue> {
+    let mut parts = BTreeMap::new();
+    for rule in schema.parts_of(item.kind()) {
+        let Some(value) = rule.part(item) else {
+            continue;
+        };
+        for (_, link) in item.links().filter(|(_, link)| link.rel == rule.rel) {
+            parts.insert(
+                (link.target, rule.target.clone(), rule.aggregate.clone()),
+                value,
+            );
+        }
+    }
+    parts
 }
 
 /// The items to derive again: those `changed` names, and the neighbors of those written whose expressions read what
@@ -162,6 +204,9 @@ fn derive(schema: &Schema, item: &Item, neighbors: &[Neighbor]) -> DerivedData {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod aggregate_tests;
 
 /// The item, read at `schema`'s version.
 fn read(conn: &Connection, schema: &Schema, id: ItemId) -> Result<Option<Item>> {

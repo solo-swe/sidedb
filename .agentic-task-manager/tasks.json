@@ -3975,7 +3975,7 @@
       "description": "From SDB-IN-5 (atm's ATM-1108 spike). atm wants each sprint's counts (to do, in progress, done, skipped) in the index: as cheap to read as a field, as cheap to keep as a write, and right on every replica. Today a count derived over `neighbors` re-derives over all of them on each write (175 ms under a sprint of 2,000), and counters the application keeps drift when two replicas change the same item apart.\n\nWrite the ADR (`docs/adr/ADR-007-...md`, extending ADR-005) with the maintainer, deciding:\n- **The declaration:** an aggregate on the target kind, `Aggregate::count(link, kind)` with a CEL `when` over the linking item, and `Aggregate::sum(link, kind, expression)`; in the schema's JSON too (ADR-004).\n- **How it is kept:** on each write and each import, a linking item's contribution before and after is compared and the difference applied, with no other neighbor loaded.\n- **Never synced as increments:** each replica computes it from its own merged items, so a change two replicas made apart counts once.\n- **Rebuilt from scratch** when its expression or the schema version changes, and checked against a rebuild in tests.\n- **Read and queried like a derived field:** `Store::derived`, indexed, `Query::eq(\"open\", 0)`.\n- How it fits SDB-43's narrower re-derivation (a write to a task needn't re-derive its sprint for an aggregate).\n\nThe ADR follows the existing ones' template; the design and the derived-data guide are updated in the same change.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [],
       "files": [
         "docs/design.md",
@@ -3983,7 +3983,7 @@
         "docs/adr/ADR-008-aggregates-over-linking-items.md"
       ],
       "created_at": "2026-12-17T20:11:33Z",
-      "updated_at": "2026-12-18T09:00:49Z",
+      "updated_at": "2026-12-18T09:02:40Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "with": "user",
@@ -4004,11 +4004,15 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "commit": "ecfa077001449e5b5ef27a5fe338ab9dbbe9886f",
+      "commit": "0099cb12e2d86e299de357e0ee86ebb2a6c6beca",
       "code_reviews": [
         {
           "id": "01a2884b-43f7-752e-9a34-cb8228c157ea",
           "ref": "CR-46"
+        },
+        {
+          "id": "01a28862-c3fa-76f8-9997-4daad69b12f9",
+          "ref": "CR-47"
         }
       ],
       "notes": [
@@ -4023,6 +4027,24 @@
           "kind": "note",
           "text": "Approved: in CR-46 (round 2)",
           "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-18T09:01:43Z",
+          "kind": "review",
+          "text": "CR-47: ADR-008 accepted: status, and the guides pointers",
+          "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-18T09:02:32Z",
+          "kind": "note",
+          "text": "Approved: in CR-47 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-18T09:02:40Z",
+          "kind": "outcome",
+          "text": "Approved in CR-46 and CR-47. ADR-008: aggregates (count, sum) on the linked kind, each linking item part kept in the index, the total summed from the parts in SQL and read as a derived field, never synced. The guide section moved to SDB-51.",
+          "by": "claude:dfa9ff76"
         }
       ],
       "reviews": [
@@ -4030,8 +4052,20 @@
           "from": "2026-12-18T08:36:03Z",
           "to": "2026-12-18T09:00:34Z",
           "outcome": "approved"
+        },
+        {
+          "from": "2026-12-18T09:01:43Z",
+          "to": "2026-12-18T09:02:32Z",
+          "outcome": "approved"
         }
-      ]
+      ],
+      "review_requested_at": "2026-12-18T09:01:43Z",
+      "completed_at": "2026-12-18T09:02:40Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a285a1-a608-751a-bdd8-f36ddf1009e7",
@@ -4042,10 +4076,10 @@
         "api",
         "perf"
       ],
-      "description": "From SDB-IN-5: implement what the aggregates ADR decides: `KindSchema::aggregate(name, Aggregate::count(...).when(...))` and `Aggregate::sum(...)`, in the schema's JSON, kept by delta on each write and import, read and queried like a derived field, rebuilt when the schema changes.\n\n## Tests\n- Unit, every case: count and sum; an item starting to link, stopping, moving between targets, matching `when` and no longer; deleted and restored; a malformed expression refused at `set_schema`; a rebuild on a new schema version equal to the kept value.\n- Property test: two replicas changing the same items apart, in any order, end with the same aggregates, equal to a rebuild from scratch.\n- Bench (`benches/index.rs`): a status change under a sprint of 2,000 with a count aggregate, against today's derived count.",
+      "description": "From SDB-IN-5: build what [ADR-008](docs/adr/ADR-008-aggregates-over-linking-items.md) decides.\n\n## Change\n- **Schema:** `KindSchema::aggregate(name, Aggregate::count(kind, rel).when(expr))` and `Aggregate::sum(kind, rel, value)`; in the schema's JSON (`\"aggregates\"`) and in a lens (`add_aggregate`, `drop_aggregate`). `Schema::update` refuses an aggregate whose expressions read `neighbors`, whose kind or relation is unknown, whose relation can't link that kind to the target, or whose name clashes with a field or a derived field; ADR-005's limits for each expression.\n- **Index:** a table `aggregate_parts (target, aggregate, item, value)` with an index on `(target, aggregate, item, value)`; the index format goes up by one.\n- **Derivation** (`store::derive`): an item of a contributing kind has its parts replaced whenever it's derived (one per target, however many links; none when deleted); each target whose parts changed (before or after) has its totals summed again in SQL and written into `field_index`; a target derived for itself gets its totals, 0 with no parts. A rebuild writes every part, then one grouped sum. A target is never derived again for an aggregate (SDB-43).\n- **Reading:** `Item::derived_field`, `\"derived\"` in JSON, `Query::eq`, as a derived field.\n- **Docs:** a section on aggregates in `docs/SideDBDerivedDataGuide.md`, with a recipe for a sprint's counts (its examples run by the guide's unit test); its *What isn't there* and the consistency guide's *Counting* then point to it instead of the ADR; design §2.5 and §6, CHANGELOG.\n\n## Tests\n- Unit, every case: count and sum (int parts, double parts, a non-number no part); `when` absent, true, false; an item starting to link, stopping, moving between targets, two links to one target counting once; deleted and restored; a target arriving after its linking items; a target with no parts at 0; each refusal at `Schema::update`; a rebuild equal to the kept totals.\n- Property test (`merge_props`): two replicas changing the same items apart, in any order, end with the same aggregates, equal to a rebuild.\n- Bench (`benches/index.rs`): a status change under a sprint of 2,000 with count aggregates, beside today's cases; target 1.5 ms (ADR-008's *What it costs*). Correct the ADR's figures with what it measures.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a285a1-a608-751a-bdd8-f36cfeabb603",
         "01a28592-6a23-7671-9cd8-30a27eba34c6"
@@ -4057,10 +4091,14 @@
         "src/store/index.rs",
         "src/expression.rs",
         "src/store/merge_props.rs",
-        "benches/index.rs"
+        "benches/index.rs",
+        "docs/SideDBDerivedDataGuide.md",
+        "docs/SideDBConsistencyGuide.md",
+        "docs/design.md",
+        "CHANGELOG.md"
       ],
       "created_at": "2026-12-17T20:11:33Z",
-      "updated_at": "2026-12-17T20:14:23Z",
+      "updated_at": "2026-12-18T09:03:27Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 51,
@@ -4073,7 +4111,13 @@
           "from": "2026-12-17T20:14:23Z"
         }
       ],
-      "sprint": "0.2"
+      "sprint": "0.2",
+      "started_at": "2026-12-18T09:03:27Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a285b5-e578-71f0-b283-8a11f6a4b75c",

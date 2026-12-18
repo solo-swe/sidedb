@@ -7,7 +7,9 @@ use proptest::prelude::*;
 
 use crate::schema::Schema;
 use crate::store::Store;
-use crate::{Change, Direction, FieldType, Item, ItemId, KindSchema, LinkId, Query, Scalar, Value};
+use crate::{
+    Aggregate, Change, Direction, FieldType, Item, ItemId, KindSchema, LinkId, Query, Scalar, Value,
+};
 
 const STATUSES: [&str; 3] = ["todo", "doing", "done"];
 
@@ -251,6 +253,135 @@ proptest! {
     fn a_revert_with_concurrent_edits_converges((before, at, after, whole) in revert_case()) {
         reverted_while_others_edit(&before, at, &after, whole)?;
     }
+
+    #[test]
+    fn aggregates_converge_and_equal_a_rebuild((edits, order) in aggregates_case()) {
+        aggregates_after_edits_apart(&edits, &order)?;
+    }
+}
+
+// Aggregates (ADR-008): two replicas share two sprints and three tasks, change the tasks apart (their status, points
+// and links, a delete, a restore), then exchange documents in any order. Both end with the same totals, and those are
+// what a store built from the documents alone sums: a change made on both sides counts once.
+
+fn aggregates_schema() -> Schema {
+    Schema::new()
+        .kind(
+            "task",
+            KindSchema::new()
+                .field("status", FieldType::Scalar)
+                .field("points", FieldType::Scalar)
+                .link("in", ["sprint"]),
+        )
+        .kind(
+            "sprint",
+            KindSchema::new()
+                .aggregate("tasks", Aggregate::count("task", "in"))
+                .aggregate(
+                    "done",
+                    Aggregate::count("task", "in")
+                        .when("has(item.fields.status) && item.fields.status == 'done'"),
+                )
+                .aggregate("points", Aggregate::sum("task", "in", "item.fields.points")),
+        )
+}
+
+/// One edit of a task: which task, and what
+#[derive(Debug, Clone)]
+enum TaskEdit {
+    Status(usize, usize),
+    Points(usize, i64),
+    Link(usize, usize),
+    /// Removes the task's n-th link, as the replica sees them, when it has one
+    Unlink(usize, usize),
+    Delete(usize),
+    Restore(usize),
+}
+
+fn task_edit() -> impl Strategy<Value = TaskEdit> {
+    prop_oneof![
+        (0..3_usize, 0..STATUSES.len()).prop_map(|(t, s)| TaskEdit::Status(t, s)),
+        (0..3_usize, -5..5_i64).prop_map(|(t, p)| TaskEdit::Points(t, p)),
+        (0..3_usize, 0..2_usize).prop_map(|(t, s)| TaskEdit::Link(t, s)),
+        (0..3_usize, 0..3_usize).prop_map(|(t, n)| TaskEdit::Unlink(t, n)),
+        (0..3_usize).prop_map(TaskEdit::Delete),
+        (0..3_usize).prop_map(TaskEdit::Restore),
+    ]
+}
+
+/// Each replica's edits, and the order the tasks' documents are exchanged in. Few edits each, for the unit suite's
+/// second: `cargo make proptest`'s 4,096 cases make up the variety
+fn aggregates_case() -> impl Strategy<Value = (Vec<Vec<TaskEdit>>, Vec<usize>)> {
+    (
+        prop::collection::vec(prop::collection::vec(task_edit(), 0..5), 2),
+        Just(vec![0, 1, 2]).prop_shuffle(),
+    )
+}
+
+/// Every item's derived fields, the sprints' totals among them
+fn aggregates_of(store: &Store) -> Vec<(ItemId, std::collections::BTreeMap<String, Scalar>)> {
+    store
+        .query(&Query::all().with_deleted())
+        .unwrap()
+        .into_iter()
+        .map(|id| (id, store.derived(id).unwrap()))
+        .collect()
+}
+
+fn aggregates_after_edits_apart(
+    edits: &[Vec<TaskEdit>],
+    order: &[usize],
+) -> Result<(), TestCaseError> {
+    let mut first = Store::in_memory(aggregates_schema()).unwrap();
+    let sprints = [(); 2].map(|()| first.put(Change::create("sprint")).unwrap());
+    let tasks = [(); 3].map(|()| {
+        first
+            .put(
+                Change::create("task")
+                    .set("points", 1)
+                    .link("in", sprints[0]),
+            )
+            .unwrap()
+    });
+    let mut second = Store::in_memory(aggregates_schema()).unwrap();
+    for id in sprints.iter().chain(&tasks) {
+        second.merge(*id, &first.snapshot(*id)).unwrap().unwrap();
+    }
+    let mut stores = [first, second];
+    for (store, edits) in stores.iter_mut().zip(edits) {
+        for edit in edits {
+            let change = match edit {
+                TaskEdit::Status(t, s) => Change::update(tasks[*t]).set("status", STATUSES[*s]),
+                TaskEdit::Points(t, p) => Change::update(tasks[*t]).set("points", *p),
+                TaskEdit::Link(t, s) => Change::update(tasks[*t]).link("in", sprints[*s]),
+                TaskEdit::Unlink(t, n) => {
+                    let item = store.get(tasks[*t]).unwrap().unwrap();
+                    let Some((link, _)) = item.links().nth(*n) else {
+                        continue;
+                    };
+                    Change::update(tasks[*t]).unlink(link)
+                }
+                TaskEdit::Delete(t) => Change::update(tasks[*t]).delete(),
+                TaskEdit::Restore(t) => Change::update(tasks[*t]).restore(),
+            };
+            store.put(change).unwrap();
+        }
+    }
+    for &t in order {
+        exchange(&mut stores, tasks[t]);
+    }
+    let kept = aggregates_of(&stores[0]);
+    prop_assert_eq!(&aggregates_of(&stores[1]), &kept);
+    // What a store built from the documents alone derives
+    let mut rebuilt = Store::in_memory(aggregates_schema()).unwrap();
+    for id in sprints.iter().chain(&tasks) {
+        rebuilt
+            .merge(*id, &stores[0].snapshot(*id))
+            .unwrap()
+            .unwrap();
+    }
+    prop_assert_eq!(&aggregates_of(&rebuilt), &kept);
+    Ok(())
 }
 
 // Going back in time (design §4.5): replicas edit and share an item; replica 0 sets it back to one of its commits

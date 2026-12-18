@@ -9,22 +9,23 @@
 //!   10,000 items like the spike's: 15.3 MB against 21.2 MB with FTS5's own copy, and a search as fast once its
 //!   segments are merged (0.34 ms), which a rebuild does. `search_rows` maps its rows to items and fields.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 
+use crate::expression::PartValue;
 use crate::query::{Condition, Direction, Edge, Order, Query, Write, WriteCondition};
-use crate::schema::Schema;
+use crate::schema::{Combination, Schema};
 use crate::{
     DerivedData, Event, EventQuery, Item, ItemId, Kind, KindSchema, Result, Scalar, Value,
 };
 
 /// The index's own format: a change to its tables or to what it stores bumps it, and every index is rebuilt.
 /// 5 added `item_index.version`; 6, who created each item and who last updated it, and when (SDB-39); 7, an event's
-/// group, and `what` renamed `subject` (SDB-47).
-const INDEX_FORMAT: u32 = 7;
+/// group, and `what` renamed `subject` (SDB-47); 8, aggregates' parts (ADR-008).
+const INDEX_FORMAT: u32 = 8;
 
 const TABLES: &str = "
     CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -79,9 +80,19 @@ const TABLES: &str = "
     CREATE INDEX events_kind ON events (kind, time);
     CREATE INDEX events_actor ON events (actor, time);
     CREATE INDEX events_group ON events (group_name, time);
+    CREATE TABLE aggregate_parts (
+        target TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        aggregate TEXT NOT NULL,
+        item TEXT NOT NULL REFERENCES items (id),
+        value ANY NOT NULL,
+        PRIMARY KEY (target, kind, aggregate, item)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX aggregate_parts_item ON aggregate_parts (item);
 ";
 
 const DROP: &str = "
+    DROP TABLE IF EXISTS aggregate_parts;
     DROP TABLE IF EXISTS events;
     DROP TABLE IF EXISTS search;
     DROP TABLE IF EXISTS search_rows;
@@ -234,14 +245,21 @@ pub(crate) fn write(
     Ok(former_targets)
 }
 
-/// Removes every row of the item, its derived fields and events included: for an item set aside (design §3.6).
+/// Removes every row of the item, its derived fields, events and aggregates' parts included: for an item set aside
+/// (design §3.6), which a deletion does to every item of the database at once.
 pub(crate) fn remove(tx: &Transaction<'_>, id: ItemId) -> Result<()> {
     let key = id.to_string();
     tx.execute(
         "DELETE FROM search WHERE rowid IN (SELECT row FROM search_rows WHERE item = ?1)",
         [&key],
     )?;
-    for table in ["search_rows", "link_index", "field_index", "events"] {
+    for table in [
+        "search_rows",
+        "link_index",
+        "field_index",
+        "events",
+        "aggregate_parts",
+    ] {
         tx.execute(&format!("DELETE FROM {table} WHERE item = ?1"), [&key])?;
     }
     tx.execute("DELETE FROM item_index WHERE id = ?1", [&key])?;
@@ -288,6 +306,93 @@ pub(crate) fn write_derived(
             event.group
         ])?;
     }
+    Ok(())
+}
+
+/// One part an item gives to an aggregate (ADR-008): the target, the target's kind, and the aggregate's name.
+pub(crate) type PartKey = (ItemId, Kind, String);
+
+/// Replaces the parts `id` gives to aggregates with `parts`, each with its value. Returns the aggregates whose parts
+/// changed, before or after: those it gave a part to and those it gives one to now.
+pub(crate) fn replace_parts(
+    tx: &Transaction<'_>,
+    id: ItemId,
+    parts: &BTreeMap<PartKey, PartValue>,
+) -> Result<BTreeSet<PartKey>> {
+    let key = id.to_string();
+    let mut changed: BTreeSet<PartKey> = parts.keys().cloned().collect();
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT target, kind, aggregate FROM aggregate_parts WHERE item = ?1",
+        )?;
+        let rows = stmt.query_map([&key], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (target, kind, aggregate) = row?;
+            if let Ok(target) = target.parse::<ItemId>() {
+                changed.insert((target, Kind::new(kind), aggregate));
+            }
+        }
+    }
+    tx.prepare_cached("DELETE FROM aggregate_parts WHERE item = ?1")?
+        .execute([&key])?;
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO aggregate_parts (target, kind, aggregate, item, value) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for ((target, kind, aggregate), value) in parts {
+        let value = match value {
+            PartValue::Float(f) => SqlValue::Real(*f),
+            PartValue::Int(i) => SqlValue::Integer(*i),
+        };
+        insert.execute(params![
+            target.to_string(),
+            kind.as_str(),
+            aggregate,
+            key,
+            value
+        ])?;
+    }
+    Ok(changed)
+}
+
+/// Sums the parts of the aggregate `name` of `target`, an item of `kind`, by `combination`, and writes the total as the
+/// target's derived field: a count is an integer; a sum an integer when every part is one and the sum fits, a double
+/// otherwise; 0 with no parts. The parts are summed in the index's order, the same on every replica.
+pub(crate) fn write_total(
+    tx: &Transaction<'_>,
+    target: ItemId,
+    kind: &Kind,
+    name: &str,
+    combination: Combination,
+) -> Result<()> {
+    let key = target.to_string();
+    let args = params![key, kind.as_str(), name];
+    let parts = "FROM aggregate_parts WHERE target = ?1 AND kind = ?2 AND aggregate = ?3";
+    let total = match combination {
+        Combination::Count => tx
+            .prepare_cached(&format!("SELECT count(*) {parts}"))?
+            .query_row(args, |r| r.get::<_, SqlValue>(0))?,
+        // SQLite's sum fails on an integer overflow: the parts come from remote data, so a write never fails for it,
+        // and the total is a double instead
+        Combination::Sum => match tx
+            .prepare_cached(&format!("SELECT coalesce(sum(value), 0) {parts}"))?
+            .query_row(args, |r| r.get::<_, SqlValue>(0))
+        {
+            Ok(total) => total,
+            Err(_) => tx
+                .prepare_cached(&format!("SELECT total(value) {parts}"))?
+                .query_row(args, |r| r.get::<_, SqlValue>(0))?,
+        },
+    };
+    tx.prepare_cached("DELETE FROM field_index WHERE item = ?1 AND field = ?2")?
+        .execute(params![key, name])?;
+    tx.prepare_cached("INSERT INTO field_index (item, field, value) VALUES (?1, ?2, ?3)")?
+        .execute(params![key, name, total])?;
     Ok(())
 }
 

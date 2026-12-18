@@ -734,7 +734,11 @@ fn every_schema_file_in_the_derived_data_guide_reads_and_its_lenses_apply_in_tur
         .skip(1)
         .map(|block| block.split("```").next().unwrap())
         .collect();
-    assert_eq!(blocks.len(), 4, "the first version and three lenses");
+    assert_eq!(
+        blocks.len(),
+        5,
+        "the first version, three lenses, and the aggregates' first version"
+    );
     // The kinds its lenses start from; each lens applies to the schema the ones before it made, as the guide tells them
     let mut schema = Schema::new().kind(
         "task",
@@ -752,11 +756,52 @@ fn every_schema_file_in_the_derived_data_guide_reads_and_its_lenses_apply_in_tur
             decl.check_expressions()
                 .unwrap_or_else(|e| panic!("{block}: {e:?}"));
         }
+        if let Some(kinds) = &change.kinds {
+            check_aggregates(&first_kinds(kinds).kinds)
+                .unwrap_or_else(|e| panic!("{block}: {e:?}"));
+        }
         if let Some(lens) = change.lens {
             lens.check_expressions()
                 .unwrap_or_else(|e| panic!("{block}: {e:?}"));
             schema = after(schema, lens).unwrap_or_else(|e| panic!("{block}: {e}"));
         }
+    }
+}
+
+#[test]
+fn the_aggregates_lens_lines_in_the_derived_data_guide_apply_to_its_schema() {
+    let guide = include_str!("../../docs/SideDBDerivedDataGuide.md");
+    let section = guide.split("## Aggregates").nth(1).unwrap();
+    let first = section
+        .split("```json\n")
+        .nth(1)
+        .unwrap()
+        .split("```")
+        .next()
+        .unwrap();
+    let ops: Vec<&str> = section
+        .split("```text\n")
+        .nth(1)
+        .unwrap()
+        .split("```")
+        .next()
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(ops.len(), 2, "add_aggregate, then drop_aggregate");
+    let kinds = SchemaChange::from_json(first).unwrap().kinds.unwrap();
+    let mut kinds = first_kinds(&kinds);
+    for op in ops {
+        let lens = SchemaChange::from_json(&format!(r#"{{"lens":[{op}]}}"#))
+            .unwrap()
+            .lens
+            .unwrap();
+        lens.check_expressions()
+            .unwrap_or_else(|e| panic!("{op}: {e:?}"));
+        kinds = lens
+            .apply(&kinds, "v")
+            .unwrap_or_else(|e| panic!("{op}: {e:?}"));
+        check_aggregates(&kinds.kinds).unwrap_or_else(|e| panic!("{op}: {e:?}"));
     }
 }
 

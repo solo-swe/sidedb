@@ -9,6 +9,7 @@ example of each. For the reasons behind it, see
 - [What derived data is](#what-derived-data-is)
 - [Defining it](#defining-it)
 - [Reading it](#reading-it)
+- [Aggregates](#aggregates)
 - [What an expression reads](#what-an-expression-reads)
 - [What it gives](#what-it-gives)
 - [The language](#the-language)
@@ -38,7 +39,8 @@ removed, a neighbor deleted or restored, or a field it reads by name (`n.item.fi
 and the like). A sprint that counts its tasks done isn't derived again when a task's title changes. An expression that
 reads when a neighbor was last written (`last_updated_at`, `last_updated_by`) sees every write to one, and one that
 uses a neighbor whole (compares it, iterates its fields, picks one by a computed name) sees any change. When a sprint
-is derived again it reads every task in it, so keep such fields on kinds with a modest number of links.
+is derived again it reads every task in it, so keep such fields on kinds with a modest number of links, and count or
+sum many linking items with an [aggregate](#aggregates) instead, which reads only the item written.
 
 Each is an expression in the schema, so it syncs with the database and every program that opens the database at that
 version derives it, not only the application that wrote the rule.
@@ -180,6 +182,79 @@ sidedb item list --kind task --eq open_subtasks=0 --json
 sidedb event list --kind completed --from 2026-12-01 --until 2026-12-08
 sidedb event count --kind completed --width 1d --by-group
 ```
+
+## Aggregates
+
+A count or a sum over the items that link to an item, kept as a field of it: a sprint's tasks done and open, its
+points ([ADR-008](adr/ADR-008-aggregates-over-linking-items.md)). A derived field over `neighbors` can count them too,
+but it reads every task each time one changes; an aggregate reads only the task written.
+
+**Its parts.** Each linking item gives a part, read from it alone: a count's part is 1 when `when` is true (or with
+no `when`), a sum's is `value` when that is a number and `when` holds. sidedb keeps every item's parts in the index,
+replaced at each write and merge of it, and sums the parts of the items linking to the sprint into its total. So a
+task's write reads no other task, and a change two replicas made apart counts once: each replica sums its own merged
+items, and nothing is synced as an increment.
+
+```rust
+use sidedb::{Aggregate, FieldType, KindSchema, SchemaChange};
+
+let done = "has(item.fields.status) && item.fields.status == 'done'";
+let schema = SchemaChange::first()
+    .kind(
+        "task",
+        KindSchema::new()
+            .field("status", FieldType::Scalar)
+            .field("points", FieldType::Scalar)
+            .link("in", ["sprint"]),
+    )
+    .kind(
+        "sprint",
+        KindSchema::new()
+            .field("name", FieldType::Scalar)
+            .aggregate("tasks", Aggregate::count("task", "in"))
+            .aggregate("done", Aggregate::count("task", "in").when(done))
+            .aggregate("open", Aggregate::count("task", "in").when(format!("!({done})")))
+            .aggregate("points", Aggregate::sum("task", "in", "item.fields.points")),
+    );
+```
+
+The same in JSON, a kind's `aggregates` by name, each a `count` or a `sum`:
+
+```json
+{"kinds": {
+  "task": {"fields": {"status": "scalar", "points": "scalar"}, "links": {"in": ["sprint"]}},
+  "sprint": {"fields": {"name": "scalar"}, "aggregates": {
+    "tasks": {"count": {"kind": "task", "rel": "in"}},
+    "done": {"count": {"kind": "task", "rel": "in", "when": "has(item.fields.status) && item.fields.status == 'done'"}},
+    "open": {"count": {"kind": "task", "rel": "in", "when": "!(has(item.fields.status) && item.fields.status == 'done')"}},
+    "points": {"sum": {"kind": "task", "rel": "in", "value": "item.fields.points"}}}}
+}}
+```
+
+In a lens, `add_aggregate` adds one, with its `count` or `sum` as above, and `drop_aggregate` takes it away; to change
+one, drop it and add it again in the same lens (`Lens::add_aggregate`, `Lens::drop_aggregate`):
+
+```text
+{"op": "add_aggregate", "kind": "sprint", "aggregate": "big", "count": {"kind": "task", "rel": "in", "when": "item.fields.points > 3"}}
+{"op": "drop_aggregate", "kind": "sprint", "aggregate": "big"}
+```
+
+**Reading it** is reading a derived field: `item.derived_field("open")`, `"derived"` in the item's JSON, and
+`Query::kind("sprint").eq("open", 0)` for the finished sprints (`sidedb item list --kind sprint --eq open=0`).
+
+- **A count** is an integer. **A sum** is an integer when every part is one, a double otherwise (an integer sum too
+  large for 64 bits is a double too). A sprint with no tasks has 0.
+- **What counts:** items of the aggregate's kind that link to the item by its relation, not deleted. A task linked to
+  one sprint twice (two replicas linking it apart leave two links) counts once. Links the sprint makes don't count.
+- **A sprint arriving after its tasks** (a sync brought the tasks first) has their totals as soon as it's here.
+- **Its expressions read `item`, the linking item, alone:** an aggregate whose `when` or `value` names `neighbors`
+  is refused, as is one whose kind or relation the schema doesn't have, whose relation can't link to the item's kind,
+  or whose name is a field's or a derived field's of the kind. A lens that drops the kind or the relation an
+  aggregate counts is refused too: drop the aggregate in it first.
+- **A kind renamed** carries its aggregates' kind with it; **a field renamed** doesn't rewrite an aggregate's
+  expressions, as with a derived field.
+- `count` and `sum` are all there is. An average is a sum and a count; a share done, two counts.
+- A derived field can't read an aggregate.
 
 ## What an expression reads
 
@@ -436,10 +511,9 @@ is set:
 Some things have no function at all:
 - **No sum, minimum or maximum over a list,** and no sort: `neighbors` can be counted, filtered and tested, not added
   up. A count over linked items is `size(neighbors.filter(...))`, which reads every neighbor when it's derived again.
-  A sum, or a count kept without reading the neighbors, is an aggregate, decided in
-  [ADR-008](adr/ADR-008-aggregates-over-linking-items.md) and not built yet. Not a counter the application moves in
-  its writes: two replicas changing one item apart both move it, and it counts the change twice (the
-  [consistency guide](SideDBConsistencyGuide.md#counting)).
+  A sum over the items linking to an item, or a count kept without reading them, is an
+  [aggregate](#aggregates). Not a counter the application moves in its writes: two replicas changing one item apart
+  both move it, and it counts the change twice (the [consistency guide](SideDBConsistencyGuide.md#counting)).
 - **No reading past one link.** A neighbor's neighbors aren't there. To use them, derive a field on the neighbor; but
   an expression reads its neighbors' fields, not their derived fields.
 

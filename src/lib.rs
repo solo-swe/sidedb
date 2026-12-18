@@ -199,8 +199,8 @@ pub use repository::{
     SyncOptions, Update,
 };
 pub use schema::{
-    EventRule, FieldType, Kind, KindSchema, Lens, MalformedVersionId, Mapping, SchemaChange,
-    SchemaDescription, SchemaVersion, VersionId,
+    Aggregate, EventRule, FieldType, Kind, KindSchema, Lens, MalformedVersionId, Mapping,
+    SchemaChange, SchemaDescription, SchemaVersion, VersionId,
 };
 pub use settings::{AuthorMode, Settings, SyncMode};
 pub use store::{DatabaseSummary, RevertReport, SyncSchedule};

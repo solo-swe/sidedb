@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use super::{EventRule, FieldSpec, KindSchema, Lens, VersionKinds};
+use super::{Aggregate, EventRule, FieldSpec, KindSchema, Lens, VersionKinds};
 use crate::{Error, FieldType, Kind, Result};
 
 /// The most bytes one version's JSON may have, in a database's record or a schema file: data from a remote is capped
@@ -103,6 +103,9 @@ pub(crate) struct KindDecl {
     /// The rules that settle a concurrent write, by field, each a CEL expression (ADR-006).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     resolve: BTreeMap<String, String>,
+    /// The aggregates over the items linking to its items (ADR-008), by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    aggregates: BTreeMap<String, Aggregate>,
 }
 
 impl KindDecl {
@@ -128,6 +131,7 @@ impl KindDecl {
             derive: schema.expressions.clone(),
             events: schema.events.clone(),
             resolve: schema.resolve.clone(),
+            aggregates: schema.aggregates.clone(),
         }
     }
 
@@ -166,6 +170,7 @@ impl KindDecl {
         schema.expressions.clone_from(&self.derive);
         schema.events.clone_from(&self.events);
         schema.resolve.clone_from(&self.resolve);
+        schema.aggregates.clone_from(&self.aggregates);
         schema
     }
 }
