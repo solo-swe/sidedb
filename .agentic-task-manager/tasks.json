@@ -5,7 +5,7 @@
     "description": "A local-first item store synced with Loro CRDTs over git refs",
     "key": "SDB",
     "format": 2,
-    "next_number": 61,
+    "next_number": 62,
     "id": "820732ab",
     "repository": "https://github.com/solo-swe/sidedb",
     "sprints": [
@@ -123,6 +123,13 @@
             "01a2888d-b6da-75a1-8241-cb9348ca6eee"
           ]
         }
+      },
+      {
+        "id": "bugfix 0.2",
+        "state": "planned",
+        "goal": "A database call costs the same whatever its size: no per-call scan, and queries answered with IDs or a count",
+        "release": "0.2.1",
+        "due": "2026-12-19"
       }
     ],
     "workflow": {
@@ -132,6 +139,11 @@
       {
         "id": "0.2",
         "state": "planned"
+      },
+      {
+        "id": "0.2.1",
+        "state": "planned",
+        "target": "2026-12-19"
       }
     ]
   },
@@ -4658,13 +4670,20 @@
         "CHANGELOG.md"
       ],
       "created_at": "2026-12-18T19:10:04Z",
-      "updated_at": "2026-12-18T19:10:04Z",
+      "updated_at": "2026-12-18T19:12:03Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 59,
       "from": [
         "IN-9"
-      ]
+      ],
+      "sprint_history": [
+        {
+          "sprint": "bugfix 0.2",
+          "from": "2026-12-18T19:12:03Z"
+        }
+      ],
+      "sprint": "bugfix 0.2"
     },
     {
       "id": "01a28a8f-b97d-737c-9b24-3a5006fc54d8",
@@ -4675,7 +4694,7 @@
         "performance",
         "api"
       ],
-      "description": "`Items::list` loads and decodes every item a query matches, so counting or collecting a set costs a load per match: a query matching 2,000 of 10,000 tasks takes about 58 ms, matching all 10,000 about 200 ms (0.1, which returned IDs: 1.4 ms). An application needs the set or the number without the items: a filter's count, the tasks in a sprint, whether anything depends on one.\n\n## Change\n- `Items::ids(&Query) -> Result<Vec<ItemId>>` and `Items::count(&Query) -> Result<usize>`, answered from the index (`src/store/index.rs` already finds the IDs) without loading items, with exactly `list`'s matches: deleted items, limit, order.\n- The CLI's matching forms, so the API and the CLI keep one shape.\n- The query guide and the CHANGELOG.\n\n## Tests\nUnit tests for both against `list`'s results: no match, one, many; a limit; deleted items; every query form. The CLI's forms.",
+      "description": "`Items::list` loads and decodes every item a query matches, so counting or collecting a set costs a load per match: a query matching 2,000 of 10,000 tasks takes about 58 ms, matching all 10,000 about 200 ms (0.1, which returned IDs: 1.4 ms). An application needs the set or the number without the items: a filter's count, the tasks in a sprint, whether anything depends on one.\n\n## Change\n- `Items::ids(&Query) -> Result<Vec<ItemId>>` and `Items::count(&Query) -> Result<usize>`, answered from the index (`src/store/index.rs` already finds the IDs) without loading items, with exactly `list`'s matches: deleted items, limit, order.\n- **Provided methods** on the trait (a default body through `list`), overridden by the database with the index-only path: this ships in 0.2.1, a patch release, so an application implementing `Items` must not break.\n- The CLI's matching forms, so the API and the CLI keep one shape.\n- The query guide and the CHANGELOG.\n\n## Tests\nUnit tests for both against `list`'s results: no match, one, many; a limit; deleted items; every query form. The default bodies too. The CLI's forms.\n",
       "requirements": [],
       "use_cases": [],
       "status": "todo",
@@ -4687,13 +4706,53 @@
         "CHANGELOG.md"
       ],
       "created_at": "2026-12-18T19:10:04Z",
-      "updated_at": "2026-12-18T19:10:04Z",
+      "updated_at": "2026-12-18T19:12:23Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 60,
       "from": [
         "IN-8"
-      ]
+      ],
+      "sprint_history": [
+        {
+          "sprint": "bugfix 0.2",
+          "from": "2026-12-18T19:12:03Z"
+        }
+      ],
+      "sprint": "bugfix 0.2"
+    },
+    {
+      "id": "01a28a91-bd41-709b-93d3-3f617bc9ff35",
+      "name": "Release 0.2.1 on crates.io",
+      "type": "infra",
+      "priority": "P1",
+      "description": "Release sidedb and sidedb-cli 0.2.1 as [RELEASING.md](RELEASING.md) says. A patch release: nothing in it may break 0.2.0's API or data (new trait methods are provided ones).\n\n## Steps\n1. Bump `[workspace.package]` in `Cargo.toml` and the `sidedb` dependency in `crates/sidedb-cli/Cargo.toml` to 0.2.1, and the lock files. `CHANGELOG.md`'s *Unreleased* section becomes *0.2.1* with today's date.\n2. `cargo make check` and `cargo publish --workspace --dry-run`. Commit.\n3. Push `main`, on the maintainer's approval (check first that no commit mentions an AI session). Wait for CI on Linux, macOS and Windows.\n4. Tag `v0.2.1` on `main` and push the tag, on the maintainer's approval.\n5. The maintainer approves the `release` deployment in GitHub. Never approved by an agent.\n6. Check both crates are on crates.io at 0.2.1.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a28a8f-b97d-737c-9b24-3a4f0bbc3335",
+        "01a28a8f-b97d-737c-9b24-3a5006fc54d8"
+      ],
+      "files": [
+        "Cargo.toml",
+        "crates/sidedb-cli/Cargo.toml",
+        "CHANGELOG.md",
+        "Cargo.lock"
+      ],
+      "created_at": "2026-12-18T19:12:16Z",
+      "updated_at": "2026-12-18T19:12:16Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "bugfix 0.2",
+          "from": "2026-12-18T19:12:16Z"
+        }
+      ],
+      "sprint": "bugfix 0.2",
+      "with": "user",
+      "number": 61
     }
   ]
 }
