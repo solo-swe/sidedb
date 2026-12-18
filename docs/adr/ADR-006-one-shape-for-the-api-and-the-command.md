@@ -67,7 +67,7 @@ pub trait Repository {
     fn databases(&self, include_deleted: bool) -> Result<impl Iterator<Item = Result<DatabaseSummary>>>;
     fn database(&self, name: Option<&str>) -> Result<Self::Database>;   // None: the default
     fn set_default(&self, name: &str) -> Result<()>;
-    fn get_default(&self) -> Result<Option<String>>;
+    fn show_default(&self) -> Result<Option<String>>;
     fn clear_default(&self) -> Result<()>;
     fn create(&self, name: &str, schema: Option<&SchemaChange>) -> Result<Self::Database>;
     fn sync(&self, options: &SyncOptions) -> Result<impl Iterator<Item = (String, Result<SyncReport>)>>;
@@ -162,7 +162,7 @@ database take `--db <name>`, and the reads among them `--at <rev>` (`db.at`) and
 (`db.at_schema`).
 
 **`--db` is required, unless the clone has a default database.** `sidedb db set-default <name>` sets one,
-`get-default` shows it, `clear-default` takes it away. The default is the clone's own: kept by sidedb in the clone,
+`show-default` shows it, `clear-default` takes it away. The default is the clone's own: kept by sidedb in the clone,
 never synced, and not a git config key. Without `--db` and with no default, a command fails with an error saying to
 name one or set a default; nothing is guessed, not even when the clone has one database. `set-default` refuses a
 database the clone doesn't know (`db list` lists them). Deleting the default
@@ -174,7 +174,7 @@ as it is and still only calls.
 | `db list [--include-deleted]` | `Store::databases_in_repository`; `databases_to_sync_in_repository` for the shared ones | `repo.databases(include_deleted)`: every database, the ones others shared but this clone hasn't synced yet too, so no `--shared` |
 | `db show` | `schema_version`, `replica`, `sync_status_in_repository`, in pieces | `db.show()` → `DatabaseInfo` (items, replica, schema version, settings, sync status) |
 | `db set-default <name>` | none | `repo.set_default(name)` |
-| `db get-default` | none | `repo.get_default()` |
+| `db show-default` | none | `repo.show_default()` |
 | `db clear-default` | none | `repo.clear_default()` |
 | `db create <name> [--schema <file>]` | none: made at first open, or by `setschema` | `repo.create(name, schema)` |
 | `db update --sync manual\|scheduled --sync-every 5m --sync-after-write 2s --backoff-cap 10m --author-mode name-only\|full` | `git config sidedb.<name>.*`; `SyncPolicy` given per call | `db.update(&Settings)`, kept in the database's local store |
