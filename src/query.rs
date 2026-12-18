@@ -160,6 +160,8 @@ pub enum Direction {
     Outgoing,
     /// Links other items hold to it.
     Incoming,
+    /// Both: the links it holds and those held to it, a link of the item to itself once.
+    Both,
 }
 
 /// A link as the index has it: from the item that holds it to its target.

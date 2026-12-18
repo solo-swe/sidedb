@@ -1,9 +1,10 @@
 //! [`LoroSqliteDatabase`]: a database's copy in one repository, Loro documents indexed in SQLite, and the handles on
 //! its items, schema and events.
 
+use crate::Width;
 use std::cell::{Cell, RefCell};
-use std::time::Duration;
 
+use super::memory::DefaultName;
 use super::{Database, DatabaseStatus, EventCount, Events, Items, Schema, SyncOptions};
 use crate::change::ChangeTarget;
 use crate::changes::SyncPolicy;
@@ -36,8 +37,11 @@ pub struct LoroSqliteDatabase {
 pub(crate) enum Origin {
     /// A git clone's remote, as the clone's configuration names it.
     Git(GitHandle),
-    /// The memory its repository's replicas share.
-    Memory(RemoteHandle),
+    /// The memory its repository's replicas share, and the repository's default database.
+    Memory {
+        remote: RemoteHandle,
+        default: DefaultName,
+    },
 }
 
 impl Origin {
@@ -67,7 +71,9 @@ impl Origin {
                     },
                 )
             }
-            Self::Memory(remote) => Ok(Ok(Box::new(MemoryTransport::new(remote.clone(), name)))),
+            Self::Memory { remote, .. } => {
+                Ok(Ok(Box::new(MemoryTransport::new(remote.clone(), name))))
+            }
         }
     }
 
@@ -75,8 +81,19 @@ impl Origin {
     fn has_remote(&self, name: &str) -> Result<bool> {
         Ok(match self {
             Self::Git(git) => synced_remote(&GitConfig::read(&**git)?, name).is_ok(),
-            Self::Memory(_) => true,
+            Self::Memory { .. } => true,
         })
+    }
+
+    /// Clears the repository's default when it names the database `name`, which is deleted.
+    fn forget_default(&self, name: &str) -> Result<()> {
+        match self {
+            Self::Git(git) => super::git::forget_default(&**git, name),
+            Self::Memory { default, .. } => {
+                super::memory::forget_default(default, name);
+                Ok(())
+            }
+        }
     }
 }
 
@@ -147,7 +164,9 @@ impl Drop for LoroSqliteDatabase {
 
 impl Database for LoroSqliteDatabase {
     fn delete(&self) -> Result<usize> {
-        self.store()?.delete_database(&self.name)
+        let deleted = self.store()?.delete_database(&self.name)?;
+        self.origin.forget_default(&self.name)?;
+        Ok(deleted)
     }
 
     fn restore(&self) -> Result<usize> {
@@ -296,11 +315,8 @@ impl Events for DatabaseEvents<'_> {
         Ok(self.0.store()?.events(query)?.into_iter().map(Ok))
     }
 
-    fn count(&self, query: &EventQuery, width: Duration) -> Result<Vec<EventCount>> {
-        let width = std::num::NonZeroU64::new(u64::try_from(width.as_millis()).unwrap_or(u64::MAX))
-            .ok_or_else(|| {
-                Error::InvalidArgument("a bucket's width is a millisecond or more".into())
-            })?;
+    fn count(&self, query: &EventQuery, width: Width) -> Result<Vec<EventCount>> {
+        let width = width.as_millis();
         let store = self.0.store()?;
         Ok(if query.by_group {
             store

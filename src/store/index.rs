@@ -619,11 +619,13 @@ pub(crate) fn links_of(
 }
 
 fn links_statement(id: ItemId, rel: Option<&str>, direction: Direction) -> (String, Vec<SqlValue>) {
-    let end = match direction {
-        Direction::Outgoing => "item",
-        Direction::Incoming => "target",
+    let ends = match direction {
+        Direction::Outgoing => "item = ?1",
+        Direction::Incoming => "target = ?1",
+        // An index for each end: SQLite answers the two from both and joins them
+        Direction::Both => "(item = ?1 OR target = ?1)",
     };
-    let mut sql = format!("SELECT link, rel, item, target FROM link_index WHERE {end} = ?1");
+    let mut sql = format!("SELECT link, rel, item, target FROM link_index WHERE {ends}");
     let mut args = vec![SqlValue::Text(id.to_string())];
     if let Some(rel) = rel {
         sql.push_str(" AND rel = ?2");

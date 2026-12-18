@@ -164,6 +164,21 @@ fn a_deleted_database_is_listed_only_when_asked_for_until_restored() {
 }
 
 #[test]
+fn deleting_the_default_database_clears_the_default_and_another_leaves_it() {
+    let repo = InMemoryRepository::new();
+    let tasks = repo.create("tasks", None).unwrap();
+    let notes = repo.create("notes", None).unwrap();
+    repo.set_default("tasks").unwrap();
+    notes.delete().unwrap();
+    assert_eq!(repo.show_default().unwrap().as_deref(), Some("tasks"));
+    tasks.delete().unwrap();
+    assert_eq!(repo.show_default().unwrap(), None);
+    // Restored, it isn't the default again
+    tasks.restore().unwrap();
+    assert_eq!(repo.show_default().unwrap(), None);
+}
+
+#[test]
 fn a_repositorys_author_writes_its_databases_items() {
     let repo = InMemoryRepository::new().with_author(Author::new("Ada"));
     let db = repo.create("tasks", Some(&tasks())).unwrap();

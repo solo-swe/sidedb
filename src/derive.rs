@@ -135,3 +135,38 @@ impl EventQuery {
         self
     }
 }
+
+/// The width of the buckets [`Events::count`](crate::api::Events::count) counts in: a whole number of milliseconds,
+/// never zero. Each bucket starts at a multiple of it since the Unix epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Width(std::num::NonZeroU64);
+
+impl Width {
+    /// A width of `millis` milliseconds.
+    #[must_use]
+    pub const fn from_millis(millis: std::num::NonZeroU64) -> Self {
+        Self(millis)
+    }
+
+    #[must_use]
+    pub const fn as_millis(self) -> std::num::NonZeroU64 {
+        self.0
+    }
+}
+
+/// A duration's whole milliseconds; a part of a millisecond is dropped.
+impl TryFrom<std::time::Duration> for Width {
+    type Error = crate::Error;
+
+    fn try_from(duration: std::time::Duration) -> crate::Result<Self> {
+        u64::try_from(duration.as_millis())
+            .ok()
+            .and_then(std::num::NonZeroU64::new)
+            .map(Self)
+            .ok_or_else(|| {
+                crate::Error::InvalidArgument(format!(
+                    "a bucket's width is a whole number of milliseconds from 1 up, not {duration:?}"
+                ))
+            })
+    }
+}

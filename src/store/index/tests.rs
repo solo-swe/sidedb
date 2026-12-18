@@ -336,6 +336,22 @@ fn links_are_found_from_both_ends() {
         store.links_of(c, None, Direction::Outgoing).unwrap().len(),
         1
     );
+
+    // Both ends: what an item holds and what is held to it; a link of an item to itself once
+    let d = store
+        .put(Change::create("task").link("depends_on", c))
+        .unwrap();
+    store.put(Change::update(c).link("depends_on", c)).unwrap();
+    let both: Vec<(ItemId, ItemId)> = store
+        .links_of(c, Some("depends_on"), Direction::Both)
+        .unwrap()
+        .iter()
+        .map(|e| (e.from, e.to))
+        .collect();
+    assert_eq!(both.len(), 3, "{both:?}");
+    for edge in [(c, b), (c, c), (d, c)] {
+        assert!(both.contains(&edge), "{edge:?} in {both:?}");
+    }
 }
 
 #[test]

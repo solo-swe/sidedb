@@ -11,7 +11,6 @@ mod git;
 mod memory;
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 pub use database::LoroSqliteDatabase;
 pub use git::GitRepository;
@@ -19,7 +18,7 @@ pub use memory::InMemoryRepository;
 
 use crate::{
     Author, Change, DatabaseSummary, Direction, Edge, Event, EventQuery, History, Item, ItemId,
-    Kind, Query, Result, SchemaChange, SyncReport, SyncSchedule, SyncStatus, VersionId,
+    Kind, Query, Result, SchemaChange, SyncReport, SyncSchedule, SyncStatus, VersionId, Width,
 };
 
 /// A place databases are kept, each by its name, and synced from.
@@ -234,7 +233,7 @@ pub trait Events {
     ///
     /// # Errors
     /// [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
-    fn count(&self, query: &EventQuery, width: Duration) -> Result<Vec<EventCount>>;
+    fn count(&self, query: &EventQuery, width: Width) -> Result<Vec<EventCount>>;
 }
 
 /// Where a [`GitRepository`] is, and who writes.

@@ -225,7 +225,7 @@ pub use changes::{
     SyncStatus,
 };
 pub(crate) use derive::{DerivedData, Neighbor};
-pub use derive::{Event, EventQuery};
+pub use derive::{Event, EventQuery, Width};
 pub use error::{Error, Result};
 pub use history::{Commit, CommitId, History, MalformedCommitId};
 pub use item::{Item, ItemId, Link, LinkId, ReplicaId};

@@ -7,13 +7,37 @@ use super::{Database, DatabaseStatus, LoroSqliteDatabase, Repository, Schema, Sy
 use crate::schema::Schema as KindsAtVersion;
 use crate::store::{Store, summaries_in};
 use crate::sync::git::{
-    GitConfig, GitHandle, database_author, shared_databases, store_folder, stores_folder,
+    Git, GitConfig, GitHandle, database_author, shared_databases, store_folder, stores_folder,
 };
 use crate::{Author, DatabaseSummary, Error, Result, SchemaChange, SyncReport};
 
 /// The file in the clone's folder of stores that names its default database: the clone's own, never committed or
 /// synced, and no git config key (ADR-006).
 const DEFAULT_FILE: &str = "default";
+
+/// The clone's default database, as its file names it.
+fn default_of(git: &dyn Git) -> Result<Option<String>> {
+    match std::fs::read_to_string(stores_folder(git)?.join(DEFAULT_FILE)) {
+        Ok(name) => Ok(Some(name).filter(|name| !name.is_empty())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn clear_default_of(git: &dyn Git) -> Result<()> {
+    match std::fs::remove_file(stores_folder(git)?.join(DEFAULT_FILE)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Clears the clone's default when it names `name`: what deleting that database does.
+pub(crate) fn forget_default(git: &dyn Git, name: &str) -> Result<()> {
+    if default_of(git)?.as_deref() == Some(name) {
+        clear_default_of(git)?;
+    }
+    Ok(())
+}
 
 /// A git clone's databases (ADR-002): each kept in the clone's git folder, never committed and shared by its
 /// worktrees, and synced through a ref of its own on the clone's `origin` (`sidedb.<name>.remote` names another). The
@@ -122,18 +146,11 @@ impl Repository for GitRepository {
     }
 
     fn show_default(&self) -> Result<Option<String>> {
-        match std::fs::read_to_string(self.stores()?.join(DEFAULT_FILE)) {
-            Ok(name) => Ok(Some(name).filter(|name| !name.is_empty())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        default_of(&*self.git)
     }
 
     fn clear_default(&self) -> Result<()> {
-        match std::fs::remove_file(self.stores()?.join(DEFAULT_FILE)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
-        }
+        clear_default_of(&*self.git)
     }
 
     fn create(&self, name: &str, schema: Option<&SchemaChange>) -> Result<LoroSqliteDatabase> {

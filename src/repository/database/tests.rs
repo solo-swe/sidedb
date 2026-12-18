@@ -1,7 +1,7 @@
 use crate::api::{Database, Events, InMemoryRepository, Items, Repository, Schema, SyncOptions};
 use crate::{
     Author, Change, Direction, Error, EventQuery, EventRule, FieldType, Item, ItemId, Kind,
-    KindSchema, Query, Scalar, SchemaChange, SyncSchedule, Value,
+    KindSchema, Query, Scalar, SchemaChange, SyncSchedule, Value, Width,
 };
 
 fn schema() -> SchemaChange {
@@ -164,28 +164,35 @@ fn events_are_listed_and_counted_in_buckets_whole_or_by_group() {
     let events = db.events();
     assert_eq!(events.list(&EventQuery::new()).unwrap().count(), 3);
 
-    let whole = events
-        .count(&EventQuery::new(), std::time::Duration::from_secs(1))
-        .unwrap();
+    let second = Width::try_from(std::time::Duration::from_secs(1)).unwrap();
+    assert_eq!(second.as_millis().get(), 1000);
+    let whole = events.count(&EventQuery::new(), second).unwrap();
     assert_eq!(whole.len(), 1);
     assert_eq!(
         (whole[0].bucket, whole[0].group.as_str(), whole[0].count),
         (1000, "", 3)
     );
 
-    let by_group = events
-        .count(
-            &EventQuery::new().by_group(),
-            std::time::Duration::from_secs(1),
-        )
-        .unwrap();
+    let by_group = events.count(&EventQuery::new().by_group(), second).unwrap();
     assert_eq!(by_group.len(), 1);
     assert_eq!((by_group[0].group.as_str(), by_group[0].count), ("s1", 2));
 
-    assert!(matches!(
-        events.count(&EventQuery::new(), std::time::Duration::from_micros(10)),
-        Err(Error::InvalidArgument(_))
-    ));
+    // A width is a whole number of milliseconds from 1: none under one, none past u64's
+    for duration in [
+        std::time::Duration::ZERO,
+        std::time::Duration::from_micros(10),
+        std::time::Duration::MAX,
+    ] {
+        assert!(matches!(
+            Width::try_from(duration),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+    let millisecond = Width::from_millis(std::num::NonZeroU64::MIN);
+    assert_eq!(
+        events.count(&EventQuery::new(), millisecond).unwrap().len(),
+        1
+    );
 }
 
 #[test]

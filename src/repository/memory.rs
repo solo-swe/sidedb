@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::Connection;
 
@@ -15,6 +16,17 @@ use crate::{Author, DatabaseSummary, Error, Result, SchemaChange, SyncReport};
 
 /// Each in-memory database's name among SQLite's shared in-memory databases, unique in the process.
 static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
+
+/// A repository's default database, shared with the databases it opens: deleting the default clears it.
+pub(crate) type DefaultName = Arc<Mutex<Option<String>>>;
+
+/// Clears `default` when it names `name`.
+pub(crate) fn forget_default(default: &DefaultName, name: &str) {
+    let mut default = default.lock().unwrap_or_else(PoisonError::into_inner);
+    if default.as_deref() == Some(name) {
+        *default = None;
+    }
+}
 
 /// A repository with nothing on disk: no file, no git, no process, no network (ADR-006). The repository unit tests
 /// use, sidedb's and an application's: its databases are the same [`LoroSqliteDatabase`] a [`GitRepository`] gives,
@@ -30,7 +42,7 @@ pub struct InMemoryRepository {
     /// Its databases by name: the URI each opens by, and a connection that keeps it in memory while the repository
     /// lives.
     databases: RefCell<BTreeMap<String, (String, Connection)>>,
-    default: RefCell<Option<String>>,
+    default: DefaultName,
     author: Option<Author>,
 }
 
@@ -86,8 +98,15 @@ impl InMemoryRepository {
         Ok(LoroSqliteDatabase::new(
             name,
             store,
-            Origin::Memory(self.remote.clone()),
+            Origin::Memory {
+                remote: self.remote.clone(),
+                default: self.default.clone(),
+            },
         ))
+    }
+
+    fn default_name(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.default.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether its replicas' remote holds the database `name`.
@@ -96,10 +115,7 @@ impl InMemoryRepository {
     }
 
     fn shared_names(&self) -> Vec<String> {
-        let remote = self
-            .remote
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remote = self.remote.lock().unwrap_or_else(PoisonError::into_inner);
         remote.names().map(str::to_owned).collect()
     }
 
@@ -136,8 +152,7 @@ impl Repository for InMemoryRepository {
         let name = match name {
             Some(name) => name.to_owned(),
             None => self
-                .default
-                .borrow()
+                .default_name()
                 .clone()
                 .ok_or(Error::NoDefaultDatabase)?,
         };
@@ -151,16 +166,16 @@ impl Repository for InMemoryRepository {
         if !self.kept(name) {
             return Err(Error::DatabaseNotFound(name.to_owned()));
         }
-        *self.default.borrow_mut() = Some(name.to_owned());
+        *self.default_name() = Some(name.to_owned());
         Ok(())
     }
 
     fn show_default(&self) -> Result<Option<String>> {
-        Ok(self.default.borrow().clone())
+        Ok(self.default_name().clone())
     }
 
     fn clear_default(&self) -> Result<()> {
-        *self.default.borrow_mut() = None;
+        *self.default_name() = None;
         Ok(())
     }
 

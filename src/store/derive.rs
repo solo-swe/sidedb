@@ -159,10 +159,8 @@ fn neighbors(conn: &Connection, schema: &Schema, id: ItemId) -> Result<Vec<Neigh
     let mut neighbors = Vec::new();
     for direction in [Direction::Outgoing, Direction::Incoming] {
         for edge in index::links_of(conn, id, None, direction)? {
-            let other = match direction {
-                Direction::Outgoing => edge.to,
-                Direction::Incoming => edge.from,
-            };
+            // The other end; a link of the item to itself is its own neighbor either way
+            let other = if edge.from == id { edge.to } else { edge.from };
             if let Some(item) = read(conn, schema, other)? {
                 neighbors.push(Neighbor { edge, item });
             }

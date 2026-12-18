@@ -145,6 +145,17 @@ fn every_links_query_shape_is_answered_from_an_index() {
             links_statement(id, Some("depends_on"), Direction::Incoming),
             "link_index_target",
         ),
+        // Either end: each from its own index
+        (
+            "links from and to an item",
+            links_statement(id, None, Direction::Both),
+            "link_index_target",
+        ),
+        (
+            "links from and to an item, one relation",
+            links_statement(id, Some("depends_on"), Direction::Both),
+            "link_index_target",
+        ),
     ]);
 }
 

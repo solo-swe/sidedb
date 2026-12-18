@@ -141,6 +141,33 @@ fn a_repository_with_no_author_of_its_own_writes_as_the_clones_git_user_or_as_no
 }
 
 #[test]
+fn deleting_the_default_database_clears_the_clones_default_and_another_leaves_it() {
+    let git = ScriptedGit::default();
+    let dir = git_dir();
+    let repo = repository(&git, &dir);
+    for name in ["tasks", "notes"] {
+        expect_git_dir(&git, &dir, 1);
+        git.expect(&CONFIG, prints(""));
+        drop(repo.create(name, None).unwrap());
+    }
+    expect_git_dir(&git, &dir, 2);
+    repo.set_default("tasks").unwrap();
+    for (name, default) in [("notes", Some("tasks")), ("tasks", None)] {
+        // Opened, deleted (the default read, and cleared when it names it), then dropped: its push finds no remote
+        expect_git_dir(&git, &dir, 1);
+        git.expect(&CONFIG, prints(""));
+        let db = repo.database(Some(name)).unwrap();
+        expect_git_dir(&git, &dir, if default.is_some() { 1 } else { 2 });
+        db.delete().unwrap();
+        drop(db);
+        expect_git_dir(&git, &dir, 1);
+        assert_eq!(repo.show_default().unwrap().as_deref(), default);
+    }
+    git.assert_done();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_default_that_cant_be_read_is_an_error_not_none() {
     let git = ScriptedGit::default();
     let dir = git_dir();
