@@ -127,8 +127,8 @@ read-only as today, and a write fails with `Error::NewerSchema` or `Error::Newer
 - **`InMemoryRepository`:** nothing on disk. `InMemoryRepository::new()` makes one, and `repo.replica()` another that
   syncs with it, as a second clone would: tests of an application, sidedb's own included, sync replicas without git.
   It replaces `Store::in_memory`, `FolderTransport` and the folder-store tests.
-- **`LocalDatabase`:** today's `Store`, renamed for what it is, a database's copy in one repository: Loro documents
-  indexed in SQLite. Both repositories hand it out (`type Database = LocalDatabase`), on disk or in memory, syncing
+- **`LoroSqliteDatabase`:** today's `Store`, renamed for what it is, a database's copy in one repository: Loro
+  documents indexed in SQLite. Both repositories hand it out (`type Database = LoroSqliteDatabase`), on disk or in memory, syncing
   through git or the in-memory copy. `Items`, `Schema` and `Events` are implemented once, on its handles.
 
 `Transport` becomes crate-internal: a repository owns its sync. AGENTS.md's "no abstraction only for a test" gets a
@@ -212,7 +212,7 @@ break is made in place). `export --json` is `item list --json`: one item per lin
 
 ### 6. What goes from the public API
 
-`Store` (now `LocalDatabase`, behind the traits), `Store::open`, `open_read_only`, `in_memory`, every
+`Store` (now `LoroSqliteDatabase`, behind the traits), `Store::open`, `open_read_only`, `in_memory`, every
 `*_in_repository` function, `GitRepository` as a reader of the remote (its job is the new `GitRepository`'s),
 `GitDatabase`, `PastState`, `GitTransport`, `FolderTransport`, `Transport`, `Version`, `RemoteItem`,
 `ReplicaRecord`, `sync`, `sync_with`, `sync_through`, `sync_if_due`, `SyncPolicy`, `Hook`, `DerivedData`, `Neighbor`,

@@ -3859,7 +3859,7 @@
       "description": "The library's API and the `sidedb` command mirror each other: a command group is a handle, a subcommand a method of the same name, a flag a field of the request the method takes, and the command does nothing but parse (clap derive), call and print (`Display`, or `Serialize` for `--json`).\n\n## First: the ADR, reviewed with the user\nWrite `docs/adr/ADR-006-one-shape-for-the-api-and-the-command.md`: the command table (CLI, current API, new API), the traits (`Repository` with `GitRepository` and `InMemoryRepository`, `Database`, `Items`, `Schema`, `Events`), what goes (`Store` as a public type, the `*_in_repository` functions, `FolderTransport`, `Store::in_memory`, `Hook`, the in-code `Schema`, the public `Transport`), and the decisions it asks for. Open it as a review held with the user and build nothing until it is approved.\n\n## Then: build it, in this task\nAs the approved ADR says, in one change: the API, the command, the tests, the examples, the docs (README, the CLI's README, the design's §6, the guides, CHANGELOG) and `AGENTS.md` where it changes. A breaking change before 1.0, made in place, with no aliases.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [],
       "files": [
         "docs/adr/ADR-006-one-shape-for-the-api-and-the-command.md",
@@ -3873,7 +3873,7 @@
         "AGENTS.md"
       ],
       "created_at": "2026-12-18T00:40:09Z",
-      "updated_at": "2026-12-18T00:40:11Z",
+      "updated_at": "2026-12-18T00:41:25Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -3890,7 +3890,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "98a69bc73195b3361f76d53de432794f0246f46c",
+      "code_reviews": [
+        {
+          "id": "01a28698-b9f0-7250-9f6e-af5aed71b321",
+          "ref": "CR-39"
+        }
+      ],
+      "review_requested_at": "2026-12-18T00:41:25Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-18T00:41:25Z",
+          "kind": "review",
+          "text": "CR-39: ADR-006: one shape for the API and the command",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     }
   ]
 }
