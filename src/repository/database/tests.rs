@@ -3,6 +3,8 @@ use crate::{
     Author, Change, Direction, Error, EventQuery, EventRule, FieldType, Item, ItemId, Kind,
     KindSchema, Query, Scalar, SchemaChange, SyncSchedule, Value, Width,
 };
+use crate::{AuthorMode, Settings, SyncMode, SyncPolicy};
+use std::time::Duration;
 
 fn schema() -> SchemaChange {
     SchemaChange::first().kind(
@@ -272,4 +274,106 @@ fn a_database_writes_as_its_author() {
         item.created_by().and_then(|a| a.email.as_deref()),
         Some("ada@example.com")
     );
+
+    // The name alone from then on, and both again when it says so
+    db.update(&Settings::new().author_mode(AuthorMode::NameOnly))
+        .unwrap();
+    let named = db.items().create(&task(), &titled("B")).unwrap();
+    db.update(&Settings::new().author_mode(AuthorMode::Full))
+        .unwrap();
+    let whole = db.items().create(&task(), &titled("C")).unwrap();
+    let emails: Vec<Option<String>> = db
+        .items()
+        .show(&[named, whole])
+        .unwrap()
+        .map(|item| item.unwrap().created_by().and_then(|a| a.email.clone()))
+        .collect();
+    assert_eq!(emails, [None, Some("ada@example.com".to_owned())]);
+}
+
+#[test]
+fn a_database_shows_its_items_replica_schema_settings_and_syncing() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    db.items().create(&task(), &titled("A")).unwrap();
+    let info = db.show().unwrap();
+    assert_eq!(
+        (info.summary.name.as_str(), info.summary.items),
+        ("tasks", 1)
+    );
+    assert!(info.schema_version.is_some());
+    assert_eq!(
+        (info.sync, info.policy, info.author_mode),
+        (SyncMode::Scheduled, SyncPolicy::default(), AuthorMode::Full)
+    );
+    assert_eq!(info.status.schedule, SyncSchedule::WhenDue);
+    assert!(info.status.status.next_due.is_some());
+    // Each replica its own
+    drop(db);
+    let theirs = repo.replica();
+    theirs.sync(&SyncOptions::new()).unwrap().for_each(drop);
+    let their_db = theirs.database(Some("tasks")).unwrap();
+    assert_ne!(their_db.show().unwrap().replica, info.replica);
+    assert_eq!(
+        repo.database(Some("tasks"))
+            .unwrap()
+            .show()
+            .unwrap()
+            .replica,
+        info.replica
+    );
+}
+
+#[test]
+fn settings_change_what_they_name_and_stay_with_this_replica() {
+    let ours = InMemoryRepository::new();
+    let db = ours.create("tasks", Some(&schema())).unwrap();
+    let policy = SyncPolicy::default()
+        .every(Duration::from_secs(300))
+        .after_write(Duration::from_secs(2))
+        .backoff_cap(Duration::from_mins(10));
+    let info = db
+        .update(
+            &Settings::new()
+                .sync(SyncMode::Manual)
+                .sync_every(Duration::from_secs(300))
+                .sync_after_write(Duration::from_secs(2))
+                .backoff_cap(Duration::from_mins(10)),
+        )
+        .unwrap();
+    assert_eq!((info.sync, info.policy), (SyncMode::Manual, policy));
+    // A manual database syncs only when asked: nothing is due, and nothing it wrote is pushed when it is dropped
+    assert_eq!(info.status.schedule, SyncSchedule::WhenAsked);
+    assert_eq!(info.status.status.next_due, None);
+    let id = db.items().create(&task(), &titled("A")).unwrap();
+    drop(db);
+    let theirs = ours.replica();
+    assert_eq!(names(&theirs), Vec::<String>::new());
+
+    // What isn't named stays; a schedule that doesn't hold changes nothing
+    let db = ours.database(Some("tasks")).unwrap();
+    let info = db
+        .update(&Settings::new().sync(SyncMode::Scheduled))
+        .unwrap();
+    assert_eq!((info.sync, info.policy), (SyncMode::Scheduled, policy));
+    assert!(matches!(
+        db.update(&Settings::new().sync_every(Duration::from_secs(1))),
+        Err(Error::InvalidPolicy(_))
+    ));
+    assert_eq!(db.show().unwrap().policy, policy);
+    // Scheduled again: what it wrote is pushed when it is dropped
+    drop(db);
+    assert_eq!(names(&theirs), ["tasks"]);
+    let their_db = theirs.database(Some("tasks")).unwrap();
+    assert_eq!(their_db.items().show(&[id]).unwrap().count(), 1);
+    // Their settings are their own
+    assert_eq!(their_db.show().unwrap().sync, SyncMode::Scheduled);
+    assert_eq!(their_db.show().unwrap().policy, SyncPolicy::default());
+}
+
+fn names(repo: &InMemoryRepository) -> Vec<String> {
+    repo.databases(false)
+        .unwrap()
+        .map(|summary| summary.unwrap().name)
+        .collect()
 }

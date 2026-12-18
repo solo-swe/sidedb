@@ -155,9 +155,9 @@ pub struct SyncFailure {
 /// attempt's number, so replicas that started together spread out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyncPolicy {
-    every: Duration,
-    after_write: Duration,
-    backoff_cap: Duration,
+    pub(crate) every: Duration,
+    pub(crate) after_write: Duration,
+    pub(crate) backoff_cap: Duration,
 }
 
 impl Default for SyncPolicy {

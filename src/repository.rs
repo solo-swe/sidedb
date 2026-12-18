@@ -17,8 +17,9 @@ pub use git::GitRepository;
 pub use memory::InMemoryRepository;
 
 use crate::{
-    Author, Change, DatabaseSummary, Direction, Edge, Event, EventQuery, History, Item, ItemId,
-    Kind, Query, Result, SchemaChange, SyncReport, SyncSchedule, SyncStatus, VersionId, Width,
+    Author, AuthorMode, Change, DatabaseSummary, Direction, Edge, Event, EventQuery, History, Item,
+    ItemId, Kind, Query, ReplicaId, Result, SchemaChange, Settings, SyncMode, SyncPolicy,
+    SyncReport, SyncSchedule, SyncStatus, VersionId, Width,
 };
 
 /// A place databases are kept, each by its name, and synced from.
@@ -91,6 +92,22 @@ pub trait Repository {
 /// One database of a repository. Each method syncs first when a sync is due, by the database's schedule: the
 /// application never syncs it itself (ADR-006).
 pub trait Database {
+    /// The database as this replica holds it: its items, replica, schema version, settings and syncing.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`](crate::Error::Sqlite) when its store can't be read.
+    fn show(&self) -> Result<DatabaseInfo>;
+
+    /// Changes the settings `settings` names, for this replica alone, and shows the database with them: a manual
+    /// database syncs only when asked; a scheduled one by its policy, inside its methods; the author mode decides
+    /// whether its writes record the author's email.
+    ///
+    /// # Errors
+    /// [`Error::InvalidPolicy`](crate::Error::InvalidPolicy) for a schedule that doesn't hold (as
+    /// [`SyncPolicy`] says), nothing changed; [`Error::ReadOnly`](crate::Error::ReadOnly) and the like for a database
+    /// this sidedb may not write.
+    fn update(&self, settings: &Settings) -> Result<DatabaseInfo>;
+
     /// Deletes the database (design §3.6): every item is set aside, kept in its history and in what sync shares, and
     /// it reads as empty. Its next sync carries the deletion to every replica. Returns how many items it set aside.
     ///
@@ -312,6 +329,23 @@ pub struct DatabaseStatus {
     pub schedule: SyncSchedule,
     /// Its `next_due` is set when the schedule is [`SyncSchedule::WhenDue`].
     pub status: SyncStatus,
+}
+
+/// A database as one replica holds it ([`Database::show`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DatabaseInfo {
+    /// Its name, items and deletion, as [`Repository::databases`] lists it.
+    pub summary: DatabaseSummary,
+    /// The replica this copy writes as.
+    pub replica: ReplicaId,
+    /// The schema version it reads and writes at; `None` before it has a schema.
+    pub schema_version: Option<VersionId>,
+    /// Its settings ([`Database::update`]): this replica's own, never synced.
+    pub sync: SyncMode,
+    pub policy: SyncPolicy,
+    pub author_mode: AuthorMode,
+    pub status: DatabaseStatus,
 }
 
 /// How many events one bucket holds.

@@ -91,10 +91,6 @@ impl InMemoryRepository {
             uri
         };
         let store = Store::open_named_database(&uri, name, KindsAtVersion::stored())?;
-        let store = match &self.author {
-            Some(author) => store.with_author(author.clone()),
-            None => store,
-        };
         Ok(LoroSqliteDatabase::new(
             name,
             store,
@@ -102,6 +98,7 @@ impl InMemoryRepository {
                 remote: self.remote.clone(),
                 default: self.default.clone(),
             },
+            self.author.clone(),
         ))
     }
 

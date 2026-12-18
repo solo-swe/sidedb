@@ -206,6 +206,7 @@ mod item;
 mod query;
 mod repository;
 mod schema;
+mod settings;
 mod store;
 mod sync;
 mod value;
@@ -213,8 +214,9 @@ mod value;
 /// The repositories, databases and their handles (ADR-006): the API the `sidedb` command mirrors.
 pub mod api {
     pub use crate::repository::{
-        Database, DatabaseStatus, EventCount, Events, GitRepository, InMemoryRepository, Items,
-        LoroSqliteDatabase, Repository, RepositoryOptions, Schema, SyncOptions,
+        Database, DatabaseInfo, DatabaseStatus, EventCount, Events, GitRepository,
+        InMemoryRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
+        SyncOptions,
     };
 }
 
@@ -234,6 +236,7 @@ pub use schema::{
     EventRule, FieldType, Kind, KindSchema, Lens, MalformedVersionId, Mapping, Schema,
     SchemaChange, VersionId,
 };
+pub use settings::{AuthorMode, Settings, SyncMode};
 pub use store::{
     DatabaseSummary, DatabaseSyncStatus, Notice, RevertReport, Store, SyncSchedule, Update, Watch,
 };

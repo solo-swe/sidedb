@@ -14,6 +14,7 @@ mod memory_transport_tests;
 #[cfg(test)]
 mod merge_props;
 mod revert;
+mod settings;
 mod sync;
 mod versions;
 mod watch;
@@ -24,6 +25,7 @@ pub(crate) use databases::{
     sync_now, sync_status_in,
 };
 pub use revert::RevertReport;
+pub(crate) use settings::DatabaseSettings;
 pub use watch::{Notice, Update, Watch};
 
 use std::collections::{BTreeMap, BTreeSet};

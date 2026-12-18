@@ -7,7 +7,7 @@ use super::{Database, DatabaseStatus, LoroSqliteDatabase, Repository, Schema, Sy
 use crate::schema::Schema as KindsAtVersion;
 use crate::store::{Store, summaries_in};
 use crate::sync::git::{
-    Git, GitConfig, GitHandle, database_author, shared_databases, store_folder, stores_folder,
+    Git, GitConfig, GitHandle, clone_user, shared_databases, store_folder, stores_folder,
 };
 use crate::{Author, DatabaseSummary, Error, Result, SchemaChange, SyncReport};
 
@@ -72,18 +72,16 @@ impl GitRepository {
     /// Opens the database `name` kept in `folder`, creating it there when it isn't.
     fn open_at(&self, folder: &std::path::Path, name: &str) -> Result<LoroSqliteDatabase> {
         let store = Store::open_named(folder, name, KindsAtVersion::stored())?;
+        // The clone's git user, whole: the database's author mode says how much of it a write records
         let author = match &self.author {
             Some(author) => Some(author.clone()),
-            None => database_author(&GitConfig::read(&*self.git)?, name),
-        };
-        let store = match author {
-            Some(author) => store.with_author(author),
-            None => store,
+            None => clone_user(&GitConfig::read(&*self.git)?),
         };
         Ok(LoroSqliteDatabase::new(
             name,
             store,
             Origin::Git(self.git.clone()),
+            author,
         ))
     }
 

@@ -963,6 +963,11 @@ pub(crate) fn database_author(config: &GitConfig, name: &str) -> Option<Author> 
     clone_author(config, Some(name))
 }
 
+/// The clone's git user, the name and the email both; `None` without a name.
+pub(crate) fn clone_user(config: &GitConfig) -> Option<Author> {
+    clone_author(config, None)
+}
+
 /// The clone's git user, as [`database_author`] reads it for `database`; with no database, the name and email both.
 fn clone_author(config: &GitConfig, database: Option<&str>) -> Option<Author> {
     let user = config.get("user.name").filter(|user| !user.is_empty())?;

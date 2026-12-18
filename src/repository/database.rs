@@ -1,19 +1,19 @@
 //! [`LoroSqliteDatabase`]: a database's copy in one repository, Loro documents indexed in SQLite, and the handles on
 //! its items, schema and events.
 
-use crate::Width;
 use std::cell::{Cell, RefCell};
 
 use super::memory::DefaultName;
-use super::{Database, DatabaseStatus, EventCount, Events, Items, Schema, SyncOptions};
+use super::{
+    Database, DatabaseInfo, DatabaseStatus, EventCount, Events, Items, Schema, SyncOptions,
+};
 use crate::change::ChangeTarget;
-use crate::changes::SyncPolicy;
-use crate::store::Store;
+use crate::store::{DatabaseSettings, Store};
 use crate::sync::git::{GitConfig, GitHandle, database_transport, synced_remote};
 use crate::sync::{MemoryTransport, RemoteHandle, Transport};
 use crate::{
     Author, Change, Direction, Edge, Error, Event, EventQuery, History, Item, ItemId, Kind, Query,
-    Result, SchemaChange, SyncReport, SyncSchedule, VersionId,
+    Result, SchemaChange, Settings, SyncMode, SyncReport, SyncSchedule, VersionId, Width,
 };
 
 /// A database's copy in one repository: its items as Loro documents, indexed in SQLite with full-text search (design
@@ -27,6 +27,8 @@ pub struct LoroSqliteDatabase {
     name: String,
     store: RefCell<Store>,
     origin: Origin,
+    /// Who it writes as, whole: its writes record as much of it as its author mode says.
+    author: Option<Author>,
     /// Whether it found nothing to sync with (a clone without the remote): a due sync doesn't ask again while the
     /// handle lives, so a call costs no git.
     no_remote: Cell<bool>,
@@ -98,11 +100,13 @@ impl Origin {
 }
 
 impl LoroSqliteDatabase {
-    pub(crate) fn new(name: &str, store: Store, origin: Origin) -> Self {
+    /// The database `name` kept in `store`, writing as `author` as its author mode says.
+    pub(crate) fn new(name: &str, store: Store, origin: Origin, author: Option<Author>) -> Self {
         Self {
             name: name.to_owned(),
             store: RefCell::new(store),
             origin,
+            author,
             no_remote: Cell::new(false),
         }
     }
@@ -123,18 +127,28 @@ impl LoroSqliteDatabase {
         self.sync_due_with(immediate, None)
     }
 
-    /// [`LoroSqliteDatabase::sync_due`], what it pushes with `message`.
+    /// [`LoroSqliteDatabase::sync_due`], what it pushes with `message`. Its settings are read first, as another process
+    /// may have changed them: a manual database is only brought in line with its record.
     fn sync_due_with(&self, immediate: bool, message: Option<&str>) -> Result<Option<SyncReport>> {
         let mut store = self.store.borrow_mut();
-        // Brought in line with its record whatever it syncs with
-        store.sync_due_through(&SyncPolicy::default(), immediate, |store| {
-            if self.no_remote.get() {
+        let settings = self.settle(&mut store)?;
+        store.sync_due_through(&settings.policy, immediate, |store| {
+            if self.no_remote.get() || settings.sync == SyncMode::Manual {
                 return Ok(None);
             }
             let transport = self.origin.transport(&self.name, store.author(), message)?;
             self.no_remote.set(transport.is_err());
             Ok(transport.ok())
         })
+    }
+
+    /// The database's settings, its writes from now on recording as much of its author as they say.
+    fn settle(&self, store: &mut Store) -> Result<DatabaseSettings> {
+        let settings = store.settings()?;
+        if let Some(author) = &self.author {
+            store.set_author(settings.author_mode.of(author));
+        }
+        Ok(settings)
     }
 
     /// The store, after the sync that is due.
@@ -163,6 +177,33 @@ impl Drop for LoroSqliteDatabase {
 }
 
 impl Database for LoroSqliteDatabase {
+    fn show(&self) -> Result<DatabaseInfo> {
+        let status = self.status()?;
+        let store = self.store.borrow();
+        let settings = store.settings()?;
+        Ok(DatabaseInfo {
+            // A database it opened has its name in its store: its summary is there
+            summary: store
+                .summary()?
+                .unwrap_or_else(|| crate::DatabaseSummary::shared(self.name.clone())),
+            replica: store.replica(),
+            schema_version: store.schema_version().cloned(),
+            sync: settings.sync,
+            policy: settings.policy,
+            author_mode: settings.author_mode,
+            status,
+        })
+    }
+
+    fn update(&self, settings: &Settings) -> Result<DatabaseInfo> {
+        {
+            let mut store = self.store()?;
+            store.update_settings(settings)?;
+            self.settle(&mut store)?;
+        }
+        self.show()
+    }
+
     fn delete(&self) -> Result<usize> {
         let deleted = self.store()?.delete_database(&self.name)?;
         self.origin.forget_default(&self.name)?;
@@ -173,8 +214,9 @@ impl Database for LoroSqliteDatabase {
         self.store()?.restore_database(&self.name)
     }
 
-    fn with_author(self, author: Author) -> Self {
-        self.store.borrow_mut().set_author(author);
+    fn with_author(mut self, author: Author) -> Self {
+        // Its store writes as it from the next call, which reads the author mode first
+        self.author = Some(author);
         self
     }
 
@@ -198,16 +240,20 @@ impl Database for LoroSqliteDatabase {
 
     fn status(&self) -> Result<DatabaseStatus> {
         let synced = self.origin.has_remote(&self.name)?;
-        let policy = SyncPolicy::default();
         let store = self.store.borrow();
+        let settings = store.settings()?;
+        let schedule = match (synced, settings.sync) {
+            (false, _) => SyncSchedule::Never,
+            (true, SyncMode::Manual) => SyncSchedule::WhenAsked,
+            (true, SyncMode::Scheduled) => SyncSchedule::WhenDue,
+        };
         Ok(DatabaseStatus {
             name: self.name.clone(),
-            schedule: if synced {
-                SyncSchedule::WhenDue
-            } else {
-                SyncSchedule::Never
-            },
-            status: store.sync_status_under(synced.then_some(&policy))?,
+            schedule,
+            // When it is next due only when it syncs on its own
+            status: store.sync_status_under(
+                (schedule == SyncSchedule::WhenDue).then_some(&settings.policy),
+            )?,
         })
     }
 
