@@ -206,7 +206,8 @@ break is made in place). `export --json` is `item list --json`: one item per lin
 - **Derived fields:** part of every `Item` (from the index; for `db.at`, computed from the documents), so `--derived`
   and `Store::derived` go.
 - **Changes:** one feed, `db.changes`, its `follow` field replacing `watch`, `watching()`, `sync_through` and
-  `SyncPolicy` given per call.
+  `SyncPolicy` given per call. It carries what an application must not miss when sidedb syncs on its own schedule:
+  item changes, sync failures, and unsettled clashes (§5), each at a cursor.
 - **Settings:** each database's sync schedule and author mode are kept by sidedb, set by `db update`; the
   `sidedb.<name>.sync` and `.author` git config keys go. Which git remote a database syncs with stays the clone's
   (`origin`, or `sidedb.<name>.remote`): where it is shared is no command's business.
@@ -214,10 +215,28 @@ break is made in place). `export --json` is `item list --json`: one item per lin
 ### 5. Nothing an application can do that the command can't
 
 - **`Hook` goes.** Its `derive` is the schema's expressions already (ADR-005), and the tasks example uses them; no
-  application implements `Hook`. Its `resolve` (choose a value for a concurrent write) becomes a rule in the schema:
-  `Lens::resolve(kind, field, expression)`, a CEL expression reading `item` and `values`, the concurrent values
-  sorted so that every replica sees the same list and picks the same one. Without a rule, the merge's own choice
-  stands, as today, and `sync` reports the write.
+  application implements `Hook`. Its `resolve` (choose a value for a concurrent write) becomes a rule in the schema,
+  `Lens::resolve(kind, field, expression)`, which works as `Hook::resolve` did:
+  - **Written, not worked out on reading.** The rule runs in the sync that finds the clash, where `Hook::resolve`
+    runs, and its choice is written as the replica's own change, in the same transaction, and pushed. Every replica
+    reads the value written, whatever rules it holds, so the database converges.
+  - **The same on every replica.** The expression reads `item` and `values`, the concurrent values in one order
+    (sorted), never "ours" and "theirs", so replicas holding the same rule choose the same value. Two replicas that
+    resolve the same clash at once then write the same value, which is no clash. The rule is the one of the schema
+    version the replica opens at: rules are part of the schema, which syncs, so there is no separate rule version.
+    Two replicas at versions whose rules differ may write different values; that is a clash between two
+    resolutions, and a resolution is never resolved again (no loop): the merge's own choice stands and it is
+    reported.
+  - **It may decline.** An expression that gives `null` chooses nothing: the merge's own choice stands and the
+    clash is reported as unsettled, for the application to raise to a person (atm's conflicts entries, the design's
+    §2.3). A rule chooses among the values written, so `null` is never a choice of "unset". With no rule for a
+    field, every clash on it is unsettled, as today.
+  - **Unsettled clashes are kept, not only returned.** A clash nobody settled is recorded in the database's local
+    store when the sync finds it, whichever sync that is (a scheduled one inside sidedb, `sidedb sync`, another
+    process), and comes out of the changes feed (`db.changes`, `sidedb changes`) as `Update::Clash`, at its place
+    in the feed. An application reading from its cursor sees every clash since, with no callback. A
+    `ConcurrentWrite` names its item, its field and the commits that wrote each value (`peer:counter`), so an
+    application keys what it makes of it by them: two replicas reporting one clash give the same key.
 - **The in-code `Schema` goes.** An application's schema is a chain of `SchemaChange`s, built with the `Lens` and
   `KindSchema` builders or read from JSON (the command's form). It ensures them with `schema.update`, a no-op for a
   version already stored, and opens at its own with `db.at_schema(&version)` (`--schema-version`), so an older build
@@ -252,8 +271,9 @@ break is made in place). `export --json` is `item list --json`: one item per lin
 
 1. **`--db` from `SIDEDB_DB`, or the only database by default.** An env default is declarative; "the only one when
    the clone has one" is friendlier but is logic in the command, or a `Repository` method for it.
-2. **`Lens::resolve`.** Build it now (parity with `Hook::resolve`), or drop `resolve` with `Hook` and add the rule
-   when an application asks. Nothing uses it today.
+2. **`Lens::resolve`.** Build it now (parity with `Hook::resolve`, and atm's statuses need it), or drop `resolve`
+   with `Hook` and add the rule when an application asks. The kept clashes and their place in the changes feed (§5)
+   are needed either way: without a rule every clash is unsettled.
 3. **`item show` and `list` text.** One line per item (ID, kind, its scalar fields) for a list, the full item with
    `{:#}` for `show`, or a per-kind "title field" in the schema that the line shows.
 4. **The `cli` feature,** or `clap` as a plain dependency of the library.
