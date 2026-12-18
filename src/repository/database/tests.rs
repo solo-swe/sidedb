@@ -106,69 +106,11 @@ fn items_are_written_read_listed_searched_and_linked() {
     );
 }
 
-/// Items that answer [`Items::ids`] and [`Items::count`] by their provided bodies, through `list`: as an application's
-/// own implementation of [`Items`] would.
-struct ThroughList<'a, I: Items>(&'a I);
-
-impl<'a, I: Items> Items for ThroughList<'a, I> {
-    fn list(
-        &self,
-        query: &Query,
-    ) -> crate::Result<impl Iterator<Item = crate::Result<Item>> + use<'a, I>> {
-        self.0.list(query)
-    }
-    fn search(
-        &self,
-        text: &str,
-    ) -> crate::Result<impl Iterator<Item = crate::Result<Item>> + use<'a, I>> {
-        self.0.search(text)
-    }
-    fn show(
-        &self,
-        ids: &[ItemId],
-    ) -> crate::Result<impl Iterator<Item = crate::Result<Item>> + use<'a, I>> {
-        self.0.show(ids)
-    }
-    fn links(
-        &self,
-        id: ItemId,
-        rel: Option<&str>,
-        direction: Direction,
-    ) -> crate::Result<Vec<crate::Edge>> {
-        self.0.links(id, rel, direction)
-    }
-    fn history(&self, id: ItemId) -> crate::Result<crate::History> {
-        self.0.history(id)
-    }
-    fn create(&self, kind: &Kind, change: &Change) -> crate::Result<ItemId> {
-        self.0.create(kind, change)
-    }
-    fn update(&self, id: ItemId, change: &Change) -> crate::Result<()> {
-        self.0.update(id, change)
-    }
-    fn delete(&self, ids: &[ItemId], message: Option<&str>) -> crate::Result<()> {
-        self.0.delete(ids, message)
-    }
-    fn restore(&self, ids: &[ItemId], message: Option<&str>) -> crate::Result<()> {
-        self.0.restore(ids, message)
-    }
-    fn import(&self, changes: &mut dyn std::io::Read) -> crate::Result<Vec<ItemId>> {
-        self.0.import(changes)
-    }
-    fn revert(&self, ids: &[ItemId], to: &crate::Revision) -> crate::Result<crate::RevertReport> {
-        self.0.revert(ids, to)
-    }
-    fn trim(&self, id: ItemId) -> crate::Result<()> {
-        self.0.trim(id)
-    }
-}
-
 #[test]
-fn ids_and_a_count_are_of_what_the_list_lists_from_the_index_and_by_the_provided_bodies() {
+fn ids_and_a_count_are_of_what_the_list_lists_answered_from_the_index() {
     let repo = InMemoryRepository::new();
     let db = repo.create("tasks", Some(&schema())).unwrap();
     let items = db.items();
-    let through_list = ThroughList(&items);
     let listed = |query: &Query| -> Vec<ItemId> {
         items
             .list(query)
@@ -192,7 +134,6 @@ fn ids_and_a_count_are_of_what_the_list_lists_from_the_index_and_by_the_provided
     for query in &queries {
         assert_eq!(items.ids(query).unwrap(), Vec::<ItemId>::new());
         assert_eq!(items.count(query).unwrap(), 0);
-        assert_eq!(through_list.count(query).unwrap(), 0);
     }
     let created: Vec<ItemId> = ["a", "b", "c", "d", "e"]
         .into_iter()
@@ -209,13 +150,7 @@ fn ids_and_a_count_are_of_what_the_list_lists_from_the_index_and_by_the_provided
     for query in &queries {
         let expected = listed(query);
         assert_eq!(items.ids(query).unwrap(), expected, "{query:?}");
-        assert_eq!(through_list.ids(query).unwrap(), expected, "{query:?}");
         assert_eq!(items.count(query).unwrap(), expected.len(), "{query:?}");
-        assert_eq!(
-            through_list.count(query).unwrap(),
-            expected.len(),
-            "{query:?}"
-        );
     }
     assert_eq!(items.ids(&one).unwrap(), [created[0]]);
     assert_eq!(items.count(&none).unwrap(), 0);

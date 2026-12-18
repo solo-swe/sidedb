@@ -208,29 +208,19 @@ pub trait Items {
     fn list(&self, query: &Query) -> Result<impl Iterator<Item = Result<Item>> + use<Self>>;
 
     /// The IDs of the items the query matches, as [`Items::list`] matches them (the kind, the conditions, deleted items,
-    /// the order and the limit), without loading any item: a set to read a few of, or to look things up in.
-    ///
-    /// Provided: by [`Items::list`], keeping each item's ID. A database answers from its index alone.
+    /// the order and the limit), answered from the index without loading any item: a set to read a few of, or to look
+    /// things up in.
     ///
     /// # Errors
-    /// As [`Items::list`].
-    fn ids(&self, query: &Query) -> Result<Vec<ItemId>> {
-        self.list(query)?
-            .map(|item| item.map(|item| item.id()))
-            .collect()
-    }
+    /// [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
+    fn ids(&self, query: &Query) -> Result<Vec<ItemId>>;
 
-    /// How many items the query matches, as [`Items::list`] matches them, its limit too, without loading any item: a
-    /// filter's count.
-    ///
-    /// Provided: by [`Items::list`], counting the items. A database answers from its index alone.
+    /// How many items the query matches, as [`Items::list`] matches them, its limit too, counted by the index without
+    /// loading any item: a filter's count.
     ///
     /// # Errors
-    /// As [`Items::list`].
-    fn count(&self, query: &Query) -> Result<usize> {
-        self.list(query)?
-            .try_fold(0, |count, item| item.map(|_| count + 1))
-    }
+    /// [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
+    fn count(&self, query: &Query) -> Result<usize>;
 
     /// The items whose searched fields match `text`, best match first, at most 1,000; deleted items are left out.
     /// `text` is an [FTS5 query](https://sqlite.org/fts5.html#full_text_query_syntax).

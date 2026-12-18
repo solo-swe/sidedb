@@ -5,12 +5,15 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
 
 ## Unreleased
 
+### Breaking
+- **`Items` has two more required methods, `ids` and `count`** (below): an application's own implementation of
+  `Items` adds them. A database's data is unchanged: 0.2.0 and this release open each other's files.
+
 ### Added
 - **A query's IDs and its count, without loading the items:** `Items::ids(&Query)` and `Items::count(&Query)`, and
   `sidedb item ids` and `sidedb item count` with `item list`'s filters. Each matches what `Items::list` lists, deleted
   items, the order and the limit as it does, answered from the index: 5,000 matches of 10,000 items take 2.1 ms as
-  IDs and 1.8 ms counted, where listing them takes 111 ms (Linux, in memory). Both are provided methods, by
-  `Items::list`, so an implementation of `Items` of an application's own still builds.
+  IDs and 1.8 ms counted, where listing them takes 111 ms (Linux, in memory).
 
 ### Fixed
 - **A call costs the same whatever the database's size.** In 0.2.0 every call, a read of one item too, cost time in
