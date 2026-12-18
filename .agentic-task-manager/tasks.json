@@ -5,7 +5,7 @@
     "description": "A local-first item store synced with Loro CRDTs over git refs",
     "key": "SDB",
     "format": 2,
-    "next_number": 57,
+    "next_number": 58,
     "id": "820732ab",
     "repository": "https://github.com/solo-swe/sidedb",
     "sprints": [
@@ -4079,7 +4079,7 @@
       "description": "From SDB-IN-5: build what [ADR-008](docs/adr/ADR-008-aggregates-over-linking-items.md) decides.\n\n## Change\n- **Schema:** `KindSchema::aggregate(name, Aggregate::count(kind, rel).when(expr))` and `Aggregate::sum(kind, rel, value)`; in the schema's JSON (`\"aggregates\"`) and in a lens (`add_aggregate`, `drop_aggregate`). `Schema::update` refuses an aggregate whose expressions read `neighbors`, whose kind or relation is unknown, whose relation can't link that kind to the target, or whose name clashes with a field or a derived field; ADR-005's limits for each expression.\n- **Index:** a table `aggregate_parts (target, aggregate, item, value)` with an index on `(target, aggregate, item, value)`; the index format goes up by one.\n- **Derivation** (`store::derive`): an item of a contributing kind has its parts replaced whenever it's derived (one per target, however many links; none when deleted); each target whose parts changed (before or after) has its totals summed again in SQL and written into `field_index`; a target derived for itself gets its totals, 0 with no parts. A rebuild writes every part, then one grouped sum. A target is never derived again for an aggregate (SDB-43).\n- **Reading:** `Item::derived_field`, `\"derived\"` in JSON, `Query::eq`, as a derived field.\n- **Docs:** a section on aggregates in `docs/SideDBDerivedDataGuide.md`, with a recipe for a sprint's counts (its examples run by the guide's unit test); its *What isn't there* and the consistency guide's *Counting* then point to it instead of the ADR; design §2.5 and §6, CHANGELOG.\n\n## Tests\n- Unit, every case: count and sum (int parts, double parts, a non-number no part); `when` absent, true, false; an item starting to link, stopping, moving between targets, two links to one target counting once; deleted and restored; a target arriving after its linking items; a target with no parts at 0; each refusal at `Schema::update`; a rebuild equal to the kept totals.\n- Property test (`merge_props`): two replicas changing the same items apart, in any order, end with the same aggregates, equal to a rebuild.\n- Bench (`benches/index.rs`): a status change under a sprint of 2,000 with count aggregates, beside today's cases; target 1.5 ms (ADR-008's *What it costs*). Correct the ADR's figures with what it measures.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [
         "01a285a1-a608-751a-bdd8-f36cfeabb603",
         "01a28592-6a23-7671-9cd8-30a27eba34c6"
@@ -4098,7 +4098,7 @@
         "CHANGELOG.md"
       ],
       "created_at": "2026-12-17T20:11:33Z",
-      "updated_at": "2026-12-18T09:03:27Z",
+      "updated_at": "2026-12-18T09:25:28Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 51,
@@ -4115,6 +4115,47 @@
       "started_at": "2026-12-18T09:03:27Z",
       "started_by": "claude:dfa9ff76",
       "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      },
+      "commit": "274111cf6f26cf717ff21cfacd4202a6cefabb05",
+      "code_reviews": [
+        {
+          "id": "01a28874-56db-75fd-bec8-2de420059cad",
+          "ref": "CR-48"
+        }
+      ],
+      "review_requested_at": "2026-12-18T09:20:55Z",
+      "notes": [
+        {
+          "at": "2026-12-18T09:20:55Z",
+          "kind": "review",
+          "text": "CR-48: Aggregates over linking items, kept incrementally",
+          "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-18T09:25:18Z",
+          "kind": "note",
+          "text": "Approved: in CR-48 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-18T09:25:28Z",
+          "kind": "outcome",
+          "text": "Aggregates (count, sum) over linking items, kept incrementally in aggregate_parts. Five counts on a 2,000-task sprint cost 1.17 ms per write, against 27.8 ms for one neighbors count. CR-48 approved.",
+          "by": "claude:dfa9ff76"
+        }
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-18T09:20:55Z",
+          "to": "2026-12-18T09:25:18Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-18T09:25:28Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       }
@@ -4413,6 +4454,41 @@
       "completed_at": "2026-12-18T06:41:13Z",
       "completed_by": "claude:dfa9ff76",
       "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
+    },
+    {
+      "id": "01a28884-47e2-75d9-8431-92e0978d50b9",
+      "name": "Counter's docs: for facts each replica adds, not counts of items' state",
+      "type": "docs",
+      "priority": "P2",
+      "description": "The `FieldType::Counter` doc comment (`src/schema.rs`) says only that both sides' increments count. An application reaching for a counter to keep counts of its items (atm's ATM-1108 spike: a sprint's tasks by status) gets them wrong as soon as two replicas change the same item apart: both move the counter, and the merge keeps both moves.\n\n## Change\n- Extend the doc comment: a counter is right for facts each replica adds on its own (views, votes, points spent), not for counts derived from items' state. For those, point to an aggregate (`KindSchema::aggregate`, ADR-008) or to events and `event_counts`, and to the consistency guide's *Counting*.\n- The README, the consistency guide's *Counting* and the derived data guide already say this: check they agree with the new comment.\n\n## Tests\n`cargo make check` (doc links resolve under clippy and rustdoc).",
+      "requirements": [],
+      "use_cases": [],
+      "status": "in_progress",
+      "dependencies": [],
+      "files": [
+        "src/schema.rs"
+      ],
+      "created_at": "2026-12-18T09:38:20Z",
+      "updated_at": "2026-12-18T09:38:23Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "0.2",
+          "from": "2026-12-18T09:38:20Z"
+        }
+      ],
+      "sprint": "0.2",
+      "number": 57,
+      "from": [
+        "IN-7"
+      ],
+      "started_at": "2026-12-18T09:38:23Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       }

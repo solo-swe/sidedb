@@ -64,6 +64,13 @@ pub enum FieldType {
     /// An ordered list both sides append to; both appends are kept.
     List,
     /// A number both sides increment; both increments count.
+    ///
+    /// Right for facts each replica adds on its own: views, votes, points spent. Wrong for counts of items' state,
+    /// moved in the same write as the item ("a task left to do": `n_todo` down by one): two replicas changing one item
+    /// apart both move the counter, and after a merge it holds both moves while the item counts once. Such counts are
+    /// derived from the merged items, the same on every replica: an aggregate over the items that link to one
+    /// ([`KindSchema::aggregate`]), a derived field, or an event on each item counted with
+    /// [`Events::count`](crate::Events::count). The consistency guide's *Counting* has the case.
     Counter,
 }
 
