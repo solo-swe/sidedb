@@ -16,9 +16,13 @@ use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
+use sidedb::api::{
+    Database, Events as _, GitRepository, Items as _, LoroSqliteDatabase, Repository,
+    RepositoryOptions, Schema as _,
+};
 use sidedb::{
-    Change, Direction, EventQuery, EventRule, FieldType, Item, ItemId, KindSchema, Query, Scalar,
-    Schema, Store, Value,
+    Change, Direction, Error, EventQuery, EventRule, FieldType, Item, ItemId, Kind, KindSchema,
+    Query, Scalar, SchemaChange, Value,
 };
 
 pub const TASK: &str = "task";
@@ -35,10 +39,11 @@ pub const OPEN_SUBTASKS: &str = "size(neighbors.filter(n, n.edge.rel == 'subtask
 pub const COMPLETED: &str =
     "!item.deleted && has(item.fields.done) && item.fields.done && has(item.fields.completed_at)";
 
-/// The task manager's schema: its kinds, the schema's first version. A later build adds a lens to it with
-/// [`Schema::lens`], and the builds before and after it read each other's tasks (the README's "Changing the schema").
-pub fn schema() -> Schema {
-    Schema::new()
+/// The task manager's schema: its kinds, the schema's first version. A later build adds a version after it, a
+/// [`SchemaChange`] with a lens, and the builds before and after it read each other's tasks (the README's "Changing
+/// the schema").
+pub fn schema() -> SchemaChange {
+    SchemaChange::first()
         .kind(
             TASK,
             KindSchema::new()
@@ -74,13 +79,28 @@ pub fn schema() -> Schema {
         )
 }
 
-/// The database's name: what sidedb keeps and syncs the tasks by, and what `sidedb listdbs` lists.
+/// The database's name: what sidedb keeps and syncs the tasks by, and what `sidedb db list` lists.
 pub const NAME: &str = "tasks";
 
-/// Opens (or creates) the tasks of the git repository `repo` (any folder in it): sidedb keeps them for the repository.
-pub fn open(repo: &Path) -> anyhow::Result<Store> {
-    Store::open_in_repository(repo, NAME, schema())
-        .with_context(|| format!("opening the tasks of {}", repo.display()))
+/// Opens (or creates) the tasks of the git repository `repo` (any folder in it): sidedb keeps them for the repository,
+/// and syncs them on its own schedule.
+pub fn open(repo: &Path) -> anyhow::Result<LoroSqliteDatabase> {
+    let opened = || {
+        let repository = GitRepository::open(&RepositoryOptions::new(repo))?;
+        let db = match repository.database(Some(NAME)) {
+            Err(Error::DatabaseNotFound(_)) => repository.create(NAME, None)?,
+            db => db?,
+        };
+        at_own_version(&db)
+    };
+    opened().with_context(|| format!("opening the tasks of {}", repo.display()))
+}
+
+/// The database read and written at this build's schema version, which it adds when the database lacks it: a version
+/// another build or `sidedb schema update` added since doesn't change what this build reads.
+pub fn at_own_version(db: &LoroSqliteDatabase) -> sidedb::Result<LoroSqliteDatabase> {
+    let version = db.schema().update(&schema())?;
+    db.at_schema(&version)
 }
 
 fn scalar<'a>(item: &'a Item, field: &str) -> Option<&'a Scalar> {
@@ -368,12 +388,12 @@ fn clean_labels(labels: &[String]) -> Vec<String> {
 }
 
 /// Adds a task; its ID.
-pub fn add(store: &mut Store, task: NewTask) -> anyhow::Result<ItemId> {
+pub fn add(db: &LoroSqliteDatabase, task: NewTask) -> anyhow::Result<ItemId> {
     let title = task.title.trim();
     if title.is_empty() {
         bail!("a task needs a title");
     }
-    let mut change = Change::create(TASK)
+    let mut change = Change::new()
         .set("title", title)
         .set(
             "priority",
@@ -392,23 +412,30 @@ pub fn add(store: &mut Store, task: NewTask) -> anyhow::Result<ItemId> {
         change = change.set("due", due.to_string());
     }
     if let Some(parent) = task.parent {
-        get(store, parent)?;
+        get(db, parent)?;
         change = change.link(SUBTASK_OF, parent);
     }
-    Ok(store.put(change)?)
+    Ok(db.items().create(&Kind::new(TASK), &change)?)
+}
+
+/// The item with this ID, removed ones too; `None` for an item the database doesn't hold.
+pub fn item(db: &LoroSqliteDatabase, id: ItemId) -> anyhow::Result<Option<Item>> {
+    match db.items().show(&[id])?.next() {
+        Some(Err(Error::ItemNotFound(_))) | None => Ok(None),
+        Some(item) => Ok(Some(item?)),
+    }
 }
 
 /// The task with this ID, removed ones too; an error for no such task.
-pub fn get(store: &Store, id: ItemId) -> anyhow::Result<Task> {
-    store
-        .get(id)?
+pub fn get(db: &LoroSqliteDatabase, id: ItemId) -> anyhow::Result<Task> {
+    item(db, id)?
         .as_ref()
         .and_then(Task::from_item)
         .with_context(|| format!("no task {id}"))
 }
 
 /// The tasks the filter asks for: by due date (none last), then priority, then creation.
-pub fn tasks(store: &Store, filter: &TaskFilter) -> anyhow::Result<Vec<Task>> {
+pub fn tasks(db: &LoroSqliteDatabase, filter: &TaskFilter) -> anyhow::Result<Vec<Task>> {
     let mut query = Query::kind(TASK);
     if !filter.done {
         query = query.eq("done", false);
@@ -424,8 +451,8 @@ pub fn tasks(store: &Store, filter: &TaskFilter) -> anyhow::Result<Vec<Task>> {
     }
     let today = Date::today();
     let mut found = Vec::new();
-    for id in store.query(&query)? {
-        let Some(task) = store.get(id)?.as_ref().and_then(Task::from_item) else {
+    for item in db.items().list(&query)? {
+        let Some(task) = Task::from_item(&item?) else {
             continue;
         };
         if keeps(filter, &task, today) {
@@ -464,13 +491,14 @@ pub fn sort(tasks: &mut [Task]) {
 }
 
 /// The tasks whose title or description match the words (an FTS5 query: `"a phrase"`, `prefix*`, `OR`), best first.
-pub fn find(store: &Store, words: &str) -> anyhow::Result<Vec<Task>> {
+pub fn find(db: &LoroSqliteDatabase, words: &str) -> anyhow::Result<Vec<Task>> {
     let mut found = Vec::new();
-    for id in store
+    for item in db
+        .items()
         .search(words)
         .with_context(|| format!("searching for {words:?}"))?
     {
-        if let Some(task) = store.get(id)?.as_ref().and_then(Task::from_item) {
+        if let Some(task) = Task::from_item(&item?) {
             found.push(task);
         }
     }
@@ -478,10 +506,13 @@ pub fn find(store: &Store, words: &str) -> anyhow::Result<Vec<Task>> {
 }
 
 /// The task's subtasks, removed ones left out, in order.
-pub fn subtasks(store: &Store, id: ItemId) -> anyhow::Result<Vec<Task>> {
+pub fn subtasks(db: &LoroSqliteDatabase, id: ItemId) -> anyhow::Result<Vec<Task>> {
     let mut found = Vec::new();
-    for edge in store.links_of(id, Some(SUBTASK_OF), Direction::Incoming)? {
-        let task = get(store, edge.from)?;
+    for edge in db
+        .items()
+        .links(id, Some(SUBTASK_OF), Direction::Incoming)?
+    {
+        let task = get(db, edge.from)?;
         if !task.removed {
             found.push(task);
         }
@@ -491,17 +522,18 @@ pub fn subtasks(store: &Store, id: ItemId) -> anyhow::Result<Vec<Task>> {
 }
 
 /// How many of the task's subtasks are open, as the schema derives it.
-pub fn open_subtasks(store: &Store, id: ItemId) -> anyhow::Result<i64> {
-    Ok(match store.derived(id)?.get("open_subtasks") {
+pub fn open_subtasks(db: &LoroSqliteDatabase, id: ItemId) -> anyhow::Result<i64> {
+    let item = item(db, id)?.with_context(|| format!("no task {id}"))?;
+    Ok(match item.derived_field("open_subtasks") {
         Some(Scalar::Int(n)) => *n,
         _ => 0,
     })
 }
 
 /// Writes the update: one commit.
-pub fn update(store: &mut Store, id: ItemId, update: TaskUpdate) -> anyhow::Result<()> {
-    let task = get(store, id)?;
-    let mut change = Change::update(id).message("update");
+pub fn update(db: &LoroSqliteDatabase, id: ItemId, update: TaskUpdate) -> anyhow::Result<()> {
+    let task = get(db, id)?;
+    let mut change = Change::new().message("update");
     if let Some(title) = update.title {
         let title = title.trim();
         if title.is_empty() {
@@ -535,15 +567,16 @@ pub fn update(store: &mut Store, id: ItemId, update: TaskUpdate) -> anyhow::Resu
         labels.extend(update.add_labels);
         change = change.set("labels", label_list(&clean_labels(&labels)));
     }
-    store.put(change)?;
+    db.items().update(id, &change)?;
     Ok(())
 }
 
 /// Marks the task done at `now` (milliseconds since the epoch).
-pub fn complete(store: &mut Store, id: ItemId, now: i64) -> anyhow::Result<()> {
-    get(store, id)?;
-    store.put(
-        Change::update(id)
+pub fn complete(db: &LoroSqliteDatabase, id: ItemId, now: i64) -> anyhow::Result<()> {
+    get(db, id)?;
+    db.items().update(
+        id,
+        &Change::new()
             .set("done", true)
             .set("completed_at", now)
             .message("complete"),
@@ -551,10 +584,11 @@ pub fn complete(store: &mut Store, id: ItemId, now: i64) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn reopen(store: &mut Store, id: ItemId) -> anyhow::Result<()> {
-    get(store, id)?;
-    store.put(
-        Change::update(id)
+pub fn reopen(db: &LoroSqliteDatabase, id: ItemId) -> anyhow::Result<()> {
+    get(db, id)?;
+    db.items().update(
+        id,
+        &Change::new()
             .set("done", false)
             .unset("completed_at")
             .message("reopen"),
@@ -563,59 +597,59 @@ pub fn reopen(store: &mut Store, id: ItemId) -> anyhow::Result<()> {
 }
 
 /// Removes the task: a tombstone, so the removal merges like any edit and [`restore`] undoes it.
-pub fn remove(store: &mut Store, id: ItemId) -> anyhow::Result<()> {
-    get(store, id)?;
-    store.put(Change::update(id).delete().message("remove"))?;
+pub fn remove(db: &LoroSqliteDatabase, id: ItemId) -> anyhow::Result<()> {
+    get(db, id)?;
+    db.items().delete(&[id], Some("remove"))?;
     Ok(())
 }
 
-pub fn restore(store: &mut Store, id: ItemId) -> anyhow::Result<()> {
-    get(store, id)?;
-    store.put(Change::update(id).restore().message("restore"))?;
+pub fn restore(db: &LoroSqliteDatabase, id: ItemId) -> anyhow::Result<()> {
+    get(db, id)?;
+    db.items().restore(&[id], Some("restore"))?;
     Ok(())
 }
 
 /// Every project, by name.
-pub fn projects(store: &Store) -> anyhow::Result<Vec<Project>> {
+pub fn projects(db: &LoroSqliteDatabase) -> anyhow::Result<Vec<Project>> {
     let mut found = Vec::new();
-    for id in store.query(&Query::kind(PROJECT))? {
-        if let Some(item) = store.get(id)? {
-            found.push(Project {
-                id,
-                name: text(&item, "name"),
-                color: text(&item, "color"),
-            });
-        }
+    for item in db.items().list(&Query::kind(PROJECT))? {
+        let item = item?;
+        found.push(Project {
+            id: item.id(),
+            name: text(&item, "name"),
+            color: text(&item, "color"),
+        });
     }
     found.sort_by_key(|p| p.name.to_lowercase());
     Ok(found)
 }
 
 /// The project of this name, case ignored.
-pub fn project_named(store: &Store, name: &str) -> anyhow::Result<Option<Project>> {
+pub fn project_named(db: &LoroSqliteDatabase, name: &str) -> anyhow::Result<Option<Project>> {
     let name = name.trim().trim_start_matches('#');
-    Ok(projects(store)?
+    Ok(projects(db)?
         .into_iter()
         .find(|p| p.name.eq_ignore_ascii_case(name)))
 }
 
 /// The project of this name, or an error saying how to add it.
-pub fn require_project(store: &Store, name: &str) -> anyhow::Result<Project> {
-    project_named(store, name)?
+pub fn require_project(db: &LoroSqliteDatabase, name: &str) -> anyhow::Result<Project> {
+    project_named(db, name)?
         .with_context(|| format!("no project {name:?}: add it first (`project-add {name}`)"))
 }
 
 /// Adds a project; refused when one has the name already.
-pub fn add_project(store: &mut Store, name: &str, color: &str) -> anyhow::Result<ItemId> {
+pub fn add_project(db: &LoroSqliteDatabase, name: &str, color: &str) -> anyhow::Result<ItemId> {
     let name = name.trim().trim_start_matches('#');
     if name.is_empty() {
         bail!("a project needs a name");
     }
-    if project_named(store, name)?.is_some() {
+    if project_named(db, name)?.is_some() {
         bail!("there is a project {name:?} already");
     }
-    Ok(store.put(
-        Change::create(PROJECT)
+    Ok(db.items().create(
+        &Kind::new(PROJECT),
+        &Change::new()
             .set("name", name)
             .set("color", color)
             .message("add a project"),
@@ -623,18 +657,18 @@ pub fn add_project(store: &mut Store, name: &str, color: &str) -> anyhow::Result
 }
 
 /// How many open tasks each project holds; the inbox is `None`.
-pub fn open_counts(store: &Store) -> anyhow::Result<BTreeMap<Option<ItemId>, usize>> {
+pub fn open_counts(db: &LoroSqliteDatabase) -> anyhow::Result<BTreeMap<Option<ItemId>, usize>> {
     let mut counts = BTreeMap::new();
-    for task in tasks(store, &TaskFilter::default())? {
+    for task in tasks(db, &TaskFilter::default())? {
         *counts.entry(task.project).or_insert(0) += 1;
     }
     Ok(counts)
 }
 
 /// Every label on an open task, with how many carry it.
-pub fn labels(store: &Store) -> anyhow::Result<BTreeMap<String, usize>> {
+pub fn labels(db: &LoroSqliteDatabase) -> anyhow::Result<BTreeMap<String, usize>> {
     let mut counts = BTreeMap::new();
-    for task in tasks(store, &TaskFilter::default())? {
+    for task in tasks(db, &TaskFilter::default())? {
         for label in task.labels {
             *counts.entry(label).or_insert(0) += 1;
         }
@@ -643,12 +677,12 @@ pub fn labels(store: &Store) -> anyhow::Result<BTreeMap<String, usize>> {
 }
 
 /// The completed events, newest first: (task, when, its title then).
-pub fn completions(store: &Store) -> anyhow::Result<Vec<(ItemId, i64, String)>> {
-    let mut found: Vec<(ItemId, i64, String)> = store
-        .events(&EventQuery::new().kind("completed"))?
-        .into_iter()
-        .map(|(id, event)| (id, event.time, event.subject))
-        .collect();
+pub fn completions(db: &LoroSqliteDatabase) -> anyhow::Result<Vec<(ItemId, i64, String)>> {
+    let mut found = Vec::new();
+    for event in db.events().list(&EventQuery::new().kind("completed"))? {
+        let (id, event) = event?;
+        found.push((id, event.time, event.subject));
+    }
     found.sort_by_key(|(id, time, _)| (std::cmp::Reverse(*time), *id));
     Ok(found)
 }
@@ -683,6 +717,10 @@ pub fn resolve_among(ids: &[ItemId], text: &str) -> anyhow::Result<ItemId> {
 }
 
 /// The task `text` names: its whole ID or its short ID; removed tasks too, so they can be restored.
-pub fn resolve(store: &Store, text: &str) -> anyhow::Result<ItemId> {
-    resolve_among(&store.query(&Query::kind(TASK).with_deleted())?, text)
+pub fn resolve(db: &LoroSqliteDatabase, text: &str) -> anyhow::Result<ItemId> {
+    let mut ids = Vec::new();
+    for item in db.items().list(&Query::kind(TASK).with_deleted())? {
+        ids.push(item?.id());
+    }
+    resolve_among(&ids, text)
 }

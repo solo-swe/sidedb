@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use super::*;
+use crate::Error;
 
 #[test]
 fn a_repositorys_options_default_to_this_folder_and_its_git_user() {
@@ -22,4 +23,61 @@ fn a_sync_runs_now_unless_only_when_due_with_sidedbs_message_unless_another() {
     let options = SyncOptions::new().if_due().message("nightly");
     assert!(options.if_due);
     assert_eq!(options.message.as_deref(), Some("nightly"));
+}
+
+#[test]
+fn a_database_is_named_by_one_git_ref_component_in_every_repository() {
+    for name in [
+        "tasks",
+        "main",
+        "HEAD",
+        "my-tasks_2",
+        "v1.0",
+        "@",
+        "a@b",
+        "ünïcode",
+        "lock",
+        "a.locks",
+    ] {
+        assert_eq!(check_database_name(name).ok(), Some(()), "{name:?}");
+        let repo = InMemoryRepository::new();
+        assert_eq!(repo.create(name, None).unwrap().name(), name);
+    }
+    let refusals = [
+        ("", "at least one character"),
+        ("with space", "(' ')"),
+        ("tab\there", "('\\t')"),
+        ("bell\u{7}", "('\\u{7}')"),
+        ("del\u{7f}", "('\\u{7f}')"),
+        ("a~1", "('~')"),
+        ("a^", "('^')"),
+        ("a:b", "(':')"),
+        ("a?", "('?')"),
+        ("a*", "('*')"),
+        ("a[b", "('[')"),
+        ("a\\b", "('\\\\')"),
+        ("team/tasks", "('/')"),
+        (".hidden", "dot"),
+        ("ends.", "dot"),
+        ("bad..name", "dot"),
+        ("ends.lock", ".lock"),
+        ("ends.LOCK", ".lock (in any case)"),
+        ("ends.Lock", ".lock"),
+        ("a@{1}", "nor hold @{"),
+    ];
+    for (name, why) in refusals {
+        let Err(Error::InvalidArgument(said)) = InMemoryRepository::new().create(name, None) else {
+            panic!("{name:?} was taken");
+        };
+        assert!(said.contains("can't name a database: "), "{said}");
+        assert!(said.contains(why), "{name:?}: {said}");
+    }
+    // The name is escaped where the refusal says it
+    let Err(Error::InvalidArgument(said)) = check_database_name("bell\u{7}") else {
+        panic!()
+    };
+    assert!(
+        said.starts_with("\"bell\\u{7}\" can't name a database: "),
+        "{said}"
+    );
 }

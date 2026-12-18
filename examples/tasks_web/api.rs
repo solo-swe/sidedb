@@ -6,7 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
-use sidedb::{ItemId, Store};
+use sidedb::ItemId;
+use sidedb::api::LoroSqliteDatabase;
 
 use crate::json::Json;
 use crate::model::{self, Date, Due, Edit, NewTask, Task, TaskFilter, TaskUpdate};
@@ -120,32 +121,31 @@ pub fn read_body(reader: impl Read) -> std::io::Result<Option<Vec<u8>>> {
 
 /// Answers one request. `url` is the path and query as the request line gives them; `now` is the time in
 /// milliseconds since the epoch, for a completion.
-pub fn handle(store: &mut Store, method: &str, url: &str, body: &[u8], now: i64) -> Response {
+pub fn handle(db: &LoroSqliteDatabase, method: &str, url: &str, body: &[u8], now: i64) -> Response {
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     let answer = match (method, segments.as_slice()) {
         ("GET", [""]) => Ok(page()),
-        ("GET", ["api", "tasks"]) => list(store, &query_pairs(query)),
-        ("POST", ["api", "tasks"]) => add(store, body),
-        ("POST", ["api", "quick-add"]) => quick_add(store, body),
-        ("GET", ["api", "tasks", id]) => task_id(store, id).and_then(|id| show(store, id)),
-        ("PATCH", ["api", "tasks", id]) => {
-            task_id(store, id).and_then(|id| update(store, id, body))
-        }
+        ("GET", ["api", "tasks"]) => list(db, &query_pairs(query)),
+        ("POST", ["api", "tasks"]) => add(db, body),
+        ("POST", ["api", "quick-add"]) => quick_add(db, body),
+        ("GET", ["api", "tasks", id]) => task_id(db, id).and_then(|id| show(db, id)),
+        ("PATCH", ["api", "tasks", id]) => task_id(db, id).and_then(|id| update(db, id, body)),
         ("DELETE", ["api", "tasks", id]) => {
-            task_id(store, id).and_then(|id| act(store, id, model::remove))
+            task_id(db, id).and_then(|id| act(db, id, model::remove))
         }
-        ("POST", ["api", "tasks", id, "complete"]) => task_id(store, id)
-            .and_then(|id| act(store, id, |store, id| model::complete(store, id, now))),
+        ("POST", ["api", "tasks", id, "complete"]) => {
+            task_id(db, id).and_then(|id| act(db, id, |db, id| model::complete(db, id, now)))
+        }
         ("POST", ["api", "tasks", id, "reopen"]) => {
-            task_id(store, id).and_then(|id| act(store, id, model::reopen))
+            task_id(db, id).and_then(|id| act(db, id, model::reopen))
         }
         ("POST", ["api", "tasks", id, "restore"]) => {
-            task_id(store, id).and_then(|id| act(store, id, model::restore))
+            task_id(db, id).and_then(|id| act(db, id, model::restore))
         }
-        ("GET", ["api", "projects"]) => projects(store),
-        ("POST", ["api", "projects"]) => add_project(store, body),
-        ("GET", ["api", "labels"]) => labels_list(store),
+        ("GET", ["api", "projects"]) => projects(db),
+        ("POST", ["api", "projects"]) => add_project(db, body),
+        ("GET", ["api", "labels"]) => labels_list(db),
         (
             _,
             [""]
@@ -208,15 +208,15 @@ fn query_pairs(query: &str) -> BTreeMap<String, String> {
 }
 
 /// The task a path names: 400 for text that isn't an ID, 404 for no such task.
-fn task_id(store: &Store, text: &str) -> Result<ItemId, Refusal> {
+fn task_id(db: &LoroSqliteDatabase, text: &str) -> Result<ItemId, Refusal> {
     let id: ItemId = text
         .parse()
         .map_err(|_| bad(format!("{text:?} is no task ID")))?;
-    model::get(store, id).map_err(|_| not_found(format!("no task {id}")))?;
+    model::get(db, id).map_err(|_| not_found(format!("no task {id}")))?;
     Ok(id)
 }
 
-fn task_json(store: &Store, task: &Task) -> Result<Json, Refusal> {
+fn task_json(db: &LoroSqliteDatabase, task: &Task) -> Result<Json, Refusal> {
     Ok(Json::object([
         ("id", task.id.to_string().into()),
         ("short", model::short_id(task.id).into()),
@@ -229,24 +229,21 @@ fn task_json(store: &Store, task: &Task) -> Result<Json, Refusal> {
         ("completed_at", task.completed_at.into()),
         ("labels", task.labels.clone().into()),
         ("parent", task.parent.map(|p| p.to_string()).into()),
-        (
-            "open_subtasks",
-            model::open_subtasks(store, task.id)?.into(),
-        ),
+        ("open_subtasks", model::open_subtasks(db, task.id)?.into()),
         ("removed", task.removed.into()),
     ]))
 }
 
-fn tasks_json(store: &Store, tasks: &[Task]) -> Result<Json, Refusal> {
+fn tasks_json(db: &LoroSqliteDatabase, tasks: &[Task]) -> Result<Json, Refusal> {
     let tasks = tasks
         .iter()
-        .map(|task| task_json(store, task))
+        .map(|task| task_json(db, task))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Json::object([("tasks", Json::Array(tasks))]))
 }
 
 /// `GET /api/tasks?view=inbox|today|upcoming|all&project=&label=&q=&done=true`
-fn list(store: &Store, query: &BTreeMap<String, String>) -> Answer {
+fn list(db: &LoroSqliteDatabase, query: &BTreeMap<String, String>) -> Answer {
     for key in query.keys() {
         if !["view", "project", "label", "q", "done"].contains(&key.as_str()) {
             return Err(bad(format!("unknown parameter {key:?}")));
@@ -269,29 +266,29 @@ fn list(store: &Store, query: &BTreeMap<String, String>) -> Answer {
         }
     }
     if let Some(project) = query.get("project").filter(|p| !p.is_empty()) {
-        filter.project = Some(project_id(store, project)?);
+        filter.project = Some(project_id(db, project)?);
     }
-    let mut tasks = model::tasks(store, &filter)?;
+    let mut tasks = model::tasks(db, &filter)?;
     if let Some(words) = query.get("q").filter(|q| !q.trim().is_empty()) {
         // Best match first, among the tasks the filter keeps
         let kept: BTreeSet<ItemId> = tasks.iter().map(|t| t.id).collect();
-        tasks = model::find(store, words)?
+        tasks = model::find(db, words)?
             .into_iter()
             .filter(|t| kept.contains(&t.id))
             .collect();
     }
-    Ok(Response::json(200, &tasks_json(store, &tasks)?))
+    Ok(Response::json(200, &tasks_json(db, &tasks)?))
 }
 
 /// `GET /api/tasks/<id>`: the task, with its subtasks.
-fn show(store: &Store, id: ItemId) -> Answer {
-    let task = model::get(store, id)?;
-    let Json::Object(mut members) = task_json(store, &task)? else {
+fn show(db: &LoroSqliteDatabase, id: ItemId) -> Answer {
+    let task = model::get(db, id)?;
+    let Json::Object(mut members) = task_json(db, &task)? else {
         unreachable!("a task is an object")
     };
-    let subtasks = model::subtasks(store, id)?
+    let subtasks = model::subtasks(db, id)?
         .iter()
-        .map(|t| task_json(store, t))
+        .map(|t| task_json(db, t))
         .collect::<Result<Vec<_>, _>>()?;
     members.push(("subtasks".to_owned(), Json::Array(subtasks)));
     Ok(Response::json(200, &Json::Object(members)))
@@ -299,15 +296,12 @@ fn show(store: &Store, id: ItemId) -> Answer {
 
 /// Runs an action on the task, then answers with the task as it is after.
 fn act(
-    store: &mut Store,
+    db: &LoroSqliteDatabase,
     id: ItemId,
-    action: impl FnOnce(&mut Store, ItemId) -> anyhow::Result<()>,
+    action: impl FnOnce(&LoroSqliteDatabase, ItemId) -> anyhow::Result<()>,
 ) -> Answer {
-    action(store, id)?;
-    Ok(Response::json(
-        200,
-        &task_json(store, &model::get(store, id)?)?,
-    ))
+    action(db, id)?;
+    Ok(Response::json(200, &task_json(db, &model::get(db, id)?)?))
 }
 
 /// The body's object, with only the members `allowed`.
@@ -365,11 +359,11 @@ fn date(text: &str) -> Result<Date, Refusal> {
 }
 
 /// A project's ID, which must name a project: 400 otherwise.
-fn project_id(store: &Store, text: &str) -> Result<ItemId, Refusal> {
+fn project_id(db: &LoroSqliteDatabase, text: &str) -> Result<ItemId, Refusal> {
     let id: ItemId = text
         .parse()
         .map_err(|_| bad(format!("{text:?} is no project ID")))?;
-    if !model::projects(store)?.iter().any(|p| p.id == id) {
+    if !model::projects(db)?.iter().any(|p| p.id == id) {
         return Err(bad(format!("no project {id}")));
     }
     Ok(id)
@@ -390,7 +384,7 @@ fn edit<T>(
 }
 
 /// `POST /api/tasks`
-fn add(store: &mut Store, body: &[u8]) -> Answer {
+fn add(db: &LoroSqliteDatabase, body: &[u8]) -> Answer {
     let body = object(
         body,
         &[
@@ -404,10 +398,10 @@ fn add(store: &mut Store, body: &[u8]) -> Answer {
         ],
     )?;
     let project = string(&body, "project")?
-        .map(|p| project_id(store, &p))
+        .map(|p| project_id(db, &p))
         .transpose()?;
     let parent = string(&body, "parent")?
-        .map(|p| task_id(store, &p).map_err(|r| bad(r.message)))
+        .map(|p| task_id(db, &p).map_err(|r| bad(r.message)))
         .transpose()?;
     let task = NewTask {
         title: string(&body, "title")?.unwrap_or_default(),
@@ -418,28 +412,25 @@ fn add(store: &mut Store, body: &[u8]) -> Answer {
         labels: labels(&body)?.unwrap_or_default(),
         parent,
     };
-    let id = model::add(store, task)?;
-    Ok(Response::json(
-        201,
-        &task_json(store, &model::get(store, id)?)?,
-    ))
+    let id = model::add(db, task)?;
+    Ok(Response::json(201, &task_json(db, &model::get(db, id)?)?))
 }
 
 /// `POST /api/quick-add`: `text` as the quick-add bar reads it ([`quick::parse`]). `project`, `due` and `parent` are
 /// the view's defaults (the project shown, today in Today, the task being edited); what the text names wins.
-fn quick_add(store: &mut Store, body: &[u8]) -> Answer {
+fn quick_add(db: &LoroSqliteDatabase, body: &[u8]) -> Answer {
     let body = object(body, &["text", "project", "due", "parent"])?;
     let written = quick::parse(&string(&body, "text")?.unwrap_or_default())?;
     let project = match &written.project {
         Some(name) => Some(
-            model::projects(store)?
+            model::projects(db)?
                 .into_iter()
                 .find(|p| quick::same_project(name, &p.name))
                 .map(|p| p.id)
                 .ok_or_else(|| bad(format!("no project named {name:?}")))?,
         ),
         None => string(&body, "project")?
-            .map(|p| project_id(store, &p))
+            .map(|p| project_id(db, &p))
             .transpose()?,
     };
     let due = match written.due {
@@ -447,10 +438,10 @@ fn quick_add(store: &mut Store, body: &[u8]) -> Answer {
         None => string(&body, "due")?.map(|d| date(&d)).transpose()?,
     };
     let parent = string(&body, "parent")?
-        .map(|p| task_id(store, &p).map_err(|r| bad(r.message)))
+        .map(|p| task_id(db, &p).map_err(|r| bad(r.message)))
         .transpose()?;
     let id = model::add(
-        store,
+        db,
         NewTask {
             title: written.title,
             description: String::new(),
@@ -461,14 +452,11 @@ fn quick_add(store: &mut Store, body: &[u8]) -> Answer {
             parent,
         },
     )?;
-    Ok(Response::json(
-        201,
-        &task_json(store, &model::get(store, id)?)?,
-    ))
+    Ok(Response::json(201, &task_json(db, &model::get(db, id)?)?))
 }
 
 /// `PATCH /api/tasks/<id>`: `labels` is the whole new list.
-fn update(store: &mut Store, id: ItemId, body: &[u8]) -> Answer {
+fn update(db: &LoroSqliteDatabase, id: ItemId, body: &[u8]) -> Answer {
     let body = object(
         body,
         &[
@@ -480,11 +468,11 @@ fn update(store: &mut Store, id: ItemId, body: &[u8]) -> Answer {
             "labels",
         ],
     )?;
-    let current = model::get(store, id)?;
+    let current = model::get(db, id)?;
     let mut update = TaskUpdate {
         title: string(&body, "title")?,
         description: string(&body, "description")?,
-        project: edit(&body, "project", |p| project_id(store, p))?,
+        project: edit(&body, "project", |p| project_id(db, p))?,
         priority: priority(&body)?,
         due: edit(&body, "due", date)?,
         ..TaskUpdate::default()
@@ -493,17 +481,14 @@ fn update(store: &mut Store, id: ItemId, body: &[u8]) -> Answer {
         update.remove_labels.clone_from(&current.labels);
         update.add_labels = labels;
     }
-    model::update(store, id, update)?;
-    Ok(Response::json(
-        200,
-        &task_json(store, &model::get(store, id)?)?,
-    ))
+    model::update(db, id, update)?;
+    Ok(Response::json(200, &task_json(db, &model::get(db, id)?)?))
 }
 
 /// `GET /api/projects`: each with its open tasks, and the inbox's.
-fn projects(store: &Store) -> Answer {
-    let counts = model::open_counts(store)?;
-    let projects = model::projects(store)?
+fn projects(db: &LoroSqliteDatabase) -> Answer {
+    let counts = model::open_counts(db)?;
+    let projects = model::projects(db)?
         .into_iter()
         .map(|p| {
             Json::object([
@@ -529,15 +514,15 @@ fn is_color(text: &str) -> bool {
 }
 
 /// `POST /api/projects`
-fn add_project(store: &mut Store, body: &[u8]) -> Answer {
+fn add_project(db: &LoroSqliteDatabase, body: &[u8]) -> Answer {
     let body = object(body, &["name", "color"])?;
     let name = string(&body, "name")?.unwrap_or_default();
     let color = string(&body, "color")?.unwrap_or_else(|| DEFAULT_COLOR.to_owned());
     if !is_color(&color) {
         return Err(bad(format!("{color:?} is no color: write #rrggbb")));
     }
-    let id = model::add_project(store, &name, &color)?;
-    let project = model::projects(store)?
+    let id = model::add_project(db, &name, &color)?;
+    let project = model::projects(db)?
         .into_iter()
         .find(|p| p.id == id)
         .ok_or_else(|| not_found(format!("no project {id}")))?;
@@ -553,8 +538,8 @@ fn add_project(store: &mut Store, body: &[u8]) -> Answer {
 }
 
 /// `GET /api/labels`: each label on an open task, with how many carry it.
-fn labels_list(store: &Store) -> Answer {
-    let labels = model::labels(store)?
+fn labels_list(db: &LoroSqliteDatabase) -> Answer {
+    let labels = model::labels(db)?
         .into_iter()
         .map(|(name, open)| Json::object([("name", name.into()), ("open", open.into())]))
         .collect();

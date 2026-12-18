@@ -1,21 +1,34 @@
-//! The task manager's model and commands on a store in memory (`cargo test --example tasks`). The built binary, run
-//! as a user runs it, is in `tests/example_tasks.rs`.
+//! The task manager's model and commands on databases in memory (`cargo test --example tasks`): an
+//! `InMemoryRepository`, and its replicas for the syncs. The built binary, run as a user runs it on git, is in
+//! `tests/example_tasks.rs`.
 
 use super::*;
 use model::{Date, Due, NewTask, TaskFilter, TaskUpdate};
-use sidedb::{Change, Scalar};
+use sidedb::api::{InMemoryRepository, Repository};
+use sidedb::{Change, Kind, Scalar, Settings, SyncMode};
 
-fn store() -> Store {
-    Store::in_memory(model::schema()).unwrap()
+/// The tasks of `repo`, made there, at the example's schema version. They sync only when a test says `sync`, so what
+/// each command pulls and pushes is the test's to say.
+fn tasks_of(repo: &InMemoryRepository) -> LoroSqliteDatabase {
+    let db = repo.create(model::NAME, None).unwrap();
+    db.update(&Settings::new().sync(SyncMode::Manual)).unwrap();
+    model::at_own_version(&db).unwrap()
+}
+
+/// A repository in memory, kept while its tasks are used, and its tasks.
+fn store() -> (InMemoryRepository, LoroSqliteDatabase) {
+    let repo = InMemoryRepository::new();
+    let db = tasks_of(&repo);
+    (repo, db)
 }
 
 fn date(text: &str) -> Date {
     text.parse().unwrap()
 }
 
-fn add(store: &mut Store, title: &str) -> ItemId {
+fn add(db: &LoroSqliteDatabase, title: &str) -> ItemId {
     model::add(
-        store,
+        db,
         NewTask {
             title: title.into(),
             ..NewTask::default()
@@ -28,31 +41,18 @@ fn titles(tasks: &[Task]) -> Vec<&str> {
     tasks.iter().map(|t| t.title.as_str()).collect()
 }
 
-fn lines(store: &mut Store, args: &[&str]) -> Vec<String> {
+fn lines(db: &LoroSqliteDatabase, args: &[&str]) -> Vec<String> {
     let mut argv = vec!["tasks"];
     argv.extend(args);
-    run(
-        store,
-        Path::new(REPO),
-        Cli::try_parse_from(argv).unwrap().command,
-    )
-    .unwrap()
+    run(db, Cli::try_parse_from(argv).unwrap().command).unwrap()
 }
 
-/// The repository a command runs for: only git commands read it, and no unit test runs git
-const REPO: &str = ".";
-
-fn fails(store: &mut Store, args: &[&str]) -> String {
+fn fails(db: &LoroSqliteDatabase, args: &[&str]) -> String {
     let mut argv = vec!["tasks"];
     argv.extend(args);
     format!(
         "{:#}",
-        run(
-            store,
-            Path::new(REPO),
-            Cli::try_parse_from(argv).unwrap().command
-        )
-        .unwrap_err()
+        run(db, Cli::try_parse_from(argv).unwrap().command).unwrap_err()
     )
 }
 
@@ -128,13 +128,13 @@ fn a_short_id_is_the_random_end_of_an_id_and_names_one_task() {
 
 #[test]
 fn subtasks_open_are_derived_and_completions_are_events() {
-    let mut store = store();
-    let parent = add(&mut store, "Move house");
+    let (_repo, store) = store();
+    let parent = add(&store, "Move house");
     let subs: Vec<ItemId> = ["Pack", "Rent a van", "Clean"]
         .iter()
         .map(|title| {
             model::add(
-                &mut store,
+                &store,
                 NewTask {
                     title: (*title).into(),
                     parent: Some(parent),
@@ -145,9 +145,9 @@ fn subtasks_open_are_derived_and_completions_are_events() {
         })
         .collect();
     assert_eq!(model::open_subtasks(&store, parent).unwrap(), 3);
-    model::complete(&mut store, subs[0], 1_765_843_200_000).unwrap();
+    model::complete(&store, subs[0], 1_765_843_200_000).unwrap();
     assert_eq!(model::open_subtasks(&store, parent).unwrap(), 2);
-    model::remove(&mut store, subs[1]).unwrap();
+    model::remove(&store, subs[1]).unwrap();
     assert_eq!(model::open_subtasks(&store, parent).unwrap(), 1);
     assert_eq!(
         titles(&model::subtasks(&store, parent).unwrap()),
@@ -158,23 +158,24 @@ fn subtasks_open_are_derived_and_completions_are_events() {
         model::completions(&store).unwrap(),
         [(subs[0], 1_765_843_200_000, "Pack".to_owned())]
     );
-    model::restore(&mut store, subs[1]).unwrap();
-    model::reopen(&mut store, subs[0]).unwrap();
+    model::restore(&store, subs[1]).unwrap();
+    model::reopen(&store, subs[0]).unwrap();
     assert_eq!(model::open_subtasks(&store, parent).unwrap(), 3);
     assert_eq!(model::completions(&store).unwrap(), []);
     // A project derives nothing
-    let project = model::add_project(&mut store, "Home", "#e44").unwrap();
-    assert_eq!(store.derived(project).unwrap(), BTreeMap::new());
+    let project = model::add_project(&store, "Home", "#e44").unwrap();
+    let item = model::item(&store, project).unwrap().unwrap();
+    assert_eq!(item.derived_fields().count(), 0);
 }
 
 #[test]
 fn lists_filter_by_project_label_priority_due_and_done_and_sort_by_due_then_priority() {
-    let mut store = store();
-    let home = model::add_project(&mut store, "Home", "#e44").unwrap();
+    let (_repo, store) = store();
+    let home = model::add_project(&store, "Home", "#e44").unwrap();
     let today = Date::today();
-    let mut add_task = |title: &str, project, priority, due: Option<Date>, labels: &[&str]| {
+    let add_task = |title: &str, project, priority, due: Option<Date>, labels: &[&str]| {
         model::add(
-            &mut store,
+            &store,
             NewTask {
                 title: title.into(),
                 project,
@@ -192,7 +193,7 @@ fn lists_filter_by_project_label_priority_due_and_done_and_sort_by_due_then_prio
     add_task("Soon high", None, 1, Some(today.plus_days(3)), &["bills"]);
     add_task("Someday", None, 3, None, &[]);
     let done = add_task("Done", Some(home), 1, Some(today), &[]);
-    model::complete(&mut store, done, 0).unwrap();
+    model::complete(&store, done, 0).unwrap();
 
     let list = |filter: TaskFilter| titles(&model::tasks(&store, &filter).unwrap()).join(", ");
     assert_eq!(
@@ -277,10 +278,10 @@ fn lists_filter_by_project_label_priority_due_and_done_and_sort_by_due_then_prio
 
 #[test]
 fn an_update_writes_what_it_names_and_leaves_the_rest() {
-    let mut store = store();
-    let home = model::add_project(&mut store, "Home", "#e44").unwrap();
+    let (_repo, store) = store();
+    let home = model::add_project(&store, "Home", "#e44").unwrap();
     let id = model::add(
-        &mut store,
+        &store,
         NewTask {
             title: "Paint".into(),
             project: Some(home),
@@ -291,7 +292,7 @@ fn an_update_writes_what_it_names_and_leaves_the_rest() {
     )
     .unwrap();
     model::update(
-        &mut store,
+        &store,
         id,
         TaskUpdate {
             title: Some(" Paint the fence ".into()),
@@ -323,7 +324,7 @@ fn an_update_writes_what_it_names_and_leaves_the_rest() {
         (Some(home), Some(date("2026-05-01")))
     );
     model::update(
-        &mut store,
+        &store,
         id,
         TaskUpdate {
             project: model::Edit::Clear,
@@ -336,8 +337,8 @@ fn an_update_writes_what_it_names_and_leaves_the_rest() {
     assert_eq!((task.project, task.due), (None, None));
     // Loro folds a peer's consecutive commits of one message: the two updates may be one commit
     let messages: Vec<Option<String>> = store
+        .items()
         .history(id)
-        .unwrap()
         .unwrap()
         .commits
         .into_iter()
@@ -349,12 +350,12 @@ fn an_update_writes_what_it_names_and_leaves_the_rest() {
 
 #[test]
 fn what_isnt_allowed_is_refused_saying_why() {
-    let mut store = store();
-    let id = add(&mut store, "T");
+    let (_repo, store) = store();
+    let id = add(&store, "T");
     let message = |result: anyhow::Result<()>| format!("{:#}", result.unwrap_err());
     assert_eq!(
         message(model::update(
-            &mut store,
+            &store,
             id,
             TaskUpdate {
                 priority: Some(5),
@@ -365,7 +366,7 @@ fn what_isnt_allowed_is_refused_saying_why() {
     );
     assert_eq!(
         message(model::update(
-            &mut store,
+            &store,
             id,
             TaskUpdate {
                 title: Some("  ".into()),
@@ -374,10 +375,10 @@ fn what_isnt_allowed_is_refused_saying_why() {
         )),
         "a task needs a title"
     );
-    assert!(model::add(&mut store, NewTask::default()).is_err());
+    assert!(model::add(&store, NewTask::default()).is_err());
     assert!(
         model::add(
-            &mut store,
+            &store,
             NewTask {
                 title: "x".into(),
                 priority: Some(0),
@@ -389,7 +390,7 @@ fn what_isnt_allowed_is_refused_saying_why() {
     let missing: ItemId = "0190f0e0-1111-7000-8000-000000000001".parse().unwrap();
     assert!(
         model::add(
-            &mut store,
+            &store,
             NewTask {
                 title: "x".into(),
                 parent: Some(missing),
@@ -399,22 +400,22 @@ fn what_isnt_allowed_is_refused_saying_why() {
         .is_err()
     );
     for result in [
-        model::complete(&mut store, missing, 0),
-        model::reopen(&mut store, missing),
-        model::remove(&mut store, missing),
-        model::restore(&mut store, missing),
+        model::complete(&store, missing, 0),
+        model::reopen(&store, missing),
+        model::remove(&store, missing),
+        model::restore(&store, missing),
     ] {
         assert_eq!(message(result), format!("no task {missing}"));
     }
-    model::add_project(&mut store, "Home", "#e44").unwrap();
+    model::add_project(&store, "Home", "#e44").unwrap();
     assert_eq!(
         format!(
             "{:#}",
-            model::add_project(&mut store, "#home", "#000").unwrap_err()
+            model::add_project(&store, "#home", "#000").unwrap_err()
         ),
         "there is a project \"home\" already"
     );
-    assert!(model::add_project(&mut store, " ", "#000").is_err());
+    assert!(model::add_project(&store, " ", "#000").is_err());
     assert_eq!(
         format!("{:#}", model::require_project(&store, "Work").unwrap_err()),
         "no project \"Work\": add it first (`project-add Work`)"
@@ -424,16 +425,16 @@ fn what_isnt_allowed_is_refused_saying_why() {
 
 #[test]
 fn the_commands_run_end_to_end_on_a_store() {
-    let mut store = store();
-    assert_eq!(lines(&mut store, &["list"]), ["no tasks"]);
-    assert_eq!(lines(&mut store, &["labels"]), ["no labels"]);
-    assert_eq!(lines(&mut store, &["log"]), ["nothing completed yet"]);
+    let (_repo, store) = store();
+    assert_eq!(lines(&store, &["list"]), ["no tasks"]);
+    assert_eq!(lines(&store, &["labels"]), ["no labels"]);
+    assert_eq!(lines(&store, &["log"]), ["nothing completed yet"]);
     assert_eq!(
-        lines(&mut store, &["project-add", "Home", "--color", "#e44"]),
+        lines(&store, &["project-add", "Home", "--color", "#e44"]),
         ["added the project Home"]
     );
     let added = lines(
-        &mut store,
+        &store,
         &[
             "add",
             "Pay rent",
@@ -449,7 +450,7 @@ fn the_commands_run_end_to_end_on_a_store() {
     );
     let short = added[0].strip_prefix("added ").unwrap().to_owned();
     lines(
-        &mut store,
+        &store,
         &[
             "add",
             "Receipts",
@@ -460,15 +461,15 @@ fn the_commands_run_end_to_end_on_a_store() {
         ],
     );
     assert_eq!(
-        lines(&mut store, &["list", "--project", "Home"]),
+        lines(&store, &["list", "--project", "Home"]),
         [format!(
             "[ ] {short}  p1  2026-01-31  Pay rent  #Home  @bills"
         )]
     );
-    assert_eq!(lines(&mut store, &["list", "--inbox"]).len(), 1);
+    assert_eq!(lines(&store, &["list", "--inbox"]).len(), 1);
     assert_eq!(
         lines(
-            &mut store,
+            &store,
             &[
                 "list",
                 "--label",
@@ -482,18 +483,18 @@ fn the_commands_run_end_to_end_on_a_store() {
         .len(),
         1
     );
-    assert_eq!(lines(&mut store, &["list", "--due", "overdue"]).len(), 1);
-    assert_eq!(lines(&mut store, &["find", "rent"]).len(), 1);
-    assert_eq!(lines(&mut store, &["find", "nothing"]), ["nothing found"]);
+    assert_eq!(lines(&store, &["list", "--due", "overdue"]).len(), 1);
+    assert_eq!(lines(&store, &["find", "rent"]).len(), 1);
+    assert_eq!(lines(&store, &["find", "nothing"]), ["nothing found"]);
 
-    let shown = lines(&mut store, &["show", &short]);
+    let shown = lines(&store, &["show", &short]);
     assert_eq!(shown[0], "Pay rent");
     assert!(shown.contains(&"project   Home".to_owned()), "{shown:?}");
     assert!(shown.contains(&"subtasks, 1 open:".to_owned()), "{shown:?}");
 
     assert_eq!(
         lines(
-            &mut store,
+            &store,
             &[
                 "update",
                 &short,
@@ -508,77 +509,65 @@ fn the_commands_run_end_to_end_on_a_store() {
         [format!("updated {short}")]
     );
     assert_eq!(
-        lines(&mut store, &["complete", &short]),
+        lines(&store, &["complete", &short]),
         [format!("completed {short}")]
     );
-    assert_eq!(lines(&mut store, &["list"]).len(), 1);
+    assert_eq!(lines(&store, &["list"]).len(), 1);
     assert_eq!(
-        lines(&mut store, &["list", "--all"])
+        lines(&store, &["list", "--all"])
             .iter()
             .filter(|l| l.starts_with("[x] "))
             .count(),
         1
     );
-    assert!(lines(&mut store, &["log"])[0].ends_with(&format!("{short}  Pay rent")));
+    assert!(lines(&store, &["log"])[0].ends_with(&format!("{short}  Pay rent")));
     assert_eq!(
-        lines(&mut store, &["reopen", &short]),
+        lines(&store, &["reopen", &short]),
         [format!("reopened {short}")]
     );
     assert_eq!(
-        lines(&mut store, &["remove", &short]),
+        lines(&store, &["remove", &short]),
         [format!("removed {short} (restore {short} brings it back)")]
     );
     assert!(
-        lines(&mut store, &["show", &short])
+        lines(&store, &["show", &short])
             .iter()
             .any(|l| l.starts_with("removed"))
     );
     assert_eq!(
-        lines(&mut store, &["restore", &short]),
+        lines(&store, &["restore", &short]),
         [format!("restored {short}")]
     );
 
-    let history = lines(&mut store, &["history", &short]);
+    let history = lines(&store, &["history", &short]);
     assert!(history.iter().any(|l| l.contains("  add  ")), "{history:?}");
     assert!(
         history.iter().any(|l| l.contains("  restore  ")),
         "{history:?}"
     );
-    assert_eq!(
-        lines(&mut store, &["projects"]),
-        ["Inbox  2", "Home  0  #e44"]
-    );
-    assert_eq!(lines(&mut store, &["labels"]), ["@bills  1", "@home  1"]);
+    assert_eq!(lines(&store, &["projects"]), ["Inbox  2", "Home  0  #e44"]);
+    assert_eq!(lines(&store, &["labels"]), ["@bills  1", "@home  1"]);
 
-    assert_eq!(fails(&mut store, &["show", "zzzzzzzz"]), "no task zzzzzzzz");
-    assert!(fails(&mut store, &["list", "--project", "Work"]).starts_with("no project"));
-    assert!(fails(&mut store, &["list", "--due", "someday"]).contains("no date"));
-    assert!(fails(&mut store, &["update", &short, "--due", "2026-02-30"]).contains("no day"));
-    assert!(fails(&mut store, &["add", "x", "--project", "Work"]).starts_with("no project"));
+    assert_eq!(fails(&store, &["show", "zzzzzzzz"]), "no task zzzzzzzz");
+    assert!(fails(&store, &["list", "--project", "Work"]).starts_with("no project"));
+    assert!(fails(&store, &["list", "--due", "someday"]).contains("no date"));
+    assert!(fails(&store, &["update", &short, "--due", "2026-02-30"]).contains("no day"));
+    assert!(fails(&store, &["add", "x", "--project", "Work"]).starts_with("no project"));
 }
 
 #[test]
-fn two_stores_sync_through_a_folder_and_report_what_both_changed() {
-    let folder = std::env::temp_dir().join(format!(
-        "sidedb-example-tasks-{}",
-        model::short_id(add(&mut store(), "x"))
-    ));
-    let path = folder.to_str().unwrap().to_owned();
-    let (mut a, mut b) = (store(), store());
-    let added = lines(&mut a, &["add", "Shared"]);
+fn two_replicas_sync_and_report_what_both_changed() {
+    let repo = InMemoryRepository::new();
+    let other = repo.replica();
+    let (a, b) = (tasks_of(&repo), tasks_of(&other));
+    let added = lines(&a, &["add", "Shared"]);
     let short = added[0].strip_prefix("added ").unwrap().to_owned();
-    assert_eq!(
-        lines(&mut a, &["sync", "--folder", &path]),
-        ["pulled 0, pushed 1"]
-    );
-    assert_eq!(
-        lines(&mut b, &["sync", "--folder", &path]),
-        ["pulled 1, pushed 0"]
-    );
-    lines(&mut a, &["update", &short, "--title", "From a"]);
-    lines(&mut b, &["update", &short, "--title", "From b"]);
-    lines(&mut a, &["sync", "--folder", &path]);
-    let report = lines(&mut b, &["sync", "--folder", &path]);
+    assert_eq!(lines(&a, &["sync"]), ["pulled 0, pushed 1"]);
+    assert_eq!(lines(&b, &["sync"]), ["pulled 1, pushed 0"]);
+    lines(&a, &["update", &short, "--title", "From a"]);
+    lines(&b, &["update", &short, "--title", "From b"]);
+    lines(&a, &["sync"]);
+    let report = lines(&b, &["sync"]);
     assert_eq!(report[0], "pulled 1, pushed 1");
     assert!(
         report[1].starts_with(&format!(
@@ -586,14 +575,14 @@ fn two_stores_sync_through_a_folder_and_report_what_both_changed() {
         )),
         "{report:?}"
     );
-    std::fs::remove_dir_all(folder).unwrap();
 }
 
 /// What an earlier build of the example wrote: labels as typed.
-fn add_as_typed(store: &mut Store, title: &str, labels: &[&str]) -> ItemId {
-    store
-        .put(
-            Change::create(model::TASK)
+fn add_as_typed(db: &LoroSqliteDatabase, title: &str, labels: &[&str]) -> ItemId {
+    db.items()
+        .create(
+            &Kind::new(model::TASK),
+            &Change::new()
                 .set("title", title)
                 .set("priority", 4)
                 .set("done", false)
@@ -605,50 +594,43 @@ fn add_as_typed(store: &mut Store, title: &str, labels: &[&str]) -> ItemId {
         .unwrap()
 }
 
-fn labels_of(store: &Store, id: ItemId) -> Vec<String> {
-    model::get(store, id).unwrap().labels
+fn labels_of(db: &LoroSqliteDatabase, id: ItemId) -> Vec<String> {
+    model::get(db, id).unwrap().labels
 }
 
 #[test]
 fn a_task_an_older_build_wrote_reads_with_lower_case_labels_and_lists_by_them() {
-    let folder = std::env::temp_dir().join(format!(
-        "sidedb-example-labels-{}",
-        model::short_id(add(&mut store(), "x"))
-    ));
-    let path = folder.to_str().unwrap().to_owned();
-    let mut old = store();
-    let mixed = add_as_typed(&mut old, "Pay the bills", &["Bills", "bills", "Home"]);
-    let lower = add_as_typed(&mut old, "Read", &["reading"]);
-    let none = add_as_typed(&mut old, "Rest", &[]);
-    lines(&mut old, &["sync", "--folder", &path]);
+    let repo = InMemoryRepository::new();
+    let other = repo.replica();
+    let old = tasks_of(&repo);
+    let mixed = add_as_typed(&old, "Pay the bills", &["Bills", "bills", "Home"]);
+    let lower = add_as_typed(&old, "Read", &["reading"]);
+    let none = add_as_typed(&old, "Rest", &[]);
+    lines(&old, &["sync"]);
 
     // The current build pulls them, and reads their labels as it writes them; the documents keep what was typed
-    let mut new = store();
-    lines(&mut new, &["sync", "--folder", &path]);
+    let new = tasks_of(&other);
+    lines(&new, &["sync"]);
     assert_eq!(labels_of(&new, mixed), ["bills", "home"]);
     assert_eq!(labels_of(&new, lower), ["reading"]);
     assert!(labels_of(&new, none).is_empty());
     assert_eq!(
-        new.get(mixed).unwrap().unwrap().field("labels"),
+        model::item(&new, mixed).unwrap().unwrap().field("labels"),
         Some(&sidedb::Value::Scalar(Scalar::List(
             ["Bills", "bills", "Home"].map(Scalar::from).to_vec()
         )))
     );
     assert_eq!(
-        lines(&mut new, &["labels"]),
+        lines(&new, &["labels"]),
         ["@bills  1", "@home  1", "@reading  1"]
     );
-    let found = |store: &mut Store, label: &str| lines(store, &["list", "--label", label]).len();
-    assert_eq!(
-        found(&mut new, "Bills"),
-        1,
-        "a label is looked up as it's kept"
-    );
-    assert_eq!(found(&mut new, "@HOME"), 1);
+    let found = |db: &LoroSqliteDatabase, label: &str| lines(db, &["list", "--label", label]).len();
+    assert_eq!(found(&new, "Bills"), 1, "a label is looked up as it's kept");
+    assert_eq!(found(&new, "@HOME"), 1);
     // What the current build writes is in lower case from the start
     let short = model::short_id(mixed);
     lines(
-        &mut new,
+        &new,
         &[
             "update",
             &short,
@@ -661,18 +643,21 @@ fn a_task_an_older_build_wrote_reads_with_lower_case_labels_and_lists_by_them() 
     assert_eq!(labels_of(&new, mixed), ["bills", "urgent"]);
 
     // The older build may still write the task: what it writes as typed reads in lower case
-    lines(&mut new, &["sync", "--folder", &path]);
-    lines(&mut old, &["sync", "--folder", &path]);
+    lines(&new, &["sync"]);
+    lines(&old, &["sync"]);
     assert_eq!(labels_of(&old, mixed), ["bills", "urgent"]);
-    old.put(Change::update(mixed).set(
-        "labels",
-        Scalar::List(vec![Scalar::from("bills"), Scalar::from("Later")]),
-    ))
-    .unwrap();
-    lines(&mut old, &["sync", "--folder", &path]);
-    lines(&mut new, &["sync", "--folder", &path]);
+    old.items()
+        .update(
+            mixed,
+            &Change::new().set(
+                "labels",
+                Scalar::List(vec![Scalar::from("bills"), Scalar::from("Later")]),
+            ),
+        )
+        .unwrap();
+    lines(&old, &["sync"]);
+    lines(&new, &["sync"]);
     assert_eq!(labels_of(&new, mixed), ["bills", "later"]);
-    std::fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]
@@ -757,34 +742,34 @@ fn a_commit_line_shows_when_who_why_and_how_much() {
 
 #[test]
 fn undo_goes_back_one_commit_or_to_the_one_named() {
-    let mut store = store();
-    let added = lines(&mut store, &["add", "First title"]);
+    let (_repo, store) = store();
+    let added = lines(&store, &["add", "First title"]);
     let short = added[0].strip_prefix("added ").unwrap().to_owned();
     assert_eq!(
-        fails(&mut store, &["undo", &short]),
+        fails(&store, &["undo", &short]),
         format!("nothing to undo: {short} has one commit")
     );
-    let first = lines(&mut store, &["history", &short])[0]
+    let first = lines(&store, &["history", &short])[0]
         .split("  ")
         .nth(1)
         .unwrap()
         .to_owned();
     // Commands with other messages: two of one message in one second are one commit (Loro folds them)
-    lines(&mut store, &["update", &short, "--title", "Second"]);
-    lines(&mut store, &["complete", &short]);
+    lines(&store, &["update", &short, "--title", "Second"]);
+    lines(&store, &["complete", &short]);
 
-    let undone = lines(&mut store, &["undo", &short]);
+    let undone = lines(&store, &["undo", &short]);
     assert!(
         undone[0].starts_with(&format!("{short} is back as it was after ")),
         "{undone:?}"
     );
-    assert_eq!(lines(&mut store, &["show", &short])[0], "Second");
+    assert_eq!(lines(&store, &["show", &short])[0], "Second");
     assert_eq!(
-        lines(&mut store, &["undo", &short, "--to", &first]),
+        lines(&store, &["undo", &short, "--to", &first]),
         [format!("{short} is back as it was after {first}")]
     );
-    assert!(lines(&mut store, &["show", &short])[0].starts_with("First title"));
-    assert!(fails(&mut store, &["undo", &short, "--to", "1:999999"]).contains("has no commit"));
+    assert!(lines(&store, &["show", &short])[0].starts_with("First title"));
+    assert!(fails(&store, &["undo", &short, "--to", "1:999999"]).contains("has no commit"));
 }
 
 #[test]
@@ -810,15 +795,10 @@ fn a_revert_report_says_what_changed_and_what_was_left() {
 #[test]
 fn the_arguments_parse_and_wrong_ones_are_refused() {
     let cli = Cli::try_parse_from(["tasks", "list"]).unwrap();
-    assert_eq!((cli.repo, cli.sync), (PathBuf::from("."), false));
+    assert_eq!(cli.repo, PathBuf::from("."));
     let cli = Cli::try_parse_from(["tasks", "sync", "-C", "elsewhere"]).unwrap();
     assert_eq!(cli.repo, PathBuf::from("elsewhere"));
-    let Command::Sync(sync) = cli.command else {
-        panic!()
-    };
-    assert_eq!(sync.folder, None);
-    let cli = Cli::try_parse_from(["tasks", "add", "x", "--sync"]).unwrap();
-    assert!(cli.sync);
+    assert!(matches!(cli.command, Command::Sync));
     // A due date before today starts with a hyphen, and is a value, not a flag
     let cli = Cli::try_parse_from(["tasks", "add", "x", "--due", "-2"]).unwrap();
     let Command::Add(add) = cli.command else {
@@ -837,8 +817,11 @@ fn the_arguments_parse_and_wrong_ones_are_refused() {
         &["tasks", "add", "x", "--due", "soon"],
         &["tasks", "sync", "--remote", "x"],
         &["tasks", "sync", "--ref", "refs/x"],
+        // Syncing is sidedb's: no flag picks where or when
+        &["tasks", "sync", "--folder", "shared"],
+        &["tasks", "add", "x", "--sync"],
+        &["tasks", "list", "--sync-folder", "."],
         &["tasks", "revert", "--to", "v1", "--remote", "x"],
-        &["tasks", "list", "--sync", "--sync-folder", "."],
         &["tasks", "list", "--db", "x.sqlite"],
         &["tasks", "list", "--project", "a", "--inbox"],
     ] {

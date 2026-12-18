@@ -1,32 +1,26 @@
 //! History trimmed behind every replica (S7, design §4.2), on real git: the spike's *shallow snapshot, then sync*; a
-//! trim held back by a replica that hasn't pushed since; a replica dropped after its time, whose edit from before the
-//! trim is refused as too far behind and kept, never lost silently.
+//! trim held back by a replica that hasn't pushed since; and a document past the history limit, trimmed without being
+//! asked. What a replica dropped after its time does, its edit from before the trim refused as too far behind and
+//! kept, is the sync's own (`src/store/sync/tests.rs`): no application sets that time.
 
 #[path = "common/git.rs"]
 mod common;
 
-use std::time::Duration;
+use std::path::Path;
 
-use common::{DATA_REF, Scratch, git, transport};
-use sidedb::{
-    Change, FolderTransport, ItemId, Refusal, RefusedItem, Scalar, Store, SyncLimits, Value,
-};
-
-fn status(store: &Store, id: ItemId) -> Option<Value> {
-    store.get(id).unwrap()?.field("status").cloned()
-}
+use common::{DATA_REF, Scratch, create, field, git, item, open, sync, update};
+use sidedb::api::{Database, Items, LoroSqliteDatabase};
+use sidedb::{Change, ItemId, Scalar, Value};
 
 /// `count` edits to the item, each its own commit
-fn edits(store: &mut Store, id: ItemId, count: usize) {
+fn edits(db: &LoroSqliteDatabase, id: ItemId, count: usize) {
     for n in 0..count {
-        store
-            .put(Change::update(id).set("title", format!("edit {n}")))
-            .unwrap();
+        update(db, id, &Change::new().set("title", format!("edit {n}")));
     }
 }
 
 /// The size of the item's document in the remote's ref
-fn remote_size(clone: &std::path::Path, bare: &std::path::Path, id: ItemId) -> u64 {
+fn remote_size(clone: &Path, bare: &Path, id: ItemId) -> u64 {
     git(
         clone,
         &[
@@ -41,72 +35,52 @@ fn remote_size(clone: &std::path::Path, bare: &std::path::Path, id: ItemId) -> u
     git(clone, &["cat-file", "-s", &path]).parse().unwrap()
 }
 
-fn no_ttl() -> SyncLimits {
-    SyncLimits {
-        replica_ttl: Duration::ZERO,
-        ..SyncLimits::default()
-    }
-}
-
 #[test]
 fn a_shallow_snapshot_then_sync() {
     let scratch = Scratch::new("trim");
     let bare = scratch.bare("remote.git");
-    let (clone_a, clone_b, clone_c) = (
-        scratch.clone_dir("a"),
-        scratch.clone_dir("b"),
-        scratch.clone_dir("c"),
+    let clone_a = scratch.clone_of("a", &bare);
+    let (a, b) = (open(&clone_a), open(&scratch.clone_of("b", &bare)));
+    let id = create(
+        &a,
+        &Change::new()
+            .set("status", "todo")
+            .set_text("description", "Long-lived."),
     );
-    let (mut a, mut b) = (scratch.store("a"), scratch.store("b"));
-    let id = a
-        .put(
-            Change::create("task")
-                .set("status", "todo")
-                .set_text("description", "Long-lived."),
-        )
-        .unwrap();
-    edits(&mut a, id, 300);
-    a.sync(&mut transport(&clone_a, &bare)).unwrap();
-    b.sync(&mut transport(&clone_b, &bare)).unwrap();
+    edits(&a, id, 300);
+    sync(&a);
+    sync(&b);
     // a pushes once more, so its own record names a commit with all 300 edits
-    a.put(Change::update(id).set("status", "in_progress"))
-        .unwrap();
-    a.sync(&mut transport(&clone_a, &bare)).unwrap();
+    update(&a, id, &Change::new().set("status", "in_progress"));
+    sync(&a);
     let full = remote_size(&clone_a, &bare, id);
 
-    a.trim(id);
-    a.put(Change::update(id).set("priority", "P1")).unwrap();
-    let report = a.sync(&mut transport(&clone_a, &bare)).unwrap();
-    assert_eq!(report.trimmed, [id]);
+    a.items().trim(id).unwrap();
+    update(&a, id, &Change::new().set("priority", "P1"));
+    assert_eq!(sync(&a).trimmed, [id]);
     let trimmed = remote_size(&clone_a, &bare, id);
     assert!(trimmed * 2 < full, "trimmed {trimmed} B against {full} B");
 
     // Edits after it, on a, b and a new replica, sync both ways
-    let mut c = scratch.store("c");
-    assert_eq!(
-        c.sync(&mut transport(&clone_c, &bare)).unwrap().pulled,
-        [id]
-    );
-    a.put(Change::update(id).insert_text("description", 0, "A: "))
-        .unwrap();
-    b.put(Change::update(id).set("status", "done")).unwrap();
-    c.put(Change::update(id).set("title", "from c")).unwrap();
+    let c = open(&scratch.clone_of("c", &bare));
+    assert_eq!(sync(&c).pulled, [id]);
+    update(&a, id, &Change::new().insert_text("description", 0, "A: "));
+    update(&b, id, &Change::new().set("status", "done"));
+    update(&c, id, &Change::new().set("title", "from c"));
     for _ in 0..2 {
-        for (store, clone) in [(&mut a, &clone_a), (&mut b, &clone_b), (&mut c, &clone_c)] {
-            let report = store.sync(&mut transport(clone, &bare)).unwrap();
-            assert_eq!(report.refused, []);
+        for db in [&a, &b, &c] {
+            assert_eq!(sync(db).refused, []);
         }
     }
-    assert_eq!(a.get(id).unwrap(), b.get(id).unwrap());
-    assert_eq!(a.get(id).unwrap(), c.get(id).unwrap());
-    let item = c.get(id).unwrap().unwrap();
+    assert_eq!(item(&a, id), item(&b, id));
+    assert_eq!(item(&a, id), item(&c, id));
     assert_eq!(
-        item.field("description"),
-        Some(&Value::Text("A: Long-lived.".into()))
+        field(&c, id, "description"),
+        Some(Value::Text("A: Long-lived.".into()))
     );
     assert_eq!(
-        item.field("priority"),
-        Some(&Value::Scalar(Scalar::from("P1")))
+        field(&c, id, "priority"),
+        Some(Value::Scalar(Scalar::from("P1")))
     );
 }
 
@@ -114,119 +88,66 @@ fn a_shallow_snapshot_then_sync() {
 fn a_trim_waits_for_a_replica_that_hasnt_pushed_since() {
     let scratch = Scratch::new("trim-wait");
     let bare = scratch.bare("remote.git");
-    let (clone_a, clone_b) = (scratch.clone_dir("a"), scratch.clone_dir("b"));
-    let (mut a, mut b) = (scratch.store("a"), scratch.store("b"));
-    let id = a.put(Change::create("task").set("status", "todo")).unwrap();
-    edits(&mut a, id, 50);
-    a.sync(&mut transport(&clone_a, &bare)).unwrap();
-    // b is recorded with what it pulled now, then goes quiet and edits offline
-    b.sync(&mut transport(&clone_b, &bare)).unwrap();
-    b.put(Change::update(id).set("status", "blocked")).unwrap();
-
-    edits(&mut a, id, 200);
-    a.sync(&mut transport(&clone_a, &bare)).unwrap();
-    a.trim(id);
-    a.put(Change::update(id).set("priority", "P2")).unwrap();
-    assert_eq!(
-        a.sync(&mut transport(&clone_a, &bare)).unwrap().trimmed,
-        [id]
+    let (a, b) = (
+        open(&scratch.clone_of("a", &bare)),
+        open(&scratch.clone_of("b", &bare)),
     );
+    let id = create(&a, &Change::new().set("status", "todo"));
+    edits(&a, id, 50);
+    sync(&a);
+    // b is recorded with what it pulled now, then goes quiet and edits offline
+    sync(&b);
+    update(&b, id, &Change::new().set("status", "blocked"));
+
+    edits(&a, id, 200);
+    sync(&a);
+    a.items().trim(id).unwrap();
+    update(&a, id, &Change::new().set("priority", "P2"));
+    assert_eq!(sync(&a).trimmed, [id]);
 
     // b's edit is anchored where its record says: the trim kept history from there, so it merges
-    let report = b.sync(&mut transport(&clone_b, &bare)).unwrap();
-    assert_eq!(report.refused, []);
-    a.sync(&mut transport(&clone_a, &bare)).unwrap();
-    assert_eq!(a.get(id).unwrap(), b.get(id).unwrap());
-    assert_eq!(status(&a, id), Some(Value::Scalar("blocked".into())));
+    assert_eq!(sync(&b).refused, []);
+    sync(&a);
+    assert_eq!(item(&a, id), item(&b, id));
+    assert_eq!(
+        field(&a, id, "status"),
+        Some(Value::Scalar("blocked".into()))
+    );
 }
 
-#[test]
-fn an_edit_from_before_the_trim_is_refused_as_too_far_behind() {
-    let scratch = Scratch::new("trim-behind");
-    let bare = scratch.bare("remote.git");
-    let (clone_a, clone_c) = (scratch.clone_dir("a"), scratch.clone_dir("c"));
-    let (mut a, mut c) = (scratch.store("a"), scratch.store("c"));
-    let id = a.put(Change::create("task").set("status", "todo")).unwrap();
-    edits(&mut a, id, 50);
-    a.sync(&mut transport(&clone_a, &bare)).unwrap();
-    c.sync(&mut transport(&clone_c, &bare)).unwrap();
-    edits(&mut a, id, 50);
-    a.sync(&mut transport(&clone_a, &bare)).unwrap();
-    // c edits offline, anchored at what it pulled
-    c.put(Change::update(id).set("status", "blocked")).unwrap();
-
-    // a's sync drops every replica it hasn't heard from within the ttl: c no longer holds the trim back
-    a.trim(id);
-    a.put(Change::update(id).set("priority", "P1")).unwrap();
-    let report = a
-        .sync_with(&mut transport(&clone_a, &bare), no_ttl())
-        .unwrap();
-    assert_eq!(report.trimmed, [id]);
-    assert_eq!(report.dropped_replicas, [c.replica()]);
-    let pushed = git(&bare, &["rev-parse", DATA_REF]);
-
-    let report = c.sync(&mut transport(&clone_c, &bare)).unwrap();
-    assert_eq!(
-        report.refused,
-        [RefusedItem {
-            item: id,
-            reason: Refusal::TooFarBehind
-        }]
-    );
-    assert_eq!(report.pushed, []);
-    // Nothing lost: c keeps its edit, and the remote keeps a's, untouched
-    assert_eq!(status(&c, id), Some(Value::Scalar("blocked".into())));
-    assert_eq!(git(&bare, &["rev-parse", DATA_REF]), pushed);
-    let item = a.get(id).unwrap().unwrap();
-    assert_eq!(
-        item.field("priority"),
-        Some(&Value::Scalar(Scalar::from("P1")))
-    );
+/// `len` characters no compression shortens much, the same each run.
+fn incompressible(len: usize) -> String {
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    (0..len)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            char::from(LETTERS[usize::try_from(state >> 58).unwrap()])
+        })
+        .collect()
 }
 
 #[test]
 fn a_document_past_the_history_limit_is_trimmed_without_asking() {
     let scratch = Scratch::new("trim-size");
     let bare = scratch.bare("remote.git");
-    let clone_a = scratch.clone_dir("a");
-    let mut a = scratch.store("a");
-    let id = a.put(Change::create("task").set("status", "todo")).unwrap();
-    edits(&mut a, id, 300);
-    let small = SyncLimits {
-        history_bytes: 1024,
-        ..SyncLimits::default()
-    };
+    let a = open(&scratch.clone_of("a", &bare));
+    // Past the history limit, 1 MiB, by its text alone
+    let id = create(
+        &a,
+        &Change::new()
+            .set("status", "todo")
+            .set_text("description", incompressible(2 << 20)),
+    );
     // The first push goes to an empty remote: a's record holds no commit yet, so nothing can be trimmed; nor at the
     // second, whose record names the first push's parent, none
     for status in ["started", "done"] {
-        assert_eq!(
-            a.sync_with(&mut transport(&clone_a, &bare), small)
-                .unwrap()
-                .trimmed,
-            []
-        );
-        a.put(Change::update(id).set("status", status)).unwrap();
+        assert_eq!(sync(&a).trimmed, []);
+        update(&a, id, &Change::new().set("status", status));
     }
-    let report = a.sync_with(&mut transport(&clone_a, &bare), small).unwrap();
-    assert_eq!(report.trimmed, [id]);
+    assert_eq!(sync(&a).trimmed, [id]);
     // A sync with nothing to push trims nothing
-    assert_eq!(
-        a.sync_with(&mut transport(&clone_a, &bare), small)
-            .unwrap()
-            .trimmed,
-        []
-    );
-}
-
-#[test]
-fn a_folder_keeps_no_history_so_its_items_are_never_trimmed() {
-    let scratch = Scratch::new("trim-folder");
-    let mut folder = FolderTransport::new(scratch.0.join("shared"));
-    let mut a = scratch.store("a");
-    let id = a.put(Change::create("task").set("status", "todo")).unwrap();
-    edits(&mut a, id, 50);
-    a.sync(&mut folder).unwrap();
-    a.trim(id);
-    a.put(Change::update(id).set("status", "done")).unwrap();
-    assert_eq!(a.sync(&mut folder).unwrap().trimmed, []);
+    assert_eq!(sync(&a).trimmed, []);
 }

@@ -1,95 +1,122 @@
-//! `Store::watch` across threads, as a server runs it: one store on a file watches on its own thread, syncing through a
-//! folder; another store on the same file writes. The test waits on what the watch hands over, never on time: a
-//! receive's limit only keeps a broken build from hanging.
+//! The changes feed followed across threads, as a server runs it: one handle on the clone's database follows its
+//! changes on its own thread; another handle on the same database, in the same clone, writes. The test waits on what
+//! the feed hands over, never on time: a receive's limit only keeps a broken build from hanging.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use sidedb::api::{
+    ChangesQuery, Database, GitRepository, Items, LoroSqliteDatabase, Repository,
+    RepositoryOptions, Schema, Update,
+};
 use sidedb::{
-    Change, FieldType, FolderTransport, ItemId, KindSchema, Scalar, Schema, Store, SyncPolicy,
-    Update, Value,
+    Change, Error, FieldType, ItemId, Kind, KindSchema, Scalar, SchemaChange, Settings, SyncMode,
+    Value,
 };
 
-fn schema() -> Schema {
-    Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar))
-}
-
-/// What the watching thread hands over: a reset, a shown item's title, a hidden item, or anything else
+/// What the following thread hands over: a reset, an item's title, a deleted item, or anything else
 #[derive(Debug, PartialEq)]
 enum Handover {
     Reset,
     Show(String),
-    Hide(ItemId),
-    Status,
+    Deleted(ItemId),
+    Other,
 }
 
 const GUARD: Duration = Duration::from_secs(60);
+
+/// The database `tasks` of the clone, made by the first open, syncing only when asked: it has nothing to sync with
+fn open(clone: &Path) -> LoroSqliteDatabase {
+    let repo = GitRepository::open(&RepositoryOptions::new(clone)).unwrap();
+    let db = match repo.create("tasks", None) {
+        Ok(db) => db,
+        Err(Error::DatabaseExists(_)) => repo.database(Some("tasks")).unwrap(),
+        Err(error) => panic!("{error}"),
+    };
+    db.update(&Settings::new().sync(SyncMode::Manual)).unwrap();
+    db.schema()
+        .update(
+            &SchemaChange::first()
+                .kind("task", KindSchema::new().field("title", FieldType::Scalar)),
+        )
+        .unwrap();
+    db
+}
 
 fn next_show(seen: &mpsc::Receiver<Handover>) -> String {
     loop {
         match seen
             .recv_timeout(GUARD)
-            .expect("the watch handed nothing over")
+            .expect("the feed handed nothing over")
         {
             Handover::Show(title) => return title,
-            Handover::Status | Handover::Reset | Handover::Hide(_) => {}
+            Handover::Other | Handover::Reset | Handover::Deleted(_) => {}
         }
     }
 }
 
+fn create(db: &LoroSqliteDatabase, title: &str) -> ItemId {
+    db.items()
+        .create(&Kind::new("task"), &Change::new().set("title", title))
+        .unwrap()
+}
+
 #[test]
-fn a_store_watching_on_its_own_thread_sees_another_stores_writes_and_stops_when_told() {
+fn a_feed_followed_on_its_own_thread_sees_another_handles_writes_and_ends_when_no_one_listens() {
     let dir = std::env::temp_dir().join(format!("sidedb-watch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("store");
-    let mut writer = Store::open(&path, schema()).unwrap();
-    let first = writer
-        .put(Change::create("task").set("title", "Before the watch"))
+    let init = std::process::Command::new("git")
+        .current_dir(&dir)
+        .args(["init", "--quiet"])
+        .status()
         .unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
+    assert!(init.success());
+    let writer = open(&dir);
+    let first = create(&writer, "Before the feed");
     let (send, seen) = mpsc::channel();
-    let watcher = {
-        let (path, folder, stop) = (path.clone(), dir.join("shared"), stop.clone());
+    let follower = {
+        let dir = dir.clone();
         std::thread::spawn(move || -> sidedb::Result<()> {
-            let mut store = Store::open(&path, schema())?;
-            store.sync_through(FolderTransport::new(folder), SyncPolicy::default())?;
-            store.watching().until(&stop).watch(|update| {
-                let seen = match update {
-                    Update::Reset => Handover::Reset,
-                    Update::Show { item, .. } => match item.field("title") {
+            let db = open(&dir);
+            for update in db.changes(&ChangesQuery::new().follow())? {
+                let handover = match update? {
+                    Update::Reset { .. } => Handover::Reset,
+                    Update::Item { item, .. } if item.is_deleted() => Handover::Deleted(item.id()),
+                    Update::Item { item, .. } => match item.field("title") {
                         Some(Value::Scalar(Scalar::String(title))) => Handover::Show(title.clone()),
                         _ => Handover::Show(String::new()),
                     },
-                    Update::Hide(id) => Handover::Hide(id),
-                    _ => Handover::Status,
+                    _ => Handover::Other,
                 };
-                // The test may have stopped listening: it then sets the flag
-                let _ = send.send(seen);
-            })
+                // No one listens any more: the feed is dropped, and the thread ends
+                if send.send(handover).is_err() {
+                    break;
+                }
+            }
+            Ok(())
         })
     };
     assert_eq!(seen.recv_timeout(GUARD).unwrap(), Handover::Reset);
-    assert_eq!(next_show(&seen), "Before the watch");
-    // Each write on the other store is seen by the watching one, in order
+    assert_eq!(next_show(&seen), "Before the feed");
+    // Each write through the other handle is seen by the following one, in order
     for title in ["One", "Two", "Three"] {
-        writer
-            .put(Change::create("task").set("title", title))
-            .unwrap();
+        create(&writer, title);
         assert_eq!(next_show(&seen), title);
     }
-    writer.put(Change::update(first).delete()).unwrap();
+    writer.items().delete(&[first], None).unwrap();
     loop {
         match seen.recv_timeout(GUARD).unwrap() {
-            Handover::Hide(id) => break assert_eq!(id, first),
-            Handover::Status => {}
+            Handover::Deleted(id) => break assert_eq!(id, first),
+            Handover::Other => {}
             other => panic!("{other:?}"),
         }
     }
-    stop.store(true, Ordering::Relaxed);
-    watcher.join().unwrap().unwrap();
+    // The test stops listening; the next write wakes the feed, whose thread then ends
+    drop(seen);
+    create(&writer, "After");
+    follower.join().unwrap().unwrap();
     drop(writer);
     std::fs::remove_dir_all(dir).unwrap();
 }

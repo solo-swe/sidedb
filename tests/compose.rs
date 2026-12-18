@@ -80,8 +80,11 @@ impl SyncLines {
     }
 }
 
+/// Syncs a replica, which refuses nothing: every replica here is sidedb, writing through its API
 fn sync(replica: &str, case: &str) -> SyncLines {
-    SyncLines::parse(&ok(replica, case, &["sync"]))
+    let lines = SyncLines::parse(&ok(replica, case, &["sync"]));
+    assert_eq!(lines.refused, Vec::<String>::new(), "{case}: {replica}");
+    lines
 }
 
 /// Syncs every replica in turn until a round where none has anything to push or pull; at most `rounds`
@@ -125,8 +128,9 @@ fn server_file(create: bool, name: &str) {
     succeeded(&compose(&["exec", "-T", "git", command, &path]), command);
 }
 
+/// The ref the case's database syncs through: the replicas name the database after the case
 fn data_ref(case: &str) -> String {
-    format!("refs/sidedb-compose/{case}")
+    format!("refs/sidedb/db/{case}")
 }
 
 #[test]
@@ -219,35 +223,6 @@ fn a_remote_ref_deleted_or_rewound_is_merged_and_pushed_back() {
     settle(case, 3);
     assert_converged(case);
     assert_eq!(ok("a", case, &["get", &id, "status"]), "String(\"doing\")");
-}
-
-#[test]
-#[ignore = "run by cargo make compose-test"]
-fn a_trim_past_a_replica_that_stayed_away_refuses_its_old_edit() {
-    let case = "trim";
-    let id = ok("a", case, &["create", "todo"]);
-    ok("a", case, &["edits", &id, "50"]);
-    sync("a", case);
-    sync("c", case);
-    ok("a", case, &["edits", &id, "50"]);
-    sync("a", case);
-    // c stays away, editing what it pulled
-    ok("c", case, &["set", &id, "status", "blocked"]);
-
-    ok("a", case, &["set", &id, "status", "trimmed"]);
-    let trim = SyncLines::parse(&ok("a", case, &["sync", "--no-ttl", "--trim", &id]));
-    assert_eq!((trim.count("trimmed"), trim.count("dropped")), (1, 1));
-    let pushed = server_git(&["rev-parse", &data_ref(case)]);
-
-    let back = sync("c", case);
-    assert_eq!(back.refused, [format!("{id} TooFarBehind")]);
-    assert_eq!(back.count("pushed"), 0);
-    // Nothing lost: c keeps its edit, the remote keeps a's
-    assert_eq!(
-        ok("c", case, &["get", &id, "status"]),
-        "String(\"blocked\")"
-    );
-    assert_eq!(server_git(&["rev-parse", &data_ref(case)]), pushed);
 }
 
 #[test]

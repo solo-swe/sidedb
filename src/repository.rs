@@ -71,8 +71,9 @@ pub trait Repository {
     /// A new database `name`, with `schema` as its first schema version when one is given.
     ///
     /// # Errors
-    /// [`Error::DatabaseExists`](crate::Error::DatabaseExists) for a name it keeps already; as [`Schema::update`] for
-    /// the schema.
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a name no git ref can hold (the ref a database
+    /// syncs through is named after it); [`Error::DatabaseExists`](crate::Error::DatabaseExists) for a name it keeps
+    /// already; as [`Schema::update`] for the schema.
     fn create(&self, name: &str, schema: Option<&SchemaChange>) -> Result<Self::Database>;
 
     /// Syncs every database it keeps, and those its remote shares that it doesn't keep yet: each by name, with its
@@ -441,6 +442,37 @@ pub struct EventCount {
     /// The events' group; empty when not counted by group.
     pub group: String,
     pub count: u64,
+}
+
+/// Refuses a name no database can have: it names the git ref the database syncs through, `refs/sidedb/db/<name>`, so
+/// it is one ref component by git's rules (`git check-ref-format`), checked the same in every repository, so a
+/// database made in memory could be made in a clone. Checked where a name is set: [`Repository::create`].
+pub(crate) fn check_database_name(name: &str) -> Result<()> {
+    let refused = |why: &str| {
+        Err(crate::Error::InvalidArgument(format!(
+            "\"{}\" can't name a database: {why}",
+            crate::output::escaped(name)
+        )))
+    };
+    if name.is_empty() {
+        return refused("a name has at least one character");
+    }
+    if let Some(c) = name
+        .chars()
+        .find(|c| c.is_ascii_control() || " ~^:?*[\\/".contains(*c))
+    {
+        return refused(&format!(
+            "a name has no spaces, control characters, or any of ~^:?*[\\/ ({c:?})"
+        ));
+    }
+    if name.starts_with('.') || name.ends_with('.') || name.contains("..") {
+        return refused("a name doesn't start or end with a dot, nor hold two in a row");
+    }
+    // In any case: on a file system that ignores case (macOS, Windows) `x.LOCK` is git's lock file for the ref `x`
+    if name.to_ascii_lowercase().ends_with(".lock") || name.contains("@{") {
+        return refused("a name doesn't end with .lock (in any case), nor hold @{");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-use common::{example, repository, scratch};
+use common::{example, git, repository, scratch};
 
 /// The server, stopped when dropped
 struct Server {
@@ -18,14 +18,12 @@ struct Server {
 }
 
 impl Server {
-    /// The server on the tasks of `repo`, syncing through `folder`
-    fn start(repo: &Path, folder: &Path) -> Self {
+    /// The server on the tasks of `repo`, which sidedb syncs through the repository's remote
+    fn start(repo: &Path) -> Self {
         let mut child = Command::new(example("tasks_web"))
             .arg("-C")
             .arg(repo)
             .args(["--port", "0"])
-            .arg("--sync-folder")
-            .arg(folder)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -131,8 +129,11 @@ fn string_field(body: &str, key: &str) -> String {
 #[test]
 fn every_endpoint_answers_over_http_and_refuses_what_it_should() {
     let dir = scratch("example-tasks-web");
-    let repo = repository(&dir, "repo", None);
-    let server = Server::start(&repo, &dir.join("shared"));
+    let remote = dir.join("remote.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    git(&remote, &["init", "--bare", "--quiet"]);
+    let repo = repository(&dir, "repo", Some(&remote));
+    let server = Server::start(&repo);
 
     // The page, which may load nothing from elsewhere nor be framed
     let (head, page) = server.exchange("GET", "/", &[&server.host()], b"");
@@ -234,7 +235,8 @@ fn every_endpoint_answers_over_http_and_refuses_what_it_should() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// The watch on its own thread: it synced through the folder, and counts the changes it sees, the CLI's included
+/// The watch on its own thread: the tasks synced through the remote, and it counts the changes it sees, the CLI's
+/// included
 fn watches(server: &Server, repo: &Path) {
     let synced = server.live_until(|body| body.contains("\"last_success\":1"));
     assert!(synced.contains("\"syncing\":true"), "{synced}");

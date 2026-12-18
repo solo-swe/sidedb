@@ -1,22 +1,25 @@
 //! One replica of the compose tests, run in a client container by the driver (`tests/compose.rs`) one command at a
-//! time. Each case has its own store, clone and data ref under `/data/<case>`, so cases never share state. What it
-//! prints is a line per fact, for the driver to read.
+//! time. Each case has its own clone under `/data/<case>` and its own database, named after the case, synced through
+//! the git server, so cases never share state. What it prints is a line per fact, for the driver to read.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
+use sidedb::api::{
+    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
+    SyncOptions,
+};
 use sidedb::{
-    Change, FieldType, GitTransport, ItemId, KindSchema, Lens, Mapping, Schema, Store, SyncLimits,
-    Value,
+    Change, Error, FieldType, ItemId, Kind, KindSchema, Lens, Mapping, Query, SchemaChange,
+    Settings, SyncMode, Value, VersionId,
 };
 
 #[derive(Parser)]
 #[command(about = "A sidedb replica for the compose tests")]
 struct Cli {
-    /// The case: its store, clone and data ref are its own
+    /// The case: its clone and its database are its own
     #[arg(long)]
     case: String,
     /// The git server's address
@@ -45,116 +48,128 @@ enum Action {
         field: String,
         value: String,
     },
-    /// Makes `count` edits to the title, each its own commit
-    Edits { id: ItemId, count: usize },
     /// Prints a scalar or list field, or `none`
     Get { id: ItemId, field: String },
     /// Syncs; prints what it did
-    Sync {
-        /// Drops every replica the remote hasn't heard from since
-        #[arg(long)]
-        no_ttl: bool,
-        /// Trims this item's history in this sync. A trim request lives in the store's memory, so it is made in the
-        /// process that syncs
-        #[arg(long)]
-        trim: Option<ItemId>,
-    },
-    /// Prints every item, as the export's JSON, at the database's own schema: the same on every replica, whatever
-    /// version it runs
+    Sync,
+    /// Prints every item, deleted ones too, a JSON line each, at the database's own schema: the same on every replica,
+    /// whatever version it runs
     Dump,
 }
 
-/// The application's schema at `version`: 0 for the other cases. For the versions case (ADR-004), 1 is a task with an
-/// owner; 2 renames it the assignee; 3 makes it a list, the assignees.
-fn schema(version: u32) -> Schema {
+/// The application's chain of schema changes up to `version`: 0 for the other cases. For the versions case (ADR-004),
+/// 1 is a task with an owner; 2 renames it the assignee; 3 makes it a list, the assignees. Each is ensured in turn, its
+/// parent the one before, so a lens made elsewhere never comes between them; the last is the version the replica
+/// works at.
+fn ensure_schema(db: &LoroSqliteDatabase, version: u32) -> sidedb::Result<VersionId> {
     let task = KindSchema::new()
         .field("title", FieldType::Scalar)
         .field("status", FieldType::Scalar)
         .index("status");
     if version == 0 {
-        return Schema::new().kind("task", task);
+        return db
+            .schema()
+            .update(&SchemaChange::first().kind("task", task));
     }
-    let mut schema = Schema::new().kind("task", task.field("owner", FieldType::Scalar));
+    let mut at = db
+        .schema()
+        .update(&SchemaChange::first().kind("task", task.field("owner", FieldType::Scalar)))?;
     if version >= 2 {
-        schema = schema.lens(Lens::new().rename_field("task", "owner", "assignee"));
+        at = db.schema().update(
+            &SchemaChange::new(Lens::new().rename_field("task", "owner", "assignee")).parent(at),
+        )?;
     }
     if version >= 3 {
-        schema = schema.lens(
-            Lens::new()
-                .convert_field(
-                    "task",
-                    "assignee",
-                    FieldType::List,
-                    Mapping::Wrap,
-                    Mapping::Head,
-                )
-                .rename_field("task", "assignee", "assignees"),
-        );
+        at = db.schema().update(
+            &SchemaChange::new(
+                Lens::new()
+                    .convert_field(
+                        "task",
+                        "assignee",
+                        FieldType::List,
+                        Mapping::Wrap,
+                        Mapping::Head,
+                    )
+                    .rename_field("task", "assignee", "assignees"),
+            )
+            .parent(at),
+        )?;
     }
-    schema
+    Ok(at)
+}
+
+fn git(clone: &Path, args: &[&str]) -> anyhow::Result<()> {
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(clone)
+        .status()
+        .with_context(|| format!("running git {args:?}"))?;
+    if !status.success() {
+        bail!("git {args:?}: {status}");
+    }
+    Ok(())
+}
+
+/// The case's clone, its `origin` the git server; made by the first command
+fn clone(case: &str, remote: &str) -> anyhow::Result<PathBuf> {
+    let clone = PathBuf::from("/data").join(case).join("clone");
+    std::fs::create_dir_all(&clone).with_context(|| format!("creating {}", clone.display()))?;
+    if !clone.join(".git").exists() {
+        git(&clone, &["init", "--quiet"])?;
+        git(&clone, &["remote", "add", "origin", remote])?;
+    }
+    Ok(clone)
+}
+
+/// The case's database, made in this clone by its first command; it syncs only when told, so what each command pushes
+/// and pulls is the driver's to say
+fn open(clone: &Path, case: &str) -> anyhow::Result<LoroSqliteDatabase> {
+    let repo = GitRepository::open(&RepositoryOptions::new(clone)).context("opening the clone")?;
+    let db = match repo.create(case, None) {
+        Ok(db) => db,
+        Err(Error::DatabaseExists(_)) => repo.database(Some(case))?,
+        Err(error) => return Err(error).context("creating the database"),
+    };
+    db.update(&Settings::new().sync(SyncMode::Manual))?;
+    Ok(db)
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let dir = PathBuf::from("/data").join(&cli.case);
-    let clone = dir.join("clone");
-    std::fs::create_dir_all(&clone).with_context(|| format!("creating {}", clone.display()))?;
-    if !clone.join(".git").exists() {
-        let status = Command::new("git")
-            .args(["init", "--quiet"])
-            .current_dir(&clone)
-            .status()
-            .context("running git init")?;
-        if !status.success() {
-            bail!("git init: {status}");
+    let clone = clone(&cli.case, &cli.remote)?;
+    let db = open(&clone, &cli.case)?;
+    if matches!(cli.command, Action::Dump) {
+        let mut out = String::new();
+        for item in db.items().list(&Query::all().with_deleted())? {
+            out.push_str(&serde_json::to_string(&item?)?);
+            out.push('\n');
         }
+        print!("{out}");
+        return Ok(());
     }
-    let schema = if matches!(cli.command, Action::Dump) {
-        Schema::stored()
-    } else {
-        schema(cli.schema_version)
-    };
-    let mut store =
-        Store::open_in_repository(&clone, "replica", schema).context("opening the store")?;
+    let version = ensure_schema(&db, cli.schema_version).context("ensuring the schema")?;
+    let db = db.at_schema(&version)?;
+    let items = db.items();
     match cli.command {
         Action::Create { status } => {
-            let id = store.put(Change::create("task").set("status", status))?;
+            let id = items.create(&Kind::new("task"), &Change::new().set("status", status))?;
             println!("{id}");
         }
-        Action::Set { id, field, value } => {
-            store.put(Change::update(id).set(field, value))?;
-        }
-        Action::Push { id, field, value } => {
-            store.put(Change::update(id).push(field, value))?;
-        }
-        Action::Edits { id, count } => {
-            for n in 0..count {
-                store.put(Change::update(id).set("title", format!("edit {n}")))?;
-            }
-        }
+        Action::Set { id, field, value } => items.update(id, &Change::new().set(field, value))?,
+        Action::Push { id, field, value } => items.update(id, &Change::new().push(field, value))?,
         Action::Get { id, field } => {
-            let item = store.get(id)?.with_context(|| format!("no item {id}"))?;
+            let item = items
+                .show(&[id])?
+                .next()
+                .with_context(|| format!("no item {id}"))??;
             match item.field(&field) {
                 Some(Value::Scalar(value)) => println!("{value:?}"),
                 Some(Value::List(values)) => println!("{values:?}"),
                 _ => println!("none"),
             }
         }
-        Action::Sync { no_ttl, trim } => {
-            if let Some(id) = trim {
-                store.trim(id);
-            }
-            let data_ref = format!("refs/sidedb-compose/{}", cli.case);
-            let mut transport = GitTransport::new(&clone, &cli.remote, &data_ref)?;
-            let limits = if no_ttl {
-                SyncLimits {
-                    replica_ttl: Duration::ZERO,
-                    ..SyncLimits::default()
-                }
-            } else {
-                SyncLimits::default()
-            };
-            let report = store.sync_with(&mut transport, limits).context("syncing")?;
+        Action::Sync => {
+            let report = db.sync(&SyncOptions::new()).context("syncing")?;
             println!("pushed {}", report.pushed.len());
             println!("pulled {}", report.pulled.len());
             println!("deferred {}", report.deferred.len());
@@ -164,10 +179,7 @@ fn main() -> anyhow::Result<()> {
                 println!("refused {} {:?}", refused.item, refused.reason);
             }
         }
-        Action::Dump => {
-            let mut out = std::io::stdout().lock();
-            store.export(&mut out)?;
-        }
+        Action::Dump => unreachable!("printed above"),
     }
     Ok(())
 }

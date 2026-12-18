@@ -1,9 +1,9 @@
 //! The task manager as a web app: `cargo run --example tasks_web -- [-C REPO] [--port 8080]`, then open the address
 //! it prints. It shares its model, and so a repository's tasks, with the `tasks` CLI.
 //!
-//! It serves `127.0.0.1` only, and answers one request at a time from one store. Its JSON API is in `api.rs`. A
-//! second store on the same tasks watches them on its own thread (`watch.rs`): it syncs when due, through `--sync` or
-//! `--sync-folder`, and the page asks it what changed.
+//! It serves `127.0.0.1` only, and answers one request at a time from one database handle. Its JSON API is in
+//! `api.rs`. A second handle on the same tasks follows their changes on its own thread (`watch.rs`), and the page asks
+//! it what changed. sidedb syncs the tasks through the repository's remote on its own schedule.
 
 mod api;
 mod json;
@@ -30,30 +30,16 @@ struct Cli {
     /// The port on 127.0.0.1; 0 picks a free one
     #[arg(long, default_value_t = 8080)]
     port: u16,
-    /// Sync through the repository's remote (`origin`) whenever a sync is due
-    #[arg(long, conflicts_with = "sync_folder")]
-    sync: bool,
-    /// Sync through this shared folder whenever a sync is due
-    #[arg(long, value_name = "FOLDER")]
-    sync_folder: Option<PathBuf>,
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let mut store = model::open(&cli.repo)?;
-    let target = match (cli.sync, cli.sync_folder) {
-        (true, _) => Some(watch::SyncTarget::Git),
-        (false, Some(folder)) => Some(watch::SyncTarget::Folder(folder)),
-        (false, None) => None,
-    };
-    let state = Arc::new(Mutex::new(watch::WatchState {
-        syncing: target.is_some(),
-        ..watch::WatchState::default()
-    }));
+    let db = model::open(&cli.repo)?;
+    let state = Arc::new(Mutex::new(watch::WatchState::default()));
     {
         let (repo, state) = (cli.repo.clone(), state.clone());
         std::thread::spawn(move || {
-            if let Err(e) = watch::run(&repo, target, &state) {
+            if let Err(e) = watch::run(&repo, &state) {
                 eprintln!("watching the tasks of {}: {e:#}", repo.display());
                 if let Ok(mut state) = state.lock() {
                     state.stopped = Some(format!("{e:#}"));
@@ -75,7 +61,7 @@ fn main() -> anyhow::Result<()> {
     );
     std::io::stdout().flush()?;
     for request in server.incoming_requests() {
-        if let Err(e) = answer(&mut store, &state, port, request) {
+        if let Err(e) = answer(&db, &state, port, request) {
             eprintln!("answering a request: {e}");
         }
     }
@@ -97,7 +83,7 @@ fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
 }
 
 fn answer(
-    store: &mut sidedb::Store,
+    db: &sidedb::api::LoroSqliteDatabase,
     state: &Mutex<watch::WatchState>,
     port: u16,
     mut request: Request,
@@ -117,7 +103,7 @@ fn answer(
                 Ok(state) => api::live(&state),
                 Err(_) => api::Response::error(500, "the watch failed"),
             },
-            Some(body) => api::handle(store, &method, request.url(), &body, now_millis()),
+            Some(body) => api::handle(db, &method, request.url(), &body, now_millis()),
         },
     };
     let headers = [

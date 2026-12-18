@@ -6,70 +6,106 @@
 //! the test passes.
 
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use sidedb::{Change, FieldType, ItemId, KindSchema, Schema, Store};
+use sidedb::api::{
+    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
+};
+use sidedb::{
+    Change, Error, FieldType, ItemId, Kind, KindSchema, SchemaChange, Settings, SyncMode,
+};
 
 const WRITER_ENV: &str = "SIDEDB_CRASH_WRITER";
 const ROUNDS: u32 = 20;
 /// What the writer prints after each item it created, committed
 const WROTE: &str = "sidedb-crash-wrote";
+const NAME: &str = "notes";
 
-fn schema() -> Schema {
-    Schema::new().kind(
-        "note",
-        KindSchema::new()
-            .field("body", FieldType::Text)
-            .field("n", FieldType::Scalar)
-            .link("after", ["note"]),
-    )
+/// The database `notes` of the clone, made by the first open, with its schema; it has nothing to sync with.
+fn open(clone: &Path) -> LoroSqliteDatabase {
+    let repo = GitRepository::open(&RepositoryOptions::new(clone)).unwrap();
+    let db = match repo.create(NAME, None) {
+        Ok(db) => db,
+        Err(Error::DatabaseExists(_)) => repo.database(Some(NAME)).unwrap(),
+        Err(error) => panic!("{error}"),
+    };
+    db.update(&Settings::new().sync(SyncMode::Manual)).unwrap();
+    db.schema()
+        .update(
+            &SchemaChange::first().kind(
+                "note",
+                KindSchema::new()
+                    .field("body", FieldType::Text)
+                    .field("n", FieldType::Scalar)
+                    .link("after", ["note"]),
+            ),
+        )
+        .unwrap();
+    db
 }
 
 /// The writer: runs only when the test below starts it, and writes until it is killed
 #[test]
 #[ignore = "run by a_killed_write_leaves_both_or_neither, never alone"]
 fn crash_writer() {
-    let Ok(path) = std::env::var(WRITER_ENV) else {
+    let Ok(clone) = std::env::var(WRITER_ENV) else {
         return;
     };
-    let mut store = Store::open(&path, schema()).unwrap();
+    let db = open(Path::new(&clone));
+    let items = db.items();
     let body = "a line of a long note\n".repeat(2_000);
     let mut last: Option<ItemId> = None;
     for n in 0_i64..=i64::MAX {
-        let mut change = Change::create("note")
-            .set_text("body", body.clone())
-            .set("n", n);
+        let mut change = Change::new().set_text("body", body.clone()).set("n", n);
         if let Some(previous) = last {
             change = change.link("after", previous);
             // And an update, so pending updates and folds are killed midway too
-            store
-                .put(
-                    Change::update(previous)
-                        .insert_text("body", 0, "edited ")
-                        .set("n", -n),
+            items
+                .update(
+                    previous,
+                    &Change::new().insert_text("body", 0, "edited ").set("n", -n),
                 )
                 .unwrap();
         }
-        last = Some(store.put(change).unwrap());
+        let created = items.create(&Kind::new("note"), &change).unwrap();
+        last = Some(created);
         println!("{WROTE}");
         if n % 7 == 0 {
-            store.put(Change::update(last.unwrap()).delete()).unwrap();
+            items.delete(&[created], None).unwrap();
         }
     }
 }
 
-/// The database in a store's folder: sidedb's own name for it, no API. This test reads past the store to check what a
-/// kill left, so it follows the name when it changes.
-fn database_in(folder: &Path) -> std::path::PathBuf {
-    folder.join("0")
+/// The SQLite file of the clone's one database: sidedb's own name for it (`0`), in a folder of its own under
+/// `.git/sidedb`, no API. This test reads past the database to check what a kill left, so it follows the name when it
+/// changes.
+fn database_file(clone: &Path) -> PathBuf {
+    let mut folders = vec![clone.join(".git").join("sidedb")];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.file_name().is_some_and(|name| name == "0") {
+                return path;
+            }
+        }
+    }
+    panic!("no database in {}", clone.display())
 }
 
 #[test]
 fn a_killed_write_leaves_both_or_neither() {
     let dir = std::env::temp_dir().join(format!("sidedb-crash-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("store");
+    let path = dir.join("clone");
+    std::fs::create_dir_all(&path).unwrap();
+    let init = Command::new("git")
+        .current_dir(&path)
+        .args(["init", "--quiet"])
+        .status()
+        .unwrap();
+    assert!(init.success());
     let exe = std::env::current_exe().unwrap();
     for round in 0..ROUNDS {
         let mut writer = Command::new(&exe)
@@ -99,7 +135,7 @@ fn a_killed_write_leaves_both_or_neither() {
         );
         check(&path, round);
     }
-    let written: i64 = rusqlite::Connection::open(database_in(&path))
+    let written: i64 = rusqlite::Connection::open(database_file(&path))
         .unwrap()
         .query_row("SELECT count(*) FROM items", [], |r| r.get(0))
         .unwrap();
@@ -113,7 +149,7 @@ fn a_killed_write_leaves_both_or_neither() {
 /// The file after a kill: every item has its index row and no index row lacks its item, every document loads, and
 /// the index's kind, tombstone and version agree with it
 fn check(path: &Path, round: u32) {
-    let db = rusqlite::Connection::open(database_in(path)).unwrap();
+    let db = rusqlite::Connection::open(database_file(path)).unwrap();
     let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
     let items = count("SELECT count(*) FROM items");
     assert_eq!(
@@ -132,7 +168,8 @@ fn check(path: &Path, round: u32) {
         "round {round}: an update without its item"
     );
 
-    let store = Store::open(path, schema()).unwrap();
+    let database = open(path);
+    let handle = database.items();
     let mut stmt = db
         .prepare(
             "SELECT i.id, i.version, x.kind, x.deleted FROM items i JOIN item_index x USING (id)",
@@ -152,7 +189,12 @@ fn check(path: &Path, round: u32) {
     for row in rows {
         let (id, version, kind, deleted) = row.unwrap();
         let id: ItemId = id.parse().unwrap();
-        let item = store.get(id).unwrap().expect("an indexed item loads");
+        let item = handle
+            .show(&[id])
+            .unwrap()
+            .next()
+            .unwrap()
+            .expect("an indexed item loads");
         assert_eq!(item.kind().as_str(), kind, "round {round}: {id}'s kind");
         assert_eq!(
             item.is_deleted(),

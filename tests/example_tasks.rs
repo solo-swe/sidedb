@@ -1,5 +1,5 @@
 //! The task manager example (`examples/tasks`), end to end: its built binary through a whole session, as a person would
-//! run it, and syncs between two clones through their remote and through a folder.
+//! run it, and two clones sharing the tasks through their remote, which sidedb syncs on its own.
 
 #[path = "common/example.rs"]
 mod common;
@@ -75,7 +75,7 @@ fn session(bin: &Path, dir: &Path, name: &str, remote: &Path) -> Session {
 }
 
 #[test]
-fn a_whole_session_and_syncs_through_the_remote_and_a_folder() {
+fn a_whole_session_and_syncs_through_the_remote() {
     let bin = example("tasks");
     let dir = scratch("example-tasks");
     let remote = dir.join("remote.git");
@@ -96,9 +96,8 @@ fn a_whole_session_and_syncs_through_the_remote_and_a_folder() {
     };
     assert_eq!(from_inner.run(&["list"]), a.run(&["list"]));
     let b = session(&bin, &dir, "b", &remote);
-    assert_eq!(b.run(&["list"]), "no tasks\n");
     through_the_remote(&a, &b, &tasks);
-    syncs(&a, &b, &dir.join("shared"), &tasks);
+    offline(&a, &dir.join("gone.git"));
     drop((a, b));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -116,21 +115,39 @@ impl Session {
     }
 }
 
-/// Two clones of one remote: `sync` pushes one's tasks and pulls them into the other
-fn through_the_remote(a: &Session, b: &Session, Tasks { report, .. }: &Tasks) {
-    assert!(a.run(&["sync"]).starts_with("pulled 0, pushed "));
-    assert!(b.run(&["sync"]).starts_with("pulled "));
+/// Two clones of one remote, which sidedb syncs on its own: each command's write is pushed before it exits, and a
+/// clone's first command pulls what the other pushed; `sync` syncs now
+fn through_the_remote(a: &Session, b: &Session, Tasks { report, rent, .. }: &Tasks) {
     assert_eq!(titles(&b.run(&["list"])), titles(&a.run(&["list"])));
-    // --sync pushes a command's write before it exits
-    b.run(&[
-        "update",
-        report,
-        "--title",
-        "Write the report today",
-        "--sync",
-    ]);
+    assert_eq!(a.run(&["sync"]), "pulled 0, pushed 0\n");
+    b.run(&["update", report, "--title", "Write the report today"]);
     assert!(a.run(&["sync"]).starts_with("pulled 1,"));
     assert!(a.run(&["list"]).contains("Write the report today"));
+    b.run(&["complete", rent]);
+    let new = b.add(&["Book the holiday", "-p", "Work"]);
+    a.run(&["sync"]);
+    let listing = a.run(&["list"]);
+    assert!(!listing.contains("Pay rent"), "{listing}");
+    assert!(listing.contains(&new), "{listing}");
+}
+
+/// A remote it can't reach: the change is kept, the command still succeeds, and the next one says syncing fails
+fn offline(a: &Session, gone: &Path) {
+    a.run_git(&["config", "sidedb.tasks.remote", gone.to_str().unwrap()]);
+    let output = a.output(&["add", "Offline"]);
+    assert!(output.status.success(), "{output:?}");
+    let output = a.output(&["find", "Offline"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("Offline")
+    );
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        said.starts_with("not synced (") && said.ends_with("; changes are kept here\n"),
+        "{said}"
+    );
 }
 
 /// The short IDs of the tasks [`adds`] adds
@@ -290,44 +307,4 @@ fn changes(
     assert_eq!(a.run(&["labels"]), "@bills  2\n@phone  1\n@writing  1\n");
     let history = a.run(&["history", dentist]);
     assert_eq!(history.lines().count(), 4, "{history}");
-}
-
-/// A second database, synced through a folder: each one's change reaches the other
-fn syncs(a: &Session, b: &Session, shared: &Path, Tasks { rent, .. }: &Tasks) {
-    assert!(
-        a.run(&["sync", "--folder", shared.to_str().unwrap()])
-            .starts_with("pulled 0, pushed ")
-    );
-    assert!(
-        b.run(&["sync", "--folder", shared.to_str().unwrap()])
-            .starts_with("pulled ")
-    );
-    assert_eq!(titles(&b.run(&["list"])), titles(&a.run(&["list"])));
-    b.run(&["complete", rent]);
-    let new = b.add(&["Book the holiday", "-p", "Work"]);
-    b.run(&["sync", "--folder", shared.to_str().unwrap()]);
-    a.run(&["sync", "--folder", shared.to_str().unwrap()]);
-    let listing = a.run(&["list"]);
-    assert!(!listing.contains("Pay rent"), "{listing}");
-    assert!(listing.contains(&new), "{listing}");
-
-    // With a remote configured, a command that writes pushes it before it exits
-    let folder = ["--sync-folder", shared.to_str().unwrap()];
-    let pushed = a.add(&[&["Water the plants"], folder.as_slice()].concat());
-    let pulled = b.run(&["sync", "--folder", shared.to_str().unwrap()]);
-    assert!(pulled.starts_with("pulled 1,"), "{pulled}");
-    assert!(b.run(&["list"]).contains(&pushed));
-    // A remote it can't reach: the change is kept, and the command still succeeds
-    let not_a_folder = shared.with_file_name("not-a-folder");
-    std::fs::write(&not_a_folder, "a file").unwrap();
-    let output = a.output(&[
-        "add",
-        "Offline",
-        "--sync-folder",
-        not_a_folder.to_str().unwrap(),
-    ]);
-    assert!(output.status.success(), "{output:?}");
-    let said = String::from_utf8(output.stderr).unwrap();
-    assert!(said.starts_with("not synced (1 in a row): "), "{said}");
-    assert!(a.run(&["find", "Offline"]).contains("Offline"));
 }

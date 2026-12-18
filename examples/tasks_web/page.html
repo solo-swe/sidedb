@@ -782,7 +782,7 @@ document.addEventListener("keydown", (e) => {
 
 window.addEventListener("popstate", () => show(viewOfHash()));
 
-/* Live: the server watches the database on its own thread (sidedb's Store::watch), syncing when due. Every 2 s the
+/* Live: the server watches the database on its own thread (it follows sidedb's changes feed), syncing when due. Every 2 s the
    page asks what it has seen: the view reloads when anything changed (the CLI, another replica's sync), and the
    status line says how syncing goes */
 

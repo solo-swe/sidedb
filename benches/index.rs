@@ -1,14 +1,18 @@
 //! Queries over 10,000 items, as the spike measured them (design §7.1, S4): `cargo bench --bench index`. The numbers
 //! are for the design; no test asserts on them. That every query is answered from an index is tested on SQLite's
 //! query plan (`src/store/index/plan_tests.rs`), which no machine's speed changes.
+//!
+//! Each database is an [`InMemoryRepository`]'s: the same engine as a clone's, without a file.
 
 use std::hint::black_box;
 use std::num::NonZeroU64;
 
 use criterion::{Criterion, criterion_group, criterion_main};
+use serde_json::{Value, json};
+use sidedb::api::{Database, Events, InMemoryRepository, Items, LoroSqliteDatabase, Repository};
 use sidedb::{
-    Change, Direction, EventQuery, EventRule, FieldType, ItemId, KindSchema, Query, Scalar, Schema,
-    Store,
+    Change, Direction, EventQuery, EventRule, FieldType, ItemId, Kind, KindSchema, Query, Scalar,
+    SchemaChange, Width,
 };
 
 const ITEMS: usize = 10_000;
@@ -27,46 +31,60 @@ const WORDS: [&str; 12] = [
     "build", "cache",
 ];
 
+/// A database in memory with `schema`
+fn database(schema: &SchemaChange) -> LoroSqliteDatabase {
+    InMemoryRepository::new()
+        .create("bench", Some(schema))
+        .unwrap()
+}
+
+/// Writes the changes, a JSON value each, in one transaction; their items
+fn import(db: &LoroSqliteDatabase, changes: impl Iterator<Item = Value>) -> Vec<ItemId> {
+    let lines: String = changes.map(|change| change.to_string() + "\n").collect();
+    db.items().import(&mut lines.as_bytes()).unwrap()
+}
+
 /// 10,000 tasks, each with 40 words of text, all but the first depending on the first
-fn store() -> (Store, ItemId) {
-    let schema = Schema::new().kind(
-        "task",
-        KindSchema::new()
-            .field("status", FieldType::Scalar)
-            .field("sprint", FieldType::Scalar)
-            .field("description", FieldType::Text)
-            .index("status")
-            .index("sprint")
-            .search("description")
-            .link("depends_on", ["task"]),
+fn tasks() -> (LoroSqliteDatabase, ItemId) {
+    let db = database(
+        &SchemaChange::first().kind(
+            "task",
+            KindSchema::new()
+                .field("status", FieldType::Scalar)
+                .field("sprint", FieldType::Scalar)
+                .field("description", FieldType::Text)
+                .index("status")
+                .index("sprint")
+                .search("description")
+                .link("depends_on", ["task"]),
+        ),
     );
-    let mut store = Store::in_memory(schema).unwrap();
-    let mut first = None;
+    let mut first: Option<ItemId> = None;
     for chunk in 0..ITEMS / 1_000 {
-        let changes: Vec<Change> = (0..1_000)
-            .map(|i| {
-                let n = chunk * 1_000 + i;
-                let description: Vec<_> = (0..40)
-                    .map(|w| WORDS[(n * 7 + w * 3) % WORDS.len()])
-                    .collect();
-                let mut change = Change::create("task")
-                    .set("status", STATUSES[n % STATUSES.len()])
-                    .set("sprint", format!("S{}", n % 10))
-                    .set_text("description", description.join(" "));
-                if let Some(first) = first {
-                    change = change.link("depends_on", first);
-                }
-                change
-            })
-            .collect();
-        let ids = store.put_all(changes).unwrap();
+        let changes = (0..1_000).map(|i| {
+            let n = chunk * 1_000 + i;
+            let description: Vec<_> = (0..40)
+                .map(|w| WORDS[(n * 7 + w * 3) % WORDS.len()])
+                .collect();
+            let mut ops = vec![
+                json!({"op": "set", "field": "status", "value": STATUSES[n % STATUSES.len()]}),
+                json!({"op": "set", "field": "sprint", "value": format!("S{}", n % 10)}),
+                json!({"op": "set_text", "field": "description", "text": description.join(" ")}),
+            ];
+            if let Some(first) = first {
+                ops.push(json!({"op": "link", "rel": "depends_on", "target": first.to_string()}));
+            }
+            json!({"create": "task", "ops": ops})
+        });
+        let ids = import(&db, changes);
         first = first.or(ids.first().copied());
     }
-    (store, first.unwrap())
+    (db, first.unwrap())
 }
 
 fn queries(c: &mut Criterion) {
-    let (store, first) = store();
+    let (db, first) = tasks();
+    let items = db.items();
     let open = Query::kind("task")
         .is_in(
             "status",
@@ -74,20 +92,20 @@ fn queries(c: &mut Criterion) {
         )
         .eq("sprint", "S3");
     c.bench_function("query: a status in two, one sprint, of 10,000", |b| {
-        b.iter(|| black_box(store.query(&open).unwrap().len()));
+        b.iter(|| black_box(items.list(&open).unwrap().count()));
     });
     c.bench_function("links to one item, 9,999 of them", |b| {
         b.iter(|| {
             black_box(
-                store
-                    .links_of(first, Some("depends_on"), Direction::Incoming)
+                items
+                    .links(first, Some("depends_on"), Direction::Incoming)
                     .unwrap()
                     .len(),
             )
         });
     });
     c.bench_function("search: two words, 10,000 texts", |b| {
-        b.iter(|| black_box(store.search("loro AND page").unwrap().len()));
+        b.iter(|| black_box(items.search("loro AND page").unwrap().count()));
     });
 }
 
@@ -95,35 +113,39 @@ const SPRINT_TASKS: usize = 2_000;
 
 /// A sprint of 2,000 tasks, each linked to it unless `linked` is false, and its tasks. Each task derives whether it's
 /// done; the sprint derives `sprint_derives`, an expression, or nothing.
-fn sprint(linked: bool, sprint_derives: Option<&str>) -> (Store, Vec<ItemId>) {
+fn sprint(linked: bool, sprint_derives: Option<&str>) -> (LoroSqliteDatabase, Vec<ItemId>) {
     let mut sprint = KindSchema::new().field("name", FieldType::Scalar);
     if let Some(expression) = sprint_derives {
-        sprint = sprint.derived("derived", expression);
+        sprint = sprint.derived("summary", expression);
     }
-    let schema = Schema::new()
-        .kind(
-            "task",
-            KindSchema::new()
-                .field("status", FieldType::Scalar)
-                .link("in", ["sprint"])
-                .derived("done", "item.fields.status == 'done'"),
-        )
-        .kind("sprint", sprint);
-    let mut store = Store::in_memory(schema).unwrap();
-    let sprint = store
-        .put(Change::create("sprint").set("name", "4"))
+    let db = database(
+        &SchemaChange::first()
+            .kind(
+                "task",
+                KindSchema::new()
+                    .field("status", FieldType::Scalar)
+                    .link("in", ["sprint"])
+                    .derived("done", "item.fields.status == 'done'"),
+            )
+            .kind("sprint", sprint),
+    );
+    let sprint = db
+        .items()
+        .create(&Kind::new("sprint"), &Change::new().set("name", "4"))
         .unwrap();
-    let tasks = store
-        .put_all((0..SPRINT_TASKS).map(|i| {
-            let task = Change::create("task").set("status", STATUSES[i % STATUSES.len()]);
+    let tasks = import(
+        &db,
+        (0..SPRINT_TASKS).map(|i| {
+            let mut ops = vec![
+                json!({"op": "set", "field": "status", "value": STATUSES[i % STATUSES.len()]}),
+            ];
             if linked {
-                task.link("in", sprint)
-            } else {
-                task
+                ops.push(json!({"op": "link", "rel": "in", "target": sprint.to_string()}));
             }
-        }))
-        .unwrap();
-    (store, tasks)
+            json!({"create": "task", "ops": ops})
+        }),
+    );
+    (db, tasks)
 }
 
 fn writes(c: &mut Criterion) {
@@ -142,7 +164,8 @@ fn writes(c: &mut Criterion) {
         ),
     ];
     for (name, linked, sprint_derives) in cases {
-        let (mut store, tasks) = sprint(linked, sprint_derives);
+        let (db, tasks) = sprint(linked, sprint_derives);
+        let items = db.items();
         // Each write to the next task in turn: one task written over and over would measure its growing history
         let mut next =
             (0..).map(|n: usize| (tasks[n % tasks.len()], (n / tasks.len()).is_multiple_of(2)));
@@ -152,8 +175,8 @@ fn writes(c: &mut Criterion) {
                 b.iter(|| {
                     let (task, done) = next.next().unwrap();
                     let status = if done { "done" } else { "todo" };
-                    store
-                        .put(Change::update(task).set("status", status))
+                    items
+                        .update(task, &Change::new().set("status", status))
                         .unwrap();
                 });
             },
@@ -165,38 +188,43 @@ const DAY: i64 = 86_400_000;
 
 /// 10,000 tasks in ten sprints, each done one with a `done` event at its day, grouped by its sprint (SDB-47)
 fn events(c: &mut Criterion) {
-    let schema = Schema::new().kind(
-        "task",
-        KindSchema::new()
-            .field("status", FieldType::Scalar)
-            .field("sprint", FieldType::Scalar)
-            .field("done_at", FieldType::Scalar)
-            .event(
-                "done",
-                EventRule::new("item.fields.status == 'done'", "item.fields.done_at")
-                    .group("item.fields.sprint"),
-            ),
+    let db = database(
+        &SchemaChange::first().kind(
+            "task",
+            KindSchema::new()
+                .field("status", FieldType::Scalar)
+                .field("sprint", FieldType::Scalar)
+                .field("done_at", FieldType::Scalar)
+                .event(
+                    "done",
+                    EventRule::new("item.fields.status == 'done'", "item.fields.done_at")
+                        .group("item.fields.sprint"),
+                ),
+        ),
     );
-    let mut store = Store::in_memory(schema).unwrap();
     for chunk in 0..ITEMS / 1_000 {
-        let changes = (0..1_000).map(|i| {
-            let n = chunk * 1_000 + i;
-            let day = i64::try_from(n % 100).unwrap();
-            Change::create("task")
-                .set("status", STATUSES[n % STATUSES.len()])
-                .set("sprint", format!("S{}", n % 10))
-                .set("done_at", day * DAY)
-        });
-        store.put_all(changes).unwrap();
+        import(
+            &db,
+            (0..1_000).map(|i| {
+                let n = chunk * 1_000 + i;
+                let day = i64::try_from(n % 100).unwrap();
+                json!({"create": "task", "ops": [
+                    {"op": "set", "field": "status", "value": STATUSES[n % STATUSES.len()]},
+                    {"op": "set", "field": "sprint", "value": format!("S{}", n % 10)},
+                    {"op": "set", "field": "done_at", "value": day * DAY},
+                ]})
+            }),
+        );
     }
-    let day = NonZeroU64::new(DAY.unsigned_abs()).unwrap();
+    let events = db.events();
+    let day = Width::from_millis(NonZeroU64::new(DAY.unsigned_abs()).unwrap());
     c.bench_function("events: one sprint's done a day, of 5,000 in ten", |b| {
         let query = EventQuery::new().kind("done").group("S3");
-        b.iter(|| black_box(store.event_counts(&query, day).unwrap().len()));
+        b.iter(|| black_box(events.count(&query, day).unwrap().len()));
     });
     c.bench_function("events: every sprint's done a day, of 5,000", |b| {
-        let query = EventQuery::new().kind("done");
-        b.iter(|| black_box(store.event_counts_by_group(&query, day).unwrap().len()));
+        let query = EventQuery::new().kind("done").by_group();
+        b.iter(|| black_box(events.count(&query, day).unwrap().len()));
     });
     // What an application did without a group: every event of the kind, grouped by itself
     c.bench_function(
@@ -205,7 +233,8 @@ fn events(c: &mut Criterion) {
             let query = EventQuery::new().kind("done");
             b.iter(|| {
                 let mut days = std::collections::BTreeMap::<i64, u64>::new();
-                for (_, event) in store.events(&query).unwrap() {
+                for event in events.list(&query).unwrap() {
+                    let (_, event) = event.unwrap();
                     if event.group.as_deref() == Some("S3") {
                         *days
                             .entry(event.time - event.time.rem_euclid(DAY))

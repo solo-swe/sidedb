@@ -1,16 +1,25 @@
-//! What the git transport's integration tests share: repositories of their own under the system's temporary folder.
+//! What the git integration tests share: clones of a bare remote under the system's temporary folder, and the
+//! database `tasks` in each, opened as an application opens it, syncing only when the test asks.
 
 #![allow(dead_code, reason = "each test file uses its own part")]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use sidedb::{FieldType, GitTransport, KindSchema, Schema, Store};
+use sidedb::api::{
+    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
+    SyncOptions,
+};
+use sidedb::{
+    Change, Error, FieldType, Item, ItemId, Kind, KindSchema, SchemaChange, Settings, SyncMode,
+    SyncReport, Value,
+};
 
-pub const DATA_REF: &str = "refs/sidedb-test/data";
+pub const NAME: &str = "tasks";
+pub const DATA_REF: &str = "refs/sidedb/db/tasks";
 
-pub fn schema() -> Schema {
-    Schema::new().kind(
+pub fn schema() -> SchemaChange {
+    SchemaChange::first().kind(
         "task",
         KindSchema::new()
             .field("title", FieldType::Scalar)
@@ -66,8 +75,14 @@ impl Scratch {
         path
     }
 
-    pub fn store(&self, name: &str) -> Store {
-        Store::open(self.0.join(format!("store-{name}")), schema()).unwrap()
+    /// A repository with no git user whose `origin` is `remote`, which need not exist
+    pub fn clone_of(&self, name: &str, remote: &Path) -> PathBuf {
+        let path = self.clone_dir(name);
+        git(
+            &path,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        path
     }
 }
 
@@ -77,6 +92,87 @@ impl Drop for Scratch {
     }
 }
 
-pub fn transport(clone: &Path, remote: &Path) -> GitTransport {
-    GitTransport::new(clone, remote.to_str().unwrap(), DATA_REF).unwrap()
+/// The database `name` of the repository at `clone`, made when it has none, syncing only when asked from before
+/// its first sync, with the schema of [`schema`].
+pub fn open_named(clone: &Path, name: &str) -> LoroSqliteDatabase {
+    let db = open_without_schema(clone, name);
+    db.schema().update(&schema()).unwrap();
+    db
+}
+
+/// The database `name` as [`open_named`] opens it, with no schema of its own: one whose first sync has nothing to push.
+pub fn open_without_schema(clone: &Path, name: &str) -> LoroSqliteDatabase {
+    let repo = GitRepository::open(&RepositoryOptions::new(clone)).unwrap();
+    // Made here unless the clone has it: opening one it hasn't asks the remote whether it shares it
+    let db = match repo.create(name, None) {
+        Ok(db) => db,
+        Err(Error::DatabaseExists(_)) => repo.database(Some(name)).unwrap(),
+        Err(error) => panic!("{error}"),
+    };
+    db.update(&Settings::new().sync(SyncMode::Manual)).unwrap();
+    db
+}
+
+/// The database `tasks` of the repository at `clone`, as [`open_named`] opens it.
+pub fn open(clone: &Path) -> LoroSqliteDatabase {
+    open_named(clone, NAME)
+}
+
+pub fn sync(db: &LoroSqliteDatabase) -> SyncReport {
+    db.sync(&SyncOptions::new()).unwrap()
+}
+
+pub fn create(db: &LoroSqliteDatabase, change: &Change) -> ItemId {
+    db.items().create(&Kind::new("task"), change).unwrap()
+}
+
+pub fn update(db: &LoroSqliteDatabase, id: ItemId, change: &Change) {
+    db.items().update(id, change).unwrap();
+}
+
+/// Creates a task with each title, all in one transaction; their IDs.
+pub fn create_titled(
+    db: &LoroSqliteDatabase,
+    titles: impl IntoIterator<Item = String>,
+) -> Vec<ItemId> {
+    let lines = json_lines(titles.into_iter().map(|title| {
+        serde_json::json!({"create": "task", "ops": [{"op": "set", "field": "title", "value": title}]})
+    }));
+    db.items().import(&mut lines.as_bytes()).unwrap()
+}
+
+/// Sets `field` of each item to `value`, all in one transaction.
+pub fn set_all(db: &LoroSqliteDatabase, ids: &[ItemId], field: &str, value: &str) {
+    let lines = json_lines(ids.iter().map(|id| {
+        serde_json::json!({"update": id.to_string(), "ops": [{"op": "set", "field": field, "value": value}]})
+    }));
+    db.items().import(&mut lines.as_bytes()).unwrap();
+}
+
+/// The values, a JSON line each, as `Items::import` reads them.
+pub fn json_lines(values: impl Iterator<Item = serde_json::Value>) -> String {
+    values.map(|value| value.to_string() + "\n").collect()
+}
+
+/// The item, which the database holds.
+pub fn item(db: &LoroSqliteDatabase, id: ItemId) -> Item {
+    db.items().show(&[id]).unwrap().next().unwrap().unwrap()
+}
+
+/// Whether the database holds the item.
+pub fn holds(db: &LoroSqliteDatabase, id: ItemId) -> bool {
+    match db.items().show(&[id]).unwrap().next().unwrap() {
+        Ok(_) => true,
+        Err(Error::ItemNotFound(_)) => false,
+        Err(error) => panic!("{error}"),
+    }
+}
+
+pub fn field(db: &LoroSqliteDatabase, id: ItemId, name: &str) -> Option<Value> {
+    item(db, id).field(name).cloned()
+}
+
+/// The commit the remote's data ref names
+pub fn remote_head(bare: &Path) -> String {
+    git(bare, &["rev-parse", DATA_REF])
 }

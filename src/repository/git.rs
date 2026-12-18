@@ -153,6 +153,7 @@ impl Repository for GitRepository {
     }
 
     fn create(&self, name: &str, schema: Option<&SchemaChange>) -> Result<LoroSqliteDatabase> {
+        super::check_database_name(name)?;
         let (folder, kept) = self.folder(name)?;
         if kept {
             return Err(Error::DatabaseExists(name.to_owned()));

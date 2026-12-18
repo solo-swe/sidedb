@@ -184,6 +184,7 @@ impl Repository for InMemoryRepository {
     }
 
     fn create(&self, name: &str, schema: Option<&SchemaChange>) -> Result<LoroSqliteDatabase> {
+        super::check_database_name(name)?;
         if self.kept(name) {
             return Err(Error::DatabaseExists(name.to_owned()));
         }

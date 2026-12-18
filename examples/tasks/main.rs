@@ -1,23 +1,20 @@
 //! A task manager on sidedb: `cargo run --example tasks -- <command>`. Its README is `examples/tasks/README.md`.
 //!
 //! The tasks belong to a git repository: the one it runs in, or `-C` names. Each task is a sidedb item (a Loro
-//! document) that sidedb keeps for the repository, out of its working tree. `sync` merges them with other clones'
-//! through a ref of the repository's `origin` (or a shared folder); two people's concurrent edits merge, and a field
-//! both changed is reported.
+//! document) that sidedb keeps for the repository, out of its working tree, and syncs with other clones' through a ref
+//! of the repository's `origin`, on its own schedule: a command's write is pushed before it exits. `sync` syncs now;
+//! two people's concurrent edits merge, and a field both changed is reported.
 
 mod model;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use model::{Date, Due, Edit, NewTask, Project, Task, TaskFilter, TaskUpdate};
-use sidedb::{
-    CommitId, FolderTransport, GitRepository, GitTransport, ItemId, RevertReport, Store,
-    SyncPolicy, SyncReport,
-};
+use sidedb::api::{Database, Items as _, LoroSqliteDatabase, SyncOptions};
+use sidedb::{CommitId, ItemId, RevertReport, Revision, SyncReport};
 
 #[derive(Debug, Parser)]
 #[command(name = "tasks", about = "A task manager on sidedb")]
@@ -25,12 +22,6 @@ struct Cli {
     /// The git repository the tasks belong to (any folder in it)
     #[arg(short = 'C', value_name = "REPO", default_value = ".", global = true)]
     repo: PathBuf,
-    /// Sync through the repository's remote (`origin`) whenever a sync is due, after each command
-    #[arg(long, global = true, conflicts_with = "sync_folder")]
-    sync: bool,
-    /// Sync through this shared folder whenever a sync is due, after each command
-    #[arg(long, value_name = "FOLDER", global = true)]
-    sync_folder: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -78,8 +69,8 @@ enum Command {
     Revert(RevertArgs),
     /// The tasks completed, newest first
     Log,
-    /// Merge with the other clones through a ref of the repository's remote, or through a shared folder
-    Sync(SyncArgs),
+    /// Merge with the other clones through a ref of the repository's remote now, without waiting for a sync to be due
+    Sync,
 }
 
 #[derive(Debug, Args)]
@@ -143,13 +134,6 @@ struct UpdateArgs {
 }
 
 #[derive(Debug, Args)]
-struct SyncArgs {
-    /// Through a folder the replicas share, instead of the repository's remote
-    #[arg(long, value_name = "FOLDER")]
-    folder: Option<PathBuf>,
-}
-
-#[derive(Debug, Args)]
 struct RevertArgs {
     /// A commit the tasks' sync shared (`sidedb log` lists them), or a tag
     #[arg(long, value_name = "COMMIT_OR_TAG")]
@@ -158,38 +142,22 @@ struct RevertArgs {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let mut store = model::open(&cli.repo)?;
-    let syncs_itself = matches!(cli.command, Command::Sync(_));
-    for line in run(&mut store, &cli.repo, cli.command)? {
+    let db = model::open(&cli.repo)?;
+    let syncs_itself = matches!(cli.command, Command::Sync);
+    for line in run(&db, cli.command)? {
         println!("{line}");
     }
-    if !syncs_itself
-        && let Some(failure) = sync_if_due(&mut store, &cli.repo, cli.sync, cli.sync_folder)?
-    {
+    if !syncs_itself && let Some(failure) = sync_failure(&db)? {
         eprintln!("{failure}");
     }
+    // Dropping the database pushes what the command wrote, when the clone has a remote
     Ok(())
 }
 
-/// With `--sync` or `--sync-folder`, syncs when the store's schedule says one is due: a write pushed at once, else
-/// every minute, backing off while the remote fails. A line about the failure, when the last sync failed.
-fn sync_if_due(
-    store: &mut Store,
-    repo: &Path,
-    git: bool,
-    folder: Option<PathBuf>,
-) -> anyhow::Result<Option<String>> {
-    match (git, folder) {
-        (true, _) => store.sync_through(
-            GitTransport::for_database(repo, model::NAME)?.with_message("tasks: sync"),
-            SyncPolicy::default(),
-        )?,
-        (false, Some(folder)) => {
-            store.sync_through(FolderTransport::new(folder), SyncPolicy::default())?;
-        }
-        (false, None) => return Ok(None),
-    }
-    let status = store.sync_if_due()?;
+/// A line about syncing failing, when the database's syncs fail: sidedb syncs it on its own schedule, backing off
+/// while the remote fails, and keeps every change here meanwhile. Reading the status syncs nothing.
+fn sync_failure(db: &LoroSqliteDatabase) -> anyhow::Result<Option<String>> {
+    let status = db.status()?.status;
     Ok(status
         .last_failure
         .filter(|_| status.failures > 0)
@@ -207,58 +175,56 @@ fn now_millis() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// Runs a command on the store of the repository `repo`; the lines it prints.
-fn run(store: &mut Store, repo: &Path, command: Command) -> anyhow::Result<Vec<String>> {
-    let names = project_names(&model::projects(store)?);
+/// Runs a command on the tasks; the lines it prints.
+fn run(db: &LoroSqliteDatabase, command: Command) -> anyhow::Result<Vec<String>> {
+    let names = project_names(&model::projects(db)?);
     let short = |id| model::short_id(id);
     Ok(match command {
-        Command::Add(args) => vec![format!("added {}", short(add(store, args)?))],
+        Command::Add(args) => vec![format!("added {}", short(add(db, args)?))],
         Command::List(args) => {
-            let filter = list_filter(store, &args)?;
-            task_lines(&model::tasks(store, &filter)?, &names, "no tasks")
+            let filter = list_filter(db, &args)?;
+            task_lines(&model::tasks(db, &filter)?, &names, "no tasks")
         }
-        Command::Find { words } => task_lines(
-            &model::find(store, &words.join(" "))?,
-            &names,
-            "nothing found",
-        ),
-        Command::Show { id } => show(store, &id, &names)?,
+        Command::Find { words } => {
+            task_lines(&model::find(db, &words.join(" "))?, &names, "nothing found")
+        }
+        Command::Show { id } => show(db, &id, &names)?,
         Command::Update(args) => {
-            let id = model::resolve(store, &args.id)?;
-            let update = task_update(store, args)?;
-            model::update(store, id, update)?;
+            let id = model::resolve(db, &args.id)?;
+            let update = task_update(db, args)?;
+            model::update(db, id, update)?;
             vec![format!("updated {}", short(id))]
         }
         Command::Complete { id } => {
-            let id = model::resolve(store, &id)?;
-            model::complete(store, id, now_millis())?;
+            let id = model::resolve(db, &id)?;
+            model::complete(db, id, now_millis())?;
             vec![format!("completed {}", short(id))]
         }
         Command::Reopen { id } => {
-            let id = model::resolve(store, &id)?;
-            model::reopen(store, id)?;
+            let id = model::resolve(db, &id)?;
+            model::reopen(db, id)?;
             vec![format!("reopened {}", short(id))]
         }
         Command::Remove { id } => {
-            let id = model::resolve(store, &id)?;
-            model::remove(store, id)?;
+            let id = model::resolve(db, &id)?;
+            model::remove(db, id)?;
             vec![format!(
                 "removed {0} (restore {0} brings it back)",
                 short(id)
             )]
         }
         Command::Restore { id } => {
-            let id = model::resolve(store, &id)?;
-            model::restore(store, id)?;
+            let id = model::resolve(db, &id)?;
+            model::restore(db, id)?;
             vec![format!("restored {}", short(id))]
         }
-        Command::Projects => project_lines(store)?,
+        Command::Projects => project_lines(db)?,
         Command::ProjectAdd { name, color } => {
-            model::add_project(store, &name, &color)?;
+            model::add_project(db, &name, &color)?;
             vec![format!("added the project {}", name.trim())]
         }
         Command::Labels => {
-            let labels = model::labels(store)?;
+            let labels = model::labels(db)?;
             if labels.is_empty() {
                 vec!["no labels".to_owned()]
             } else {
@@ -268,30 +234,32 @@ fn run(store: &mut Store, repo: &Path, command: Command) -> anyhow::Result<Vec<S
                     .collect()
             }
         }
-        Command::History { id } => history_lines(store, &id)?,
+        Command::History { id } => history_lines(db, &id)?,
         Command::Undo { id, to } => {
-            let id = model::resolve(store, &id)?;
+            let id = model::resolve(db, &id)?;
             let to = match to {
                 Some(commit) => commit,
-                None => before_last(store, id)?,
+                None => before_last(db, id)?,
             };
-            store.revert_item(id, to)?;
+            db.items().revert(&[id], &Revision::Item(to))?;
             vec![format!("{} is back as it was after {to}", short(id))]
         }
-        Command::Revert(args) => revert_lines(&revert(store, repo, &args)?, &args.to),
-        Command::Log => log_lines(store)?,
-        Command::Sync(args) => report_lines(&sync(store, repo, args)?),
+        Command::Revert(args) => {
+            revert_lines(&db.revert(&Revision::Database(args.to.clone()))?, &args.to)
+        }
+        Command::Log => log_lines(db)?,
+        Command::Sync => report_lines(&db.sync(&SyncOptions::new().message("tasks: sync"))?),
     })
 }
 
-fn add(store: &mut Store, args: AddArgs) -> anyhow::Result<ItemId> {
+fn add(db: &LoroSqliteDatabase, args: AddArgs) -> anyhow::Result<ItemId> {
     let project = args
         .project
-        .map(|name| model::require_project(store, &name))
+        .map(|name| model::require_project(db, &name))
         .transpose()?;
-    let parent = args.parent.map(|p| model::resolve(store, &p)).transpose()?;
+    let parent = args.parent.map(|p| model::resolve(db, &p)).transpose()?;
     model::add(
-        store,
+        db,
         NewTask {
             title: args.title,
             description: args.description,
@@ -312,33 +280,43 @@ fn task_lines(tasks: &[Task], names: &BTreeMap<ItemId, String>, none: &str) -> V
     }
 }
 
-fn show(store: &Store, id: &str, names: &BTreeMap<ItemId, String>) -> anyhow::Result<Vec<String>> {
-    let id = model::resolve(store, id)?;
-    let task = model::get(store, id)?;
-    let subtasks = model::subtasks(store, id)?;
-    let open = model::open_subtasks(store, id)?;
-    let commits = store.history(id)?.map_or(0, |h| h.commits.len());
+fn show(
+    db: &LoroSqliteDatabase,
+    id: &str,
+    names: &BTreeMap<ItemId, String>,
+) -> anyhow::Result<Vec<String>> {
+    let id = model::resolve(db, id)?;
+    let task = model::get(db, id)?;
+    let subtasks = model::subtasks(db, id)?;
+    let open = model::open_subtasks(db, id)?;
+    let commits = db.items().history(id)?.commits.len();
     Ok(details(&task, names, &subtasks, open, commits))
 }
 
-fn project_lines(store: &Store) -> anyhow::Result<Vec<String>> {
-    let counts = model::open_counts(store)?;
+fn project_lines(db: &LoroSqliteDatabase) -> anyhow::Result<Vec<String>> {
+    let counts = model::open_counts(db)?;
     let mut lines = vec![format!(
         "Inbox  {}",
         counts.get(&None).copied().unwrap_or(0)
     )];
-    for project in model::projects(store)? {
+    for project in model::projects(db)? {
         let open = counts.get(&Some(project.id)).copied().unwrap_or(0);
         lines.push(format!("{}  {open}  {}", project.name, project.color));
     }
     Ok(lines)
 }
 
-fn history_lines(store: &Store, id: &str) -> anyhow::Result<Vec<String>> {
-    let id = model::resolve(store, id)?;
-    let history = store
-        .history(id)?
-        .with_context(|| format!("no task {id}"))?;
+/// The task's history; `no task <id>` for an ID the database doesn't hold.
+fn history(db: &LoroSqliteDatabase, id: ItemId) -> anyhow::Result<sidedb::History> {
+    match db.items().history(id) {
+        Err(sidedb::Error::ItemNotFound(_)) => anyhow::bail!("no task {id}"),
+        history => Ok(history?),
+    }
+}
+
+fn history_lines(db: &LoroSqliteDatabase, id: &str) -> anyhow::Result<Vec<String>> {
+    let id = model::resolve(db, id)?;
+    let history = history(db, id)?;
     let mut lines: Vec<String> = history
         .commits
         .iter()
@@ -359,24 +337,12 @@ fn history_lines(store: &Store, id: &str) -> anyhow::Result<Vec<String>> {
 }
 
 /// The task's commit before its last, in history order: what `undo` goes back to.
-fn before_last(store: &Store, id: ItemId) -> anyhow::Result<CommitId> {
-    let commits = store
-        .history(id)?
-        .with_context(|| format!("no task {id}"))?
-        .commits;
+fn before_last(db: &LoroSqliteDatabase, id: ItemId) -> anyhow::Result<CommitId> {
+    let commits = history(db, id)?.commits;
     match commits.len() {
         0 | 1 => anyhow::bail!("nothing to undo: {} has one commit", model::short_id(id)),
         n => Ok(commits[n - 2].id),
     }
-}
-
-fn revert(store: &mut Store, repo: &Path, args: &RevertArgs) -> anyhow::Result<RevertReport> {
-    let repository = GitRepository::last_sync_of(repo, model::NAME)?;
-    let database = repository
-        .database(model::NAME)?
-        .context("no tasks synced yet: sync first")?;
-    let past = repository.past_state(&repository.database_at(&database, &args.to)?)?;
-    Ok(store.revert_to(&past, None)?)
 }
 
 fn revert_lines(report: &RevertReport, to: &str) -> Vec<String> {
@@ -398,8 +364,8 @@ fn revert_lines(report: &RevertReport, to: &str) -> Vec<String> {
     lines
 }
 
-fn log_lines(store: &Store) -> anyhow::Result<Vec<String>> {
-    let done = model::completions(store)?;
+fn log_lines(db: &LoroSqliteDatabase) -> anyhow::Result<Vec<String>> {
+    let done = model::completions(db)?;
     if done.is_empty() {
         return Ok(vec!["nothing completed yet".to_owned()]);
     }
@@ -407,14 +373,6 @@ fn log_lines(store: &Store) -> anyhow::Result<Vec<String>> {
         .into_iter()
         .map(|(id, at, title)| format!("{}  {}  {title}", Date::of_millis(at), model::short_id(id)))
         .collect())
-}
-
-fn sync(store: &mut Store, repo: &Path, args: SyncArgs) -> anyhow::Result<SyncReport> {
-    if let Some(folder) = args.folder {
-        return Ok(store.sync(&mut FolderTransport::new(folder))?);
-    }
-    let mut transport = GitTransport::for_database(repo, model::NAME)?.with_message("tasks: sync");
-    Ok(store.sync(&mut transport)?)
 }
 
 fn project_names(projects: &[Project]) -> BTreeMap<ItemId, String> {
@@ -431,12 +389,12 @@ fn due_filter(text: &str) -> anyhow::Result<Due> {
     })
 }
 
-fn list_filter(store: &Store, args: &ListArgs) -> anyhow::Result<TaskFilter> {
+fn list_filter(db: &LoroSqliteDatabase, args: &ListArgs) -> anyhow::Result<TaskFilter> {
     Ok(TaskFilter {
         project: args
             .project
             .as_deref()
-            .map(|name| model::require_project(store, name).map(|p| p.id))
+            .map(|name| model::require_project(db, name).map(|p| p.id))
             .transpose()?,
         inbox: args.inbox,
         label: args
@@ -449,11 +407,11 @@ fn list_filter(store: &Store, args: &ListArgs) -> anyhow::Result<TaskFilter> {
     })
 }
 
-fn task_update(store: &Store, args: UpdateArgs) -> anyhow::Result<TaskUpdate> {
+fn task_update(db: &LoroSqliteDatabase, args: UpdateArgs) -> anyhow::Result<TaskUpdate> {
     let project = match args.project.as_deref() {
         None => Edit::Keep,
         Some("none") => Edit::Clear,
-        Some(name) => Edit::Set(model::require_project(store, name)?.id),
+        Some(name) => Edit::Set(model::require_project(db, name)?.id),
     };
     let due = match args.due.as_deref() {
         None => Edit::Keep,

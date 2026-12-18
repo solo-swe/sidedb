@@ -8,7 +8,11 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use sidedb::{Change, FieldType, GitTransport, ItemId, KindSchema, Query, Schema, Store};
+use sidedb::api::{
+    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
+    SyncOptions,
+};
+use sidedb::{FieldType, ItemId, KindSchema, Query, SchemaChange, Settings, SyncMode};
 
 const ITEMS: usize = 1_000;
 
@@ -21,44 +25,78 @@ impl Drop for Scratch {
     }
 }
 
-fn git_init(path: &Path, bare: bool) {
-    std::fs::create_dir_all(path).unwrap();
-    let mut command = Command::new("git");
-    command.current_dir(path).args(["init", "--quiet"]);
-    if bare {
-        command.arg("--bare");
-    }
-    assert!(command.status().unwrap().success(), "git init");
+fn git(path: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .current_dir(path)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
 }
 
-fn replica(dir: &Path, name: &str, bare: &Path) -> (Store, GitTransport) {
-    let schema = Schema::new().kind(
-        "task",
-        KindSchema::new()
-            .field("title", FieldType::Scalar)
-            .field("status", FieldType::Scalar),
-    );
+/// A clone whose `origin` is `bare`, and its database `bench`, syncing only when the benchmark says
+fn replica(dir: &Path, name: &str, bare: &Path) -> LoroSqliteDatabase {
     let clone = dir.join(name);
-    git_init(&clone, false);
-    let store = Store::open(dir.join(format!("store-{name}")), schema).unwrap();
-    let transport =
-        GitTransport::new(&clone, bare.to_str().unwrap(), "refs/sidedb-bench/data").unwrap();
-    (store, transport)
+    std::fs::create_dir_all(&clone).unwrap();
+    git(&clone, &["init", "--quiet"]);
+    git(&clone, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    let repo = GitRepository::open(&RepositoryOptions::new(&clone)).unwrap();
+    let db = repo.create("bench", None).unwrap();
+    db.update(&Settings::new().sync(SyncMode::Manual)).unwrap();
+    db.schema()
+        .update(
+            &SchemaChange::first().kind(
+                "task",
+                KindSchema::new()
+                    .field("title", FieldType::Scalar)
+                    .field("status", FieldType::Scalar),
+            ),
+        )
+        .unwrap();
+    db
+}
+
+fn sync(db: &LoroSqliteDatabase) {
+    db.sync(&SyncOptions::new()).unwrap();
+}
+
+/// Creates `count` tasks in one transaction; their IDs
+fn create(db: &LoroSqliteDatabase, count: usize) -> Vec<ItemId> {
+    let lines: String = (0..count)
+        .map(|n| {
+            let ops =
+                serde_json::json!([{"op": "set", "field": "title", "value": format!("Item {n}")}]);
+            serde_json::json!({"create": "task", "ops": ops}).to_string() + "\n"
+        })
+        .collect();
+    db.items().import(&mut lines.as_bytes()).unwrap()
+}
+
+/// Sets each item's status in one transaction
+fn set_status(db: &LoroSqliteDatabase, ids: &[ItemId], status: &str) {
+    let lines: String = ids
+        .iter()
+        .map(|id| {
+            let ops = serde_json::json!([{"op": "set", "field": "status", "value": status}]);
+            serde_json::json!({"update": id.to_string(), "ops": ops}).to_string() + "\n"
+        })
+        .collect();
+    db.items().import(&mut lines.as_bytes()).unwrap();
 }
 
 fn syncs(c: &mut Criterion) {
     let scratch =
         Scratch(std::env::temp_dir().join(format!("sidedb-bench-{}", std::process::id())));
     let bare = scratch.0.join("remote.git");
-    git_init(&bare, true);
-    let (mut a, mut to_a) = replica(&scratch.0, "a", &bare);
-    let (mut b, mut to_b) = replica(&scratch.0, "b", &bare);
-    let changes: Vec<Change> = (0..ITEMS)
-        .map(|n| Change::create("task").set("title", format!("Item {n}")))
-        .collect();
-    let ids: Vec<ItemId> = a.put_all(changes).unwrap();
-    a.sync(&mut to_a).unwrap();
-    b.sync(&mut to_b).unwrap();
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--quiet", "--bare"]);
+    let a = replica(&scratch.0, "a", &bare);
+    let b = replica(&scratch.0, "b", &bare);
+    let ids = create(&a, ITEMS);
+    sync(&a);
+    sync(&b);
+    // a again, so b's own first push (its schema's record) is behind both
+    sync(&a);
 
     let mut group = c.benchmark_group("a sync of 1,000 items");
     group.sample_size(10);
@@ -70,15 +108,11 @@ fn syncs(c: &mut Criterion) {
                 let mut took = Duration::ZERO;
                 for _ in 0..iterations {
                     round += 1;
-                    let changes: Vec<Change> = ids[..count]
-                        .iter()
-                        .map(|id| Change::update(*id).set("status", format!("s{round}")))
-                        .collect();
-                    a.put_all(changes).unwrap();
+                    set_status(&a, &ids[..count], &format!("s{round}"));
                     let start = Instant::now();
-                    a.sync(&mut to_a).unwrap();
+                    sync(&a);
                     took += start.elapsed();
-                    b.sync(&mut to_b).unwrap();
+                    sync(&b);
                 }
                 took
             });
@@ -88,14 +122,10 @@ fn syncs(c: &mut Criterion) {
                 let mut took = Duration::ZERO;
                 for _ in 0..iterations {
                     round += 1;
-                    let changes: Vec<Change> = ids[..count]
-                        .iter()
-                        .map(|id| Change::update(*id).set("status", format!("s{round}")))
-                        .collect();
-                    a.put_all(changes).unwrap();
-                    a.sync(&mut to_a).unwrap();
+                    set_status(&a, &ids[..count], &format!("s{round}"));
+                    sync(&a);
                     let start = Instant::now();
-                    b.sync(&mut to_b).unwrap();
+                    sync(&b);
                     took += start.elapsed();
                 }
                 took
@@ -103,7 +133,7 @@ fn syncs(c: &mut Criterion) {
         });
     }
     group.bench_function("nothing new", |bench| {
-        bench.iter(|| b.sync(&mut to_b).unwrap());
+        bench.iter(|| sync(&b));
     });
     group.finish();
 }
@@ -123,23 +153,21 @@ fn first_syncs(c: &mut Criterion) {
         round += 1;
         let dir = scratch.0.join(round.to_string());
         let bare = dir.join("remote.git");
-        git_init(&bare, true);
-        let (mut a, to_a) = replica(&dir, "a", &bare);
-        let changes: Vec<Change> = (0..FIRST)
-            .map(|n| Change::create("task").set("title", format!("Item {n}")))
-            .collect();
-        a.put_all(changes).unwrap();
-        (dir, bare, a, to_a)
+        std::fs::create_dir_all(&bare).unwrap();
+        git(&bare, &["init", "--quiet", "--bare"]);
+        let a = replica(&dir, "a", &bare);
+        create(&a, FIRST);
+        (dir, bare, a)
     };
     group.bench_function("push", |bench| {
         bench.iter_custom(|iterations| {
             let mut took = Duration::ZERO;
             for _ in 0..iterations {
-                let (dir, _, mut a, mut to_a) = fresh();
+                let (dir, _, a) = fresh();
                 let start = Instant::now();
-                a.sync(&mut to_a).unwrap();
+                sync(&a);
                 took += start.elapsed();
-                drop((a, to_a));
+                drop(a);
                 let _ = std::fs::remove_dir_all(dir);
             }
             took
@@ -149,14 +177,14 @@ fn first_syncs(c: &mut Criterion) {
         bench.iter_custom(|iterations| {
             let mut took = Duration::ZERO;
             for _ in 0..iterations {
-                let (dir, bare, mut a, mut to_a) = fresh();
-                a.sync(&mut to_a).unwrap();
-                let (mut b, mut to_b) = replica(&dir, "b", &bare);
+                let (dir, bare, a) = fresh();
+                sync(&a);
+                let b = replica(&dir, "b", &bare);
                 let start = Instant::now();
-                b.sync(&mut to_b).unwrap();
+                sync(&b);
                 took += start.elapsed();
-                assert_eq!(b.query(&Query::kind("task")).unwrap().len(), FIRST);
-                drop((a, to_a, b, to_b));
+                assert_eq!(b.items().list(&Query::kind("task")).unwrap().count(), FIRST);
+                drop((a, b));
                 let _ = std::fs::remove_dir_all(dir);
             }
             took

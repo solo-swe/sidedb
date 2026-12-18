@@ -9,10 +9,10 @@ It shares its model (`../tasks/model.rs`) with the `tasks` CLI, so both work on 
 appears on the page without a reload.
 
 What it shows of sidedb:
-- **One application on a store, while others write to the same tasks.** The CLI, another process, and a sync can all
-  write while the page is open.
-- **`Store::watch`** keeps the page current.
-- **Syncing on its own:** `--sync` or `--sync-folder`, with the sync's status shown as a person reads it.
+- **One application on a database, while others write to the same tasks.** The CLI, another process, and a sync can
+  all write while the page is open.
+- **The changes feed** (`Database::changes`, with `follow`) keeps the page current.
+- **Syncing on its own:** sidedb syncs on its schedule, and the page shows the sync's status as a person reads it.
 
 ## Run it
 
@@ -27,10 +27,9 @@ cargo run --example tasks_web          # then open http://127.0.0.1:8080
 |---|---|
 | `-C <repo>` | the git repository the tasks belong to (any folder in it); the current one by default, as the CLI's `-C` |
 | `--port <port>` | the port, 8080 by default; 0 picks a free one, and the address is printed |
-| `--sync` | sync through the repository's remote (`origin`) whenever a sync is due |
-| `--sync-folder <folder>` | sync through a shared folder instead |
 
-It listens on `127.0.0.1` only. There are no accounts: whoever can reach the port can change the tasks.
+It listens on `127.0.0.1` only. There are no accounts: whoever can reach the port can change the tasks. sidedb syncs
+the tasks through the repository's remote (`origin`) when it has one.
 
 ## Using it
 
@@ -53,16 +52,16 @@ It listens on `127.0.0.1` only. There are no accounts: whoever can reach the por
 
 ## Staying current, and syncing
 
-The server holds two stores on the same tasks:
+The server holds two handles on the same tasks, both opened at the app's schema version:
 - one answers the page's requests, one at a time;
-- the other runs `Store::watch` on a thread of its own (`watch.rs`).
+- the other follows the changes feed on a thread of its own (`watch.rs`).
 
 The page asks the second one every 2 seconds what it has seen, at `GET /api/live`:
 - how many changes, so the page reloads its list only when there are some;
 - the sync status;
-- the latest notice.
+- the latest notice: a value both sides changed, an item refused, a sync that failed.
 
-With `--sync` or `--sync-folder`, the watch also syncs whenever a sync is due:
+While the feed waits, sidedb syncs whenever a sync is due, when the repository has a remote:
 - every minute;
 - 5 seconds after a write;
 - less often while the remote can't be reached, up to every 15 minutes.
@@ -72,10 +71,12 @@ The line at the foot of the sidebar says how it goes:
 - "Changes waiting to sync";
 - "Can't sync: … Changes are kept here."
 
-What another clone pushes appears once the watch pulls it.
+What another clone pushes appears once a sync pulls it. The status line can be up to 5 seconds late: the watch reads
+it each time the feed has been quiet that long.
 
 To see it, run the page on one clone and the CLI on another, both syncing through the same bare repository, as the
-task manager's [Two replicas](../tasks/README.md#two-replicas) sets up. Then add a task from the CLI with `--sync`.
+task manager's [Two replicas](../tasks/README.md#two-replicas) sets up. Then add a task from the CLI: it is pushed
+before the command exits.
 
 ## Its JSON API
 
@@ -101,11 +102,11 @@ A task is named by its short ID (its ID's last 8 characters), more of its ID's e
 
 | File | What it holds |
 |---|---|
-| `main.rs` | the server (tiny_http): the options, the two stores, one request at a time |
+| `main.rs` | the server (tiny_http): the options, the two database handles, one request at a time |
 | `api.rs` | the JSON API above, on `model.rs`'s reads and writes |
 | `quick.rs` | the bar's parser: `p1`, `#project`, `@label`, dates |
-| `watch.rs` | the watching store, and what `/api/live` answers |
+| `watch.rs` | the thread following the changes feed, and what `/api/live` answers |
 | `json.rs` | a small JSON writer and reader, so the example needs no JSON library |
 | `page.html` | the page: one file, its styles and script inline, loading nothing from elsewhere |
-| `tests.rs` | the API and the parser, on a store in memory |
+| `tests.rs` | the API and the parser, on a database in memory (`InMemoryRepository`) |
 | `tests/example_tasks_web.rs` | the built server, run as a user runs it, over HTTP |

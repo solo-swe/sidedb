@@ -1,20 +1,29 @@
-//! Schema versions on a real store file (ADR-004): a file version 1 of an application wrote is read by version 2
-//! through its lens, without a write; and a version 1 process on the same file as a version 2 one goes on writing, each
-//! reading the other's writes at its own version.
+//! Schema versions on a real database file (ADR-004): a database version 1 of an application wrote is read by version
+//! 2 through its lens, without a write; and a version 1 process on the same file as a version 2 one goes on writing,
+//! each reading the other's writes at its own version.
 //!
-//! The second test runs its own binary again as the version 1 process, which reports what it read on stdout.
+//! Each version of the application ensures its chain of schema changes (`schema.update`, which changes nothing for a
+//! version stored) and works at its own version (`db.at_schema`). The second test runs its own binary again as the
+//! version 1 process, which reports what it read on stdout.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use sidedb::{Change, FieldType, ItemId, KindSchema, Lens, Query, Schema, Store, Value};
+use sidedb::api::{
+    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
+};
+use sidedb::{
+    Change, Error, FieldType, ItemId, Kind, KindSchema, Lens, Query, SchemaChange, Settings,
+    SyncMode, Value, VersionId,
+};
 
 const WRITER_ENV: &str = "SIDEDB_VERSIONS_WRITER";
 const ITEM_ENV: &str = "SIDEDB_VERSIONS_ITEM";
 const ITEMS: usize = 100;
+const NAME: &str = "tasks";
 
-fn version_1() -> Schema {
-    Schema::new().kind(
+fn version_1() -> SchemaChange {
+    SchemaChange::first().kind(
         "task",
         KindSchema::new()
             .field("title", FieldType::Scalar)
@@ -24,91 +33,133 @@ fn version_1() -> Schema {
 }
 
 /// Version 2 calls the owner an assignee, and adds a priority
-fn version_2() -> Schema {
-    version_1().lens(
+fn version_2(from: VersionId) -> SchemaChange {
+    SchemaChange::new(
         Lens::new()
             .rename_field("task", "owner", "assignee")
             .add_field("task", "priority", FieldType::Scalar, Some(4.into())),
     )
+    .parent(from)
 }
 
+/// The database `tasks` of the clone, made by the first open, syncing only when asked
+fn database(clone: &Path) -> LoroSqliteDatabase {
+    let repo = GitRepository::open(&RepositoryOptions::new(clone)).unwrap();
+    let db = match repo.create(NAME, None) {
+        Ok(db) => db,
+        Err(Error::DatabaseExists(_)) => repo.database(Some(NAME)).unwrap(),
+        Err(error) => panic!("{error}"),
+    };
+    db.update(&Settings::new().sync(SyncMode::Manual)).unwrap();
+    db
+}
+
+/// The database as version 1 of the application opens it: its chain ensured, at its own version; and that version
+fn open_1(clone: &Path) -> (LoroSqliteDatabase, VersionId) {
+    let db = database(clone);
+    let v1 = db.schema().update(&version_1()).unwrap();
+    (db.at_schema(&v1).unwrap(), v1)
+}
+
+/// The database as version 2 opens it: its chain ensured, at its own version, the head
+fn open_2(clone: &Path) -> LoroSqliteDatabase {
+    let db = database(clone);
+    let v1 = db.schema().update(&version_1()).unwrap();
+    let v2 = db.schema().update(&version_2(v1)).unwrap();
+    db.at_schema(&v2).unwrap()
+}
+
+/// A clone of the test's own
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sidedb-versions-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    let clone = dir.join("clone");
+    std::fs::create_dir_all(&clone).unwrap();
+    let init = Command::new("git")
+        .current_dir(&clone)
+        .args(["init", "--quiet"])
+        .status()
+        .unwrap();
+    assert!(init.success());
+    clone
 }
 
 fn scalar(text: &str) -> Value {
     Value::Scalar(text.into())
 }
 
+fn count(db: &LoroSqliteDatabase, query: &Query) -> usize {
+    db.items().list(query).unwrap().count()
+}
+
 #[test]
-fn a_file_version_1_wrote_is_read_at_version_2_and_never_rewritten() {
-    let dir = scratch("open");
-    let path = dir.join("store");
-    let ids = {
-        let mut store = Store::open(&path, version_1()).unwrap();
-        store
-            .put_all((0..ITEMS).map(|n| {
-                Change::create("task")
-                    .set("title", format!("task {n}"))
-                    .set("owner", ["ada", "bob"][n % 2])
-            }))
-            .unwrap()
+fn a_database_version_1_wrote_is_read_at_version_2_and_never_rewritten() {
+    let clone = scratch("open");
+    let (ids, v1) = {
+        let (db, v1) = open_1(&clone);
+        let changes: String = (0..ITEMS)
+            .map(|n| {
+                let owner = ["ada", "bob"][n % 2];
+                let ops = serde_json::json!([
+                    {"op": "set", "field": "title", "value": format!("task {n}")},
+                    {"op": "set", "field": "owner", "value": owner},
+                ]);
+                serde_json::json!({"create": "task", "ops": ops}).to_string() + "\n"
+            })
+            .collect();
+        (db.items().import(&mut changes.as_bytes()).unwrap(), v1)
     };
-    let histories = |store: &Store| -> Vec<usize> {
+    let histories = |db: &LoroSqliteDatabase| -> Vec<usize> {
         ids.iter()
-            .map(|id| store.history(*id).unwrap().unwrap().commits.len())
+            .map(|id| db.items().history(*id).unwrap().commits.len())
             .collect()
     };
 
-    let store = Store::open(&path, version_2()).unwrap();
+    let db = open_2(&clone);
     // Every item read at version 2, by its new names, and found through the index by them
-    let ada = store
-        .query(&Query::kind("task").eq("assignee", "ada"))
-        .unwrap();
-    assert_eq!(ada.len(), ITEMS / 2);
-    for id in &ids {
-        let item = store.get(*id).unwrap().unwrap();
+    assert_eq!(
+        count(&db, &Query::kind("task").eq("assignee", "ada")),
+        ITEMS / 2
+    );
+    for item in db.items().show(&ids).unwrap() {
+        let item = item.unwrap();
         assert_eq!(item.field("owner"), None);
         assert!(item.field("assignee").is_some());
         assert_eq!(item.field("priority"), Some(&Value::Scalar(4.into())));
-        assert_eq!(item.schema_version(), version_1().version());
+        assert_eq!(item.schema_version(), Some(&v1));
     }
     // Opening wrote no item: each has its one commit still
-    assert!(histories(&store).iter().all(|n| *n == 1));
-    drop(store);
+    assert!(histories(&db).iter().all(|n| *n == 1));
+    drop(db);
 
     // Version 1 opens it again, and reads it as it wrote it
-    let store = Store::open(&path, version_1()).unwrap();
+    let (db, _) = open_1(&clone);
     assert_eq!(
-        store
-            .query(&Query::kind("task").eq("owner", "bob"))
-            .unwrap()
-            .len(),
+        count(&db, &Query::kind("task").eq("owner", "bob")),
         ITEMS / 2
     );
-    drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    drop(db);
+    std::fs::remove_dir_all(clone.parent().unwrap()).unwrap();
 }
 
 /// The version 1 process: runs only when the test below starts it; prints what it reads, writes, and reads again
 #[test]
 #[ignore = "run by two_processes_at_two_versions_share_one_file, never alone"]
 fn version_1_writer() {
-    let (Ok(path), Ok(id)) = (std::env::var(WRITER_ENV), std::env::var(ITEM_ENV)) else {
+    let (Ok(clone), Ok(id)) = (std::env::var(WRITER_ENV), std::env::var(ITEM_ENV)) else {
         return;
     };
     let id: ItemId = id.parse().unwrap();
-    let mut store = Store::open(&path, version_1()).unwrap();
-    let read = store.get(id).unwrap().unwrap();
+    let (db, _) = open_1(Path::new(&clone));
+    let read = db.items().show(&[id]).unwrap().next().unwrap().unwrap();
     println!("read owner {:?}", read.field("owner"));
-    store.put(Change::update(id).set("owner", "cy")).unwrap();
+    db.items()
+        .update(id, &Change::new().set("owner", "cy"))
+        .unwrap();
     println!("written");
 }
 
-/// Starts the version 1 process on `path`, writing `id`; what it printed
-fn run_version_1(path: &Path, id: ItemId) -> String {
+/// Starts the version 1 process on `clone`, writing `id`; what it printed
+fn run_version_1(clone: &Path, id: ItemId) -> String {
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "version_1_writer",
@@ -117,7 +168,7 @@ fn run_version_1(path: &Path, id: ItemId) -> String {
             "--nocapture",
             "-q",
         ])
-        .env(WRITER_ENV, path)
+        .env(WRITER_ENV, clone)
         .env(ITEM_ENV, id.to_string())
         .output()
         .unwrap();
@@ -127,38 +178,40 @@ fn run_version_1(path: &Path, id: ItemId) -> String {
 
 #[test]
 fn two_processes_at_two_versions_share_one_file() {
-    let dir = scratch("shared");
-    let path = dir.join("store");
-    let id = {
-        let mut store = Store::open(&path, version_1()).unwrap();
-        store
-            .put(Change::create("task").set("owner", "ada"))
-            .unwrap()
+    let clone = scratch("shared");
+    let (id, v1) = {
+        let (db, v1) = open_1(&clone);
+        let id = db
+            .items()
+            .create(&Kind::new("task"), &Change::new().set("owner", "ada"))
+            .unwrap();
+        (id, v1)
     };
-    // Version 2 opens the file and writes the item by its own name; version 1 reads that write by its name
-    let mut store = Store::open(&path, version_2()).unwrap();
-    store
-        .put(Change::update(id).set("assignee", "bob"))
+    // Version 2 opens the database and writes the item by its own name; version 1 reads that write by its name
+    let db = open_2(&clone);
+    db.items()
+        .update(id, &Change::new().set("assignee", "bob"))
         .unwrap();
-    let printed = run_version_1(&path, id);
+    let printed = run_version_1(&clone, id);
     assert!(
         printed.contains(r#"read owner Some(Scalar(String("bob")))"#),
         "{printed}"
     );
     assert!(printed.contains("written"), "{printed}");
     // And version 2, still open, reads version 1's write at once, by its own name
-    let item = store.get(id).unwrap().unwrap();
+    let item = db.items().show(&[id]).unwrap().next().unwrap().unwrap();
     assert_eq!(item.field("assignee"), Some(&scalar("cy")));
-    assert_eq!(item.schema_version(), version_1().version());
-    drop(store);
-    // The index follows the version that opens the file
-    let store = Store::open(&path, version_2()).unwrap();
-    assert_eq!(
-        store
-            .query(&Query::kind("task").eq("assignee", "cy"))
-            .unwrap(),
-        [id]
-    );
-    drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(item.schema_version(), Some(&v1));
+    drop(db);
+    // The index follows the version that opens the database
+    let db = open_2(&clone);
+    let found: Vec<ItemId> = db
+        .items()
+        .list(&Query::kind("task").eq("assignee", "cy"))
+        .unwrap()
+        .map(|item| item.unwrap().id())
+        .collect();
+    assert_eq!(found, [id]);
+    drop(db);
+    std::fs::remove_dir_all(clone.parent().unwrap()).unwrap();
 }

@@ -1,7 +1,7 @@
-//! The web app's JSON, its checks and its API on a store in memory (`cargo test --example tasks_web`). The built
+//! The web app's JSON, its checks and its API on a database in memory (`cargo test --example tasks_web`). The built
 //! server, called over HTTP, is in `tests/example_tasks_web.rs`.
 
-use sidedb::Store;
+use sidedb::api::{InMemoryRepository, LoroSqliteDatabase, Repository};
 
 use crate::api::{self, Response};
 use crate::json::Json;
@@ -10,20 +10,24 @@ use crate::watch::WatchState;
 
 const NOW: i64 = 1_765_000_000_000;
 
-fn store() -> Store {
-    Store::in_memory(model::schema()).unwrap()
+/// A repository in memory, kept while its tasks are used, and its tasks at the example's schema version.
+fn store() -> (InMemoryRepository, LoroSqliteDatabase) {
+    let repo = InMemoryRepository::new();
+    let db = repo.create(model::NAME, None).unwrap();
+    let db = model::at_own_version(&db).unwrap();
+    (repo, db)
 }
 
 /// Calls the API, and returns the status and the body parsed
-fn call(store: &mut Store, method: &str, url: &str, body: &str) -> (u16, Json) {
-    let response = api::handle(store, method, url, body.as_bytes(), NOW);
+fn call(db: &LoroSqliteDatabase, method: &str, url: &str, body: &str) -> (u16, Json) {
+    let response = api::handle(db, method, url, body.as_bytes(), NOW);
     let parsed = Json::parse(&response.body)
         .unwrap_or_else(|e| panic!("{method} {url}: {e}: {}", response.body));
     (response.status, parsed)
 }
 
-fn ok(store: &mut Store, method: &str, url: &str, body: &str) -> Json {
-    let (status, json) = call(store, method, url, body);
+fn ok(db: &LoroSqliteDatabase, method: &str, url: &str, body: &str) -> Json {
+    let (status, json) = call(db, method, url, body);
     assert!(
         status == 200 || status == 201,
         "{method} {url} {body}: {status} {json}"
@@ -32,8 +36,8 @@ fn ok(store: &mut Store, method: &str, url: &str, body: &str) -> Json {
 }
 
 /// The error a refused call answers, with its status
-fn refused(store: &mut Store, method: &str, url: &str, body: &str) -> (u16, String) {
-    let (status, json) = call(store, method, url, body);
+fn refused(db: &LoroSqliteDatabase, method: &str, url: &str, body: &str) -> (u16, String) {
+    let (status, json) = call(db, method, url, body);
     assert!(status >= 400, "{method} {url} {body}: {status} {json}");
     let message = json.get("error").and_then(Json::as_str).unwrap();
     (status, message.to_owned())
@@ -209,36 +213,36 @@ fn a_body_is_read_up_to_its_limit() {
 
 #[test]
 fn tasks_are_added_listed_by_view_and_found() {
-    let mut store = store();
+    let (_repo, store) = store();
     let home = ok(
-        &mut store,
+        &store,
         "POST",
         "/api/projects",
         r##"{"name": "Home", "color": "#c8553d"}"##,
     );
     let home_id = field(&home, "id").to_owned();
     let today = Date::today();
-    let add = |store: &mut Store, body: String| ok(store, "POST", "/api/tasks", &body);
+    let add = |store: &LoroSqliteDatabase, body: String| ok(store, "POST", "/api/tasks", &body);
     let rent = add(
-        &mut store,
+        &store,
         format!(
             r#"{{"title": "Pay rent", "project": "{home_id}", "priority": 1, "due": "{}", "labels": ["bills"]}}"#,
             today.plus_days(3)
         ),
     );
     add(
-        &mut store,
+        &store,
         format!(
             r#"{{"title": "Late bill", "due": "{}"}}"#,
             today.plus_days(-1)
         ),
     );
     add(
-        &mut store,
+        &store,
         r#"{"title": "Read", "description": "the design, slowly"}"#.to_owned(),
     );
     let sub = add(
-        &mut store,
+        &store,
         format!(
             r#"{{"title": "Find the lease", "parent": "{}"}}"#,
             field(&rent, "id")
@@ -252,36 +256,33 @@ fn tasks_are_added_listed_by_view_and_found() {
     assert_eq!(field(&rent, "short").len(), 8);
     assert_eq!(field(&sub, "parent"), field(&rent, "id"));
 
-    let list = |store: &mut Store, query: &str| {
+    let list = |store: &LoroSqliteDatabase, query: &str| {
         titles(&ok(store, "GET", &format!("/api/tasks{query}"), ""))
     };
     // By due date, none last; then priority; then creation
     assert_eq!(
-        list(&mut store, ""),
+        list(&store, ""),
         ["Late bill", "Pay rent", "Read", "Find the lease"]
     );
-    assert_eq!(list(&mut store, "?view=all"), list(&mut store, ""));
+    assert_eq!(list(&store, "?view=all"), list(&store, ""));
     assert_eq!(
-        list(&mut store, "?view=inbox"),
+        list(&store, "?view=inbox"),
         ["Late bill", "Read", "Find the lease"]
     );
-    assert_eq!(list(&mut store, "?view=today"), ["Late bill"]);
-    assert_eq!(list(&mut store, "?view=upcoming"), ["Pay rent"]);
-    assert_eq!(
-        list(&mut store, &format!("?project={home_id}")),
-        ["Pay rent"]
-    );
-    assert_eq!(list(&mut store, "?label=bills"), ["Pay rent"]);
-    assert_eq!(list(&mut store, "?label="), list(&mut store, ""));
-    assert_eq!(list(&mut store, "?q=slowly"), ["Read"]);
-    assert_eq!(list(&mut store, "?q=the+design"), ["Read"]);
-    assert_eq!(list(&mut store, "?q=%22the%20design%22"), ["Read"]);
-    assert_eq!(list(&mut store, "?q=read&view=today"), Vec::<String>::new());
-    assert_eq!(list(&mut store, "?q=+"), list(&mut store, ""));
+    assert_eq!(list(&store, "?view=today"), ["Late bill"]);
+    assert_eq!(list(&store, "?view=upcoming"), ["Pay rent"]);
+    assert_eq!(list(&store, &format!("?project={home_id}")), ["Pay rent"]);
+    assert_eq!(list(&store, "?label=bills"), ["Pay rent"]);
+    assert_eq!(list(&store, "?label="), list(&store, ""));
+    assert_eq!(list(&store, "?q=slowly"), ["Read"]);
+    assert_eq!(list(&store, "?q=the+design"), ["Read"]);
+    assert_eq!(list(&store, "?q=%22the%20design%22"), ["Read"]);
+    assert_eq!(list(&store, "?q=read&view=today"), Vec::<String>::new());
+    assert_eq!(list(&store, "?q=+"), list(&store, ""));
 
     // A task in full: its subtasks, and how many are open
     let shown = ok(
-        &mut store,
+        &store,
         "GET",
         &format!("/api/tasks/{}", field(&rent, "id")),
         "",
@@ -293,7 +294,7 @@ fn tasks_are_added_listed_by_view_and_found() {
     assert_eq!(field(&subtasks[0], "title"), "Find the lease");
 
     // Projects and labels, with their open tasks
-    let projects = ok(&mut store, "GET", "/api/projects", "");
+    let projects = ok(&store, "GET", "/api/projects", "");
     assert_eq!(projects.get("inbox"), Some(&Json::Number(3.0)));
     let Some(Json::Array(projects)) = projects.get("projects") else {
         panic!()
@@ -302,19 +303,19 @@ fn tasks_are_added_listed_by_view_and_found() {
     assert_eq!(field(&projects[0], "color"), "#c8553d");
     assert_eq!(projects[0].get("open"), Some(&Json::Number(1.0)));
     assert_eq!(
-        ok(&mut store, "GET", "/api/labels", "").to_string(),
+        ok(&store, "GET", "/api/labels", "").to_string(),
         r#"{"labels":[{"name":"bills","open":1}]}"#
     );
-    let gray = ok(&mut store, "POST", "/api/projects", r#"{"name": "Work"}"#);
+    let gray = ok(&store, "POST", "/api/projects", r#"{"name": "Work"}"#);
     assert_eq!(field(&gray, "color"), "#808080");
 }
 
 #[test]
 fn a_task_is_updated_completed_reopened_removed_and_restored() {
-    let mut store = store();
-    let work = ok(&mut store, "POST", "/api/projects", r#"{"name": "Work"}"#);
+    let (_repo, store) = store();
+    let work = ok(&store, "POST", "/api/projects", r#"{"name": "Work"}"#);
     let task = ok(
-        &mut store,
+        &store,
         "POST",
         "/api/tasks",
         r#"{"title": "Draft", "due": "2030-01-02", "labels": ["a", "b"], "priority": 3}"#,
@@ -322,7 +323,7 @@ fn a_task_is_updated_completed_reopened_removed_and_restored() {
     let url = format!("/api/tasks/{}", field(&task, "id"));
 
     let updated = ok(
-        &mut store,
+        &store,
         "PATCH",
         &url,
         &format!(
@@ -339,7 +340,7 @@ fn a_task_is_updated_completed_reopened_removed_and_restored() {
     assert_eq!(field(&updated, "due"), "2030-01-02");
     // null clears what may be empty
     let cleared = ok(
-        &mut store,
+        &store,
         "PATCH",
         &url,
         r#"{"due": null, "project": null, "labels": []}"#,
@@ -349,39 +350,39 @@ fn a_task_is_updated_completed_reopened_removed_and_restored() {
     assert_eq!(cleared.get("labels"), Some(&Json::Array(vec![])));
     assert_eq!(field(&cleared, "title"), "Final");
 
-    let done = ok(&mut store, "POST", &format!("{url}/complete"), "");
+    let done = ok(&store, "POST", &format!("{url}/complete"), "");
     assert_eq!(done.get("done"), Some(&Json::Bool(true)));
     assert_eq!(done.get("completed_at"), Some(&Json::from(NOW)));
     assert_eq!(
-        titles(&ok(&mut store, "GET", "/api/tasks", "")),
+        titles(&ok(&store, "GET", "/api/tasks", "")),
         Vec::<String>::new()
     );
     assert_eq!(
-        titles(&ok(&mut store, "GET", "/api/tasks?done=true", "")),
+        titles(&ok(&store, "GET", "/api/tasks?done=true", "")),
         ["Final"]
     );
-    let open = ok(&mut store, "POST", &format!("{url}/reopen"), "");
+    let open = ok(&store, "POST", &format!("{url}/reopen"), "");
     assert_eq!(open.get("done"), Some(&Json::Bool(false)));
     assert_eq!(open.get("completed_at"), Some(&Json::Null));
 
-    let removed = ok(&mut store, "DELETE", &url, "");
+    let removed = ok(&store, "DELETE", &url, "");
     assert_eq!(removed.get("removed"), Some(&Json::Bool(true)));
     assert_eq!(
-        titles(&ok(&mut store, "GET", "/api/tasks", "")),
+        titles(&ok(&store, "GET", "/api/tasks", "")),
         Vec::<String>::new()
     );
-    let restored = ok(&mut store, "POST", &format!("{url}/restore"), "");
+    let restored = ok(&store, "POST", &format!("{url}/restore"), "");
     assert_eq!(restored.get("removed"), Some(&Json::Bool(false)));
-    assert_eq!(titles(&ok(&mut store, "GET", "/api/tasks", "")), ["Final"]);
+    assert_eq!(titles(&ok(&store, "GET", "/api/tasks", "")), ["Final"]);
 }
 
 #[test]
 fn what_isnt_allowed_is_refused_with_its_status_and_why() {
-    let mut store = store();
-    let task = ok(&mut store, "POST", "/api/tasks", r#"{"title": "One"}"#);
+    let (_repo, store) = store();
+    let task = ok(&store, "POST", "/api/tasks", r#"{"title": "One"}"#);
     let id = field(&task, "id").to_owned();
     let url = format!("/api/tasks/{id}");
-    let project = ok(&mut store, "POST", "/api/projects", r#"{"name": "Home"}"#);
+    let project = ok(&store, "POST", "/api/projects", r#"{"name": "Home"}"#);
     let unknown = "01a27d37-f8bb-7372-9247-b95c19dc4be9";
 
     for (method, url, body, status, says) in [
@@ -567,7 +568,7 @@ fn what_isnt_allowed_is_refused_with_its_status_and_why() {
             "is no color",
         ),
     ] {
-        let (got, message) = refused(&mut store, method, url, body);
+        let (got, message) = refused(&store, method, url, body);
         assert_eq!(got, status, "{method} {url} {body}: {message}");
         assert!(
             message.contains(says),
@@ -575,28 +576,28 @@ fn what_isnt_allowed_is_refused_with_its_status_and_why() {
         );
     }
     // A body that isn't UTF-8
-    let response = api::handle(&mut store, "POST", "/api/tasks", &[0xff, 0xfe], NOW);
+    let response = api::handle(&store, "POST", "/api/tasks", &[0xff, 0xfe], NOW);
     assert_eq!(response.status, 400);
     assert!(response.body.contains("UTF-8"), "{}", response.body);
     // Nothing refused was written
-    assert_eq!(titles(&ok(&mut store, "GET", "/api/tasks", "")), ["One"]);
+    assert_eq!(titles(&ok(&store, "GET", "/api/tasks", "")), ["One"]);
 }
 
 #[test]
 fn the_quick_add_bar_writes_a_task_with_the_views_defaults_and_its_own_words_win() {
-    let mut store = store();
+    let (_repo, store) = store();
     let side = ok(
-        &mut store,
+        &store,
         "POST",
         "/api/projects",
         r#"{"name": "Side project"}"#,
     );
-    let work = ok(&mut store, "POST", "/api/projects", r#"{"name": "Work"}"#);
+    let work = ok(&store, "POST", "/api/projects", r#"{"name": "Work"}"#);
     let (side_id, work_id) = (field(&side, "id"), field(&work, "id"));
     let today = Date::today();
 
     let rent = ok(
-        &mut store,
+        &store,
         "POST",
         "/api/quick-add",
         r#"{"text": "Pay rent p1 #side_project @bills tomorrow"}"#,
@@ -609,7 +610,7 @@ fn the_quick_add_bar_writes_a_task_with_the_views_defaults_and_its_own_words_win
 
     // The view's defaults: the project shown, today in Today
     let call = ok(
-        &mut store,
+        &store,
         "POST",
         "/api/quick-add",
         &format!(r#"{{"text": "Call the bank", "project": "{work_id}", "due": "today"}}"#),
@@ -619,7 +620,7 @@ fn the_quick_add_bar_writes_a_task_with_the_views_defaults_and_its_own_words_win
     assert_eq!(call.get("priority"), Some(&Json::Number(4.0)));
     // What the text names wins over them
     let named = ok(
-        &mut store,
+        &store,
         "POST",
         "/api/quick-add",
         &format!(
@@ -630,7 +631,7 @@ fn the_quick_add_bar_writes_a_task_with_the_views_defaults_and_its_own_words_win
     assert_eq!(field(&named, "due"), "2030-01-31");
     // A subtask, from the edit panel
     let sub = ok(
-        &mut store,
+        &store,
         "POST",
         "/api/quick-add",
         &format!(
@@ -668,14 +669,14 @@ fn the_quick_add_bar_writes_a_task_with_the_views_defaults_and_its_own_words_win
             "no task",
         ),
     ] {
-        let (status, message) = refused(&mut store, "POST", "/api/quick-add", &body);
+        let (status, message) = refused(&store, "POST", "/api/quick-add", &body);
         assert_eq!(status, 400, "{body}: {message}");
         assert!(message.contains(says), "{body}: {message:?} lacks {says:?}");
     }
-    let (status, _) = refused(&mut store, "GET", "/api/quick-add", "");
+    let (status, _) = refused(&store, "GET", "/api/quick-add", "");
     assert_eq!(status, 405);
     assert_eq!(
-        titles(&ok(&mut store, "GET", "/api/tasks", "")).len(),
+        titles(&ok(&store, "GET", "/api/tasks", "")).len(),
         4,
         "nothing refused was written"
     );
@@ -683,8 +684,8 @@ fn the_quick_add_bar_writes_a_task_with_the_views_defaults_and_its_own_words_win
 
 #[test]
 fn the_page_loads_nothing_from_elsewhere_and_shows_task_text_as_text() {
-    let mut store = store();
-    let page = api::handle(&mut store, "GET", "/", b"", NOW).body;
+    let (_repo, store) = store();
+    let page = api::handle(&store, "GET", "/", b"", NOW).body;
     assert!(page.contains("<title>Sidelist</title>"));
     // No address of another site: scripts, styles, fonts and images are all in the page
     for elsewhere in [
@@ -710,22 +711,29 @@ fn the_page_loads_nothing_from_elsewhere_and_shows_task_text_as_text() {
 
 #[test]
 fn the_live_view_counts_changes_keeps_the_last_status_and_numbers_its_notices() {
-    use sidedb::{Notice, Refusal, Since, SyncStatus, Update};
+    use sidedb::api::{ChangesQuery, Database, Update};
+    use sidedb::{Refusal, RefusedItem, SyncStatus};
 
-    let mut store = store();
+    let (_repo, store) = store();
     let id = model::add(
-        &mut store,
+        &store,
         model::NewTask {
             title: "Seen".into(),
             ..model::NewTask::default()
         },
     )
     .unwrap();
-    let item = store.get(id).unwrap().unwrap();
-    let cursor = store
-        .changes(Since::Now, std::time::Duration::ZERO)
+    // The feed from the start: a reset, then the item
+    let updates: Vec<Update> = store
+        .changes(&ChangesQuery::new())
         .unwrap()
-        .cursor;
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(matches!(
+        updates.as_slice(),
+        [Update::Reset { .. }, Update::Item { .. }]
+    ));
+    let cursor = updates[1].cursor();
     let live = |state: &WatchState| Json::parse(&api::live(state).body).unwrap();
     let mut state = WatchState::default();
     let empty = live(&state);
@@ -734,30 +742,30 @@ fn the_live_view_counts_changes_keeps_the_last_status_and_numbers_its_notices() 
     for key in ["sync", "notice", "stopped"] {
         assert_eq!(empty.get(key), Some(&Json::Null), "{key}");
     }
-    // A reset, a shown item and a hidden one: three changes for the page to reload at
-    state.record(&Update::Reset);
-    state.record(&Update::Show {
-        item: &item,
-        writable: true,
-        from_elsewhere: false,
-        conflicts: &[],
-    });
-    state.record(&Update::Hide(id));
+    // A reset, a changed item and one set aside: three changes for the page to reload at
+    for update in &updates {
+        state.record(update);
+    }
+    state.record(&Update::Removed { cursor, id });
+    let mut status = store.status().unwrap();
     let mut sync = SyncStatus::default();
     sync.last_success = Some(NOW);
     sync.failures = 2;
     sync.next_due = Some(NOW + 60_000);
     sync.pending_writes = true;
-    state.record(&Update::Status {
-        sync: &sync,
-        cursor,
-    });
+    status.status = sync;
+    state.record_status(&status);
     for reason in [Refusal::Corrupt, Refusal::WrongItem] {
-        state.record(&Update::Notice(Notice::NotTaken { item: id, reason }));
+        state.record(&Update::Refused {
+            cursor,
+            refused: RefusedItem { item: id, reason },
+        });
     }
     state.stopped = Some("the file is gone".into());
     let json = live(&state);
     assert_eq!(json.get("changes").and_then(Json::as_i64), Some(3));
+    // A repository in memory has its replicas to sync with
+    assert_eq!(json.get("syncing"), Some(&Json::Bool(true)));
     let shown = json.get("sync").unwrap();
     assert_eq!(shown.get("last_success").and_then(Json::as_i64), Some(NOW));
     assert_eq!(shown.get("failures").and_then(Json::as_i64), Some(2));
@@ -775,8 +783,8 @@ fn the_live_view_counts_changes_keeps_the_last_status_and_numbers_its_notices() 
 
 #[test]
 fn the_page_is_html_and_errors_are_json() {
-    let mut store = store();
-    let page = api::handle(&mut store, "GET", "/", b"", NOW);
+    let (_repo, store) = store();
+    let page = api::handle(&store, "GET", "/", b"", NOW);
     assert_eq!(
         (page.status, page.content_type),
         (200, "text/html; charset=utf-8")
@@ -792,12 +800,12 @@ fn the_page_is_html_and_errors_are_json() {
     );
     // A query string that doesn't decode to UTF-8 is left out; a lone % stays as it is
     assert_eq!(
-        titles(&ok(&mut store, "GET", "/api/tasks?q=%ff", "")),
+        titles(&ok(&store, "GET", "/api/tasks?q=%ff", "")),
         Vec::<String>::new()
     );
-    let (status, message) = refused(&mut store, "GET", "/api/tasks?view=%zz", "");
+    let (status, message) = refused(&store, "GET", "/api/tasks?view=%zz", "");
     assert_eq!(status, 400);
     assert!(message.contains("\"%zz\""), "{message}");
-    let (_, message) = refused(&mut store, "GET", "/api/tasks?view=a%", "");
+    let (_, message) = refused(&store, "GET", "/api/tasks?view=a%", "");
     assert!(message.contains("\"a%\""), "{message}");
 }

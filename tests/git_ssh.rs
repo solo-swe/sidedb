@@ -11,25 +11,21 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-use common::{DATA_REF, Scratch, git};
-use sidedb::{Change, GitTransport, Store};
+use common::{Scratch, create, git, open};
+use sidedb::Change;
+use sidedb::api::{Database, SyncOptions};
 
-/// The clone the child syncs, through a remote reached over ssh.
+/// The clone the child syncs, whose `origin` is reached over ssh.
 const CLONE_ENV: &str = "SIDEDB_SSH_TEST_CLONE";
-/// The child's store.
-const STORE_ENV: &str = "SIDEDB_SSH_TEST_STORE";
 
 #[test]
 #[ignore = "run by ssh_runs_in_batch_mode_unless_the_user_names_their_own, never alone"]
 fn ssh_sync() {
     let clone = std::env::var_os(CLONE_ENV).expect("run by the test that sets it");
-    let folder = std::env::var_os(STORE_ENV).expect("run by the test that sets it");
-    let mut store = Store::open(folder, common::schema()).unwrap();
-    store.put(Change::create("task").set("title", "T")).unwrap();
-    let mut transport =
-        GitTransport::new(clone, "ssh://git@example.invalid/remote.git", DATA_REF).unwrap();
+    let db = open(Path::new(&clone));
+    create(&db, &Change::new().set("title", "T"));
     assert!(matches!(
-        store.sync(&mut transport),
+        db.sync(&SyncOptions::new()),
         Err(sidedb::Error::Transport(_))
     ));
 }
@@ -50,7 +46,7 @@ fn logging_program(path: &Path, name: &str, log: &Path) {
 #[test]
 fn ssh_runs_in_batch_mode_unless_the_user_names_their_own() {
     let scratch = Scratch::new("ssh");
-    let clone = scratch.clone_dir("a");
+    let clone = scratch.clone_of("a", Path::new("ssh://git@example.invalid/remote.git"));
     let log = scratch.0.join("ssh.log");
     let bin = scratch.0.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -66,7 +62,6 @@ fn ssh_runs_in_batch_mode_unless_the_user_names_their_own() {
         child
             .args(["ssh_sync", "--exact", "--ignored", "--nocapture"])
             .env(CLONE_ENV, &clone)
-            .env(STORE_ENV, scratch.0.join("store"))
             .env("PATH", &path)
             .env_remove("GIT_SSH_COMMAND")
             .env_remove("GIT_SSH");
@@ -76,8 +71,9 @@ fn ssh_runs_in_batch_mode_unless_the_user_names_their_own() {
         let output = child.output().unwrap();
         assert!(
             output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
         let ran = std::fs::read_to_string(&log).unwrap_or_default();
         let _ = std::fs::remove_file(&log);
