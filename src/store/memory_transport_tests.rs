@@ -143,4 +143,12 @@ impl Transport for SharedTransport {
     fn last_revision(&self) -> Option<String> {
         self.with(|t| t.last_revision())
     }
+
+    fn trim_floor(
+        &mut self,
+        id: ItemId,
+        forget_before: i64,
+    ) -> Result<Option<Version>, TransportError> {
+        self.with(|t| t.trim_floor(id, forget_before))
+    }
 }

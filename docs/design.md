@@ -619,7 +619,8 @@ names. A field from a replica that doesn't read is left out.
 
 **Set aside, never removed.** A set-aside item's document moves from the items to a table of its own
 (`set_aside`, beside the record): out of the index, its rows and its derived data with it, logged as deleted. It still
-syncs: pulled into the set-aside copy and merged there, pushed when it has changes the remote lacks, never trimmed.
+syncs: pulled into the set-aside copy and merged there, pushed when it has changes the remote lacks, never trimmed
+(the record is, after a restore: below).
 
 **Applying a deletion.** A replica that finds a deletion in force it hasn't applied (it keeps the ones it has, in
 `meta`) adds every item it holds to it, in one commit to the record, then sets them all aside. It does so when it
@@ -632,7 +633,19 @@ before any item it names is merged. So:
 
 **Restoring.** A restore undoes the latest deletion in force (by its time, then its ID). Each replica brings back,
 into its items and its index, every set-aside item no deletion in force names any more: derived again, and logged as
-changed. A deletion restored stays in the record.
+changed. A deletion restored stays in the record, its `deletion:` and `restore:` fields, but not what it set aside:
+nothing reads that once it's restored, and every read of the record would pay for it (SDB-59). So:
+- **the restore drops** the deletion's `deleted:<D>:*` fields, in the same commit as `restore:<D>`;
+- **a replica that finds** fields of a restored deletion in its record (one that applied the deletion before it
+  learned of the restore, its fields merged in after) drops them in a commit of its own, when it brings itself in line
+  with the record: every replica ends with none;
+- **the record's history,** which still holds the dropped fields, is trimmed by the syncs as an item's is (§4.2), as
+  far as every replica the transport recorded holds, until it is trimmed through the version they were dropped at (in
+  `meta`, set by the replica that dropped them, or learned of a restore). A trimmed record another replica holds
+  nothing beyond replaces that replica's copy whole, as a trimmed item does. Loro keeps a dropped field's name in the
+  record's state: 10,000 items set aside and restored leave 183 KB, from 482 KB, read in 0.4 ms, from 5.5 ms.
+
+A replica of 0.2.0 reads such a record as before: a restored deletion is in force nowhere, whatever it names.
 
 **Another process.** A deletion or a restore made by one process (the `sidedb` command, say) reaches a database
 another holds open when it next opens, syncs or passes in its changes feed, whose wait wakes for that commit as for
@@ -981,7 +994,11 @@ on real git: a revert synced to a second replica that edited concurrently, both 
 - **The `replicas` file** (S7) is read from the remote too. A line that doesn't parse, or names no hex object ID, is
   left out. A forged line can hold trims back, or move a real replica's record forward so a trim goes past its edits.
   Those edits are then refused as too far behind and kept on that replica, not lost. Anyone who can push could do worse
-  to the ref itself.
+  to the ref itself. The database's record is trimmed by the same rule after a restore (§3.6), so a forged line can
+  leave a replica's record too far behind, as it can an item: that replica keeps its own record and its items, and
+  hears of no later deletion or restore, each sync reporting the record refused.
+- **A trimmed record or set-aside document** pulled from the remote replaces a replica's own copy whole only when it
+  holds every change that copy has (§3.6, as a trimmed item's does, §4.2), after the same checks as any document.
 - **git runs with fixed arguments,** never with item text: an item ID, a blob ID or a database's ref,
   `refs/sidedb/db/<name>` (the name checked by git's ref-name rules where the database is created,
   `Repository::create`), always after `--` where git takes one. Its errors carry git's stderr, never item text. The

@@ -123,7 +123,12 @@ impl Store {
     /// what it now says (design §3.6).
     fn pull_set_aside(&mut self, id: ItemId, bytes: &[u8], report: &mut SyncReport) -> Result<()> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        match deletion::merge_set_aside(&tx, id, bytes)? {
+        let merged = if id == ItemId::DATABASE {
+            deletion::merge_record(&tx, bytes)?
+        } else {
+            deletion::merge_set_aside(&tx, id, bytes)?
+        };
+        match merged {
             Ok(()) => {
                 tx.commit()?;
                 report.pulled.push(id);
@@ -213,17 +218,30 @@ impl Store {
         self.unpublished.clear();
         self.log_refusals(&report.refused)?;
         let merged_all = report.refused.is_empty() && report.deferred.is_empty();
+        self.push(transport, &remote, limits, forget_before, &mut report)?;
+        Ok((report, merged_all))
+    }
 
+    /// Pushes every document the transport lacks changes of, trimmed first where a trim is due (design §4.2).
+    fn push(
+        &mut self,
+        transport: &mut dyn Transport,
+        remote: &HashMap<ItemId, Version>,
+        limits: SyncLimits,
+        forget_before: i64,
+        report: &mut SyncReport,
+    ) -> Result<()> {
         for (id, ours) in db::synced_versions(&self.conn)? {
             let theirs = remote.get(&id);
-            let requested = self.trim_requests.contains(&id);
+            let requested = self.trim_requests.contains(&id)
+                || id == ItemId::DATABASE && deletion::record_trim(&self.conn)?.is_some();
             match theirs {
                 Some(theirs) if theirs.0.includes_vv(&ours) && !requested => continue,
                 // It has changes this store didn't import (refused or deferred): storing ours would drop them
                 Some(theirs) if !ours.includes_vv(&theirs.0) => continue,
                 _ => {}
             }
-            // A set-aside document is pushed whole, never trimmed: it's kept for a restore
+            // A set-aside document is pushed whole, never trimmed: it's kept for a restore (the record: below)
             let (mut doc, trimmable) = match db::load(&self.conn, id)? {
                 Some(doc) => (doc, true),
                 None => match db::load_set_aside(&self.conn, id)? {
@@ -232,17 +250,22 @@ impl Store {
                 },
             };
             let mut snapshot = doc.export(ExportMode::snapshot())?;
-            if trimmable && (requested || snapshot.len() > limits.history_bytes) {
-                if let Some(trimmed) = trimmed_document(transport, &doc, id, forget_before)? {
-                    let tx =
-                        Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-                    db::replace_document(&tx, id, &trimmed)?;
-                    tx.commit()?;
-                    snapshot = trimmed.export(ExportMode::snapshot())?;
-                    doc = trimmed;
-                    report.trimmed.push(id);
-                }
+            let trimmed = if trimmable && (requested || snapshot.len() > limits.history_bytes) {
                 self.trim_requests.remove(&id);
+                let trimmed = self.trimmed_item(transport, id, &doc, forget_before)?;
+                report.trimmed.extend(trimmed.as_ref().map(|_| id));
+                trimmed
+            } else {
+                let trimmed = self.trimmed_record(transport, id, &doc, forget_before)?;
+                // The record's trim not due yet, with nothing new to push
+                if trimmed.is_none() && theirs.is_some_and(|theirs| theirs.0.includes_vv(&ours)) {
+                    continue;
+                }
+                trimmed
+            };
+            if let Some(trimmed) = trimmed {
+                snapshot = trimmed.export(ExportMode::snapshot())?;
+                doc = trimmed;
             }
             match transport.store(id, &snapshot, &Version(doc.oplog_vv()), theirs) {
                 Ok(()) => report.pushed.push(id),
@@ -250,19 +273,67 @@ impl Store {
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok((report, merged_all))
+        Ok(())
+    }
+
+    /// The item's document trimmed as far as every replica holds, kept in place of `doc`. `None` when it can't be
+    /// trimmed further.
+    fn trimmed_item(
+        &self,
+        transport: &mut dyn Transport,
+        id: ItemId,
+        doc: &LoroDoc,
+        forget_before: i64,
+    ) -> Result<Option<LoroDoc>> {
+        let Some((trimmed, _)) = trimmed_document(transport, doc, id, forget_before)? else {
+            return Ok(None);
+        };
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        db::replace_document(&tx, id, &trimmed)?;
+        tx.commit()?;
+        Ok(Some(trimmed))
+    }
+
+    /// The database's record trimmed as far as every replica holds, kept in place of `record`, when fields were
+    /// dropped from it ([`deletion::drop_restored`]); once trimmed through the version they were dropped at, no later
+    /// sync trims it again. `None` for another document, or when no trim is asked for or none can be made yet.
+    fn trimmed_record(
+        &self,
+        transport: &mut dyn Transport,
+        id: ItemId,
+        record: &LoroDoc,
+        forget_before: i64,
+    ) -> Result<Option<LoroDoc>> {
+        if id != ItemId::DATABASE {
+            return Ok(None);
+        }
+        let Some(through) = deletion::record_trim(&self.conn)? else {
+            return Ok(None);
+        };
+        let Some((trimmed, at)) =
+            trimmed_document(transport, record, ItemId::DATABASE, forget_before)?
+        else {
+            return Ok(None);
+        };
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        db::write_set_aside(&tx, ItemId::DATABASE, &trimmed)?;
+        if at.includes_vv(&through) {
+            deletion::record_trimmed(&tx)?;
+        }
+        tx.commit()?;
+        Ok(Some(trimmed))
     }
 }
 
 /// The document trimmed (design §4.2) as far as every replica the transport recorded holds: a shallow snapshot at the
-/// version they all have, which keeps the state and every change after it. `None` when the transport can't tell how
-/// far, or the document is trimmed that far already.
+/// version they all have, which keeps the state and every change after it; with that version. `None` when the
+/// transport can't tell how far, or the document is trimmed that far already.
 fn trimmed_document(
     transport: &mut dyn Transport,
     doc: &LoroDoc,
     id: ItemId,
     forget_before: i64,
-) -> Result<Option<LoroDoc>> {
+) -> Result<Option<(LoroDoc, VersionVector)>> {
     let Some(floor) = transport.trim_floor(id, forget_before)? else {
         return Ok(None);
     };
@@ -289,7 +360,7 @@ fn trimmed_document(
     }
     let trimmed = LoroDoc::new();
     trimmed.import(&doc.export(ExportMode::shallow_snapshot(&frontiers))?)?;
-    Ok(Some(trimmed))
+    Ok(Some((trimmed, at)))
 }
 
 #[cfg(test)]

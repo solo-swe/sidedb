@@ -196,6 +196,7 @@ impl Store {
         }
         let committer = self.committer();
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        deletion::drop_restored(&tx, committer)?;
         let back = deletion::apply(&tx, &self.schema, committer, source)?;
         deletion::bring_back(&tx, &self.schema, &back, source, committer.millis)?;
         tx.commit()?;

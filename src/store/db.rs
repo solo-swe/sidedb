@@ -406,6 +406,11 @@ pub(crate) fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> 
     Ok(())
 }
 
+pub(crate) fn delete_meta(conn: &Connection, key: &str) -> Result<()> {
+    conn.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+    Ok(())
+}
+
 /// How many items the application sees.
 pub(crate) fn item_count(conn: &Connection) -> Result<usize> {
     let count: i64 = one(conn, "SELECT count(*) FROM items", [], |r| r.get(0))?;

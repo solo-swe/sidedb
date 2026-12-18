@@ -71,7 +71,8 @@ pub(crate) fn publish(
             fields.insert(&format!("{PREFIX}{id}"), entry.json())?;
         }
         Ok(())
-    })
+    })?;
+    Ok(())
 }
 
 /// A store's schema, settled against the chain the database keeps.

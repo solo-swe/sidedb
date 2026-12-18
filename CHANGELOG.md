@@ -24,6 +24,12 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
   aside, it took 12 ms and 60 ms; it now takes 0.02 ms. The record is decoded again only when it changed, the sync's
   schedule is read only when a sync can be made, and the first write a sync hasn't pushed is found from the last push
   up. A deleted database's calls still read the IDs of what it set aside.
+- **A restore gives the speed back everywhere, not only to calls.** The database's record kept naming every item a
+  restored deletion had set aside, so a sync, `db show`, the database list and a schema update read them all, each
+  time, on every replica: 5.5 ms at 10,000 items. A restore now drops them from the record, a replica that named
+  items for a deletion restored meanwhile drops those too, and the syncs trim the record's history once every replica
+  holds the restore: the record of 10,000 items deleted and restored reads in 0.4 ms and takes 183 KB, from 482 KB.
+  0.2.0 replicas read it as before.
 
 ## 0.2.0 (2026-12-18)
 

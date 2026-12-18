@@ -4721,7 +4721,7 @@
       "description": "`Items::list` loads and decodes every item a query matches, so counting or collecting a set costs a load per match: a query matching 2,000 of 10,000 tasks takes about 58 ms, matching all 10,000 about 200 ms (0.1, which returned IDs: 1.4 ms). An application needs the set or the number without the items: a filter's count, the tasks in a sprint, whether anything depends on one.\n\n## Change\n- `Items::ids(&Query) -> Result<Vec<ItemId>>` and `Items::count(&Query) -> Result<usize>`, answered from the index (`src/store/index.rs` already finds the IDs) without loading items, with exactly `list`'s matches: deleted items, limit, order.\n- **Provided methods** on the trait (a default body through `list`), overridden by the database with the index-only path: this ships in 0.2.1, a patch release, so an application implementing `Items` must not break.\n- The CLI's matching forms, so the API and the CLI keep one shape.\n- The query guide and the CHANGELOG.\n\n## Tests\nUnit tests for both against `list`'s results: no match, one, many; a limit; deleted items; every query form. The default bodies too. The CLI's forms.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [],
       "files": [
         "src/repository.rs",
@@ -4730,7 +4730,7 @@
         "CHANGELOG.md"
       ],
       "created_at": "2026-12-18T19:10:04Z",
-      "updated_at": "2026-12-18T19:50:28Z",
+      "updated_at": "2026-12-18T19:53:26Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 60,
@@ -4758,15 +4758,39 @@
         }
       ],
       "review_requested_at": "2026-12-18T19:31:41Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-18T19:31:41Z",
           "kind": "review",
           "text": "CR-52: A query answers with IDs or a count, without loading the items",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-18T19:53:06Z",
+          "kind": "note",
+          "text": "Approved: in CR-52 (round 2)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-18T19:53:26Z",
+          "kind": "outcome",
+          "text": "Items::ids and Items::count, required (the release is 0.3.0), answered from the index, with sidedb item ids and item count. 5,000 of 10,000: IDs 2.1 ms, count 1.8 ms, listing 111 ms. CR-52 approved.",
+          "by": "claude:dfa9ff76"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-18T19:31:41Z",
+          "to": "2026-12-18T19:53:06Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-18T19:53:26Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a28a91-bd41-709b-93d3-3f617bc9ff35",
