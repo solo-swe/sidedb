@@ -136,12 +136,18 @@ syncs, not the database:
 
 | | `GitRepository` | `InMemoryRepository` |
 |---|---|---|
-| the database | `LoroSqliteDatabase`, a SQLite file in the clone | `LoroSqliteDatabase`, SQLite in memory |
-| its sync | git, through the clone's `origin` | an in-memory shared copy its replicas push to and pull from |
+| the database | `LoroSqliteDatabase`, a SQLite file in the clone | `LoroSqliteDatabase`, an in-memory SQLite database (`Connection::open_in_memory`): no file |
+| its sync | git processes, through the clone's `origin` | a shared copy held in the process's memory, which its replicas push to and pull from |
+| for | applications; integration tests, through real git | unit tests |
 
-So a test against `InMemoryRepository` runs the real merge, index, expressions and sync logic, and only git and the
-disk are left out. A second database implementation would repeat all of that and could behave differently from the
-one applications ship with.
+`InMemoryRepository` is completely in memory: no file, no git, no process, no network, so it is the repository for
+unit tests. It is what today's `Store::in_memory`, which sidedb's unit tests use, already is, plus an in-memory sync
+between replicas. A test of git, of files shared by processes, or of the command uses a `GitRepository` on a real
+clone and is an integration test, in `tests/`, as now.
+
+Its databases are the same `LoroSqliteDatabase` as a clone's, so a unit test runs the real merge, index and
+expressions. A second database implementation would repeat all of that and could behave differently from the one
+applications ship with.
 
 `Transport` becomes crate-internal: a repository owns its sync, git's or the in-memory one. AGENTS.md's "no abstraction only for a test" gets a
 line: `InMemoryRepository` is a repository applications test against, not a fake of sidedb's.
