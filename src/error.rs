@@ -76,7 +76,7 @@ pub enum Error {
     #[error(
         "the database's schema has {0} version(s) this sidedb can't read: it's read, never written. A later sidedb may have written them (upgrade sidedb), or one from before a format change (before 1.0: create the database again)"
     )]
-    NewerSchema(usize),
+    UnreadableSchema(usize),
     #[error("text field {field} is {len} characters long: {position} is past its end")]
     TextOutOfRange {
         field: String,

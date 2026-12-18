@@ -130,7 +130,7 @@ pub(crate) fn set(
 ) -> Result<VersionId> {
     let chain = stored(tx)?;
     if chain.unreadable > 0 {
-        return Err(Error::NewerSchema(chain.unreadable));
+        return Err(Error::UnreadableSchema(chain.unreadable));
     }
     let Some(lens) = &change.lens else {
         let entry = VersionEntry {

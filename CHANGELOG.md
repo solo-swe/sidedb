@@ -37,14 +37,15 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
   earlier format is upgraded when the database is first opened; an earlier sidedb refuses it
   (`Error::NewerStoreFormat`).
 - **An event's `what` is now `subject`**: `Event::subject`, `EventRule::subject`, `"subject"` in a schema's JSON.
-  There is no alias: a schema version that names `what` doesn't read. A database whose schema has one opens read-only,
-  as one whose schema a later sidedb wrote (`Error::NewerSchema` on a write). The index is rebuilt from the documents
-  at the first open.
+  There is no alias: a schema version that names `what` doesn't read. A database whose schema has one is read and
+  never written (`Error::UnreadableSchema` on a write). The index is rebuilt from the documents at the first open.
+- **`Error::NewerSchema` is now `Error::UnreadableSchema`:** a schema version this sidedb can't read may come from a
+  later sidedb, from one before a format change, or from a forger, so the name no longer says which. Its message says
+  both what to do for a later sidedb's (upgrade) and for one from before a format change (create the database again).
 
 ### Added
 - **`db show` says why writes are refused:** `DatabaseInfo::unreadable_schema_versions` counts the schema versions this
-  sidedb can't read, and `db show` prints `writes: refused, …` when there are any. `Error::NewerSchema` says such
-  versions may come from a later sidedb or from before a format change, not only a later one.
+  sidedb can't read, and `db show` prints `writes: refused, …` when there are any.
 - **An event's group:** `EventRule::group` (an expression), indexed. `EventQuery::group` narrows any event query to
   one group, and `EventQuery::by_group` makes `Events::count` count every group's events in time buckets at once.
 - **A clash names its commits:** `ConcurrentWrite::our_commit` and `their_commit`, so the same clash found on two

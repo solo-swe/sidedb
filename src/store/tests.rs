@@ -1324,7 +1324,7 @@ fn a_database_with_a_version_this_sidedb_cant_read_is_read_and_never_written() {
         // a chain it can't read
         assert!(matches!(
             store.set_schema(&SchemaChange::new(Lens::new())),
-            Err(Error::NewerSchema(1))
+            Err(Error::UnreadableSchema(1))
         ));
         id
     };
@@ -1335,11 +1335,11 @@ fn a_database_with_a_version_this_sidedb_cant_read_is_read_and_never_written() {
     assert!(store.schema_version().is_some());
     assert!(matches!(
         store.put(Change::update(id).set("title", "U")),
-        Err(Error::NewerSchema(1))
+        Err(Error::UnreadableSchema(1))
     ));
     assert!(matches!(
         store.set_schema(&SchemaChange::new(Lens::new())),
-        Err(Error::NewerSchema(1))
+        Err(Error::UnreadableSchema(1))
     ));
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
@@ -1385,7 +1385,7 @@ fn a_store_at_the_databases_head_follows_a_head_another_store_added() {
     stored.changes(Since::Now, Duration::ZERO).unwrap();
     assert!(matches!(
         stored.put(Change::update(id).set("status", "done")),
-        Err(Error::NewerSchema(1))
+        Err(Error::UnreadableSchema(1))
     ));
     drop((app, stored));
     std::fs::remove_dir_all(dir).unwrap();

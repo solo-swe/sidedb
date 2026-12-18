@@ -273,7 +273,7 @@ translates items between its versions when it reads them, never rewriting them.
 The chain comes from the remote with the record (§5). A version is left out and counted as unreadable when it doesn't
 parse (an operation a later sidedb added, or a form a format change before 1.0 dropped), when its name isn't its JSON's hash, or when its kinds can't be
 reached: its parent missing, or a lens on its path that doesn't apply. A database whose chain has any reads and never
-writes (`Error::NewerSchema`), and every version it keeps has its kinds, so neither the open nor a read can fail on
+writes (`Error::UnreadableSchema`), and every version it keeps has its kinds, so neither the open nor a read can fail on
 the chain.
 
 #### Tests (CR-25)
@@ -1021,7 +1021,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
       and forged versions (any name, any JSON, a real version's JSON changed or under another name, or a lens
       deriving a field and an event by any expressions under its true name: SDB-38), pulls it into a
       store on a file, and opens that again at the database's schema and the application's: both must open, every
-      item must read, and a write may only be refused as `NewerSchema`.
+      item must read, and a write may only be refused as `UnreadableSchema`.
     - The store already holds the fixtures, so a document claiming one of their IDs merges into real history.
     - A run fails on a panic, a crash, an allocation past libFuzzer's limit (2 GiB), or a sync that returns an
       error: every bad document must be refused, never stop the sync.
@@ -1051,7 +1051,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
   add a version for every replica. Each is at most 64 KiB, parsed by a strict reader (an unknown field or operation
   is refused), and kept only when its name is its JSON's hash and its kinds can be reached (its parent there, and
   every lens on its path applying). Any other is counted, and a database whose chain has one reads and never writes
-  (`Error::NewerSchema`): the open and every read keep working. The chain is resolved once, each version from its
+  (`Error::UnreadableSchema`): the open and every read keep working. The chain is resolved once, each version from its
   parent's, so a long one costs one pass. A version never rewrites data, so a bad one is followed by another; and an
   application opens at its own version (`Database::at_schema`), so a version added from elsewhere changes how a
   database opened at its head (the `sidedb` command's) reads, not how the application does. Field names and defaults in it are data, as item text is.
@@ -1131,7 +1131,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
   - **The command's arguments:** the `cli` module, one argument type per subcommand converted into the domain types
     the methods take.
   - **Errors:** `Error` and `TransportError`, among them `DatabaseNotFound`, `NoDefaultDatabase`, `DatabaseExists`,
-    `DatabaseDeleted`, `DatabaseNotDeleted`, `NoRemote`, `ReadOnly`, `NewerSchema`, `NewerLoro`, `LensRefused`,
+    `DatabaseDeleted`, `DatabaseNotDeleted`, `NoRemote`, `ReadOnly`, `UnreadableSchema`, `NewerLoro`, `LensRefused`,
     `ExpressionRefused` and the others a schema change is refused with (§2.6).
   - **Not public:** the store, the transport and the sync limits are the engine's, visible only to sidedb's tests and
     to the fuzzer (§5). An application never syncs a database itself: every method syncs first when one is due by

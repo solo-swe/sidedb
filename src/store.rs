@@ -126,7 +126,7 @@ enum ReadOnlyCause {
     /// A later Loro version wrote the store (design §4.3).
     NewerLoro(String),
     /// The database keeps this many schema versions this sidedb can't read (ADR-004).
-    NewerSchema(usize),
+    UnreadableSchema(usize),
     /// [`Store::open_read_only`].
     Opened,
 }
@@ -206,7 +206,7 @@ impl Store {
         // Read without the write lock first: the head seldom moves
         let settled = versions::settle(&self.conn, Schema::stored())?;
         if settled.unreadable > 0 {
-            self.read_only = Some(ReadOnlyCause::NewerSchema(settled.unreadable));
+            self.read_only = Some(ReadOnlyCause::UnreadableSchema(settled.unreadable));
             return Ok(());
         }
         if settled.schema.version() == self.schema.version() {
@@ -255,7 +255,7 @@ impl Store {
         let read_only = match (newer_loro, settled.unreadable) {
             (Some(found), _) => Some(ReadOnlyCause::NewerLoro(found)),
             (None, 0) => None,
-            (None, unreadable) => Some(ReadOnlyCause::NewerSchema(unreadable)),
+            (None, unreadable) => Some(ReadOnlyCause::UnreadableSchema(unreadable)),
         };
         let schema = settled.schema;
         let indexed = index::ensure(&tx, &schema, |conn, id| {
@@ -420,7 +420,9 @@ impl Store {
                 found: found.clone(),
                 supported: crate::encoding::LORO_VERSION.to_owned(),
             }),
-            Some(ReadOnlyCause::NewerSchema(unreadable)) => Err(Error::NewerSchema(*unreadable)),
+            Some(ReadOnlyCause::UnreadableSchema(unreadable)) => {
+                Err(Error::UnreadableSchema(*unreadable))
+            }
             Some(ReadOnlyCause::Opened) => Err(Error::ReadOnly),
             None => Ok(()),
         }
@@ -445,7 +447,7 @@ impl Store {
     /// - [`Error::SchemaMismatch`] when it doesn't lead to the kinds the change gives;
     /// - [`Error::UnknownSchemaVersion`], [`Error::SeveralSchemaHeads`] or [`Error::SchemaChangeRefused`] for a parent
     ///   that isn't there, or that a change without one can't choose;
-    /// - [`Error::ReadOnly`], [`Error::NewerLoro`] or [`Error::NewerSchema`] for a store this one may not write.
+    /// - [`Error::ReadOnly`], [`Error::NewerLoro`] or [`Error::UnreadableSchema`] for a store this one may not write.
     pub fn set_schema(&mut self, change: &SchemaChange) -> Result<VersionId> {
         self.writable()?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
@@ -516,7 +518,7 @@ impl Store {
     /// - [`Error::UnknownRelation`] or [`Error::LinkTargetKind`] for a link the kind doesn't allow; a target this
     ///   replica doesn't have yet is allowed, since a sync may bring it;
     /// - [`Error::UnknownLink`] for removing a link the item doesn't have;
-    /// - [`Error::NewerLoro`] or [`Error::NewerSchema`] for a store a later Loro wrote, or whose schema has
+    /// - [`Error::NewerLoro`] or [`Error::UnreadableSchema`] for a store a later Loro wrote, or whose schema has
     ///   versions this sidedb can't read: it's read, never written.
     pub fn put(&mut self, change: Change) -> Result<ItemId> {
         let mut ids = self.put_all([change])?;
@@ -550,7 +552,7 @@ impl Store {
     /// compared at the store's schema version, whatever version wrote it (ADR-004). All of it is one transaction.
     ///
     /// # Errors
-    /// - [`Error::ReadOnly`], [`Error::NewerLoro`] or [`Error::NewerSchema`] for a store this one may not write;
+    /// - [`Error::ReadOnly`], [`Error::NewerLoro`] or [`Error::UnreadableSchema`] for a store this one may not write;
     /// - [`Error::Sqlite`] or [`Error::Loro`] when the store can't be read or written.
     pub(crate) fn revert_to(
         &mut self,

@@ -179,7 +179,7 @@ pub trait Database: Sized {
     /// # Errors
     /// [`Error::NoRemote`](crate::Error::NoRemote) when the repository has nothing to sync it with;
     /// [`Error::Transport`](crate::Error::Transport) when the remote fails; [`Error::ReadOnly`](crate::Error::ReadOnly),
-    /// [`Error::NewerLoro`](crate::Error::NewerLoro) or [`Error::NewerSchema`](crate::Error::NewerSchema) for a database
+    /// [`Error::NewerLoro`](crate::Error::NewerLoro) or [`Error::UnreadableSchema`](crate::Error::UnreadableSchema) for a database
     /// this sidedb may not write.
     fn sync(&self, options: &SyncOptions) -> Result<SyncReport>;
 
@@ -238,7 +238,7 @@ pub trait Items {
     /// What the schema refuses: [`Error::UnknownKind`](crate::Error::UnknownKind),
     /// [`Error::UnknownField`](crate::Error::UnknownField), [`Error::FieldTypeMismatch`](crate::Error::FieldTypeMismatch),
     /// [`Error::UnknownRelation`](crate::Error::UnknownRelation), [`Error::LinkTargetKind`](crate::Error::LinkTargetKind);
-    /// [`Error::NewerSchema`](crate::Error::NewerSchema) or [`Error::NewerLoro`](crate::Error::NewerLoro) for a database
+    /// [`Error::UnreadableSchema`](crate::Error::UnreadableSchema) or [`Error::NewerLoro`](crate::Error::NewerLoro) for a database
     /// this sidedb may not write. Nothing is written then.
     fn create(&self, kind: &Kind, change: &Change) -> Result<ItemId>;
 
@@ -428,7 +428,7 @@ pub struct DatabaseInfo {
     /// read.
     pub schema_version: Option<VersionId>,
     /// How many of its schema versions this sidedb can't read: with any, it's read and never written
-    /// ([`Error::NewerSchema`](crate::Error::NewerSchema)).
+    /// ([`Error::UnreadableSchema`](crate::Error::UnreadableSchema)).
     pub unreadable_schema_versions: usize,
     /// Its settings ([`Database::update`]): this replica's own, never synced.
     pub sync: SyncMode,

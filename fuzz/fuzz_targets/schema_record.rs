@@ -213,7 +213,7 @@ fuzz_target!(|record: Record| {
         let mut store = Store::open(&path, schema()).expect("the application's schema opens");
         read_everything(&store);
         match store.put(Change::update(task).set("priority", 1)) {
-            Ok(_) | Err(Error::NewerSchema(_)) => {}
+            Ok(_) | Err(Error::UnreadableSchema(_)) => {}
             Err(e) => panic!("a write failed: {e}"),
         }
     }

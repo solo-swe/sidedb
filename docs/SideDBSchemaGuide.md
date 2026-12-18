@@ -445,7 +445,7 @@ Any other key is refused, and so is a file that is neither form.
 | `SeveralSchemaHeads` | two clones each added a version concurrently, so the database has several latest versions, and the change names no `parent` | give `parent`: the error lists the latest versions |
 | `UnknownSchemaVersion` | the `parent` isn't in the database | check the version |
 | `MalformedSchema` | the file isn't a schema change, or is over 64 KiB | fix the file |
-| `NewerSchema(n)` | the database holds `n` versions this sidedb can't read (a later sidedb's operation, a version written before a format change this sidedb doesn't read, or a damaged one) | upgrade sidedb; for a database written before a format change (before 1.0), create it again; until then it reads and never writes |
+| `UnreadableSchema(n)` | the database holds `n` versions this sidedb can't read (a later sidedb's operation, a version written before a format change this sidedb doesn't read, or a damaged one) | upgrade sidedb; for a database written before a format change (before 1.0), create it again; until then it reads and never writes |
 
 ## Recommendations
 
