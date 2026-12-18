@@ -124,6 +124,7 @@ fn sprint(linked: bool, sprint_derives: Option<&str>) -> (LoroSqliteDatabase, Ve
                 "task",
                 KindSchema::new()
                     .field("status", FieldType::Scalar)
+                    .field("title", FieldType::Scalar)
                     .link("in", ["sprint"])
                     .derived("done", "item.fields.status == 'done'"),
             )
@@ -149,34 +150,45 @@ fn sprint(linked: bool, sprint_derives: Option<&str>) -> (LoroSqliteDatabase, Ve
 }
 
 fn writes(c: &mut Criterion) {
+    let counts_done = "size(neighbors.filter(n, n.item.fields.status == 'done'))";
+    // (the case, whether the tasks are linked to the sprint, what the sprint derives, the field each write changes)
     let cases = [
-        ("no task linked to it", false, None),
-        ("the sprint derives nothing", true, None),
+        ("no task linked to it", false, None, "status"),
+        ("the sprint derives nothing", true, None, "status"),
         (
             "the sprint derives from itself",
             true,
             Some("'Sprint ' + item.fields.name"),
+            "status",
         ),
         (
             "the sprint counts its done tasks",
             true,
-            Some("size(neighbors.filter(n, n.item.fields.status == 'done'))"),
+            Some(counts_done),
+            "status",
+        ),
+        // The sprint doesn't read a task's title, so it isn't derived again (SDB-44)
+        (
+            "the sprint counts its done tasks",
+            true,
+            Some(counts_done),
+            "title",
         ),
     ];
-    for (name, linked, sprint_derives) in cases {
+    for (name, linked, sprint_derives, field) in cases {
         let (db, tasks) = sprint(linked, sprint_derives);
         let items = db.items();
         // Each write to the next task in turn: one task written over and over would measure its growing history
         let mut next =
             (0..).map(|n: usize| (tasks[n % tasks.len()], (n / tasks.len()).is_multiple_of(2)));
         c.bench_function(
-            &format!("a status change of a task in a sprint of 2,000: {name}"),
+            &format!("a {field} change of a task in a sprint of 2,000: {name}"),
             |b| {
                 b.iter(|| {
                     let (task, done) = next.next().unwrap();
-                    let status = if done { "done" } else { "todo" };
+                    let value = if done { "done" } else { "todo" };
                     items
-                        .update(task, &Change::new().set("status", status))
+                        .update(task, &Change::new().set(field, value))
                         .unwrap();
                 });
             },

@@ -4,10 +4,12 @@
 //! compiles them with the same limits, so none takes more than its share of the stack, and each evaluation is held to
 //! [`MAX_ITERATIONS`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock};
 
-use cel::common::ast::{EntryExpr, Expr, MapExpr, StructExpr};
+use cel::common::ast::{
+    CallExpr, ComprehensionExpr, EntryExpr, Expr, LiteralValue, MapExpr, StructExpr, operators,
+};
 use cel::objects::{Key, Map};
 use cel::{Context, Env, ExecutionError, IdedExpr, RuntimeOptions, Value as Cel};
 
@@ -101,6 +103,231 @@ impl Expression {
     /// Whether it may read `neighbors`: it names it anywhere, a comprehension's own variable of that name included.
     fn reads_neighbors(&self) -> bool {
         names(&self.0, "neighbors")
+    }
+}
+
+/// What a kind's expressions read of the items one link away. A neighbor's links, ID, kind and whether it's deleted are
+/// left out: a change to its links or its tombstone is always seen, and its ID and kind never change.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NeighborReads {
+    /// Every field, and when it was last written and by whom: an expression reads a neighbor in a way the analysis
+    /// doesn't follow (compares it whole, iterates its fields, indexes them by a computed name).
+    everything: bool,
+    /// The fields read by name.
+    fields: BTreeSet<String>,
+    /// Whether `last_updated_at` or `last_updated_by` is read, which every write changes.
+    stamps: bool,
+}
+
+impl NeighborReads {
+    /// What `expressions` may read of a neighbor, together: an over-approximation, never less than they read.
+    fn of<'a>(expressions: impl IntoIterator<Item = &'a Expression>) -> Self {
+        let mut reads = Self::default();
+        for expression in expressions {
+            let _ = reads.shape(&expression.0, &Scope::default(), 0);
+        }
+        reads
+    }
+
+    /// Whether a neighbor whose `fields` changed, and its stamps when `stamps`, may derive differently for the kind.
+    pub(crate) fn sees(&self, fields: &BTreeSet<String>, stamps: bool) -> bool {
+        if self.everything {
+            return stamps || !fields.is_empty();
+        }
+        (stamps && self.stamps) || !self.fields.is_disjoint(fields)
+    }
+
+    /// The shape of `expr`'s value, recording what it reads of a neighbor on the way; `everything` once it can't tell.
+    fn shape(&mut self, expr: &IdedExpr, scope: &Scope, depth: usize) -> Shape {
+        if self.everything || depth > MAX_SHAPE_DEPTH {
+            self.everything = true;
+            return Shape::Plain;
+        }
+        let depth = depth + 1;
+        match &expr.expr {
+            Expr::Ident(name) => scope.get(name),
+            Expr::Literal(_) | Expr::Unspecified => Shape::Plain,
+            Expr::Select(select) => {
+                let operand = self.shape(&select.operand, scope, depth);
+                self.member(&operand, &select.field)
+            }
+            Expr::List(list) => {
+                let mut element = Shape::Plain;
+                for e in &list.elements {
+                    let shape = self.shape(e, scope, depth);
+                    element = self.join(element, shape);
+                }
+                Shape::List(Box::new(element))
+            }
+            Expr::Map(MapExpr { entries }) | Expr::Struct(StructExpr { entries, .. }) => {
+                for entry in entries {
+                    let values = match &entry.expr {
+                        EntryExpr::MapEntry(e) => vec![&e.key, &e.value],
+                        EntryExpr::StructField(f) => vec![&f.value],
+                    };
+                    for value in values {
+                        let shape = self.shape(value, scope, depth);
+                        self.plain(&shape);
+                    }
+                }
+                Shape::Plain
+            }
+            Expr::Call(call) => self.call(call, scope, depth),
+            Expr::Comprehension(c) => self.comprehension(c, scope, depth),
+        }
+    }
+
+    /// The shape of `operand`'s member `name`, recording a neighbor's field or stamp it reads.
+    fn member(&mut self, operand: &Shape, name: &str) -> Shape {
+        match operand {
+            Shape::Neighbor if name == "item" => Shape::Item,
+            Shape::Item if name == "fields" => Shape::Fields,
+            Shape::Item if name == "last_updated_at" || name == "last_updated_by" => {
+                self.stamps = true;
+                Shape::Plain
+            }
+            Shape::Fields => {
+                self.fields.insert(name.to_owned());
+                Shape::Plain
+            }
+            _ => Shape::Plain,
+        }
+    }
+
+    fn call(&mut self, call: &CallExpr, scope: &Scope, depth: usize) -> Shape {
+        let mut args = Vec::new();
+        for e in call.target.as_deref().into_iter().chain(&call.args) {
+            args.push(self.shape(e, scope, depth));
+        }
+        let literal = |at: usize| match call.args.get(at).map(|e| &e.expr) {
+            Some(Expr::Literal(LiteralValue::String(s))) => Some(s.inner().to_owned()),
+            _ => None,
+        };
+        match (call.func_name.as_str(), args.as_slice()) {
+            (operators::INDEX, [operand, key]) => {
+                self.plain(key);
+                match operand {
+                    Shape::List(element) => (**element).clone(),
+                    Shape::Plain => Shape::Plain,
+                    _ => match literal(1) {
+                        Some(name) => self.member(operand, &name),
+                        None => self.whole(),
+                    },
+                }
+            }
+            (operators::CONDITIONAL, [condition, then, otherwise]) => {
+                self.plain(condition);
+                self.join(then.clone(), otherwise.clone())
+            }
+            (operators::ADD, [left, right])
+                if [left, right]
+                    .iter()
+                    .all(|s| matches!(s, Shape::Plain | Shape::List(_))) =>
+            {
+                self.join(left.clone(), right.clone())
+            }
+            ("size", [Shape::Plain | Shape::List(_)]) => Shape::Plain,
+            _ => {
+                for arg in &args {
+                    self.plain(arg);
+                }
+                Shape::Plain
+            }
+        }
+    }
+
+    fn comprehension(&mut self, c: &ComprehensionExpr, scope: &Scope, depth: usize) -> Shape {
+        let range = self.shape(&c.iter_range, scope, depth);
+        let mut inner = scope.clone();
+        match (range, &c.iter_var2) {
+            (Shape::List(element), None) => inner.set(&c.iter_var, *element),
+            (Shape::List(element), Some(second)) => {
+                inner.set(&c.iter_var, Shape::Plain);
+                inner.set(second, *element);
+            }
+            (Shape::Plain, second) => {
+                inner.set(&c.iter_var, Shape::Plain);
+                if let Some(second) = second {
+                    inner.set(second, Shape::Plain);
+                }
+            }
+            // A neighbor, an item or its fields iterated: their keys, which the analysis doesn't follow
+            _ => return self.whole(),
+        }
+        let mut accumulator = self.shape(&c.accu_init, scope, depth);
+        for _ in 0..MAX_SHAPE_DEPTH {
+            inner.set(&c.accu_var, accumulator.clone());
+            let condition = self.shape(&c.loop_cond, &inner, depth);
+            self.plain(&condition);
+            let step = self.shape(&c.loop_step, &inner, depth);
+            let next = self.join(accumulator.clone(), step);
+            if next == accumulator {
+                return self.shape(&c.result, &inner, depth);
+            }
+            accumulator = next;
+        }
+        self.whole()
+    }
+
+    /// Two shapes a value may have, as one: a plain value takes any shape, as selecting from one gives plain values.
+    fn join(&mut self, a: Shape, b: Shape) -> Shape {
+        match (a, b) {
+            (Shape::Plain, s) | (s, Shape::Plain) => s,
+            (Shape::List(a), Shape::List(b)) => Shape::List(Box::new(self.join(*a, *b))),
+            (a, b) if a == b => a,
+            _ => self.whole(),
+        }
+    }
+
+    /// A value used whole (compared, converted, given to a function): when it holds a neighbor's data, it reads
+    /// everything.
+    fn plain(&mut self, shape: &Shape) {
+        if *shape != Shape::Plain {
+            self.whole();
+        }
+    }
+
+    fn whole(&mut self) -> Shape {
+        self.everything = true;
+        Shape::Plain
+    }
+}
+
+/// How deep the analysis follows an expression, and how many times it steps a comprehension: an expression is at most
+/// [`MAX_PARSE_DEPTH`] deep, so only a pathological one reaches it, and it then reads everything.
+const MAX_SHAPE_DEPTH: usize = 64;
+
+/// What a value of an expression may hold of a neighbor: the analysis follows it through selections, indexes,
+/// comprehensions, conditionals and list concatenation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Shape {
+    /// No neighbor's data, or only data already recorded as read.
+    Plain,
+    /// A list of values of the shape: `neighbors` is a list of neighbors.
+    List(Box<Shape>),
+    /// A neighbor: `edge` and `item`.
+    Neighbor,
+    /// A neighbor's item.
+    Item,
+    /// A neighbor's item's fields.
+    Fields,
+}
+
+/// The shapes of the names in scope: `neighbors` at the top, and the variables of the comprehensions around.
+#[derive(Debug, Clone, Default)]
+struct Scope(HashMap<String, Shape>);
+
+impl Scope {
+    fn get(&self, name: &str) -> Shape {
+        match self.0.get(name) {
+            Some(shape) => shape.clone(),
+            None if name == "neighbors" => Shape::List(Box::new(Shape::Neighbor)),
+            None => Shape::Plain,
+        }
+    }
+
+    fn set(&mut self, name: &str, shape: Shape) {
+        self.0.insert(name.to_owned(), shape);
     }
 }
 
@@ -412,6 +639,8 @@ pub(crate) struct KindRules {
     resolve: BTreeMap<String, Expression>,
     /// Whether any of its expressions may read `neighbors`.
     reads_neighbors: bool,
+    /// What its expressions read of a neighbor.
+    neighbor_reads: NeighborReads,
 }
 
 #[derive(Debug, Clone)]
@@ -436,11 +665,14 @@ impl KindRules {
             .iter()
             .filter_map(|(name, rule)| Some((name.clone(), EventExpressions::compile(rule)?)))
             .collect::<Vec<_>>();
-        let reads_neighbors = fields
-            .iter()
-            .map(|(_, e)| e)
-            .chain(events.iter().flat_map(|(_, e)| e.expressions()))
-            .any(Expression::reads_neighbors);
+        let expressions = || {
+            fields
+                .iter()
+                .map(|(_, e)| e)
+                .chain(events.iter().flat_map(|(_, e)| e.expressions()))
+        };
+        let reads_neighbors = expressions().any(Expression::reads_neighbors);
+        let neighbor_reads = NeighborReads::of(expressions());
         let resolve = schema
             .resolve
             .iter()
@@ -451,6 +683,7 @@ impl KindRules {
             events,
             resolve,
             reads_neighbors,
+            neighbor_reads,
         }
     }
 
@@ -482,6 +715,10 @@ impl KindRules {
     /// Whether any of them may read `neighbors`: without, an item derives the same with none given.
     pub(crate) fn reads_neighbors(&self) -> bool {
         self.reads_neighbors
+    }
+
+    pub(crate) fn neighbor_reads(&self) -> &NeighborReads {
+        &self.neighbor_reads
     }
 
     /// Adds what the expressions derive for `item` to `derived`: a field whose expression gives no value (an error,

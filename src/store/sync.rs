@@ -1,6 +1,6 @@
 //! A sync between a store and a transport (design §3.1), and the merge of one document into the store.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use loro::{
     ContainerID, ContainerType, ExportMode, ID, JsonMapOp, JsonOpContent, LoroDoc, VersionVector,
@@ -313,6 +313,7 @@ pub(crate) fn merge_document(
 
     let ours = db::load(tx, id)?;
     let before = ours.as_ref().map(LoroDoc::oplog_vv);
+    let held = ours.as_ref().map(|doc| schema.read(id, doc)).transpose()?;
     let mut doc = ours.unwrap_or_default();
     match doc.import(bytes) {
         Ok(status) if status.pending.is_none() => {}
@@ -351,7 +352,7 @@ pub(crate) fn merge_document(
         },
     )?;
     let changed = derive::ChangedItems {
-        written: BTreeSet::from([id]),
+        written: BTreeMap::from([(id, held)]),
         alone: former_targets.into_iter().collect(),
     };
     derive::refresh(tx, schema, &changed)?;

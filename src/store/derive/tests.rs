@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
-use super::DeriveScope;
+use super::{ChangedItems, DeriveScope, ItemChange, targets};
 use crate::query::Direction;
 use crate::schema::Schema;
 use crate::store::Store;
@@ -1342,4 +1342,224 @@ fn a_neighbors_derived_field_that_no_longer_has_a_value_is_gone() {
     let link = store.links_of(source, None, Direction::Outgoing).unwrap()[0].link;
     store.put(Change::update(source).unlink(link)).unwrap();
     assert_eq!(derived(&store, target), BTreeMap::new());
+}
+
+/// Tasks in a sprint, watched by a board and labeled alone: the sprint counts its tasks done (it reads `status`), the
+/// board its tasks written lately (it reads when they were last written), and a label reads only its own item.
+fn reading_schema() -> Schema {
+    Schema::new()
+        .kind(
+            "task",
+            KindSchema::new()
+                .field("status", FieldType::Scalar)
+                .field("title", FieldType::Scalar)
+                .link("in", ["sprint", "board", "label", "note"])
+                .derived("neighbors", "size(neighbors)"),
+        )
+        .kind(
+            "sprint",
+            KindSchema::new().derived(
+                "done",
+                "size(neighbors.filter(n, has(n.item.fields.status) && n.item.fields.status == 'done'))",
+            ),
+        )
+        .kind(
+            "board",
+            KindSchema::new().derived(
+                "latest",
+                "neighbors.map(n, n.item.last_updated_at).exists(t, t > 0)",
+            ),
+        )
+        .kind(
+            "label",
+            KindSchema::new()
+                .field("name", FieldType::Scalar)
+                .derived("named", "has(item.fields.name)"),
+        )
+        .kind("note", KindSchema::new())
+}
+
+/// A task in a new sprint, board, label and note, and those four.
+fn reading_store() -> (Store, ItemId, [ItemId; 4]) {
+    let mut store = Store::in_memory(reading_schema()).unwrap();
+    let others =
+        ["sprint", "board", "label", "note"].map(|kind| store.put(Change::create(kind)).unwrap());
+    let task = store
+        .put(
+            others.iter().fold(
+                Change::create("task")
+                    .set("status", "todo")
+                    .set("title", "T"),
+                |change, other| change.link("in", *other),
+            ),
+        )
+        .unwrap();
+    (store, task, others)
+}
+
+/// The items `change` derives again, written as a write writes it: what it was before, and the items it no longer
+/// links to, recorded by the write itself.
+fn targets_of(store: &mut Store, change: Change) -> BTreeSet<ItemId> {
+    let tx =
+        rusqlite::Transaction::new_unchecked(&store.conn, rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+    let mut changed = ChangedItems::default();
+    crate::store::put_in(
+        &tx,
+        &store.schema,
+        (store.committer(), crate::ChangeSource::Write),
+        change,
+        &mut changed,
+    )
+    .unwrap();
+    let found = targets(&tx, &store.schema, &changed).unwrap();
+    tx.commit().unwrap();
+    found
+}
+
+#[test]
+fn a_write_derives_again_only_the_neighbors_that_read_what_it_changed() {
+    let (mut store, task, [sprint, board, _label, _note]) = reading_store();
+    // The title: only the board, which reads when the task was last written, sees it. The sprint, which the task
+    // still links to, isn't derived again as a target it lost would be
+    assert_eq!(
+        targets_of(&mut store, Change::update(task).set("title", "U")),
+        BTreeSet::from([task, board])
+    );
+    // The status: the sprint reads it too
+    assert_eq!(
+        targets_of(&mut store, Change::update(task).set("status", "done")),
+        BTreeSet::from([task, sprint, board])
+    );
+    // A field removed is a change of it
+    assert_eq!(
+        targets_of(&mut store, Change::update(task).unset("status")),
+        BTreeSet::from([task, sprint, board])
+    );
+    // Neither the label, which reads only itself, nor the note, which derives nothing, is ever derived again
+}
+
+#[test]
+fn a_link_a_tombstone_or_a_new_item_is_seen_by_every_neighbor_reading_neighbors() {
+    let (mut store, task, [sprint, board, label, _note]) = reading_store();
+    let every = BTreeSet::from([task, sprint, board]);
+    assert_eq!(targets_of(&mut store, Change::update(task).delete()), every);
+    assert_eq!(
+        targets_of(&mut store, Change::update(task).restore()),
+        every
+    );
+    let other = store.put(Change::create("sprint")).unwrap();
+    assert_eq!(
+        targets_of(&mut store, Change::update(task).link("in", other)),
+        BTreeSet::from([task, sprint, board, other])
+    );
+    // A link removed: the neighbors left see it, and the target it lost derives again, whatever it reads
+    let link = store
+        .links_of(task, None, Direction::Outgoing)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.to == label)
+        .unwrap()
+        .link;
+    assert_eq!(
+        targets_of(&mut store, Change::update(task).unlink(link)),
+        BTreeSet::from([task, sprint, board, other, label])
+    );
+    // New here: there was no item before, and each neighbor reading neighbors sees it
+    let new = targets_of(
+        &mut store,
+        Change::create("task").link("in", sprint).link("in", label),
+    );
+    assert_eq!(new.len(), 2, "{new:?}");
+    assert!(new.contains(&sprint), "{new:?}");
+}
+
+#[test]
+fn a_neighbor_the_index_doesnt_hold_is_never_derived() {
+    let mut store = Store::in_memory(reading_schema()).unwrap();
+    let elsewhere = ItemId::generate();
+    let task = store
+        .put(Change::create("task").link("in", elsewhere))
+        .unwrap();
+    assert_eq!(
+        targets_of(&mut store, Change::update(task).set("status", "done")),
+        BTreeSet::from([task])
+    );
+}
+
+#[test]
+fn what_an_item_changed_is_compared_field_by_field() {
+    let (mut store, task, [sprint, ..]) = reading_store();
+    let before = store.get(task).unwrap().unwrap();
+    store
+        .put(Change::update(task).set("title", "T").set("status", "done"))
+        .unwrap();
+    let after = store.get(task).unwrap().unwrap();
+    // The title was written the same: not changed; the status was; and when it was last written changed
+    assert_eq!(
+        ItemChange::between(Some(&before), Some(&after)),
+        ItemChange {
+            structure: false,
+            fields: BTreeSet::from(["status".to_owned()]),
+            stamps: true,
+        }
+    );
+    // A field set that wasn't held before
+    let bare = store
+        .put(Change::create("task").link("in", sprint))
+        .unwrap();
+    let before = store.get(bare).unwrap().unwrap();
+    store.put(Change::update(bare).set("title", "N")).unwrap();
+    let after = store.get(bare).unwrap().unwrap();
+    assert_eq!(
+        ItemChange::between(Some(&before), Some(&after)).fields,
+        BTreeSet::from(["title".to_owned()])
+    );
+    // Nothing read before, or nothing now: a change of structure
+    for (a, b) in [(None, Some(&after)), (Some(&after), None), (None, None)] {
+        assert!(ItemChange::between(a, b).structure);
+    }
+    assert_eq!(
+        ItemChange::between(Some(&after), Some(&after)),
+        ItemChange::default()
+    );
+}
+
+#[test]
+fn the_first_write_of_a_transaction_keeps_what_the_item_was_before_them_all() {
+    let (mut store, task, [sprint, ..]) = reading_store();
+    let before = store.get(task).unwrap();
+    let mut changed = ChangedItems::default();
+    changed.wrote(task, before.clone());
+    let later = store
+        .put(Change::update(task).set("status", "done"))
+        .unwrap();
+    changed.wrote(later, store.get(task).unwrap());
+    assert_eq!(changed.written[&task], before);
+    // Two changes put together: the status set and then set back is no change for the sprint
+    let ids = store
+        .put_all([
+            Change::update(task).set("status", "todo"),
+            Change::update(task).set("status", "done"),
+        ])
+        .unwrap();
+    assert_eq!(ids, [task, task]);
+    assert_eq!(derived(&store, sprint)["done"], Scalar::Int(1));
+}
+
+#[test]
+fn replicas_merging_writes_to_fields_read_and_unread_derive_the_same() {
+    let remote = SharedTransport::default();
+    let (mut a, task, [sprint, ..]) = reading_store();
+    a.sync(&mut remote.clone()).unwrap();
+    let mut b = Store::in_memory(reading_schema()).unwrap();
+    b.sync(&mut remote.clone()).unwrap();
+    a.put(Change::update(task).set("title", "from a")).unwrap();
+    b.put(Change::update(task).set("status", "done")).unwrap();
+    for _ in 0..2 {
+        a.sync(&mut remote.clone()).unwrap();
+        b.sync(&mut remote.clone()).unwrap();
+    }
+    assert_eq!(derived(&a, sprint)["done"], Scalar::Int(1));
+    assert_eq!(everything(&a), everything(&b));
 }

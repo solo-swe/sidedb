@@ -571,6 +571,348 @@ fn guide_examples() -> Vec<(String, GuideResult)> {
     examples
 }
 
+/// What `sources` read of a neighbor: everything, or the fields by name and whether the stamps are read.
+fn reads(sources: &[&str]) -> NeighborReads {
+    let compiled: Vec<Expression> = sources
+        .iter()
+        .map(|s| Expression::compile(s).unwrap())
+        .collect();
+    NeighborReads::of(&compiled)
+}
+
+fn fields_read(fields: &[&str], stamps: bool) -> NeighborReads {
+    NeighborReads {
+        everything: false,
+        fields: fields.iter().map(|f| (*f).to_owned()).collect(),
+        stamps,
+    }
+}
+
+fn everything_read() -> NeighborReads {
+    NeighborReads {
+        everything: true,
+        ..NeighborReads::default()
+    }
+}
+
+#[test]
+fn what_an_expression_reads_of_a_neighbor_follows_its_values() {
+    let cases = [
+        // Its links and its tombstone are always seen, its ID and kind never change: none is recorded
+        ("size(neighbors)", fields_read(&[], false)),
+        (
+            "neighbors.exists(n, n.item.deleted || n.edge.rel == 'in' || n.item.id == '' || n.item.kind == 'task')",
+            fields_read(&[], false),
+        ),
+        // The item's own fields aren't a neighbor's
+        ("item.fields.title == 'x'", fields_read(&[], false)),
+        ("item['fields']['title'] == 'x'", fields_read(&[], false)),
+        // A field by name: selected, tested, indexed by a literal
+        (
+            "size(neighbors.filter(n, has(n.item.fields.status) && n.item.fields.status == 'done'))",
+            fields_read(&["status"], false),
+        ),
+        (
+            "neighbors[0].item.fields['title']",
+            fields_read(&["title"], false),
+        ),
+        (
+            "neighbors[0]['item']['fields'].z",
+            fields_read(&["z"], false),
+        ),
+        // Followed through map, filter, all with two variables, concatenation and a conditional
+        (
+            "neighbors.map(n, n.item).filter(i, i.fields.points > 0)",
+            fields_read(&["points"], false),
+        ),
+        (
+            "neighbors.map(n, n.item.fields).filter(f, f.done)",
+            fields_read(&["done"], false),
+        ),
+        (
+            "neighbors.map(n, n.item.fields.a, n.item.fields.b)",
+            fields_read(&["a", "b"], false),
+        ),
+        (
+            "(neighbors + neighbors).exists(n, n.item.fields.y)",
+            fields_read(&["y"], false),
+        ),
+        (
+            "(size(neighbors) > 0 ? neighbors[0].item : item).fields.status",
+            fields_read(&["status"], false),
+        ),
+        // Several expressions together
+        (
+            "neighbors.exists(n, n.item.fields.a)\nneighbors.exists(n, n.item.fields.b)",
+            fields_read(&["a", "b"], false),
+        ),
+        // When it was last written, or by whom
+        (
+            "neighbors.exists(n, n.item.last_updated_at > 0)",
+            fields_read(&[], true),
+        ),
+        (
+            "neighbors.exists(n, has(n.item.last_updated_by.email))",
+            fields_read(&[], true),
+        ),
+        // A comprehension's variable named neighbors is no neighbor
+        (
+            "[1].exists(neighbors, neighbors > 0)",
+            fields_read(&[], false),
+        ),
+        (
+            "[1, 2].map(x, x).exists(neighbors, neighbors > 0)",
+            fields_read(&[], false),
+        ),
+        // Used whole: compared, converted, iterated by its keys, measured, indexed by a computed name, put in a map
+        ("neighbors.exists(n, n.item == item)", everything_read()),
+        ("string(neighbors)", everything_read()),
+        (
+            "neighbors.exists(n, 'done' in n.item.fields)",
+            everything_read(),
+        ),
+        (
+            "neighbors.exists(n, n.item.fields.exists(k, k == 'x'))",
+            everything_read(),
+        ),
+        ("neighbors[0].item.exists(k, true)", everything_read()),
+        ("size(neighbors[0].item.fields)", everything_read()),
+        (
+            "neighbors[0].item.fields[item.fields.key]",
+            everything_read(),
+        ),
+        ("neighbors[neighbors[0]]", everything_read()),
+        ("{'a': neighbors[0].item}.a", everything_read()),
+        ("{neighbors[0]: 1}", everything_read()),
+        ("T{a: neighbors[0].item}", everything_read()),
+        ("neighbors.filter(n, n.item)", everything_read()),
+        (
+            "neighbors.exists(n, n.item.fields) ? 1 : 2",
+            everything_read(),
+        ),
+        // Two shapes it can't make one
+        (
+            "(true ? neighbors[0].item : neighbors[0]).edge",
+            everything_read(),
+        ),
+        ("[neighbors[0], neighbors[0].item]", everything_read()),
+        ("neighbors + [neighbors[0].item]", everything_read()),
+        ("neighbors[0] + neighbors[0]", everything_read()),
+        // Not a macro of the standard library: a call, given the neighbors whole
+        ("neighbors.all(i, n, n.item.fields.x)", everything_read()),
+    ];
+    for (source, expected) in cases {
+        let sources: Vec<&str> = source.split('\n').collect();
+        assert_eq!(reads(&sources), expected, "{source}");
+    }
+}
+
+/// `operand.field`, as cel builds it.
+fn select(operand: IdedExpr, field: &str) -> IdedExpr {
+    IdedExpr {
+        id: 0,
+        expr: Expr::Select(cel::common::ast::SelectExpr {
+            operand: Box::new(operand),
+            field: field.to_owned(),
+            test: false,
+        }),
+    }
+}
+
+fn ident(name: &str) -> IdedExpr {
+    IdedExpr {
+        id: 0,
+        expr: Expr::Ident(name.to_owned()),
+    }
+}
+
+fn literal_true() -> IdedExpr {
+    IdedExpr {
+        id: 0,
+        expr: Expr::Literal(LiteralValue::Boolean(true.into())),
+    }
+}
+
+/// `range.exists(first, second, step)`, with two variables, as an extension's macro would build it: none of the
+/// standard library does.
+fn two_variables(range: IdedExpr, step: IdedExpr) -> ComprehensionExpr {
+    ComprehensionExpr {
+        iter_range: range,
+        iter_var: "i".into(),
+        iter_var2: Some("n".into()),
+        accu_var: "a".into(),
+        accu_init: literal_true(),
+        loop_cond: literal_true(),
+        loop_step: step,
+        result: ident("a"),
+    }
+}
+
+#[test]
+fn a_comprehension_with_two_variables_is_followed_over_a_list() {
+    // Over a list, the first is the index and the second the element
+    let mut found = NeighborReads::default();
+    found.comprehension(
+        &two_variables(
+            ident("neighbors"),
+            select(select(select(ident("n"), "item"), "fields"), "x"),
+        ),
+        &Scope::default(),
+        0,
+    );
+    assert_eq!(found, fields_read(&["x"], false));
+    let mut found = NeighborReads::default();
+    found.comprehension(
+        &two_variables(ident("neighbors"), ident("i")),
+        &Scope::default(),
+        0,
+    );
+    assert_eq!(found, fields_read(&[], false));
+    // Over a plain value, both are plain
+    let mut found = NeighborReads::default();
+    found.comprehension(
+        &two_variables(ident("item"), ident("n")),
+        &Scope::default(),
+        0,
+    );
+    assert_eq!(found, fields_read(&[], false));
+}
+
+#[test]
+fn an_expression_too_deep_or_never_settling_for_the_analysis_reads_everything() {
+    // Deeper than any expression that parses: selections 100 deep
+    let mut deep = ident("neighbors");
+    for _ in 0..100 {
+        deep = select(deep, "item");
+    }
+    let mut found = NeighborReads::default();
+    found.shape(&deep, &Scope::default(), 0);
+    assert_eq!(found, everything_read());
+
+    // A comprehension whose accumulator nests one list deeper each step: no macro builds one
+    let comprehension = ComprehensionExpr {
+        iter_range: ident("neighbors"),
+        iter_var: "n".into(),
+        iter_var2: None,
+        accu_var: "a".into(),
+        accu_init: IdedExpr {
+            id: 0,
+            expr: Expr::List(cel::common::ast::ListExpr {
+                elements: Vec::new(),
+                optional_indices: Vec::new(),
+            }),
+        },
+        loop_cond: IdedExpr {
+            id: 0,
+            expr: Expr::Literal(LiteralValue::Boolean(true.into())),
+        },
+        loop_step: IdedExpr {
+            id: 0,
+            expr: Expr::List(cel::common::ast::ListExpr {
+                elements: vec![ident("a")],
+                optional_indices: Vec::new(),
+            }),
+        },
+        result: ident("a"),
+    };
+    let mut found = NeighborReads::default();
+    found.comprehension(&comprehension, &Scope::default(), 0);
+    assert_eq!(found, everything_read());
+}
+
+#[test]
+fn a_neighbors_change_is_seen_when_it_changes_what_is_read() {
+    let changed =
+        |fields: &[&str]| -> BTreeSet<String> { fields.iter().map(|f| (*f).to_owned()).collect() };
+    let cases = [
+        // (what is read, the fields changed, whether the stamps changed, seen)
+        (
+            fields_read(&["status"], false),
+            changed(&["status"]),
+            false,
+            true,
+        ),
+        (
+            fields_read(&["status"], false),
+            changed(&["title"]),
+            true,
+            false,
+        ),
+        (fields_read(&["status"], false), changed(&[]), false, false),
+        (fields_read(&[], true), changed(&[]), true, true),
+        (fields_read(&[], true), changed(&["title"]), false, false),
+        (everything_read(), changed(&["title"]), false, true),
+        (everything_read(), changed(&[]), true, true),
+        // Nothing changed: even an expression reading everything derives the same
+        (everything_read(), changed(&[]), false, false),
+    ];
+    for (i, (reads, fields, stamps, seen)) in cases.into_iter().enumerate() {
+        assert_eq!(reads.sees(&fields, stamps), seen, "case {i}");
+    }
+}
+
+#[test]
+fn no_guide_example_derives_differently_when_a_neighbors_field_it_doesnt_read_changes() {
+    // The analysis is checked against evaluation: a field it says no example reads is changed, removed, or added, on
+    // every neighbor, and what the example derives stays the same
+    let (_store, item, neighbors) = guide_sample();
+    let outcome = |source: &str, neighbors: &[Neighbor]| {
+        Expression::compile(source)
+            .unwrap()
+            .eval(&Input::new(&item, neighbors))
+            .ok()
+            .and_then(scalar_of)
+    };
+    let mut checked = 0;
+    for (source, _) in guide_examples() {
+        if Expression::check(&source).is_err()
+            || !names(&Expression::compile(&source).unwrap().0, "neighbors")
+        {
+            continue;
+        }
+        let read = reads(&[&source]);
+        if read.everything {
+            continue;
+        }
+        let before = outcome(&source, &neighbors);
+        let names: BTreeSet<String> = neighbors
+            .iter()
+            .flat_map(|n| n.item.fields().map(|(name, _)| name.to_owned()))
+            .chain(["unread".to_owned()])
+            .filter(|name| !read.fields.contains(name))
+            .collect();
+        for name in &names {
+            for replacement in [Some(Value::Scalar(Scalar::String("changed".into()))), None] {
+                let changed: Vec<Neighbor> = neighbors
+                    .iter()
+                    .map(|n| {
+                        let mut fields: BTreeMap<String, Value> = n
+                            .item
+                            .fields()
+                            .map(|(k, v)| (k.to_owned(), v.clone()))
+                            .collect();
+                        match &replacement {
+                            Some(value) => fields.insert(name.clone(), value.clone()),
+                            None => fields.remove(name),
+                        };
+                        Neighbor {
+                            edge: n.edge.clone(),
+                            item: n.item.clone().viewed_as(n.item.kind().clone(), fields),
+                        }
+                    })
+                    .collect();
+                assert_eq!(
+                    outcome(&source, &changed),
+                    before,
+                    "{source}: {name} set to {replacement:?}"
+                );
+            }
+        }
+        checked += 1;
+    }
+    assert!(checked > 10, "{checked} examples read neighbors");
+}
+
 #[test]
 fn every_example_in_the_derived_data_guide_gives_what_it_says_for_its_sample() {
     let (_store, item, neighbors) = guide_sample();

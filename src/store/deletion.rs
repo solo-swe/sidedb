@@ -288,7 +288,8 @@ pub(crate) fn bring_back(
             };
             changed.alone.extend(db::write(tx, &row)?);
             db::remove_set_aside(tx, *id)?;
-            changed.written.insert(*id);
+            // Back among the items: new to the index, so its neighbors see every part of it change
+            changed.wrote(*id, None);
         }
     }
     derive::refresh(tx, schema, &changed)

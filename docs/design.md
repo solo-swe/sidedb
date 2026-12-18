@@ -172,10 +172,17 @@ a normal change; one no rule settles comes out of the changes feed (`Update::Cla
 - Deriving runs in the write's or merge's transaction for each item it changed and every item one link away, before
   or after: a link removed derives its former target again too. Deeper chains are the application's to express
   through what each item holds.
-- What deriving costs follows what derives (SDB-43). An item one link away is derived again only when its kind's
-  expressions derive something. Its own neighbors are read only when an expression names `neighbors`; and only the
-  items written or merged have their neighbors derived again, never a former target's. So a task linked to a sprint of
-  thousands, whose kind derives nothing, costs a write as much as an unlinked one.
+- What deriving costs follows what derives (SDB-43, SDB-44). An item written or merged is always derived again. An
+  item one link away is derived again only when its kind's expressions read `neighbors` and what they read of one
+  changed: setting the schema analyzes each kind's expressions for the neighbor fields they read by name (followed
+  through `filter`, `map`, `exists`, indexes, conditionals and concatenation), and whether they read
+  `last_updated_at` or `last_updated_by`. An expression that uses a neighbor in a way the analysis doesn't follow (compares it
+  whole, iterates its fields, indexes them by a computed name) reads all of it. A write's change is what its item held
+  before against after, at the store's version: the fields that differ, its stamps, and its links, tombstone and
+  being new here, which every neighbor reading `neighbors` sees. A neighbor's kind comes from the index, so one that
+  needn't be derived is never loaded. Only the items written or merged have their neighbors derived again, never a
+  former target's. So a task linked to a sprint of thousands costs a write as much as an unlinked one, unless the
+  sprint reads what the write changed, and then only the sprint is derived again.
 - Derived fields a kind declares (`KindSchema::derived`) go into the index's field table, so a `Query` filters on
   them, and every `Item` carries them as the index holds them (`"derived"`, a bool as 0 or 1).
 - Events are replaced whole for each item derived again. `Events::list` and `Events::count` (fixed-width buckets) read

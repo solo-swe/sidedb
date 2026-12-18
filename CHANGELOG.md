@@ -51,6 +51,14 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
 - **A clash names its commits:** `ConcurrentWrite::our_commit` and `their_commit`, so the same clash found on two
   replicas reads as the same.
 
+### Changed
+- **A write derives again only what it can change** (SDB-43, SDB-44). A neighbor is derived again only when its kind's
+  expressions read `neighbors` and what they read of one changed: a link, its tombstone, a field they read by name, or
+  when it was last written. A task's title written in a sprint of 2,000 that counts its tasks done takes as long as an
+  unlinked task's (0.9 ms, down from 39 ms).
+
 ### Fixed
 - Counting events with a width past half of `i64`'s range, or times near its earliest, failed with a SQLite type
   error: the bucket overflowed. A bucket that would start before the earliest `i64` now starts there.
+- A write derived again every item its item linked to, not only those it no longer links to: a task's write derived
+  its sprint again even when nothing the sprint reads had changed.

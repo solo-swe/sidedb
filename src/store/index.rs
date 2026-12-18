@@ -13,11 +13,13 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, Transaction, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 
 use crate::query::{Condition, Direction, Edge, Order, Query, Write, WriteCondition};
 use crate::schema::Schema;
-use crate::{DerivedData, Event, EventQuery, Item, ItemId, KindSchema, Result, Scalar, Value};
+use crate::{
+    DerivedData, Event, EventQuery, Item, ItemId, Kind, KindSchema, Result, Scalar, Value,
+};
 
 /// The index's own format: a change to its tables or to what it stores bumps it, and every index is rebuilt.
 /// 5 added `item_index.version`; 6, who created each item and who last updated it, and when (SDB-39); 7, an event's
@@ -152,7 +154,8 @@ pub(crate) fn carry_version(
 
 /// Replaces the item's rows with what it holds now, read from its document at `version`; `schema` is its kind's,
 /// `None` for a kind the application doesn't know, whose items are indexed by kind and links only. Its derived fields
-/// go too, until they're derived again. Returns the items it linked to before: a link it lost changes what they derive.
+/// go too, until they're derived again. Returns the items it linked to before and links to no more: a link it lost
+/// changes what they derive. One it still links to is its neighbor, and sees the write as its other neighbors do.
 pub(crate) fn write(
     tx: &Transaction<'_>,
     item: &Item,
@@ -160,11 +163,12 @@ pub(crate) fn write(
     version: &[u8],
 ) -> Result<Vec<ItemId>> {
     let key = item.id().to_string();
-    let former_targets = ids(
+    let mut former_targets = ids(
         tx,
         "SELECT target FROM link_index WHERE item = ?1",
         vec![SqlValue::Text(key.clone())],
     )?;
+    former_targets.retain(|target| !item.links().any(|(_, link)| link.target == *target));
     tx.execute(
         "DELETE FROM search WHERE rowid IN (SELECT row FROM search_rows WHERE item = ?1)",
         [&key],
@@ -584,6 +588,15 @@ fn query_statement(query: &Query) -> Option<(String, Vec<SqlValue>)> {
         let _ = write!(sql, " LIMIT {limit}");
     }
     Some((sql, args))
+}
+
+/// The kind of the item `id`, as the index holds it: `None` for an item it doesn't hold.
+pub(crate) fn kind_of(conn: &Connection, id: ItemId) -> Result<Option<Kind>> {
+    Ok(conn
+        .prepare_cached("SELECT kind FROM item_index WHERE id = ?1")?
+        .query_row([id.to_string()], |r| r.get::<_, String>(0))
+        .optional()?
+        .map(Kind::new))
 }
 
 pub(crate) fn links_of(

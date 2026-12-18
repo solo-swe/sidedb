@@ -1,7 +1,7 @@
 //! Deriving (design §2.5): the schema's expressions run after a write or a merge, in its transaction, for each item it
 //! changed and the items one link away from them, before or after it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, Transaction};
 
@@ -14,30 +14,29 @@ use crate::{DerivedData, Item, ItemId, Kind, Neighbor, Result};
 /// The items a write, a merge or a rebuild changed, by what deriving them again takes in.
 #[derive(Debug, Default)]
 pub(crate) struct ChangedItems {
-    /// Written or merged: derived again, and so are the items one link away from them, whose neighbor changed.
-    pub(crate) written: BTreeSet<ItemId>,
+    /// Written or merged, each with what it was before, at the store's version (`None` when it's new here): derived
+    /// again, and so are the items one link away whose expressions read what changed.
+    pub(crate) written: BTreeMap<ItemId, Option<Item>>,
     /// Derived again by themselves: those a written item linked to before (a link it lost changes what they derive),
     /// and every item of a rebuilt index.
     pub(crate) alone: BTreeSet<ItemId>,
 }
 
-/// Derives again the items `changed` names, and the neighbors of those written, and writes what the expressions give
-/// into the index. Nothing when no kind has an expression.
+impl ChangedItems {
+    /// Records that `id`, which was `before`, was written: what it was before the first write of a transaction is
+    /// kept, so that the changes of them all are compared.
+    pub(crate) fn wrote(&mut self, id: ItemId, before: Option<Item>) {
+        self.written.entry(id).or_insert(before);
+    }
+}
+
+/// Derives again the items `changed` names, and the neighbors of those written that may derive differently, and
+/// writes what the expressions give into the index. Nothing when no kind has an expression.
 pub(crate) fn refresh(tx: &Transaction<'_>, schema: &Schema, changed: &ChangedItems) -> Result<()> {
     if !schema.derives() {
         return Ok(());
     }
-    let mut targets = changed.alone.clone();
-    for id in &changed.written {
-        targets.insert(*id);
-        for direction in [Direction::Outgoing, Direction::Incoming] {
-            for edge in index::links_of(tx, *id, None, direction)? {
-                targets.insert(edge.from);
-                targets.insert(edge.to);
-            }
-        }
-    }
-    for id in targets {
+    for id in targets(tx, schema, changed)? {
         let Some(item) = read(tx, schema, id)? else {
             continue;
         };
@@ -51,6 +50,81 @@ pub(crate) fn refresh(tx: &Transaction<'_>, schema: &Schema, changed: &ChangedIt
         index::write_derived(tx, id, schema.get(item.kind()), &derived)?;
     }
     Ok(())
+}
+
+/// The items to derive again: those `changed` names, and the neighbors of those written whose expressions read what
+/// changed of them.
+fn targets(conn: &Connection, schema: &Schema, changed: &ChangedItems) -> Result<BTreeSet<ItemId>> {
+    let mut targets = changed.alone.clone();
+    for (id, before) in &changed.written {
+        targets.insert(*id);
+        let change = ItemChange::between(before.as_ref(), read(conn, schema, *id)?.as_ref());
+        for direction in [Direction::Outgoing, Direction::Incoming] {
+            for edge in index::links_of(conn, *id, None, direction)? {
+                let other = if edge.from == *id { edge.to } else { edge.from };
+                if !targets.contains(&other) && seen_by(conn, schema, other, &change)? {
+                    targets.insert(other);
+                }
+            }
+        }
+    }
+    Ok(targets)
+}
+
+/// What a write changed of an item, as the items one link away see it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ItemChange {
+    /// Whether it's new here, its tombstone changed, or its links did: every neighbor reading neighbors may see it.
+    structure: bool,
+    /// The fields whose value changed, set or removed.
+    fields: BTreeSet<String>,
+    /// Whether when it was last written, or by whom, changed.
+    stamps: bool,
+}
+
+impl ItemChange {
+    /// What changed from `before` to `after`; an item not read before, or not read now, changed in structure.
+    fn between(before: Option<&Item>, after: Option<&Item>) -> Self {
+        let (Some(before), Some(after)) = (before, after) else {
+            return Self {
+                structure: true,
+                ..Self::default()
+            };
+        };
+        let structure = before.is_deleted() != after.is_deleted()
+            || !before.links().eq(after.links())
+            || before.kind() != after.kind();
+        let mut fields = BTreeSet::new();
+        for (name, value) in before.fields() {
+            if after.field(name) != Some(value) {
+                fields.insert(name.to_owned());
+            }
+        }
+        for (name, _) in after.fields() {
+            if before.field(name).is_none() {
+                fields.insert(name.to_owned());
+            }
+        }
+        let stamps = before.last_updated_at() != after.last_updated_at()
+            || before.last_updated_by() != after.last_updated_by();
+        Self {
+            structure,
+            fields,
+            stamps,
+        }
+    }
+}
+
+/// Whether the item `id`, one link away from an item that changed by `change`, may derive differently: its kind's
+/// expressions read neighbors, and what they read of one changed. Its kind is read from the index, its document never.
+fn seen_by(conn: &Connection, schema: &Schema, id: ItemId, change: &ItemChange) -> Result<bool> {
+    let Some(kind) = index::kind_of(conn, id)? else {
+        return Ok(false);
+    };
+    let Some(rules) = schema.rules(&kind).filter(|r| r.reads_neighbors()) else {
+        return Ok(false);
+    };
+    Ok(change.structure || rules.neighbor_reads().sees(&change.fields, change.stamps))
 }
 
 /// What deriving an item of a kind reads, beyond the item itself.

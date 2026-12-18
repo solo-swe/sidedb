@@ -730,13 +730,15 @@ fn put_in(
     change: Change,
     changed: &mut derive::ChangedItems,
 ) -> Result<ItemId> {
-    let (id, doc, kind, held_before) = match &change.target {
-        ChangeTarget::Create(kind) => (ItemId::generate(), LoroDoc::new(), kind.clone(), None),
+    let (id, doc, kind, held_before, before) = match &change.target {
+        ChangeTarget::Create(kind) => {
+            (ItemId::generate(), LoroDoc::new(), kind.clone(), None, None)
+        }
         ChangeTarget::Update(id) => {
             let doc = db::load(tx, *id)?.ok_or(Error::ItemNotFound(*id))?;
             let raw = Item::read(*id, &doc)?;
-            let kind = schema.translate(raw.clone()).kind().clone();
-            (*id, doc, kind, Some(raw))
+            let before = schema.translate(raw.clone());
+            (*id, doc, before.kind().clone(), Some(raw), Some(before))
         }
     };
     let kind_schema = schema
@@ -815,7 +817,7 @@ fn put_in(
             time: committer.millis,
         },
     )?;
-    changed.written.insert(id);
+    changed.wrote(id, before);
     changed.alone.extend(former_targets);
     Ok(id)
 }
