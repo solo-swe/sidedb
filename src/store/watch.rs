@@ -213,7 +213,7 @@ impl<'a> Watch<'a> {
 
 impl Store {
     /// Where the log ends now, as a cursor.
-    fn cursor(&self) -> Result<Cursor> {
+    pub(crate) fn cursor(&self) -> Result<Cursor> {
         Ok(Cursor {
             replica: self.replica,
             seq: super::db::log_bounds(&self.conn)?.0,

@@ -201,7 +201,7 @@ impl Repository for InMemoryRepository {
     fn sync(
         &self,
         options: &SyncOptions,
-    ) -> Result<impl Iterator<Item = (String, Result<SyncReport>)>> {
+    ) -> Result<impl Iterator<Item = (String, Result<SyncReport>)> + use<'_>> {
         let mut names: Vec<String> = self.databases.borrow().keys().cloned().collect();
         names.extend(self.shared_names());
         names.sort();

@@ -7,12 +7,14 @@
 //! kept and how it syncs, never the database.
 
 mod database;
+mod feed;
 mod git;
 mod memory;
 
 use std::path::PathBuf;
 
 pub use database::LoroSqliteDatabase;
+pub use feed::{ChangesQuery, Update};
 pub use git::GitRepository;
 pub use memory::InMemoryRepository;
 
@@ -81,7 +83,7 @@ pub trait Repository {
     fn sync(
         &self,
         options: &SyncOptions,
-    ) -> Result<impl Iterator<Item = (String, Result<SyncReport>)>>;
+    ) -> Result<impl Iterator<Item = (String, Result<SyncReport>)> + use<'_, Self>>;
 
     /// How each database it keeps syncs, and how syncing has gone.
     ///
@@ -153,6 +155,19 @@ pub trait Database: Sized {
     /// [`Error::Transport`](crate::Error::Transport) when the history can't be read.
     fn log(&self, limit: Option<usize>) -> Result<impl Iterator<Item = Result<DataCommit>>>;
 
+    /// One feed of what an application must not miss while the database syncs on its own schedule (ADR-006): item
+    /// changes, clashes no rule settled, documents a sync refused, and sync failures, each at a cursor
+    /// ([`Update::cursor`]) to read on from. The iterator reads as it goes: with [`ChangesQuery::follow`] it waits for
+    /// each next change, and syncs whenever one is due.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`](crate::Error::Sqlite) when the database can't be read, from the iterator too, which then ends:
+    /// a failed sync is an [`Update::SyncFailed`], not an error.
+    fn changes(
+        &self,
+        query: &ChangesQuery,
+    ) -> Result<impl Iterator<Item = Result<Update>> + use<'_, Self>>;
+
     /// The database, writing as `author` (SDB-39): each change records it, with its time.
     #[must_use]
     fn with_author(self, author: Author) -> Self;
@@ -189,20 +204,20 @@ pub trait Items {
     ///
     /// # Errors
     /// [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read; each entry, when its item can't be.
-    fn list(&self, query: &Query) -> Result<impl Iterator<Item = Result<Item>>>;
+    fn list(&self, query: &Query) -> Result<impl Iterator<Item = Result<Item>> + use<Self>>;
 
     /// The items whose searched fields match `text`, best match first, at most 1,000; deleted items are left out.
     /// `text` is an [FTS5 query](https://sqlite.org/fts5.html#full_text_query_syntax).
     ///
     /// # Errors
     /// [`Error::Sqlite`](crate::Error::Sqlite) for a query FTS5 can't parse; each entry, when its item can't be read.
-    fn search(&self, text: &str) -> Result<impl Iterator<Item = Result<Item>>>;
+    fn search(&self, text: &str) -> Result<impl Iterator<Item = Result<Item>> + use<Self>>;
 
     /// The items `ids`, in that order.
     ///
     /// # Errors
     /// Each entry: [`Error::ItemNotFound`](crate::Error::ItemNotFound) for an item the database doesn't have.
-    fn show(&self, ids: &[ItemId]) -> Result<impl Iterator<Item = Result<Item>>>;
+    fn show(&self, ids: &[ItemId]) -> Result<impl Iterator<Item = Result<Item>> + use<Self>>;
 
     /// The item's links of relation `rel` (any relation for `None`): those it holds, those pointing to it, or both.
     ///
@@ -307,7 +322,10 @@ pub trait Events {
     ///
     /// # Errors
     /// [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
-    fn list(&self, query: &EventQuery) -> Result<impl Iterator<Item = Result<(ItemId, Event)>>>;
+    fn list(
+        &self,
+        query: &EventQuery,
+    ) -> Result<impl Iterator<Item = Result<(ItemId, Event)>> + use<Self>>;
 
     /// How many events the query matches in each bucket of `width`, each starting at a multiple of it; only buckets
     /// with events, by group (with [`EventQuery::by_group`]) then time.

@@ -77,6 +77,17 @@ fn items_are_written_read_listed_searched_and_linked() {
     );
     assert_eq!(items.list(&Query::all()).unwrap().count(), 2);
     assert_eq!(items.search("form").unwrap().count(), 1);
+    // An iterator outlives what it was asked with
+    let listed = items.list(&Query::all()).unwrap();
+    let found = items.search(&String::from("form")).unwrap();
+    let ids = vec![page];
+    let shown = items.show(&ids).unwrap();
+    drop(ids);
+    let events = db.events().list(&EventQuery::new()).unwrap();
+    assert_eq!(
+        (listed.count(), found.count(), shown.count(), events.count()),
+        (2, 1, 1, 1)
+    );
     let edges = items
         .links(page, Some("depends_on"), Direction::Incoming)
         .unwrap();

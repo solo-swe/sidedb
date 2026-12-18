@@ -171,7 +171,7 @@ impl Repository for GitRepository {
     fn sync(
         &self,
         options: &SyncOptions,
-    ) -> Result<impl Iterator<Item = (String, Result<SyncReport>)>> {
+    ) -> Result<impl Iterator<Item = (String, Result<SyncReport>)> + use<'_>> {
         let mut names = self.kept_names()?;
         names.extend(shared_databases(&*self.git)?);
         names.sort();

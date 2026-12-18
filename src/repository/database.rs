@@ -4,6 +4,9 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use crate::changes::{Changes, Cursor, Since};
 
 use super::memory::DefaultName;
 use super::{
@@ -264,6 +267,57 @@ impl LoroSqliteDatabase {
         Ok(self.store.borrow_mut())
     }
 
+    /// The sync its schedule says is due, as every method makes first: for a feed between its waits.
+    pub(super) fn sync_due_now(&self) -> Result<()> {
+        self.sync_due(false)?;
+        Ok(())
+    }
+
+    /// When its next sync is due, by its schedule: `None` for a database that syncs only when asked, or has nothing
+    /// to sync with.
+    pub(super) fn next_due(&self) -> Result<Option<i64>> {
+        let status = self.status()?;
+        Ok(status
+            .status
+            .next_due
+            .filter(|_| status.schedule == SyncSchedule::WhenDue))
+    }
+
+    /// Reads the time from `clock` from now on: its schedule, its waits and its commits.
+    #[cfg(test)]
+    pub(crate) fn set_clock(&self, clock: Arc<dyn crate::clock::Clock>) {
+        self.store.borrow_mut().set_clock(clock);
+    }
+
+    /// The time by its store's clock, in milliseconds since the Unix epoch.
+    pub(super) fn now(&self) -> i64 {
+        self.store.borrow().now_millis()
+    }
+
+    /// The items changed after `after`, waiting up to `wait` for one, or another process's write to it.
+    pub(super) fn changes_after(&self, after: Cursor, wait: Duration) -> Result<Changes> {
+        self.store
+            .borrow_mut()
+            .changes_until(Since::After(after), wait, None)
+    }
+
+    /// The item `id` as it is now, the tombstone included; `None` when it isn't there.
+    pub(super) fn item_now(&self, id: ItemId) -> Result<Option<Item>> {
+        self.store.borrow().get(id)
+    }
+
+    /// Every item it holds, deleted ones left out, and the cursor taken before they were read: what changes while
+    /// they are read comes after it.
+    pub(super) fn every_item(&self) -> Result<(Cursor, Vec<Item>)> {
+        let store = self.store.borrow();
+        let cursor = store.cursor()?;
+        let mut items = Vec::new();
+        for id in store.query(&Query::all())? {
+            items.extend(store.get(id)?);
+        }
+        Ok((cursor, items))
+    }
+
     /// The item `id`, which must be there.
     fn item(&self, id: ItemId) -> Result<Item> {
         self.store.borrow().get(id)?.ok_or(Error::ItemNotFound(id))
@@ -346,6 +400,13 @@ impl Database for LoroSqliteDatabase {
         ))
     }
 
+    fn changes(
+        &self,
+        query: &super::ChangesQuery,
+    ) -> Result<impl Iterator<Item = Result<super::Update>> + use<'_>> {
+        Ok(super::feed::ChangeFeed::new(self, query))
+    }
+
     fn log(&self, limit: Option<usize>) -> Result<impl Iterator<Item = Result<DataCommit>>> {
         // As many as git counts
         let limit = limit.unwrap_or(i32::MAX as usize);
@@ -411,8 +472,8 @@ impl Database for LoroSqliteDatabase {
 /// [`Database::items`].
 struct DatabaseItems<'a>(&'a LoroSqliteDatabase);
 
-impl Items for DatabaseItems<'_> {
-    fn list(&self, query: &Query) -> Result<impl Iterator<Item = Result<Item>>> {
+impl<'a> Items for DatabaseItems<'a> {
+    fn list(&self, query: &Query) -> Result<impl Iterator<Item = Result<Item>> + use<'a>> {
         let ids = self.0.store()?.query(query)?;
         let db = self.0;
         // An ID the index gives has its document: a missing one was set aside since
@@ -421,7 +482,7 @@ impl Items for DatabaseItems<'_> {
             .filter_map(move |id| db.store.borrow().get(id).transpose()))
     }
 
-    fn search(&self, text: &str) -> Result<impl Iterator<Item = Result<Item>>> {
+    fn search(&self, text: &str) -> Result<impl Iterator<Item = Result<Item>> + use<'a>> {
         let ids = self.0.store()?.search(text)?;
         let db = self.0;
         Ok(ids
@@ -429,10 +490,16 @@ impl Items for DatabaseItems<'_> {
             .filter_map(move |id| db.store.borrow().get(id).transpose()))
     }
 
-    fn show(&self, ids: &[ItemId]) -> Result<impl Iterator<Item = Result<Item>>> {
+    fn show(&self, ids: &[ItemId]) -> Result<impl Iterator<Item = Result<Item>> + use<'a>> {
         self.0.sync_due(false)?;
         let db = self.0;
-        Ok(ids.iter().map(move |id| db.item(*id)))
+        // Its own copy of the IDs: the iterator outlives the slice
+        #[allow(
+            clippy::unnecessary_to_owned,
+            reason = "the iterator may not borrow the slice"
+        )]
+        let ids = ids.to_vec().into_iter();
+        Ok(ids.map(move |id| db.item(id)))
     }
 
     fn links(&self, id: ItemId, rel: Option<&str>, direction: Direction) -> Result<Vec<Edge>> {
@@ -533,8 +600,11 @@ impl Schema for DatabaseSchema<'_> {
 /// [`Database::events`].
 struct DatabaseEvents<'a>(&'a LoroSqliteDatabase);
 
-impl Events for DatabaseEvents<'_> {
-    fn list(&self, query: &EventQuery) -> Result<impl Iterator<Item = Result<(ItemId, Event)>>> {
+impl<'a> Events for DatabaseEvents<'a> {
+    fn list(
+        &self,
+        query: &EventQuery,
+    ) -> Result<impl Iterator<Item = Result<(ItemId, Event)>> + use<'a>> {
         Ok(self.0.store()?.events(query)?.into_iter().map(Ok))
     }
 

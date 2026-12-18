@@ -315,6 +315,17 @@ impl Store {
         self
     }
 
+    /// Reads the time from `clock` from now on.
+    #[cfg(test)]
+    pub(crate) fn set_clock(&mut self, clock: Arc<dyn Clock>) {
+        self.clock = clock;
+    }
+
+    /// The time by its clock, in milliseconds since the Unix epoch.
+    pub(crate) fn now_millis(&self) -> i64 {
+        self.clock.now_millis()
+    }
+
     fn committer(&self) -> Committer<'_> {
         Committer::now(self.peer, self.author.as_ref(), &*self.clock)
     }

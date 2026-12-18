@@ -1,0 +1,335 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::{ChangesQuery, Update};
+use crate::api::{Database, InMemoryRepository, Items, Repository, SyncOptions};
+use crate::clock::{Clock, FakeClock};
+use crate::{Change, ChangeSource, FieldType, ItemId, Kind, KindSchema, SchemaChange};
+
+fn schema() -> SchemaChange {
+    SchemaChange::first()
+        .kind("task", KindSchema::new().field("title", FieldType::Scalar))
+        .kind("note", KindSchema::new().field("title", FieldType::Scalar))
+}
+
+fn titled(title: &str) -> Change {
+    Change::new().set("title", title)
+}
+
+fn updates(db: &impl Database, query: &ChangesQuery) -> Vec<Update> {
+    db.changes(query).unwrap().map(Result::unwrap).collect()
+}
+
+/// Each update, short: what it is and its item.
+fn shapes(updates: &[Update]) -> Vec<(&'static str, Option<ItemId>)> {
+    updates
+        .iter()
+        .map(|update| match update {
+            Update::Reset { .. } => ("reset", None),
+            Update::Item { item, .. } if item.is_deleted() => ("deleted", Some(item.id())),
+            Update::Item { item, .. } => ("item", Some(item.id())),
+            Update::Removed { id, .. } => ("removed", Some(*id)),
+            Update::Clash { clash, .. } => ("clash", Some(clash.item)),
+            Update::Refused { refused, .. } => ("refused", Some(refused.item)),
+            Update::SyncFailed { .. } => ("sync failed", None),
+        })
+        .collect()
+}
+
+#[test]
+fn without_a_cursor_the_feed_is_every_item_after_a_reset_at_one_cursor() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let items = db.items();
+    let a = items.create(&Kind::new("task"), &titled("A")).unwrap();
+    let note = items.create(&Kind::new("note"), &titled("N")).unwrap();
+    let gone = items.create(&Kind::new("task"), &titled("Gone")).unwrap();
+    items.delete(&[gone], None).unwrap();
+
+    let read = updates(&db, &ChangesQuery::new());
+    let mut want = vec![("item", Some(a)), ("item", Some(note))];
+    want.sort();
+    let mut got = shapes(&read)[1..].to_vec();
+    got.sort();
+    assert_eq!(shapes(&read)[0], ("reset", None));
+    // Deleted items left out
+    assert_eq!(got, want);
+    assert!(read.iter().all(|u| u.cursor() == read[0].cursor()));
+    assert!(
+        read.iter()
+            .all(|u| !matches!(u, Update::Item { sources, .. } if !sources.is_empty()))
+    );
+    // Only the kinds asked for
+    let tasks = updates(&db, &ChangesQuery::new().kind("task"));
+    assert_eq!(shapes(&tasks), [("reset", None), ("item", Some(a))]);
+}
+
+#[test]
+fn from_a_cursor_the_feed_is_what_changed_since_each_at_the_cursor_after_it() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let items = db.items();
+    let a = items.create(&Kind::new("task"), &titled("A")).unwrap();
+    let start = updates(&db, &ChangesQuery::new())[0].cursor();
+    // Nothing since
+    assert_eq!(updates(&db, &ChangesQuery::new().since(start)), []);
+
+    let b = items.create(&Kind::new("task"), &titled("B")).unwrap();
+    let note = items.create(&Kind::new("note"), &titled("N")).unwrap();
+    items.delete(&[a], None).unwrap();
+    let read = updates(&db, &ChangesQuery::new().since(start));
+    assert_eq!(
+        shapes(&read),
+        [
+            ("item", Some(b)),
+            ("item", Some(note)),
+            ("deleted", Some(a))
+        ]
+    );
+    let cursor = read[0].cursor();
+    assert_ne!(cursor, start);
+    assert!(read.iter().all(|u| u.cursor() == cursor));
+    assert!(matches!(&read[0], Update::Item { sources, .. } if sources == &[ChangeSource::Write]));
+    // Read on from it: nothing; and only the kinds asked for
+    assert_eq!(updates(&db, &ChangesQuery::new().since(cursor)), []);
+    assert_eq!(
+        shapes(&updates(
+            &db,
+            &ChangesQuery::new().since(start).kind("note")
+        )),
+        [("item", Some(note))]
+    );
+    // A cursor read and written as text
+    assert_eq!(cursor.to_string().parse::<crate::Cursor>().unwrap(), cursor);
+}
+
+#[test]
+fn a_cursor_the_database_lost_track_of_starts_again_with_a_reset() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let other = repo.create("other", Some(&schema())).unwrap();
+    let a = db.items().create(&Kind::new("task"), &titled("A")).unwrap();
+    // Another database's cursor
+    let elsewhere = updates(&other, &ChangesQuery::new())[0].cursor();
+    let read = updates(&db, &ChangesQuery::new().since(elsewhere));
+    assert_eq!(shapes(&read), [("reset", None), ("item", Some(a))]);
+}
+
+#[test]
+fn a_feed_carries_what_others_wrote_the_clashes_no_rule_settled_and_what_a_deletion_removed() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let a = db.items().create(&Kind::new("task"), &titled("A")).unwrap();
+    db.sync(&SyncOptions::new()).unwrap();
+    let replica = repo.replica();
+    let theirs = replica.database(Some("tasks")).unwrap();
+    theirs.sync(&SyncOptions::new()).unwrap();
+    let start = updates(&db, &ChangesQuery::new())[0].cursor();
+
+    // Both write the title; theirs lands first, so this sync finds the clash
+    theirs.items().update(a, &titled("Theirs")).unwrap();
+    theirs.sync(&SyncOptions::new()).unwrap();
+    db.items().update(a, &titled("Ours")).unwrap();
+    db.sync(&SyncOptions::new()).unwrap();
+    let read = updates(&db, &ChangesQuery::new().since(start));
+    assert_eq!(shapes(&read), [("item", Some(a)), ("clash", Some(a))]);
+    assert!(
+        matches!(&read[0], Update::Item { sources, .. } if sources.contains(&ChangeSource::Pull))
+    );
+    assert!(matches!(&read[1], Update::Clash { clash, .. } if clash.field == "title"));
+    // Not for a kind left out
+    assert_eq!(
+        updates(&db, &ChangesQuery::new().since(start).kind("note")),
+        []
+    );
+
+    // The database deleted: its items set aside
+    let cursor = read[1].cursor();
+    db.delete().unwrap();
+    let read = updates(&db, &ChangesQuery::new().since(cursor));
+    assert_eq!(shapes(&read), [("removed", Some(a))]);
+    assert_ne!(read[0].cursor(), cursor);
+}
+
+#[test]
+fn a_feed_carries_what_a_sync_refused() {
+    use crate::sync::{MemoryRemote, RemoteHandle};
+    let bad = ItemId::generate();
+    let remote: RemoteHandle = Arc::new(std::sync::Mutex::new(MemoryRemote::holding(
+        "tasks",
+        vec![(bad, b"not loro".to_vec())],
+    )));
+    let location = std::path::PathBuf::from(crate::repository::memory::memory_uri());
+    let store = crate::store::Store::open_named_database(
+        &location,
+        "tasks",
+        crate::schema::Schema::stored(),
+    )
+    .unwrap();
+    let db = super::LoroSqliteDatabase::new(
+        "tasks",
+        location,
+        store,
+        super::super::database::Origin::Memory {
+            remote,
+            default: super::super::memory::DefaultName::default(),
+        },
+        None,
+    );
+    let start = updates(&db, &ChangesQuery::new())[0].cursor();
+    db.sync(&SyncOptions::new()).unwrap();
+    let read = updates(&db, &ChangesQuery::new().since(start));
+    assert_eq!(shapes(&read), [("refused", Some(bad))]);
+    assert_ne!(read[0].cursor(), start);
+}
+
+#[test]
+fn a_followed_feed_with_no_sync_due_and_no_timeout_hands_out_what_changed() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    db.update(&crate::Settings::new().sync(crate::SyncMode::Manual))
+        .unwrap();
+    let start = updates(&db, &ChangesQuery::new())[0].cursor();
+    let a = db.items().create(&Kind::new("task"), &titled("A")).unwrap();
+    let mut feed = db
+        .changes(&ChangesQuery::new().since(start).follow())
+        .unwrap();
+    assert!(matches!(feed.next(), Some(Ok(Update::Item { item, .. })) if item.id() == a));
+}
+
+#[test]
+fn a_followed_feed_reads_on_until_its_timeout_passes_with_nothing_new() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let a = db.items().create(&Kind::new("task"), &titled("A")).unwrap();
+    // Every item, then what changed, then nothing for its timeout: it ends
+    let read = updates(&db, &ChangesQuery::new().follow().timeout(Duration::ZERO));
+    assert_eq!(shapes(&read), [("reset", None), ("item", Some(a))]);
+    let start = read[0].cursor();
+    let b = db.items().create(&Kind::new("task"), &titled("B")).unwrap();
+    let read = updates(
+        &db,
+        &ChangesQuery::new()
+            .since(start)
+            .follow()
+            .timeout(Duration::ZERO),
+    );
+    assert_eq!(shapes(&read), [("item", Some(b))]);
+    // A due sync runs while it reads: another replica's write comes in
+    db.sync(&SyncOptions::new()).unwrap();
+    let theirs = repo.replica().database(Some("tasks")).unwrap();
+    theirs.sync(&SyncOptions::new()).unwrap();
+    theirs.items().update(a, &titled("Theirs")).unwrap();
+    theirs.sync(&SyncOptions::new()).unwrap();
+    let cursor = read[0].cursor();
+    // Not due yet, and a zero timeout: nothing comes in
+    let quick = ChangesQuery::new()
+        .since(cursor)
+        .follow()
+        .timeout(Duration::ZERO);
+    assert_eq!(updates(&db, &quick), []);
+    // It waits, by the database's clock, until the sync is due, then syncs: theirs comes in
+    let clock = Arc::new(FakeClock::at_millis(now()));
+    db.set_clock(clock.clone());
+    let following = ChangesQuery::new().since(cursor).follow();
+    let first = db.changes(&following).unwrap().next().unwrap().unwrap();
+    assert!(
+        matches!(&first, Update::Item { item, sources, .. } if item.id() == a && sources == &[ChangeSource::Pull])
+    );
+    assert!(clock.now_millis() > now_of(&first));
+    // With a timeout it ends once that passed with nothing new, however many syncs ran meanwhile
+    let quiet = ChangesQuery::new()
+        .since(first.cursor())
+        .follow()
+        .timeout(Duration::from_secs(600));
+    let started = clock.now_millis();
+    assert_eq!(updates(&db, &quiet), []);
+    assert!(clock.now_millis() >= started + 600_000);
+    // One that syncs only when asked waits for its timeout alone
+    db.update(&crate::Settings::new().sync(crate::SyncMode::Manual))
+        .unwrap();
+    let started = clock.now_millis();
+    assert_eq!(updates(&db, &quiet), []);
+    assert!(clock.now_millis() >= started + 600_000);
+}
+
+fn now() -> u64 {
+    u64::try_from(crate::clock::SystemClock.now_millis()).unwrap()
+}
+
+/// When the item an update holds was last changed.
+fn now_of(update: &Update) -> i64 {
+    match update {
+        Update::Item { item, .. } => item.last_updated_at().unwrap_or_default(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_feed_says_once_that_syncing_fails_and_goes_on() {
+    use crate::sync::git::scripted::{Answer, ScriptedGit, prints};
+    let git = ScriptedGit::default();
+    let location = std::path::PathBuf::from(crate::repository::memory::memory_uri());
+    let store = crate::store::Store::open_named_database(
+        &location,
+        "tasks",
+        crate::schema::Schema::stored(),
+    )
+    .unwrap();
+    let db = super::LoroSqliteDatabase::new(
+        "tasks",
+        location,
+        store,
+        super::super::database::Origin::Git(Arc::new(git.clone())),
+        None,
+    );
+    let start = updates(&db, &ChangesQuery::new())[0].cursor();
+    let offline = |git: &ScriptedGit| {
+        git.expect(
+            &["config", "--list", "-z"],
+            prints("remote.origin.url\n/srv/x.git\0"),
+        );
+        git.expect(&["check-ref-format", "refs/sidedb/db/tasks"], prints(""));
+        git.expect(
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            prints("/srv/clone/.git\n"),
+        );
+        git.expect(
+            &["ls-remote", "--", "origin", "refs/sidedb/db/tasks"],
+            Answer::Fails("offline"),
+        );
+        // Its schedule, read for when the next sync is due
+        git.expect(
+            &["config", "--list", "-z"],
+            prints("remote.origin.url\n/srv/x.git\0"),
+        );
+    };
+    offline(&git);
+    let read = updates(&db, &ChangesQuery::new().since(start));
+    assert!(
+        matches!(&read[..], [Update::SyncFailed { failure, .. }] if failure.message.contains("offline"))
+    );
+    git.assert_done();
+
+    // Followed, in its backoff: no sync, the failure that stands said once, over two reads of its schedule
+    for _ in 0..2 {
+        git.expect(
+            &["config", "--list", "-z"],
+            prints("remote.origin.url\n/srv/x.git\0"),
+        );
+    }
+    let followed = ChangesQuery::new()
+        .since(start)
+        .follow()
+        .timeout(Duration::ZERO);
+    let read = updates(&db, &followed);
+    assert!(matches!(&read[..], [Update::SyncFailed { .. }]), "{read:?}");
+    git.assert_done();
+
+    // A read that fails is an error, and the feed ends: the application reads again from its cursor
+    git.expect(&["config", "--list", "-z"], Answer::Fails("broken"));
+    let mut feed = db.changes(&followed).unwrap();
+    assert!(matches!(feed.next(), Some(Err(crate::Error::Transport(_)))));
+    assert!(feed.next().is_none());
+    git.assert_done();
+}

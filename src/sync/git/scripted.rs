@@ -200,7 +200,12 @@ impl ScriptedGit {
     }
 
     pub(crate) fn calls(&self) -> Vec<Call> {
-        self.0.lock().unwrap().calls.clone()
+        // Also after a test's assertion panicked with the script locked
+        let script = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        script.calls.clone()
     }
 
     /// The last call that ran `git <first>`.
