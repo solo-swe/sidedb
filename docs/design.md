@@ -767,7 +767,8 @@ store's path. It is the API's tree: a group is a handle, a subcommand its method
 parsed by the library's `cli` module. It prints what the method returns: a line each, one value in full for `show`, and
 JSON with `--json`, a line per item or entry. A user works with a database and its sync, never with remotes or refs.
 - **Its commands:** `sidedb db list|show|create|update|delete|restore|revert|set-default|show-default|clear-default`;
-  `sidedb item list|search|show|links|create|update|delete|restore|import|history|revert|trim`;
+  `sidedb item list|search|show|links|create|update|delete|restore|import|history|revert|trim` (and `undo`, proposed
+  in ADR-007);
   `sidedb schema list|show|update`; `sidedb event list|count`; and `sidedb sync`, `status`, `log` and `changes`. Reads
   take `--at <commit or tag>` (`Database::at`) and `--schema-version <V>` (`Database::at_schema`).
 - **A database by name:** a command about one database takes `--db <name>`, or uses the clone's default
@@ -905,6 +906,28 @@ db.items().revert(&[id], &to)?;          // `sidedb item revert <ID> --to 1234:5
 - **Concurrent commits:** the frontier of a commit is that commit and its causal past. An edit another replica made
   concurrently with it isn't in that state, so the revert undoes it too; the application shows the commits in order
   (by Lamport time) so a person sees what they go back past.
+
+#### Undoing one commit (ADR-007, proposed)
+
+A revert goes back to a state, undoing every later commit; an undo takes back one commit and keeps the rest, another
+replica's concurrent one included, as a document editor's Undo does.
+
+```rust
+let commit: CommitId = "1234:56".parse()?;   // one of the item's commits, from `Items::history`
+let report = db.items().undo(id, commit)?;    // `sidedb item undo <ID> 1234:56`
+let item = db.items().show_at(id, commit)?;   // `sidedb item show <ID> --at 1234:56`
+```
+
+- **Before and after:** `B` is the item at the commit's dependencies (`LoroDoc::get_change(..).deps`, forked), `A` the
+  item right after it; both read at the store's version. The commits after it are those not in its causal past: on
+  top of it or concurrent with it.
+- **What is taken back:** a scalar, a link and the tombstone are set back to `B`'s unless a later commit wrote them
+  (kept, `UndoReport::kept_later`); a counter is incremented by `B − A`; a text or list by element: what the commit
+  inserted and is still there is deleted, what it deleted is inserted back by its old neighbors (Loro cursors at `B`,
+  resolved now). A commit that created the item gives it the tombstone. Stamps and the schema version aren't undone.
+- **The undo is one commit,** `undo <peer>:<counter>`, by the database's author, synced like any write and undoable in
+  turn. With nothing left to undo, nothing is written.
+- Loro's `UndoManager` isn't used: it undoes only this process's own operations since it was created.
 
 **In the command too:** `sidedb db revert --to <commit or tag>` and `sidedb item revert <ID>... --to <rev>`, since the
 schema lives in the database and every program derives (§2.5). The task manager example offers `undo` and `revert`.
@@ -1115,7 +1138,8 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `at_schema(&VersionId)`, `log`, `changes(&ChangesQuery)`, `with_author`, `sync(&SyncOptions)`, `status`, and its
     handles `items()`, `schema()` and `events()`); `Items` (`list(&Query)`, `search`, `show(&[ItemId])`, `links`,
     `history`, `create(&Kind, &Change)`, `update(id, &Change)`, `delete`, `restore`, `import`,
-    `revert(ids, &Revision)`, `trim`); `Schema`, the schema handle (`list`, `show(Option<&VersionId>)`,
+    `revert(ids, &Revision)`, `trim`; proposed in ADR-007: `undo(id, CommitId)`, `show_at(id, CommitId)`); `Schema`,
+    the schema handle (`list`, `show(Option<&VersionId>)`,
     `update(&SchemaChange)`); `Events` (`list(&EventQuery)`, `count(&EventQuery, Width)`). A list returns an iterator,
     each entry loading as it's reached.
   - **The implementations:** `GitRepository::open(&RepositoryOptions::new(path))`, a git clone (§4.1, ADR-002), and
