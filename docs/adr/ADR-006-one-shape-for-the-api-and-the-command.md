@@ -287,6 +287,6 @@ break is made in place). `export --json` is `item list --json`: one item per lin
    a default set with `db set-default` (§3). No `SIDEDB_DB` variable: no use case beyond saving typing, and a
    variable left set acts on the wrong database.
 2. ~~`Lens::resolve`~~: decided in review, built in this change with the kept clashes (§5).
-3. **`item show` and `list` text.** One line per item (ID, kind, its scalar fields) for a list, the full item with
-   `{:#}` for `show`, or a per-kind "title field" in the schema that the line shows.
+3. ~~`item show` and `list` text~~: decided in review, one line per item for a list (`Display`: its ID, kind and
+   scalar fields), the full item for `show` (`{:#}`); no title field in the schema.
 4. **The `cli` feature,** or `clap` as a plain dependency of the library.
