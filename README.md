@@ -65,7 +65,7 @@ database gives you:
 - **Reads are eventually consistent.** You see your own writes at once, and another machine's after both have synced,
   about a minute by default.
 
-[What you get from a local-first database](docs/guides/consistency.md) has each of these in full, how to design for
+[What you get from a local-first database](docs/SideDBConsistencyGuide.md) has each of these in full, how to design for
 them, and a table of MySQL and DynamoDB concepts beside sidedb's.
 
 ## Use
@@ -258,7 +258,7 @@ from the command line.
 
 ## Read more
 
-- [What you get from a local-first database](docs/guides/consistency.md), for those who know MySQL or DynamoDB:
+- [What you get from a local-first database](docs/SideDBConsistencyGuide.md), for those who know MySQL or DynamoDB:
   merges, local transactions, uniqueness, counting, eventual consistency, and a table of concepts side by side.
 - [The schema guide](docs/SideDBSchemaGuide.md): defining a schema, and changing it.
 - [The derived data guide](docs/SideDBDerivedDataGuide.md): derived fields and events, and the CEL they're written

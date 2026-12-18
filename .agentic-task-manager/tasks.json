@@ -4130,11 +4130,11 @@
       "status": "in_review",
       "dependencies": [],
       "files": [
-        "docs/guides/consistency.md",
-        "README.md"
+        "README.md",
+        "docs/SideDBConsistencyGuide.md"
       ],
       "created_at": "2026-12-17T20:33:40Z",
-      "updated_at": "2026-12-18T08:24:08Z",
+      "updated_at": "2026-12-18T08:26:55Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 55,
@@ -4151,7 +4151,7 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "commit": "7c67ae3362a5520b2957eb5eec1e116c3491bc36",
+      "commit": "f99ddecb03d9104b331b58450bd259f4153180c1",
       "code_reviews": [
         {
           "id": "01a28840-5838-71a0-a16b-1571dc83337b",

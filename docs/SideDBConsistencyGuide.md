@@ -1,4 +1,4 @@
-# What you get from a local-first database
+# The sidedb consistency guide: what you get from a local-first database
 
 You know MySQL, RDS or DynamoDB: one database that every client reaches over the network, which decides what is true.
 sidedb is different. Every device holds its own copy of the database, reads and writes it with no network, and syncs
@@ -44,7 +44,7 @@ offline, then sync:
 **A scalar clash is resolved for you, arbitrarily, unless you say how.** A rule in the schema settles a field's clash
 (`KindSchema::resolve`, a CEL expression): `"'done' in values ? 'done' : null"` keeps `done` when either side wrote
 it, and leaves any other clash to the merge and the feed. The device that finds the clash writes the choice as its
-own change, which syncs like any other. See the [schema guide](../SideDBSchemaGuide.md#settling-concurrent-writes).
+own change, which syncs like any other. See the [schema guide](SideDBSchemaGuide.md#settling-concurrent-writes).
 
 **A scalar is kept whole.** A JSON object or array stored in a scalar field merges as one value: one side's whole
 object wins. Fields that both sides change apart should be fields of their own, or a list or text.
@@ -104,7 +104,7 @@ it as to do, so both move the counters. After the sync, the task has one status,
 Counts of state should be **derived from the merged items**, which every device computes the same:
 - **A derived field** on the item that counts (`KindSchema::derived`), from its linked items: a sprint's tasks done,
   `size(neighbors.filter(n, n.edge.rel == 'in_sprint' && n.edge.to == item.id && !n.item.deleted && n.item.fields.status == 'done'))`.
-  sidedb computes it again on every device after every write and merge. See the [derived data guide](../SideDBDerivedDataGuide.md).
+  sidedb computes it again on every device after every write and merge. See the [derived data guide](SideDBDerivedDataGuide.md).
 - **An event** on each item (`KindSchema::event`) and `Events::count`, for counts over time: tasks completed per week.
 - Aggregates kept by sidedb as items link and unlink, for counts over many items without recomputing them, are being
   designed (SDB-50).
@@ -144,14 +144,14 @@ show it shows when the device last synced (`SyncStatus::last_success`) instead.
 | Database, on a server | Table, in a region | Database, a copy on every device (`Repository::database`), synced through a remote (`GitRepository`: the clone's git remote) |
 | Table, row | Item collection, item | Kind, item (`Kind`, `Item`): one document each, with its own history |
 | Primary key, `AUTO_INCREMENT` | Partition key | `ItemId`, a UUID v7 made on the device |
-| Column, schema migration | Attribute, no schema | Field, typed by how it merges; the schema lives in the database and changes by lenses ([ADR-004](../adr/ADR-004-the-schema-lives-in-the-database.md)) |
+| Column, schema migration | Attribute, no schema | Field, typed by how it merges; the schema lives in the database and changes by lenses ([ADR-004](adr/ADR-004-the-schema-lives-in-the-database.md)) |
 | Foreign key | An ID in an attribute | Link (`Change::link`), typed, with its own ID; a target may not have arrived yet |
 | Index | Global secondary index | Index (`KindSchema::index`), and full-text search (`KindSchema::search`), local on each copy |
 | Transaction | `TransactWriteItems` | A local transaction: atomic on the device only |
 | Unique constraint | Conditional write | None: [check after a sync](#no-uniqueness-across-devices) |
 | Row lock, `SELECT … FOR UPDATE` | Optimistic locking with a version attribute | None: changes merge |
 | Last write wins on an `UPDATE` | Last write wins on a `PutItem` | A scalar: one value kept, the clash reported or settled by a rule; text, lists, links and counters merge |
-| Trigger, generated column, view | Stream and a Lambda | Derived fields and events, in the schema, computed on every copy ([ADR-005](../adr/ADR-005-derived-fields-as-expressions-in-the-schema.md)) |
+| Trigger, generated column, view | Stream and a Lambda | Derived fields and events, in the schema, computed on every copy ([ADR-005](adr/ADR-005-derived-fields-as-expressions-in-the-schema.md)) |
 | Binlog, change data capture | DynamoDB Streams | The changes feed (`Database::changes`) |
 | Read replica, replication lag | Eventually consistent read | Every read; a device's own writes at once |
 | Strongly consistent read | `ConsistentRead: true` | None |
