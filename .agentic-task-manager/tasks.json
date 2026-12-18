@@ -126,11 +126,21 @@
       },
       {
         "id": "bugfix 0.2",
-        "state": "active",
+        "state": "closed",
         "goal": "A database call costs the same whatever its size: no per-call scan, and queries answered with IDs or a count",
         "release": "0.3.0",
         "due": "2026-12-19",
-        "start": "2026-12-18T19:12:43Z"
+        "start": "2026-12-18T19:12:43Z",
+        "end": "2026-12-18T20:47:12Z",
+        "report": {
+          "done": [
+            "01a28a8f-b97d-737c-9b24-3a4f0bbc3335",
+            "01a28a8f-b97d-737c-9b24-3a5006fc54d8",
+            "01a28a91-bd41-709b-93d3-3f617bc9ff35"
+          ],
+          "carried": [],
+          "added": []
+        }
       }
     ],
     "workflow": {
