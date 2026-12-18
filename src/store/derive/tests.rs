@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::time::Duration;
 
 use super::{ChangedItems, DeriveScope, ItemChange, targets};
+use crate::clock::FakeClock;
 use crate::query::Direction;
 use crate::schema::Schema;
 use crate::store::Store;
@@ -1379,9 +1382,17 @@ fn reading_schema() -> Schema {
         .kind("note", KindSchema::new())
 }
 
-/// A task in a new sprint, board, label and note, and those four.
-fn reading_store() -> (Store, ItemId, [ItemId; 4]) {
-    let mut store = Store::in_memory(reading_schema()).unwrap();
+/// The clock `reading_store` writes by: it stands still until a test moves it, so whether a write changed when an item
+/// was last written is the test's to say, never the machine's speed (two writes in one millisecond change nothing).
+fn reading_clock() -> Arc<FakeClock> {
+    Arc::new(FakeClock::at_millis(1_700_000_000_000))
+}
+
+/// A task in a new sprint, board, label and note, and those four, written at `clock`'s time.
+fn reading_store_at(clock: &Arc<FakeClock>) -> (Store, ItemId, [ItemId; 4]) {
+    let mut store = Store::in_memory(reading_schema())
+        .unwrap()
+        .with_clock(clock.clone());
     let others =
         ["sprint", "board", "label", "note"].map(|kind| store.put(Change::create(kind)).unwrap());
     let task = store
@@ -1395,6 +1406,11 @@ fn reading_store() -> (Store, ItemId, [ItemId; 4]) {
         )
         .unwrap();
     (store, task, others)
+}
+
+/// [`reading_store_at`] a clock of its own.
+fn reading_store() -> (Store, ItemId, [ItemId; 4]) {
+    reading_store_at(&reading_clock())
 }
 
 /// The items `change` derives again, written as a write writes it: what it was before, and the items it no longer
@@ -1419,19 +1435,29 @@ fn targets_of(store: &mut Store, change: Change) -> BTreeSet<ItemId> {
 
 #[test]
 fn a_write_derives_again_only_the_neighbors_that_read_what_it_changed() {
-    let (mut store, task, [sprint, board, _label, _note]) = reading_store();
+    let clock = reading_clock();
+    let (mut store, task, [sprint, board, _label, _note]) = reading_store_at(&clock);
+    let later = || clock.advance(Duration::from_millis(1));
     // The title: only the board, which reads when the task was last written, sees it. The sprint, which the task
     // still links to, isn't derived again as a target it lost would be
+    later();
     assert_eq!(
         targets_of(&mut store, Change::update(task).set("title", "U")),
         BTreeSet::from([task, board])
     );
+    // In the same millisecond, when it was last written doesn't change: the board doesn't see the title
+    assert_eq!(
+        targets_of(&mut store, Change::update(task).set("title", "V")),
+        BTreeSet::from([task])
+    );
     // The status: the sprint reads it too
+    later();
     assert_eq!(
         targets_of(&mut store, Change::update(task).set("status", "done")),
         BTreeSet::from([task, sprint, board])
     );
     // A field removed is a change of it
+    later();
     assert_eq!(
         targets_of(&mut store, Change::update(task).unset("status")),
         BTreeSet::from([task, sprint, board])
@@ -1489,8 +1515,10 @@ fn a_neighbor_the_index_doesnt_hold_is_never_derived() {
 
 #[test]
 fn what_an_item_changed_is_compared_field_by_field() {
-    let (mut store, task, [sprint, ..]) = reading_store();
+    let clock = reading_clock();
+    let (mut store, task, [sprint, ..]) = reading_store_at(&clock);
     let before = store.get(task).unwrap().unwrap();
+    clock.advance(Duration::from_millis(1));
     store
         .put(Change::update(task).set("title", "T").set("status", "done"))
         .unwrap();
