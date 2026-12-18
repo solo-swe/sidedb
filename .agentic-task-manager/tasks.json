@@ -3975,7 +3975,7 @@
       "description": "From SDB-IN-5 (atm's ATM-1108 spike). atm wants each sprint's counts (to do, in progress, done, skipped) in the index: as cheap to read as a field, as cheap to keep as a write, and right on every replica. Today a count derived over `neighbors` re-derives over all of them on each write (175 ms under a sprint of 2,000), and counters the application keeps drift when two replicas change the same item apart.\n\nWrite the ADR (`docs/adr/ADR-007-...md`, extending ADR-005) with the maintainer, deciding:\n- **The declaration:** an aggregate on the target kind, `Aggregate::count(link, kind)` with a CEL `when` over the linking item, and `Aggregate::sum(link, kind, expression)`; in the schema's JSON too (ADR-004).\n- **How it is kept:** on each write and each import, a linking item's contribution before and after is compared and the difference applied, with no other neighbor loaded.\n- **Never synced as increments:** each replica computes it from its own merged items, so a change two replicas made apart counts once.\n- **Rebuilt from scratch** when its expression or the schema version changes, and checked against a rebuild in tests.\n- **Read and queried like a derived field:** `Store::derived`, indexed, `Query::eq(\"open\", 0)`.\n- How it fits SDB-43's narrower re-derivation (a write to a task needn't re-derive its sprint for an aggregate).\n\nThe ADR follows the existing ones' template; the design and the derived-data guide are updated in the same change.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [],
       "files": [
         "docs/design.md",
@@ -3983,7 +3983,7 @@
         "docs/adr/ADR-008-aggregates-over-linking-items.md"
       ],
       "created_at": "2026-12-17T20:11:33Z",
-      "updated_at": "2026-12-18T08:35:53Z",
+      "updated_at": "2026-12-18T08:36:03Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "with": "user",
@@ -4003,7 +4003,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "bb08c78746ddba908f2c08a44bc63248452ef8ff",
+      "code_reviews": [
+        {
+          "id": "01a2884b-43f7-752e-9a34-cb8228c157ea",
+          "ref": "CR-46"
+        }
+      ],
+      "review_requested_at": "2026-12-18T08:36:03Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-18T08:36:03Z",
+          "kind": "review",
+          "text": "CR-46: ADR-008: aggregates over the items linking to an item",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     },
     {
       "id": "01a285a1-a608-751a-bdd8-f36ddf1009e7",

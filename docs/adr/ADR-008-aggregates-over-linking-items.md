@@ -87,6 +87,82 @@ changes only the parts of the item written, and the total follows from the parts
    its sprint's totals in SQL; the sprint is derived again only if one of its own derived fields reads what the write
    changed, never for an aggregate. A sprint that holds aggregates and nothing else is never loaded by a task's write.
 
+### How it is built
+
+Today, in `store::derive::refresh`, a task's status change derives the task, then finds the sprint among its neighbors
+(the sprint's expressions read `status`), and derives the sprint: it loads each of the sprint's 2,000 neighbors' Loro
+documents from SQLite, decodes each, reads it at the schema's version into an `Item`, and runs the CEL filter over the
+2,000 of them. The cost is in the documents: decoding and reading one is about 10 µs.
+
+With aggregates, the same write runs this, in its transaction:
+
+1. **The task is derived, as today** (it's the item written). Its kind contributes to aggregates, so its part
+   expressions run too, over the `Item` already read: one CEL evaluation each, a few microseconds.
+2. **Its parts are replaced:** the targets it had parts for are read from `aggregate_parts` (by item), its rows deleted,
+   and its new parts inserted, for the targets its links name now. A handful of rows.
+3. **The totals of the targets whose parts changed are summed again,** in SQL, from an index on
+   `aggregate_parts (target, aggregate, item, value)`: `SELECT count(*), sum(value) ... WHERE target = ? AND aggregate = ?`.
+   SQLite reads the index's entries, one per part, without loading a document or building a Rust value per row.
+4. **Each total is written into `field_index`,** as a derived field's value, one row per target and aggregate.
+
+The sprint is never read, nor are its other tasks. A rebuild runs step 1 and 2 for every item, then one
+`GROUP BY target, aggregate` over the table for every total at once.
+
+The parts table also makes a constant-cost total possible later: the part a write replaces is read from the table, so
+the difference applied (`total += new - old`) is exact, unlike a difference computed from a document's earlier state
+(*Set aside*). It is left out at first, for the float order and because step 3 is cheap; SDB-51's benchmark decides.
+
+### What it costs
+
+Measured today on Linux (`cargo bench --bench index`, a sprint of 2,000 tasks, this machine, shared):
+
+| A task's status change, in a sprint of 2,000 | Today |
+|---|---|
+| The sprint derives nothing | 0.86 ms |
+| The sprint counts its done tasks over `neighbors` | 21 ms |
+
+The first line is the floor: the task's own write, its index rows and its own derivation, which aggregates keep. What
+aggregates add to it is steps 1 to 4: a part expression, a few row writes, and an indexed sum over the sprint's 2,000
+parts. That sum hasn't been measured yet; SQLite sums index entries in well under a microsecond each, so it should be
+tens to a few hundred microseconds. **Expected: about 1 ms a status change, from 21 ms here, about 20 times less; in
+atm's spike's setup, from 175 ms to a few.** SDB-51 adds the case to the benchmark, with a target of 1.5 ms, and the
+ADR is corrected if it misses.
+
+How each cost grows:
+- **A write, today:** with the number of the target's linking items, in documents loaded (O(n) decodes).
+- **A write, with aggregates:** with the number of its targets' parts, in index entries summed (O(n), each far
+  cheaper than a decode), and constant with the difference applied, if it's added.
+- **A read:** the same as a derived field, one row of `field_index`, in both.
+- **Storage:** one row per linking item, target and aggregate: atm's 2,000 tasks with four counts each are 8,000 rows,
+  a few hundred KiB.
+- **A rebuild:** each item's parts as it's derived, then one grouped sum for every total.
+
+### Which aggregates, and adding one
+
+An aggregate has two halves: **a part**, from each linking item, and **a combination** of the parts into the total.
+
+- **The part is the application's, in CEL:** `when` and `value` are any expression over the linking item, so what is
+  counted or summed is the application's choice entirely.
+- **The combination is sidedb's, one of a fixed list,** each an SQL aggregate over the parts: `count` and `sum` first.
+  `min`, `max` and `avg` are the same table with SQLite's `min`, `max` and `avg`: adding one is a variant of the
+  `Aggregate` enum, its name in the schema's JSON, and its SQL function, with nothing else changed. A combination is
+  added when an application needs it, not before.
+- **Why these:** a count and a sum are what the use case asks (a sprint's tasks by status, its points), and they are
+  the two from which the others common in dashboards (an average, a share done) are computed.
+
+**Why not a combination written in CEL by the application or a `sidedb` user:**
+- CEL has no fold: it can count and filter a list, but not sum one or carry a value through it (the derived data
+  guide's *What isn't there*). A combination in CEL would need a function sidedb adds.
+- Such a combination would be evaluated over every part at every write: all 2,000 parts read into CEL values and
+  run through the expression, within the evaluation budget of 100,000 steps, which caps how many parts it can take.
+  That is the cost of today's derived field again, less the decoding.
+- An arbitrary combination isn't independent of order, as a sum is: every replica would have to read the parts in
+  one fixed order to agree.
+
+Each is solvable (a `fold` function, the parts read in the item IDs' order), so a CEL combination, reading `parts` in
+a fixed order, is a possible later addition, at the cost of a derived field over the parts. This ADR doesn't add it:
+no use case needs it yet, and the fixed list covers the ones known.
+
 ### Set aside
 
 - **Applying each write's difference to a stored total** (the inbox item's wording: the part before and after
@@ -103,11 +179,10 @@ changes only the parts of the item written, and the total follows from the parts
 ## Consequences
 
 - atm reads a sprint's counts as fields, filters sprints by them, and a status change under a sprint of 2,000 tasks
-  costs the task's own derivation plus a few indexed sums. SDB-51 builds it, with a benchmark of that write (target:
-  under 1 ms, from 175) and tests that check every aggregate against a rebuild after random writes and merges, as the
-  merge's property tests do.
-- `count` and `sum` only. `min` and `max` are the same parts with SQL's `min` and `max`, a later addition with no
-  change to this design; an average is a sum and a count.
+  costs the task's own derivation plus an indexed sum (*What it costs*). SDB-51 builds it, with that case in the
+  benchmark (target: 1.5 ms) and tests that check every aggregate against a rebuild after random writes and merges, as
+  the merge's property tests do.
+- `count` and `sum` first; `min`, `max` and `avg` are each a variant and an SQL function away (*Which aggregates*).
 - The index gains a table, `aggregate_parts (target, aggregate, item, value)`, and its format goes up: every index is
   rebuilt once. The documents, and so the stored data, don't change.
 - The schema gains `aggregates` on a kind, in Rust (`KindSchema::aggregate`, `Aggregate`), in its JSON, and in a
