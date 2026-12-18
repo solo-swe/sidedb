@@ -91,11 +91,38 @@
       },
       {
         "id": "0.2",
-        "state": "active",
+        "state": "closed",
         "goal": "sidedb 0.2: what atm's spike asked for (a fast sync on Windows, cheaper derivation, event groups, undo and aggregates), and git never opens a window or waits on a prompt",
         "release": "0.2",
         "due": "2026-12-18",
-        "start": "2026-12-17T20:14:24Z"
+        "start": "2026-12-17T20:14:24Z",
+        "end": "2026-12-18T10:16:13Z",
+        "report": {
+          "done": [
+            "01a2832a-038b-7776-a9c3-ee47c2a28772",
+            "01a2832f-c54e-7306-97fb-49e2d9a25dfb",
+            "01a28592-6a23-7671-9cd8-30a1739dd96c",
+            "01a28592-6a23-7671-9cd8-30a27eba34c6",
+            "01a28592-6a23-7671-9cd8-30a3c325bb51",
+            "01a28592-6a23-7671-9cd8-30a4278667b8",
+            "01a28596-af8d-74ee-92fa-a3db3a145eec",
+            "01a285a0-d362-711a-9c7d-38166dd90dcd",
+            "01a285a1-a608-751a-bdd8-f36a1685c957",
+            "01a285a1-a608-751a-bdd8-f36cfeabb603",
+            "01a285a1-a608-751a-bdd8-f36ddf1009e7",
+            "01a285b5-e578-71f0-b283-8a149ad4182a",
+            "01a28697-91d2-73ee-b4b3-ca4224e11967",
+            "01a28884-47e2-75d9-8431-92e0978d50b9",
+            "01a2888d-b6da-75a1-8241-cb9348ca6eee"
+          ],
+          "carried": [],
+          "added": [
+            "01a285b5-e578-71f0-b283-8a149ad4182a",
+            "01a28697-91d2-73ee-b4b3-ca4224e11967",
+            "01a28884-47e2-75d9-8431-92e0978d50b9",
+            "01a2888d-b6da-75a1-8241-cb9348ca6eee"
+          ]
+        }
       }
     ],
     "workflow": {
@@ -4542,7 +4569,7 @@
       "description": "Release sidedb and sidedb-cli 0.2.0 as [RELEASING.md](RELEASING.md) says.\n\n## Steps\n1. Bump `[workspace.package]` in `Cargo.toml` and the `sidedb` dependency in `crates/sidedb-cli/Cargo.toml` to 0.2.0. `CHANGELOG.md`'s *Unreleased* section becomes *0.2.0* with today's date, and names every break, in the API and in data (design §4.3).\n2. `cargo make check` and `cargo publish --workspace --dry-run`. Commit.\n3. Push `main`, on the maintainer's approval (check first that no commit mentions an AI session). Wait for CI on Linux, macOS and Windows.\n4. Tag `v0.2.0` on `main` and push the tag, on the maintainer's approval.\n5. The maintainer approves the `release` deployment in GitHub. Never approved by an agent.\n6. Check both crates are on crates.io at 0.2.0.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [],
       "files": [
         "Cargo.toml",
@@ -4551,7 +4578,7 @@
         "Cargo.lock"
       ],
       "created_at": "2026-12-18T09:48:38Z",
-      "updated_at": "2026-12-18T09:50:39Z",
+      "updated_at": "2026-12-18T10:15:56Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -4569,7 +4596,47 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "commit": "941741aa554873a828191156012e93c62a3f545d"
+      "commit": "eb3034cff8f2f76b84f087cb7b4768fc9ecac481",
+      "code_reviews": [
+        {
+          "id": "01a288a5-1fc3-7064-827e-ae2a5688fc1e",
+          "ref": "CR-50"
+        }
+      ],
+      "review_requested_at": "2026-12-18T10:14:12Z",
+      "notes": [
+        {
+          "at": "2026-12-18T10:14:12Z",
+          "kind": "review",
+          "text": "CR-50: Release 0.2 on crates.io",
+          "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-18T10:15:44Z",
+          "kind": "note",
+          "text": "Approved: in CR-50 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-18T10:15:56Z",
+          "kind": "outcome",
+          "text": "sidedb and sidedb-cli 0.2.0 published to crates.io by the release workflow (run 50272436515) from tag v0.2.0, on CI-green eb3034c. CR-50 approved.",
+          "by": "claude:dfa9ff76"
+        }
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-18T10:14:12Z",
+          "to": "2026-12-18T10:15:44Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-18T10:15:56Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     }
   ]
 }
