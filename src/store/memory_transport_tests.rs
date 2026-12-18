@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use loro::LoroDoc;
 
-use crate::sync::RemoteItem;
-use crate::{ItemId, ReplicaId, ReplicaRecord, Transport, TransportError, Version};
+use crate::sync::{RemoteItem, ReplicaRecord, Transport, Version};
+use crate::{ItemId, ReplicaId, TransportError};
 
 /// A transport in memory, counting what it's asked for
 #[derive(Default)]

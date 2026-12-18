@@ -14,13 +14,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use loro::{ExportMode, LoroDoc};
-use sidedb::api::{
-    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
-    SyncOptions,
-};
 use sidedb::{
     Change, Error, FieldType, Item, ItemId, Kind, KindSchema, Lens, Query, Scalar, SchemaChange,
     Settings, SyncMode,
+};
+use sidedb::{
+    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
+    SyncOptions,
 };
 
 const NAME: &str = "fixture";

@@ -40,8 +40,8 @@ pub enum Error {
         op: usize,
         reason: String,
     },
-    /// An expression of a kind's (ADR-005), for its derived field or event `name`, that `sidedb setschema` or an
-    /// application's schema refuses, as `reason` says: it doesn't compile, it's past a limit, or it reads a name that
+    /// An expression of a kind's (ADR-005), for its derived field or event `name`, that a schema update
+    /// ([`Schema::update`](crate::Schema::update), `sidedb schema update`) refuses, as `reason` says: it doesn't compile, it's past a limit, or it reads a name that
     /// is neither `item`, `neighbors` nor CEL's.
     #[error("kind {kind}, {name}: the expression is refused: {reason}")]
     ExpressionRefused {
@@ -54,15 +54,9 @@ pub enum Error {
     #[error("not a schema: {0}")]
     MalformedSchema(String),
     /// A change in JSON ([`Change::from_json`](crate::Change::from_json)) that isn't one; `line` is its line in what
-    /// [`Items::import`](crate::api::Items::import) read, from 1.
+    /// [`Items::import`](crate::Items::import) read, from 1.
     #[error("not a change{}: {reason}", line.map(|n| format!(" at line {n}")).unwrap_or_default())]
     MalformedChange { line: Option<usize>, reason: String },
-    /// An application's schema whose versions don't lead from the database's (ADR-004): a schema changes by a
-    /// [`Lens`](crate::Lens) from the one the database has, never by declaring other kinds.
-    #[error(
-        "the schema's first version {version} isn't the database's: change the schema with a lens from the one it has"
-    )]
-    SchemaNotInChain { version: crate::VersionId },
     /// A schema change naming a parent version the database doesn't have.
     #[error("the database has no schema version {0}")]
     UnknownSchemaVersion(crate::VersionId),
@@ -108,15 +102,16 @@ pub enum Error {
         "the store was written with Loro {found}, later than this sidedb's {supported}: it's read, never written; upgrade sidedb to write to it"
     )]
     NewerLoro { found: String, supported: String },
-    /// A write to a store opened with [`Store::open_read_only`](crate::Store::open_read_only).
+    /// A write or a sync of a database read as it was ([`Database::at`](crate::Database::at)).
     #[error("the store was opened read-only")]
     ReadOnly,
-    /// [`Store::open_read_only`](crate::Store::open_read_only) of a file in an earlier format, which it can't migrate.
+    /// A database whose file is in an earlier format, read without opening it ([`Repository::databases`](
+    /// crate::Repository::databases)): reading can't migrate it.
     #[error(
-        "the store's file is in format {found}, earlier than this sidedb's {current}: open it with Store::open once to upgrade it"
+        "the store's file is in format {found}, earlier than this sidedb's {current}: open the database once to upgrade it"
     )]
     OlderStoreFormat { found: i64, current: i64 },
-    /// A [`SyncPolicy`](crate::SyncPolicy) [`Store::sync_through`](crate::Store::sync_through) refused, and why.
+    /// A [`SyncPolicy`](crate::SyncPolicy) [`Database::update`](crate::Database::update) refused, and why.
     #[error("invalid sync policy: {0}")]
     InvalidPolicy(String),
     /// No database of that name in the repository: no application opened one by it there.

@@ -9,11 +9,11 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use sidedb::api::{
-    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
-};
 use sidedb::{
     Change, Error, FieldType, ItemId, Kind, KindSchema, SchemaChange, Settings, SyncMode,
+};
+use sidedb::{
+    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
 };
 
 const WRITER_ENV: &str = "SIDEDB_CRASH_WRITER";

@@ -3430,7 +3430,7 @@
       "description": "An application (a GUI, a service, a background server such as atm's dashboard) calls sidedb, which starts git. On Windows, a git started from a process with no console opens a console window for each git process, unless it is started with the `CREATE_NO_WINDOW` creation flag. A sync must also never wait on a prompt: `GIT_TERMINAL_PROMPT=0` covers git's own credential prompt, but not ssh asking for a host key or a passphrase (ssh reads the terminal directly), nor a credential helper's own dialog.\n\n## Change, in `GitCommandLine::run` (`src/sync/git/command_line.rs`), the one place sidedb starts git\n- On Windows, start git with `CREATE_NO_WINDOW` (`std::os::windows::process::CommandExt::creation_flags`).\n- Find every way git can still prompt during a sync (ssh host key and passphrase, Git Credential Manager's dialog, an askpass program) and decide, for each, how sidedb keeps it from waiting, without overriding a setting the user made (`core.sshCommand`, `GIT_SSH_COMMAND`). Record the decision in the design's §5.\n\n## Tests\n- Integration, on Linux and in the Windows VM: a sync from a process with no console opens no window and never waits; a remote that would ask for credentials fails with the transport's error.\n- Check by hand on the Windows VM, from a windowless parent, that no console window flashes.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [],
       "files": [
         "src/sync/git/command_line.rs",
@@ -3438,7 +3438,7 @@
         "tests/git_transport.rs"
       ],
       "created_at": "2026-12-17T19:54:54Z",
-      "updated_at": "2026-12-17T20:53:10Z",
+      "updated_at": "2026-12-18T03:53:58Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 45,
@@ -3463,15 +3463,39 @@
         }
       ],
       "review_requested_at": "2026-12-17T20:53:10Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-17T20:53:10Z",
           "kind": "review",
           "text": "CR-33: git never waits on anyone: no console window, no prompt, ssh in batch mode",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-18T03:53:46Z",
+          "kind": "note",
+          "text": "Approved: in CR-33 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-18T03:53:58Z",
+          "kind": "outcome",
+          "text": "Approved in CR-33: git starts with no console window on Windows and never waits on a prompt (ssh in batch mode).",
+          "by": "claude:dfa9ff76"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-17T20:53:10Z",
+          "to": "2026-12-18T03:53:46Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-18T03:53:58Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a28596-af8d-74ee-92fa-a3db3a145eec",
@@ -3873,7 +3897,7 @@
         "AGENTS.md"
       ],
       "created_at": "2026-12-18T00:40:09Z",
-      "updated_at": "2026-12-18T03:07:26Z",
+      "updated_at": "2026-12-18T03:29:13Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -3891,7 +3915,7 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "commit": "4788cf834767fd9d836f27f2e70ce9937dd188c7",
+      "commit": "eb45e4adbd6cd297f1acf623b94095d45b7fc88b",
       "code_reviews": [
         {
           "id": "01a28698-b9f0-7250-9f6e-af5aed71b321",

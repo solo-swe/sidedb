@@ -103,7 +103,7 @@ impl Change {
         Self::with_target(ChangeTarget::Update(id))
     }
 
-    /// A change whose item [`Items::create`](crate::api::Items::create) or [`Items::update`](crate::api::Items::update)
+    /// A change whose item [`Items::create`](crate::Items::create) or [`Items::update`](crate::Items::update)
     /// gives.
     #[must_use]
     pub fn new() -> Self {

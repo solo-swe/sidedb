@@ -6,10 +6,13 @@ use loro::LoroDoc;
 
 use super::PUSH_ATTEMPTS;
 use crate::clock::FakeClock;
+use crate::schema::Schema;
+use crate::store::Store;
 use crate::store::memory_transport_tests::MemoryTransport;
+use crate::sync::{SyncLimits, Version};
 use crate::{
-    Change, Error, FieldType, ItemId, KindSchema, Refusal, RefusedItem, ReplicaId, Scalar, Schema,
-    Store, SyncLimits, TransportError, Value, Version,
+    Change, Error, FieldType, ItemId, KindSchema, Refusal, RefusedItem, ReplicaId, Scalar,
+    TransportError, Value,
 };
 
 fn schema() -> Schema {

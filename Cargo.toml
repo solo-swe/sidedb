@@ -12,6 +12,8 @@ repository = "https://github.com/solo-swe/sidedb"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+# cargo-fuzz builds with `--cfg fuzzing`: the library then shows the fuzzer its engine (`sidedb::fuzzing`)
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }

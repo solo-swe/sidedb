@@ -1,6 +1,7 @@
 use super::*;
-use crate::api::{Database, Items};
-use crate::{Change, FieldType, Kind, KindSchema, Lens, Query, Scalar, SyncSchedule, Value};
+use crate::{
+    Change, Database, FieldType, Items, Kind, KindSchema, Lens, Query, Scalar, SyncSchedule, Value,
+};
 
 fn tasks() -> SchemaChange {
     SchemaChange::first().kind(

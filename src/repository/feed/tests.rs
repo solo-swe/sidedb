@@ -2,9 +2,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{ChangesQuery, Update};
-use crate::api::{Database, InMemoryRepository, Items, Repository, SyncOptions};
 use crate::clock::{Clock, FakeClock};
-use crate::{Change, ChangeSource, FieldType, ItemId, Kind, KindSchema, SchemaChange};
+use crate::{
+    Change, ChangeSource, Database, FieldType, InMemoryRepository, ItemId, Items, Kind, KindSchema,
+    Repository, SchemaChange, SyncOptions,
+};
 
 fn schema() -> SchemaChange {
     SchemaChange::first()

@@ -104,8 +104,6 @@ fn each_lens_is_a_version_after_the_last() {
     assert_eq!(first().lens(lens.clone()).version(), next.version());
     // An empty lens is still a version
     assert_ne!(first().lens(Lens::new()).version(), first().version());
-    assert!(next.knows(&entries[0].0) && next.knows(&entries[1].0));
-    assert!(!first().knows(&entries[1].0));
 }
 
 #[test]

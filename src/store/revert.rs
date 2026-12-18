@@ -8,16 +8,18 @@ use rusqlite::Transaction;
 
 use super::{Committer, db, derive, put_in, sync};
 use crate::change::{ChangeTarget, FieldOp};
+use crate::schema::Schema;
+use crate::sync::PastState;
 use crate::{
-    Change, CommitId, Error, FieldType, Item, ItemId, KindSchema, PastState, RefusedItem, Result,
-    Scalar, Schema, Value,
+    Change, CommitId, Error, FieldType, Item, ItemId, KindSchema, RefusedItem, Result, Scalar,
+    Value,
 };
 
 /// The largest product of two lists' lengths, after their common start and end, that a revert diffs entry by entry;
 /// past it the middle is replaced whole, which still ends at the past list.
 const LIST_DIFF_CELLS: usize = 1 << 20;
 
-/// What [`Store::revert_to`](crate::Store::revert_to) or [`Store::revert_item`](crate::Store::revert_item) did, each list
+/// What [`Database::revert`](crate::Database::revert) or [`Items::revert`](crate::Items::revert) did, each list
 /// in ID order.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]

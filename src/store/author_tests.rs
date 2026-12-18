@@ -323,33 +323,6 @@ fn each_commit_names_what_it_changed() {
 }
 
 #[test]
-fn the_export_writes_a_name_without_an_email_and_an_item_that_records_none() {
-    let (mut store, _) = store_by(Some(bob()));
-    let id = create(&mut store, "a");
-    let old = ItemId::generate();
-    store
-        .merge(old, &unstamped_document(old, "old", None))
-        .unwrap()
-        .unwrap();
-    let mut out = Vec::new();
-    store.export_items(&[id, old], &mut out).unwrap();
-    let out = String::from_utf8(out).unwrap();
-    let bob = r#"{"name":"Bob","email":null}"#;
-    assert!(
-        out.contains(&format!(
-            "\"created_by\":{bob},\"created_at\":{T},\"last_updated_by\":{bob},\"last_updated_at\":{T},"
-        )),
-        "{out}"
-    );
-    assert!(
-        out.contains(
-            "\"created_by\":null,\"created_at\":null,\"last_updated_by\":null,\"last_updated_at\":null,"
-        ),
-        "{out}"
-    );
-}
-
-#[test]
 fn only_the_items_own_containers_name_what_a_commit_changed() {
     // A document no store wrote: a child container, and a root named as the fields' but a list
     let doc = LoroDoc::new();

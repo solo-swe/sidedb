@@ -19,21 +19,22 @@ sidedb is a data store for **items**, in a Rust crate of its own:
 - **Items:** each has an ID, a kind, key/value fields and links to other items.
 - **History and merging:** each item is a Loro document, so its history is kept and two replicas' changes merge.
 - **Querying:** a local index answers lists, filters, link lookups and full-text search without loading every item.
-- **Derived data:** the application's own rules compute it after every change and every merge, never stored in the
+- **Derived data:** the schema's expressions compute it after every change and every merge, never stored in the
   documents.
-- **Sync:** push, pull and merge through a transport. A git ref is the first transport, so a repository's data
-  travels with it without ever being in its working tree. A folder is the second, for tests and for replicas sharing
-  a disk.
+- **Sync:** push, pull and merge, scheduled by sidedb. A database syncs through a git ref, so a repository's data
+  travels with it without ever being in its working tree. Unit tests sync replicas in memory.
 
 ```mermaid
 flowchart TB
-  App["an application (atm, …)<br/>its kinds, rules and hooks"] --> S
+  App["an application (atm, …)<br/>its schema"] --> R
+  Cmd["the sidedb command"] --> R
   subgraph crate["sidedb"]
-    S[Store API: get, put, query, links_of, search, history] --> D[(items: one Loro document each)]
+    R["Repository: GitRepository, InMemoryRepository"] --> S["Database: items, schema, events, changes"]
+    S --> D[(items: one Loro document each)]
     S --> I[(local index: fields, links, text, derived)]
     S --> Y[sync: push, pull, merge]
-    Y --> T1[transport: git ref]
-    Y --> T2[transport: folder]
+    Y --> T1[git ref]
+    Y --> T2[in memory, for unit tests]
   end
   T1 -- "git push / fetch, a ref outside refs/heads/" --> O[(remote)]
 ```
@@ -47,7 +48,7 @@ What it gives an application:
 
 What it costs:
 - **Loro at its core** (MIT), whose binary encoding has no stated compatibility promise across 1.x (§4.3).
-- **The data isn't readable with plain git tools:** sidedb reads it, and exports it as JSON (§4.4).
+- **The data isn't readable with plain git tools:** sidedb reads it, and prints it as JSON (§4.4).
 
 ## 2. The data model
 
@@ -55,25 +56,26 @@ What it costs:
 
 | Part | What | In the Loro document as |
 |---|---|---|
-| `id` | a UUID v7: unique without coordination, ordered by creation | the document's identity (its file name in the transport) |
+| `id` | a UUID v7: unique without coordination, ordered by creation | the document's identity (its file name in the git ref) |
 | `kind` | the application's name for what it is (atm: `task`, `review`, `comment`) | a field set once at creation, never changed |
 | `fields` | key → value | a map, one entry per field |
 | `links` | typed edges to other items: `(rel, target, attributes)` | a map of link ID → link, so two replicas adding links both keep theirs |
 | history | who changed what, when | Loro's changes: peer, Lamport clock, dependencies, timestamp, message |
 | created, last updated | who wrote the item first and last, and when (SDB-39) | `created` and `updated` in the `item` map: `{at, name, email}` |
 
-**Who wrote it, and when** (SDB-39). A store writes as an **author**, a name and maybe an email:
-`Store::with_author`, or the clone's git `user.name` and `user.email` for `Store::open_in_repository` (with
-`git config sidedb.<name>.author name-only`, the name alone). Every write records it with the store clock's time in
+**Who wrote it, and when** (SDB-39). A database writes as an **author**, a name and maybe an email:
+`Database::with_author`, `RepositoryOptions::author` (`--author`), or the clone's git `user.name` and `user.email` for
+a `GitRepository`. A database whose author mode is name-only (`AuthorMode::NameOnly` in its `Settings`,
+`sidedb db update --author-mode name-only`) records the name alone. Every write records it with the clock's time in
 UTC milliseconds, twice:
 - in the item: `created` is set once, by the write that creates it, and `updated` by every write. They are map
   values, so a merge keeps one of two concurrent writes' `updated`, the same on every replica, and a trim (§4.2) keeps
   both, being state. `Item::created_by`, `created_at`, `last_updated_by` and `last_updated_at` read them; an item
   written before SDB-39 reads none until its next write;
 - in the commit: its message starts with a line `sidedb:by {"at":…,"email":…,"name":…}`, the application's message
-  after it. `Store::history` reads each commit's author and time from it, and what it changed, by diffing the
-  commit's document against its parents' (`Commit::changed`: the fields, named at the store's version, `links` and
-  `deleted`; none once a trim dropped the state before it). `sidedb history <ID>` prints them.
+  after it. `Items::history` reads each commit's author and time from it, and what it changed, by diffing the
+  commit's document against its parents' (`Commit::changed`: the fields, named at the database's schema version,
+  `links` and `deleted`; none once a trim dropped the state before it). `sidedb item history <ID>` prints them.
 
 Writes of one millisecond with one message may fold into one commit, as Loro folds them (before, it was one second).
 
@@ -93,16 +95,15 @@ from the index, so the single import one document per kind would give isn't need
 ### 2.2 IDs and keys
 
 The item ID is sidedb's. A human key (atm's `ATM-12`) is the application's: a field, with its uniqueness the
-application's rule, kept by its derived-data hook (§2.5) when a merge brings a clash.
+application's rule, which it keeps when a merge brings a clash.
 
 ### 2.3 Kinds and schemas
 
-The application registers each kind:
+The schema declares each kind (`KindSchema`):
 - its fields, each with a type (§2.1) and whether it's indexed or searched;
 - its link relations, and what a link may point to;
 - its derived fields and events, as expressions sidedb evaluates (§2.5, ADR-005);
-- its rules: validation before a write, and the application's derived-data hook (§2.5), for what an expression can't
-  say.
+- its rules settling concurrent writes to a scalar field (`KindSchema::resolve`, §3.3), expressions too.
 
 sidedb validates writes against the schema. An unknown field from a newer version is kept and carried through, never
 dropped, so an older application doesn't erase a newer one's data.
@@ -120,11 +121,7 @@ older. It holds:
 - full-text search over the searched fields;
 - the derived data (§2.5);
 - each document's version, so a sync updates only what changed;
-- for each item, the version of the document its rows were read from (index format 5, SDB-26). A sync with no
-  application open (`sidedb sync`, §4.4) merges documents and leaves the index alone, having neither the
-  application's hook nor, perhaps, its version; it marks the file. The application's store, when it next opens, syncs
-  or looks for changes, finds the mark, indexes again and derives again each item whose document's version isn't the
-  one its rows record, and clears it: a comparison of two columns, no rebuild;
+- for each item, the version of the document its rows were read from (index format 5, SDB-26);
 - who created each item and who last updated it, and when (index format 6, SDB-39, §2.1), for
   `Query::created_by`, `last_updated_by`, `created_between` and `last_updated_between`, and to order by either time
   (`Query::order`; items that record no time come last).
@@ -139,21 +136,21 @@ FTS5's `snippet()` and `highlight()`: an application that wants them builds them
 
 ### 2.5 Derived data
 
-The application's hook runs after every local write and after every merge, for each item that changed and the items
-linked to it. It writes into the index, never into the documents, because derived data is a function of the data and
-must never conflict. There are three levels:
+sidedb derives after every local write and after every merge, for each item that changed and the items linked to it,
+by the schema's expressions (ADR-005). It writes into the index, never into the documents, because derived data is a
+function of the data and must never conflict. There are three levels:
 
 1. **An item's derived fields** (atm: a task's ready or blocked, from its dependencies' statuses through links; a
    review's open comments).
 2. **Events,** one row each in the index's `events` table: `(time, item, kind, actor, subject, group)`, the facts
-   timelines and statistics are built from (atm: a task created, started, done; a review opened, decided). The hook
-   emits them from what changed, or the schema's event rules derive them (ADR-005). `subject` is the text a timeline
+   timelines and statistics are built from (atm: a task created, started, done; a review opened, decided). The
+   schema's event rules derive them (`KindSchema::event`, `EventRule`). `subject` is the text a timeline
    shows (the item's title); `group` is what they are counted and filtered by (atm: the task's sprint), a name taken
    from analytics tools (Segment's and Amplitude's group; Activity Streams and xAPI call it context). Before 0.2,
    `subject` was `what`, and atm put the sprint there, then read every event of a kind to group them itself (SDB-47).
 3. **Aggregates over many items,** kept up to date as events arrive, or queried from the events table with its
    indexes (by time, item, actor, kind, group) (atm: throughput, cycle times, burndown, the project and agent
-   timelines). `Store::event_counts` counts the events a query matches in time buckets; `event_counts_by_group`
+   timelines). `Events::count` counts the events a query matches in time buckets; with `EventQuery::by_group` it
    counts every group's at once, so a sprint's counts and its burndown are one indexed query each. Measured on Linux
    (`cargo bench --bench index`, "events"), 10,000 tasks in ten sprints, 5,000 of them done: one sprint's done a day,
    84 µs; every sprint's at once, 1.1 ms; one sprint's read whole and grouped by the caller, as before, 1.7 ms.
@@ -161,43 +158,40 @@ must never conflict. There are three levels:
 **Events come from the data, not from Loro's history.** Loro's history is trimmed (§4.2), and an index is rebuilt
 from the documents whenever it's missing. A timeline read from the change log would lose its past at the first trim,
 and every replica would show a different past. So everything a timeline needs is kept in the items themselves (a
-status's time and actor, a list of notes), and the hook turns that into events. A rebuilt index has the same events on
-every replica.
+status's time and actor, a list of notes), and the schema's event rules turn that into events. A rebuilt index has the
+same events on every replica.
 
-Each aggregate is the application's, registered like a kind. sidedb gives the event table, the incremental hook, and
-a query over time windows and buckets.
+sidedb gives the event table, derivation after every change, and a query over time windows and buckets
+(`Events::list`, `Events::count`).
 
-A merge's hook also gets the merge's **concurrent writes** (§3.3), so the application can turn them into whatever its
-rules say: a value a rule picks, written as a normal change, or an entry for a person to resolve (atm's `conflicts`).
+A merge's **concurrent writes** (§3.3) are settled by the schema's rules (`KindSchema::resolve`), each choice written as
+a normal change; one no rule settles comes out of the changes feed (`Update::Clash`, §3.5) for a person to resolve
+(atm's `conflicts`).
 
 **As built (S6):**
-- The `Hook` is set on the `Schema`. `derive(item, neighbors)` runs in the write's or merge's transaction for each item
-  it changed and every item one link away, before or after: a link removed derives its former target again too.
-  Deeper chains are the application's to express through what each item holds.
-- What deriving costs follows what derives (SDB-43). An item one link away is derived again only when something derives
-  for its kind: the hook, unless its `derives(kind)` says no, or the kind's expressions. Its own neighbors are read
-  only when the hook derives for its kind or an expression names `neighbors`; and only the items written or merged
-  have their neighbors derived again, never a former target's. So a task linked to a sprint of thousands, whose kind
-  derives nothing, costs a write as much as an unlinked one.
-- Derived fields a kind declares (`KindSchema::derived`) go into the index's field table, so `query` filters on them,
-  and `Store::derived` reads them back as the index holds them (a bool as 0 or 1).
-- Events are replaced whole for each item it derives again. `Store::events` and `Store::event_counts` (fixed-width
-  buckets) read them.
-- `resolve(concurrent_writes)` returns changes the sync writes before it pushes.
-- The hook's `version()` is part of the index's signature: new rules rebuild the index, deriving every item again.
+- Deriving runs in the write's or merge's transaction for each item it changed and every item one link away, before
+  or after: a link removed derives its former target again too. Deeper chains are the application's to express
+  through what each item holds.
+- What deriving costs follows what derives (SDB-43). An item one link away is derived again only when its kind's
+  expressions derive something. Its own neighbors are read only when an expression names `neighbors`; and only the
+  items written or merged have their neighbors derived again, never a former target's. So a task linked to a sprint of
+  thousands, whose kind derives nothing, costs a write as much as an unlinked one.
+- Derived fields a kind declares (`KindSchema::derived`) go into the index's field table, so a `Query` filters on
+  them, and every `Item` carries them as the index holds them (`"derived"`, a bool as 0 or 1).
+- Events are replaced whole for each item derived again. `Events::list` and `Events::count` (fixed-width buckets) read
+  them.
 
 **Expressions in the schema (SDB-38, [ADR-005](adr/ADR-005-derived-fields-as-expressions-in-the-schema.md)):**
-- A kind's derived fields and events may be [CEL](https://cel.dev) expressions the schema holds
-  (`KindSchema::derived_as`, `KindSchema::event` with an `EventRule`; in a lens, `derive` with an `expression`,
-  `add_event`, `drop_event`). sidedb evaluates them itself, at the same points the hook runs, for the same items, so
-  every program that opens the database derives them, the `sidedb` command included.
+- A kind's derived fields and events are [CEL](https://cel.dev) expressions the schema holds (`KindSchema::derived`,
+  `KindSchema::event` with an `EventRule`; in a lens, `derive`, `add_event`, `drop_event`). sidedb evaluates them
+  itself, after every write and merge, for the items above, so every program that opens the database derives them,
+  the `sidedb` command included.
 - An expression reads `item` (`id`, `kind`, `deleted`, `fields` by the version's names: a text as a string, a list as
   a list, a counter as a double) and `neighbors` (`edge {rel, from, to}` and `item`). A field holds the result when
   it's a boolean, a number or a string; an event is derived when `when` is true and `time` an integer.
-- Expressions and the hook combine: an expression's field takes the place of the hook's for that name; events are
-  both's.
-- `sidedb setschema`, `Store::set_schema` and an application's schema check every expression they set (§5). Every
-  store compiles them with the same limits, once per version, and holds each evaluation to an iteration budget.
+- `Schema::update` (`sidedb schema update`) and `Repository::create` with a first schema (`sidedb db create
+  --schema`) check every expression they set (§5). Every database compiles them with the same limits, once per
+  version, and holds each evaluation to an iteration budget.
 - The index's signature names the engine (`cel 0.16.1`) when the schema has expressions.
 - The derived data guide (`docs/SideDBDerivedDataGuide.md`) is the user's reference: every function, each with an
   example a unit test runs against the guide's sample.
@@ -210,28 +204,25 @@ rules say: a value a rule picks, written as a normal change, or an entry for a p
 An application changes its schema over time: it renames a field, adds one, drops one, turns one owner into a list of
 them. Replicas running the older application go on editing and syncing for weeks. Since
 [ADR-004](adr/ADR-004-the-schema-lives-in-the-database.md) (CR-25), the schema is data in the database, and sidedb
-translates items between its versions when it reads them, never rewriting them. (SDB-27 to SDB-30 built migrations by
-application code, `Hook::migrate`, with per-kind versions and a floor for older writers; ADR-004 replaced them, and
-git history has that design.)
+translates items between its versions when it reads them, never rewriting them.
 
 #### The chain of versions
 
 - **Where:** in the database's record (§3.6, `ItemId::DATABASE`), one field per version, `schema:<id>`, its value the
-  version's JSON. The record syncs like an item, through any transport, and a field only accumulates, so every
-  replica ends up with every version.
+  version's JSON. The record syncs like an item, and a field only accumulates, so every replica ends up with every
+  version.
 - **A version** is either the first kinds, `{"kinds": {...}}` (each kind's fields and types, links, what is indexed,
   searched and derived), or a lens after a parent, `{"parent": "<id>", "lens": [...]}`. Its id is 32 hex digits:
   two 64-bit FNV-1a hashes of its JSON. A version is at most 64 KiB.
-- **The application's schema** is the same chain in code: `Schema::new().kind(...)` is its first version, and each
-  `.lens(...)` one more. `Schema::stored()` takes the database's own: its head, the greatest id when concurrent
-  changes made several.
-- **Opening** (`store/versions.rs`, `settle`): an application's schema must start from the chain's first version
-  (`Error::SchemaNotInChain` otherwise); a lens that doesn't apply to its parent fails the open
-  (`Error::LensRefused`, naming the operation). The versions the chain lacks are added to the record with the store's
-  first write or sync, after the sync's pull, so a store that only reads writes nothing.
-- **Adding one without the application:** `Store::set_schema(&SchemaChange)`, `Store::set_schema_in_repository`, and
-  `sidedb setschema <name> <file>` (`SchemaChange::from_json`). A lens without a parent follows the head
-  (`Error::SeveralSchemaHeads` when there are several); kinds given with a lens must be what it leads to
+- **The application's schema** is the same chain of `SchemaChange`s: `SchemaChange::first().kind(...)` is its first
+  version, and each `SchemaChange::new(lens)` one more, after its parent (`SchemaChange::parent`). An application
+  ensures them at each start with `Schema::update`, which adds nothing for a version the database keeps already, and
+  opens at its own with `Database::at_schema`. A database opened without a version reads and writes at its head, the
+  greatest id when concurrent changes made several.
+- **Adding one:** `Schema::update(&SchemaChange)`, `Repository::create` with a first schema, and
+  `sidedb schema update <file>` or `sidedb db create <name> --schema <file>` (`SchemaChange::from_json`). A lens that
+  doesn't apply to its parent is refused (`Error::LensRefused`, naming the operation); a lens without a parent follows
+  the head (`Error::SeveralSchemaHeads` when there are several); kinds given with a lens must be what it leads to
   (`Error::SchemaMismatch`).
 
 #### The lens
@@ -262,25 +253,26 @@ git history has that design.)
 #### Reading and writing
 
 - **Every item records the version it was last written at,** in its document's `schema` map, `version`: the writer's
-  version id. `Item::schema_version` and the export's `schema_version` read it; a value that isn't a version id reads
-  as none.
-- **Read** (`Schema::read`): the document's fields by physical key, translated to the reader's version: each field the
+  version id. `Item::schema_version` and the item's JSON's `schema_version` read it; a value that isn't a version id
+  reads as none.
+- **Read:** the document's fields by physical key, translated to the reader's version: each field the
   kind has at that version, by its key or along its lineage; a missing field its default, then a dropped field's
   backwards default; a key the version doesn't know passed through as it is (§2.3). An item of a kind the version
   doesn't have reads as the document holds it.
-- **Write** (`put`): the change is checked against the writer's version and applied to the physical keys.
-- **The index** is built by the store's version's names; the version is part of its signature, so a store opened at
-  another version rebuilds it.
+- **Write** (`Items::create`, `Items::update`): the change is checked against the writer's version and applied to the
+  physical keys.
+- **The index** is built by the database's version's names; the version is part of its signature, so a database
+  opened at another version rebuilds it.
 - **Concurrent writes** (§3.3) are reported by the reader's names; a converted field's older keys aren't reported
   again.
-- **A newer version's item:** `Store::watch` tells the application once when items were written at a version its
-  schema doesn't know (`Notice::NewerVersion`): it reads them, and may write them, by its own version.
+- **A newer version's item** reads, and may be written, at the reader's own version; its `schema_version` names the
+  version that wrote it.
 
 #### What a remote can send
 
 The chain comes from the remote with the record (§5). A version is left out and counted as unreadable when it doesn't
 parse (an operation a later sidedb added, say), when its name isn't its JSON's hash, or when its kinds can't be
-reached: its parent missing, or a lens on its path that doesn't apply. A store whose chain has any reads and never
+reached: its parent missing, or a lens on its path that doesn't apply. A database whose chain has any reads and never
 writes (`Error::NewerSchema`), and every version it keeps has its kinds, so neither the open nor a read can fail on
 the chain.
 
@@ -304,39 +296,36 @@ the chain.
   that recorded an integer version before ADR-004 (the fixture `versioned.loro`) reads as recording none, and a
   commit message's `sidedb:v<n>` line, which those builds wrote, is left out of `Commit::message`.
 
-#### Removed with ADR-004
+#### Formats
 
-`Hook::migrate`, `KindSchema::version` and `writable_from`, `Item::writable_from`, `Error::NewerItem`,
-`MigrationWrite` and `MigrationStep`, `Refusal::Migration`, `ChangeSource::Migration` (a log's `migration` row reads as
-a write), `Commit::schema_version`, `RevertReport::newer`, `LinkId::of_migration`, and `store/migrate.rs`. Store
-format 6 drops the `remigrate` table and the change log's `version` column; index format 4 drops `item_index.version`.
-A store of an earlier format opens and is moved to them.
+Store format 6 has no `remigrate` table and no `version` column in the change log (ADR-004 has no migrations by code),
+and a log's `migration` row reads as a write. A store of an earlier format opens and is moved to it.
 
 ## 3. Sync
 
 ### 3.1 Push, pull, merge
 
-A replica keeps every item's document locally (§4.1). Sync with a transport is:
+A replica keeps every item's document locally (§4.1). A sync is:
 
-1. **Pull:** ask the transport for its items' versions (version vectors), fetch the updates for every item whose
+1. **Pull:** ask the remote for its items' versions (version vectors), fetch the updates for every item whose
    remote version has changes this replica lacks, check each blob (§3.3's last point), and import them. Loro's import
    is idempotent and order-independent, so a repeated or reordered pull converges.
 2. **Merge:** importing *is* the merge: no three-way base and no merge driver. sidedb then works out the concurrent
-   writes (§3.3), runs the derived-data hook, and updates the index.
+   writes (§3.3), settles those the schema's rules settle, derives again (§2.5), and updates the index.
 3. **Push:** send every item whose local version has changes the remote lacks.
 
-**Made to run often, in the background.** A write never waits for a sync: it is local. When to sync was the
-application's to schedule until SDB-34; sidedb now schedules it inside `Store::changes` (§3.5), and `sync` stays for a
-sync right now. Either way a sync with nothing new must be cheap: the git transport asks the remote for its ref's
+**Made to run often, in the background.** A write never waits for a sync: it is local. sidedb schedules syncs inside
+a database's methods (§3.5), and `Database::sync` syncs right now. Either way a sync with nothing new must be cheap:
+the git sync asks the remote for its ref's
 commit first and stops there when it's the one last merged, and pushes only when there are local changes. A sync that
 fails (offline, rejected) leaves the replica as it was, and the next one picks up.
 
-### 3.2 The git-ref transport
+### 3.2 The git ref
 
 - **The ref:** one ref outside `refs/heads/`, so CI and branch rules don't apply. **sidedb names it after the
-  database,** `refs/sidedb/db/<name>`, on `origin`; `git config sidedb.<name>.remote <remote>` names another remote
-  (CR-25: `GitTransport::for_database(repo, name)`). An application names its database, never a ref, as it names
-  no file (ADR-002). `GitTransport::new(repo, remote, ref)` stays, for a ref chosen by hand.
+  database,** `refs/sidedb/db/<name>`, on `origin`; `git config sidedb.<name>.remote <remote>` names another remote.
+  An application names its database, never a ref, as it names no file (ADR-002). A name no git ref can hold is
+  refused where a database is created (`Repository::create`).
 - **The ref's tree:** one blob per item, each a Loro snapshot of that item, in fan-out folders:
   `items/<the ID's last two hex digits>/<id>.loro`. There is also `store.json`, holding the store's format version,
   its fan-out, the encoding's Loro version and the replicas' last known versions (§4.2).
@@ -358,10 +347,10 @@ fails (offline, rejected) leaves the replica as it was, and the next one picks u
   - `git ls-tree` lists the fetched tree's blob IDs. Each blob's version is read from its header once and cached by
     blob ID in the clone's git folder, so a listing reads only the blobs that changed since: this is the tree diff, done
     by blob ID, so it needs no last merged commit. The store then imports the items whose versions it lacks (§3.1).
-    A push adds its own blobs' versions to that cache (SDB-46): the next sync, with a transport of its own as an
-    application or the `sidedb` command opens one, reads none of what this replica wrote back. `store.json`, the
+    A push adds its own blobs' versions to that cache (SDB-46): the next sync, whichever process runs it, reads none
+    of what this replica wrote back. `store.json`, the
     replicas file and the blobs not cached are read by one `git cat-file --batch`.
-  - Git's configuration (the database's remote, its schedule, its author setting, the git user) is read whole, once
+  - Git's configuration (the database's remote, the git user) is read whole, once
     a sync and once a commit, by `git config --list -z`, not one `git config --get` a key; a remote is one with a
     setting, `remote.<name>.*`, as `git remote` lists them.
 - **Pushing** (S10 built it simpler than first planned):
@@ -387,7 +376,7 @@ fails (offline, rejected) leaves the replica as it was, and the next one picks u
   every machine, so a sync needs no git user. Its author is who synced: the clone's git user, read as each item's
   author is (§2.1: the name alone where the database is `name-only`), read again at each commit; with no git user,
   sidedb's identity, which `sidedb log` shows as `unknown`. Who wrote an item stays the item's own record. Its message
-  is the application's (`with_message`), never item text.
+  is the caller's (`SyncOptions::message`, `sidedb sync --message`), never item text.
 - **The git command line,** not a library: no new dependency, and the user's own remotes and credentials. What a
   clone's git config could change in sidedb's own work is pinned (§5): blobs are stored unfiltered, the push
   runs none of the clone's hooks (`--no-verify`), and git never waits on anyone, at a terminal, in a dialog or in a
@@ -443,8 +432,9 @@ write on both sides is no write (Loro records none). Nor, from SDB-29, is a fiel
 concurrently: two people making the same correction aren't a conflict for the application to resolve.
 
 **The kept value is arbitrary:** Loro keeps the higher Lamport time, then the higher peer ID, and peers are random
-(§3.4). So the hook (§2.5) gets every concurrent write, and the application's rules decide, never the kept value. Text
-and lists have none of these: they merge.
+(§3.4). So the schema's rules decide (`KindSchema::resolve`, ADR-006: the replica that finds the clash writes the
+choice as its own change), or a person does (`Update::Clash`, §3.5), never the kept value. Text and lists have none of
+these: they merge.
 
 **Every blob is checked before its import:** `LoroDoc::decode_import_blob_meta(bytes, true)` reads a blob's header and
 checksum without a document, and refused every bad blob the spike gave it; an import that fails leaves the document as
@@ -458,93 +448,66 @@ which history trimming (§4.2) shortens.
 
 ### 3.5 What changed, and when to sync
 
-Every application needs two things sidedb didn't give it before SDB-34: to learn what changed (a page to redraw, a
-command's "3 new since you last looked"), and a schedule for syncing (every so often, soon after a write, backing off
-while offline). Each would rebuild both. **One call does both, for every application:**
+Every application needs two things: to learn what changed (a page to redraw, a command's "3 new since you last
+looked"), and a schedule for syncing (every so often, soon after a write, backing off while offline). Each would
+rebuild both. **sidedb does both, for every application** (ADR-006): a database syncs on its own schedule, inside its
+methods, and one feed says what changed.
 
 ```rust
-let mut since = Since::Now;
-loop {
-    let changes = store.changes(since, Duration::from_secs(30))?; // returns early when something changes
-    for item in &changes.items { redraw(item.id); }
-    show(&changes.sync); // last sync, offline, conflicts
-    since = Since::After(changes.cursor);
+use sidedb::{ChangesQuery, Database, Update};
+
+for update in db.changes(&ChangesQuery::new().follow())? { // waits for each next change, syncing when one is due
+    match update? {
+        Update::Reset { .. } => page.clear(), // every item follows, as Update::Item
+        Update::Item { item, .. } => page.put(&item),
+        Update::Removed { id, .. } => page.remove(id),
+        Update::Clash { clash, .. } => page.flag(clash.item, &clash.field), // no rule settled it: let a person look
+        Update::Refused { refused, .. } => page.refused(&refused),
+        Update::SyncFailed { failure, .. } => page.status(&failure.message),
+        _ => {} // non_exhaustive: a later sidedb may add an update
+    }
 }
 ```
 
-- **`Store::changes(&mut self, since: Since, timeout: Duration) -> Result<Changes>`** returns as soon as something
-  changed after `since`, or when `timeout` has passed. Inside, it syncs whenever the policy says one is due, and waits
-  in between.
-- **A short-lived command calls it with a timeout of zero:** it syncs if one is due and returns at once. With a zero
-  timeout, a write this store made and hasn't pushed counts as due at once (the delay after a write is for a process
-  that stays), so a command pushes its own write before it exits: one push per writing command, what a person running
-  it expects. A command that ran in the last minute and wrote nothing costs nothing.
-- **A long-running application** calls it in a loop with a real timeout, on a thread of its choosing (or once per
-  request). **sidedb starts no threads:** no `spawn`, no `stop`, no channel lifetimes. One store waits, so a server
-  opens a second `Store` on the same file for its writes; the waiting one sees them (below).
-- **The transport and the policy are the store's:** `Store::sync_through(transport, policy)` attaches them once, so
-  `changes(since, timeout)` needs nothing else. A store without one syncs nothing and reports local changes only,
-  which is also what a store opened read-only does. `Store::sync(transport)` stays for a sync right now, with the full
-  `SyncReport`; its merges are in the change log too.
-  - *Not chosen:* the transport as an argument of every call. A loop passes the same one each time, and a store that
-    holds it can tell `SyncStatus` which remote it's about.
-
-**`Since` and the cursor.**
-- **`Since::Now`:** nothing from before this call. A command that doesn't keep a cursor uses it, and gets what its own
-  sync brought.
-- **`Since::After(cursor)`:** everything after the cursor a call returned.
-- **`Cursor` is opaque:** this store file's replica ID and a sequence number, raised by every write, merge and
-  resolve, in the file. It is never a git commit ID: a local write has no commit until the next push, the folder
-  transport has no commits, and one sync is many steps (a pull, merges, a push). It reads and writes as
-  text (`Display`, `FromStr`), for a command that keeps it between runs; a cursor from another store file reads as
-  `complete: false`.
-
-**What a call returns.**
-
-```rust
-pub struct Changes {
-    pub cursor: Cursor,
-    pub items: Vec<ItemChange>,     // each item that changed, once, by its latest change
-    pub refused: Vec<RefusedItem>,  // what a sync refused since `since`, and why
-    pub complete: bool,             // false: `since` is older than the log keeps; read everything again
-    pub sync: SyncStatus,
-}
-
-pub struct ItemChange {
-    pub id: ItemId,
-    pub kind: Kind,
-    pub deleted: bool,
-    pub sources: Vec<ChangeSource>,            // Write, Pull, Resolve: each once, latest first
-    pub concurrent_writes: Vec<ConcurrentWrite>, // §3.3, from the merges since `since`
-}
-
-pub struct SyncStatus {
-    pub last_success: Option<i64>,          // ms
-    pub last_failure: Option<SyncFailure>,  // when, and what: offline, rejected, refused by the remote
-    pub failures: u32,                      // in a row; the backoff follows it
-    pub next_due: Option<i64>,              // ms; None without a transport
-    pub pending_writes: bool,               // this file has writes no sync has pushed
-    pub last_commit: Option<String>,        // the remote's commit, with the git transport
-}
-```
-
-- **IDs, not contents:** the application calls `get` for what it shows. An item may change again before it reads it,
-  and contents would make a big sync's answer big.
-- **One entry per item:** what to redraw, not every step. `sources` still says where a change came from, so a page can
-  mark what came from elsewhere.
-- **Conflicts belong to the item:** concurrent writes are kept in the log with the merge that found them, so a store
-  that only waits sees conflicts from a sync another process ran on the same file.
+- **Every method syncs first when a sync is due** by the database's schedule (`SyncPolicy`), so an application never
+  syncs a database itself. `Database::sync` syncs now (with `SyncOptions::if_due`, only when one is due), with the
+  full `SyncReport`; `Repository::sync` syncs every database the repository keeps and every one its remote shares. A
+  database set to sync only when asked (`SyncMode::Manual`, in its `Settings`) syncs only through those.
+- **A write no sync pushed is due at once** for `SyncOptions::if_due`: a short-lived command pushes its own write
+  before it exits, one push per writing command, what a person running it expects. A command that ran in the last
+  minute and wrote nothing costs nothing.
+- **A long-running application** follows the feed (`ChangesQuery::follow`), on a thread of its choosing. **sidedb
+  starts no threads:** no `spawn`, no `stop`, no channel lifetimes; the caller's thread waits. Writes made through
+  another handle or another process on the same database come through the feed like its own (below).
 - **A failed sync doesn't fail the call:** a `TransportError` (offline, a rejected push, a remote refusing) is recorded
-  in `sync.last_failure`, and local changes are still returned. Only the store's own errors are `Err` (SQLite, a
-  malformed document, a store a later Loro wrote).
-- **When a call returns early:** when the log has an entry after `since` (a refusal included), or when syncing starts
-  or stops failing (offline, back online), so a status line follows it. A sync with nothing new returns nothing early.
-- **A timeout with nothing changed** returns `Ok` all the same (CR-16 c5): no items, no refusals, the cursor as it was
-  (passing it again misses nothing), and the sync status as of now, so a status line stays current while nothing
-  else happens. `Changes::is_empty()` says there's nothing to redraw. Never an `Option`, never a wait without end: a
-  zero timeout returns at once, and a long one when it's up.
-- `last_commit` is in the status, not the cursor: a page can show it, and link it to `sidedb log` or
-  `GitRepository::database_at` (§4.5).
+  in the database's status (`Database::status`, a `DatabaseStatus` holding its `SyncStatus`) and comes out of the feed
+  as `Update::SyncFailed`; local changes still come. Only the database's own errors are `Err` (SQLite, a malformed
+  document, a store a later Loro wrote).
+
+**The feed.** `Database::changes(&ChangesQuery)` returns an iterator of `Update`s, each at a `Cursor`:
+- **Its query:** `ChangesQuery::new()` reads every item as it is now, then ends; `.since(cursor)` reads what changed
+  after a cursor instead; `.kind(k)` only items of `k` and their clashes (refusals and sync failures come whatever
+  their kind); `.follow()` goes on, waiting for each next change; `.timeout(d)` is the longest it waits.
+- **`Update::Reset`:** forget what was read; every item follows as `Update::Item`. First without a cursor, and for a
+  cursor the database lost track of (from another copy, or older than its log keeps). So an application never writes
+  its own initial load.
+- **`Update::Item { item, sources }`:** an item as it is now, new or changed, read at the database's schema version
+  (§2.6); a deleted one has its tombstone. `sources` says where its changes came from (`ChangeSource`: a write, a
+  pull, a resolve), each once, latest first, so a page can mark what came from elsewhere.
+- **`Update::Removed { id }`:** an item the database no longer holds, set aside by its deletion (§3.6).
+- **`Update::Clash { clash }`:** a `ConcurrentWrite` no rule settled (§3.3), kept by the database from the sync that
+  found it, whichever sync and whichever process that was. It names its item, its field and the commits that wrote
+  each value, so two replicas reporting one clash give the same key.
+- **`Update::Refused { refused }`:** a document a sync didn't take from the remote, and why (§5).
+- **`Update::SyncFailed { failure }`:** syncing fails: said when it starts failing, and again when it fails otherwise;
+  a retry that fails as the last did says nothing.
+- **Updates that came together share their cursor:** an application keeps it once it handled the last of them.
+- **The cursor is opaque:** the database copy's replica ID and a sequence number, raised by every write, merge and
+  resolve, in its file. It is never a git commit ID: a local write has no commit until the next push, and one sync is
+  many steps (a pull, merges, a push). It reads and writes as text (`Display`, `FromStr`), for a command that keeps it
+  between runs (`sidedb changes --since CURSOR`).
+- `SyncStatus::last_commit` is in the status, not the cursor: a page can show it, and link it to `sidedb log` or
+  `Database::at` (§4.5).
 
 **The change log.** Two tables in the store file, written in the same transaction as the change they record:
 - `change_log(seq INTEGER PRIMARY KEY AUTOINCREMENT, item, kind, deleted, source, reason, time)`: a row per item a
@@ -553,24 +516,26 @@ pub struct SyncStatus {
 - `change_conflicts(seq, field, ours, theirs, kept)`: the concurrent writes a merge found, against the merge's row.
 - Written where the documents are (`db::write` gets the source): nothing writes an item without its row.
 - **Bounded:** past 10,000 rows, a write drops the oldest. A cursor older than the oldest row kept may have missed
-  changes, so it gets what the log has and `complete: false`, and the application reads everything again. A row is
-  small (an ID, a kind, a number), so 10,000 are under a megabyte.
+  changes, so the feed starts with an `Update::Reset`, and the application reads everything again. A row is small (an
+  ID, a kind, a number), so 10,000 are under a megabyte.
 
-**Seeing another process's writes.** The waiting store checks, every 100 ms while it waits, SQLite's
+**Seeing another process's writes.** A following feed checks, every 100 ms while it waits, SQLite's
 `PRAGMA data_version`, which changes when another connection commits to the file, and reads the log only when it has.
 One pragma is a few microseconds, with no file watching and no new dependency. Its own writes it knows.
 
-**The policy.**
+**The policy.** Each database's schedule is in its `Settings`, kept in its local store: this replica's own, never
+synced, changed with `Database::update` (`sidedb db update --sync-every 5m --sync-after-write 2s --backoff-cap 10m`).
 
 ```rust
-SyncPolicy::default()                    // every 60 s; 5 s after a write; backoff from 60 s to 15 min; jitter 10%
-    .every(Duration::from_secs(60))      // at least 5 s
-    .after_write(Duration::from_secs(5)) // at most the interval
-    .backoff_cap(Duration::from_secs(900)) // at least the interval
+// SyncPolicy::default(): every 60 s; 5 s after a write; backoff from 60 s to 15 min; jitter 10%
+db.update(&Settings::new()
+    .sync_every(Duration::from_secs(60))       // at least 5 s
+    .sync_after_write(Duration::from_secs(5))  // at most the interval
+    .backoff_cap(Duration::from_secs(900)))?;  // at least the interval
 ```
 
 - **Due when:** no sync has run; or the interval has passed since the last attempt; or a write is pending and its delay
-  has passed (zero for a zero timeout, above). After failures in a row, the interval doubles per failure up to the cap,
+  has passed (at once for `SyncOptions::if_due`, above). After failures in a row, the interval doubles per failure up to the cap,
   and a pending write waits for it too: an offline command doesn't try at every run.
 - **Jitter** spreads replicas that started together: each wait is lengthened by up to 10%, by a fraction derived from
   the replica ID and the attempt number, not drawn at random, so tests know it and no RNG is needed.
@@ -581,159 +546,50 @@ SyncPolicy::default()                    // every 60 s; 5 s after a write; backo
 - **Pending writes come from the log:** the oldest row of this file's own (a write, a resolve) after the
   last one a sync pushed. A sync that succeeds with nothing deferred has pushed every row before it started; a write
   another process made while it ran may not be in it, so it records the row before that write's.
-- **`Store::sync` counts too:** a sync by hand records its attempt and its outcome as a scheduled one does.
-- An invalid policy (an interval under 5 s, a write delay over the interval, a cap under it) is refused when it's
-  attached, with `Error::InvalidPolicy`.
+- **`Database::sync` counts too:** a sync by hand records its attempt and its outcome as a scheduled one does.
+- An invalid policy (an interval under 5 s, a write delay over the interval, a cap under it) is refused by
+  `Database::update`, with `Error::InvalidPolicy`, nothing changed.
 
 **With schema versions (§2.6):** nothing is rewritten for a version, so there is nothing to report but the writes
-themselves; an application reads each item at its own version when `get` reads it. (Migrations by code, CR-16 c2 to
-SDB-37, logged their own rows and a failing step's refusal; ADR-004 removed them. A log row a store wrote as a
-migration reads as a write.)
+themselves; an application reads each item at its own version.
 
-**The easy way: `Store::watch`** (CR-16 c9). The loop below is what most applications need, and too much to ask each
-to write without a mistake, so sidedb writes it once. `watch` runs it on the caller's thread and hands a closure one
-plain event at a time; `changes` stays public underneath for anyone who wants more.
+**Upgrading a store file:** the change log's tables come with store format 4; opening a format 1 to 3 file creates
+them, empty, as for a new file. A format 4 file is refused by an older sidedb (`NewerStoreFormat`), as every format
+change is: an older one would write without logging.
 
-```rust
-use sidedb::Update;
-
-store.watch(|update| match update {
-    Update::Show { item, writable, from_elsewhere, conflicts } => page.put(item, writable, from_elsewhere, conflicts),
-    Update::Hide(id) => page.remove(id),
-    Update::Reset => page.clear(), // every item comes again as Show after it
-    Update::Status { sync, .. } => page.status(sync),
-    Update::Notice(notice) => page.banner(&notice.to_string()), // a sentence ready to show
-    _ => {} // non_exhaustive: a later sidedb may add an update
-})?; // Err only for the store's own errors
-```
-
-- **It runs until the store fails, or it's told to stop** (CR-16 c11): the closure returns nothing, since nearly every
-  application watches for as long as it runs. One that stops (a server shutting down, a page closed) passes a flag:
-  `store.watching().until(&stop).watch(...)`, an `&AtomicBool` set from any thread, checked between events and on
-  every 100 ms of waiting; `watch` then returns `Ok`.
-  - *Not chosen:* a `ControlFlow` returned by the closure. Every caller would write `Continue(())` for the few that
-    stop, and a stop from another thread would still need a flag.
-
-- **`Update::Show { item: &Item, writable: bool, from_elsewhere: bool, conflicts: &[ConcurrentWrite] }`:** an item
-  to show, new or changed, already read at the application's version (§2.6). `writable` is false when the store may
-  not write (opened to read, a later Loro's, or a schema version this sidedb can't read). `from_elsewhere` is true
-  when a pull changed it.
-- **`Update::Hide(id)`:** the item is deleted.
-- **`Update::Reset`:** the first call, and after the log lost track (`complete: false`): clear, and every item the
-  store holds follows as `Show`. So an application never writes its own initial load either.
-- **`Update::Status { sync: &SyncStatus, cursor: Cursor }`:** after a call to `changes`, when the status or the cursor
-  differs from the last one shown. (Built as a struct variant, SDB-36: the cursor had to come with something, and a
-  status line redraws rarely enough that a moved cursor showing it again costs nothing.)
-- **`Update::Notice(Notice)`:** what a person should hear, with a `Display` sentence: `Notice::NewerVersion { items }`
-  (items written at a version this application's schema doesn't know: "2 items were changed by a newer version of
-  this application: update it to see all of them"), `Notice::NotTaken { item, reason }` ("item … wasn't taken from
-  the remote: " and the refusal).
-- **Its options,** on a builder for those who need them: `store.watching().kinds(["task"]).timeout(..).from(cursor)`
-  `.until(&stop).watch(...)`, and `Store::watch` uses the defaults (every kind, 30 s, from now with a `Reset` first). The
-  builder is `Watch`. A cursor the store lost track of starts with a `Reset` all the same. The reset reads the log's end
-  before it reads the items, so a change made while they are read comes again after it; it doesn't sync (a pending write
-  waits for its delay, as for any store that stays).
-- **A short command** doesn't watch: `store.sync_if_due()?` is the one line it calls before it exits, sugar for
-  `changes(Since::Now, Duration::ZERO)` returning the `SyncStatus`.
-
-**A whole loop** (CR-16 c7). What `watch` does, written out, for an application that wants to do it differently. A
-task list's page, kept current from its own thread. Every item reads at the application's schema version, whichever
-wrote it (§2.6), so versions add one `if`: a banner when a newer one wrote an item.
-
-```rust
-use std::time::Duration;
-use sidedb::{ChangeSource, ItemId, Since, Store, Value};
-
-pub fn watch(store: &mut Store, page: &Page) -> sidedb::Result<()> {
-    let mut since = Since::Now;
-    loop {
-        let changes = store.changes(since, Duration::from_secs(30))?; // only the store's own errors end the loop
-        if !changes.complete {
-            page.replace_all(rows(store)?); // away longer than the log keeps: start over
-        }
-        let mut newer = false;
-        for change in &changes.items {
-            match store.get(change.id)? {
-                Some(item) if !item.is_deleted() => {
-                    // Written at a version this application's schema doesn't know: read at its own all the same
-                    newer |= item.schema_version().is_some_and(|v| !store.knows_version(v));
-                    page.put(Row {
-                        id: change.id,
-                        title: text(item.field("title")),
-                        assignee: text(item.field("assignee")), // by this version's name, whatever wrote it
-                        // Highlight what came from elsewhere
-                        from_elsewhere: change.sources.contains(&ChangeSource::Pull),
-                    })
-                }
-                _ => page.remove(change.id),
-            }
-            for conflict in &change.concurrent_writes {
-                page.flag(change.id, &conflict.field); // two replicas wrote it differently: let the person look
-            }
-        }
-        if newer {
-            page.banner("Some tasks were changed by a newer version of this app. Update it to see all of them.");
-        }
-        for refused in &changes.refused {
-            page.banner(&format!("Task {} wasn't taken from the remote: {}", refused.item, refused.reason));
-        }
-        page.status(&changes.sync); // "synced 2 min ago", "offline since 10:02, retrying", "3 changes not pushed"
-        since = Since::After(changes.cursor);
-    }
-}
-
-fn rows(store: &Store) -> sidedb::Result<Vec<Row>> { /* query the tasks and build each row as above */ }
-
-fn text(value: Option<&Value>) -> String { /* a scalar string, or empty */ }
-```
-
-- **Versions are invisible here** but for the banner: every item the loop reads is in the shape this application
-  knows, and it may write every one. `Store::knows_version` tells a version this schema has from a newer one.
-- **Writes** go through another `Store` on the same file, from the request or UI thread; the loop sees them like any
-  change, with the source `Write`.
-
-**Upgrading a store file:** the three tables come with store format 4 (3 added `remigrate`, SDB-37); opening a format
-1 to 3 file creates them, empty, and its first call is `complete: true` from `Since::Now`, as for a new file. A format
-4 file is refused by an older sidedb (`NewerStoreFormat`), as every format change is: an older one would write without
-logging. (Format 6, ADR-004, drops `remigrate` and the log's `version` column.)
-
-**What stays with the application:** which transport, its credentials, whether to sync at all (no `sync_through`:
-an offline mode), what to do with conflicts (the hook's `resolve`, §3.3, or the person), and which thread waits.
+**What stays with the application:** whether its database syncs on its own (`SyncMode::Manual` for an offline mode),
+what to do with a clash no rule settles (a person, §3.3), and which thread waits. Credentials are git's own.
 
 **Tests** (SDB-35, SDB-36): time only through the `Clock`, whose `sleep` the fake clock turns into moving its time, so
-a wait of a minute runs instantly and a test steps through it; no sleeps and no time asserted. A fake transport fails
-or succeeds on cue. Unit cases: each due rule, backoff and its cap, jitter's bounds, two stores on one file taking one
-sync, each source, one entry per item, conflicts seen by another store, a refusal, `Since::Now`, a cursor past the
-log's bound or from another file, an early return for a write, for another store's write and for going offline,
-the timeout. An integration test: two stores on one file in two threads, one waiting, one writing, with the folder
-transport, waiting on what `changes` returns, never on time.
+a wait of a minute runs instantly and a test steps through it; no sleeps and no time asserted. A fake sync fails or
+succeeds on cue. Unit cases: each due rule, backoff and its cap, jitter's bounds, two handles on one file taking one
+sync, each source, a clash seen by another handle, a refusal, a cursor past the log's bound or from another copy, the
+feed waking for a write, for another handle's write and for going offline, the timeout.
 
 **Untrusted input (§5):** nothing new is read from a remote; the log records what the merge already checked.
 
-**Built in SDB-35:** the log, the cursor, `changes`, `sync_through`, `sync_if_due`, the policy and its schedule, a
-failing step's refusal, and `Transport::last_commit` (the git transport's; `None` for the folder's). `SyncFailure` is
-the failure's time and the transport's message, without a kind.
-
-**Built in SDB-36:** the wait, `watch`, `watching` and its `Watch` builder, `Update` and `Notice`.
-- **Each pass** of `changes` syncs when due, and reads the log. It returns
-  for a row after `since`, a lost cursor, or a change in whether syncing fails; otherwise it waits until the next due
-  sync or the timeout, whichever is first, looking at `data_version` (and the stop flag) every 100 ms, and passes again
-  when either has moved. A store that may not write never syncs, so only the timeout and other stores' commits wake it.
+**As built:**
+- **Each pass** of a following feed syncs when due, and reads the log. It hands out what came after its cursor, a
+  reset for a lost cursor, or a change in whether syncing fails; otherwise it waits until the next due sync or the
+  timeout, whichever is first, looking at `data_version` every 100 ms, and passes again when either has moved. A
+  database that may not write never syncs, so only the timeout and other processes' commits wake it.
 - **A wake costs a read, not a lock:** the schedule is read first without the write lock, and the immediate transaction
-  is taken only when that read says a sync is due, so a store woken by every commit another process makes doesn't
+  is taken only when that read says a sync is due, so a feed woken by every commit another process makes doesn't
   contend with it.
-- **Tests:** the fake clock runs actions scheduled at a time (another store's write, the stop flag) when a sleep passes
-  it, so a test puts a write at 3.05 s into a wait and sees it at the 3.1 s look.
+- `SyncFailure` is the failure's time and git's message, without a kind.
+- **Tests:** the fake clock runs actions scheduled at a time (another handle's write) when a sleep passes it, so a test
+  puts a write at 3.05 s into a wait and sees it at the 3.1 s look.
 
 ### 3.6 Deleting and restoring a database
 
 ([ADR-003](adr/ADR-003-deleting-and-restoring-a-database.md).) A person deletes a database, or restores it, as they
-write to it: in their clone, by its name (`sidedb deletedb tasks`, `sidedb restoredb tasks`), and sync shares it like
-any other change. Nothing is removed: a deletion sets the items aside, and a restore brings them back.
+write to it: in their clone, by its name (`Database::delete` and `Database::restore`; `sidedb db delete --db tasks`,
+`sidedb db restore --db tasks`), and sync shares it like any other change. Nothing is removed: a deletion sets the
+items aside, and a restore brings them back.
 
 **The record.** Every database may hold one document of its own, under the nil item ID, of kind `sidedb.database`: it
-syncs like an item, through any transport, and no application ever sees it (not in `get`, the index, the change log,
-an export or a sync report). Its fields:
+syncs like an item, and no application ever sees it (not among the items, in the index, the changes feed, the JSON
+`--json` prints or a sync report). Its fields:
 - `deletion:<D>`: a deletion `D` (a UUID v7), and when it was made;
 - `restore:<D>`: a restore of it, and when;
 - `deleted:<D>:<item>`: an item `D` set aside.
@@ -747,7 +603,7 @@ syncs: pulled into the set-aside copy and merged there, pushed when it has chang
 
 **Applying a deletion.** A replica that finds a deletion in force it hasn't applied (it keeps the ones it has, in
 `meta`) adds every item it holds to it, in one commit to the record, then sets them all aside. It does so when it
-opens, at each pass of `changes`, and in a sync, where the record is pulled first (the nil ID sorts first) and applied
+opens, at each pass of the changes feed, and in a sync, where the record is pulled first (the nil ID sorts first) and applied
 before any item it names is merged. So:
 - **what a replica wrote and hadn't pushed** is set aside too, and pushed as set aside: deletion wins over concurrent
   writes, and loses nothing;
@@ -758,36 +614,34 @@ before any item it names is merged. So:
 into its items and its index, every set-aside item no deletion in force names any more: derived again, and logged as
 changed. A deletion restored stays in the record.
 
-**Without the schema.** `sidedb` changes a store without its application's schema. A deletion takes the items out of
-the index itself, which needs no schema. A restore writes only the record: the application's store brings the items
-back when it next opens, syncs or passes in `changes`, whose wait wakes for the command's commit as for any other
-process's.
+**Another process.** A deletion or a restore made by one process (the `sidedb` command, say) reaches a database
+another holds open when it next opens, syncs or passes in its changes feed, whose wait wakes for that commit as for
+any other process's.
 
 **No purge.** Data written to a sidedb database stays in the replicas, in the remote and in the history of the ref
 sync shares. Erasing it means rewriting the git history of every replica and remote, which is beyond sidedb.
 
-**As built (CR-25):** the record and its rules in `store/deletion.rs`; the command's side, on a store's folder, in
-`store/databases.rs`; `Store::databases_in_repository`, `delete_in_repository` and `restore_in_repository` find the
-folder and call it. The store's file is format 5. Tests: the rules on stores in memory syncing through the memory
-transport (a replica with unpushed edits, one that never synced, one that writes after the deletion, a junk set-aside
-document); the command's side on real folders, with an application open on the store; and the command end to end on
-real git, two clones and a bare remote.
+**As built (CR-25):** the record and its rules in `store/deletion.rs`; listing a repository's databases in
+`store/databases.rs`, behind `Repository::databases`, `Database::delete` and `Database::restore`. The store's file is
+format 5. Tests: the rules on replicas syncing in memory (a replica with unpushed edits, one that never synced, one
+that writes after the deletion, a junk set-aside document); and the command end to end on real git, two clones and a
+bare remote.
 
 ## 4. Storage and keeping it small
 
 ### 4.1 Local
 
 Where a replica keeps its documents between commands. **sidedb chooses the place, and what is there is its own**
-([ADR-002](adr/ADR-002-sidedb-keeps-the-store.md)): an application names a git repository and itself
-(`Store::open_in_repository(repo, "atm", schema)`), never a file.
+([ADR-002](adr/ADR-002-sidedb-keeps-the-store.md)): an application names a git repository and a database
+(`GitRepository::open(&RepositoryOptions::new(repo))`, then `repo.database(Some("tasks"))`), never a file.
 - **For a git repository,** in the clone's common dir (shared by every worktree), never in the working tree and never
-  committed: `.git/sidedb/<16 hex digits>/`, the digits a hash of the application's name. Nothing in the path names the
-  application or the format, so nothing invites a person or a tool to open it.
-- **Without git** (the folder transport, tests), `Store::open(folder, schema)` takes a folder, never a file: what
-  is in it is sidedb's own all the same.
+  committed: `.git/sidedb/<16 hex digits>/`, the digits a hash of the database's name. Nothing in the path names the
+  database or the format, so nothing invites a person or a tool to open it.
+- **In memory** (`InMemoryRepository`, for unit tests), an in-memory SQLite database: no file at all.
 - **Inside,** today one SQLite file (option C below). Its name, its tables and the files beside it are no API: a
   release may change them, migrating what an earlier one wrote (§4.3's rule, that data stays readable, holds). An
-  application reads and writes through `Store` only; a person, through the application or `sidedb export` (§4.4).
+  application reads and writes through the API only; a person, through the application or the `sidedb` command
+  (§4.4).
 
 | | A. One file per item | B. A file per item plus an update log | C. In the index's SQLite file (chosen) | D. No local copy: git's objects only |
 |---|---|---|---|---|
@@ -796,7 +650,7 @@ Where a replica keeps its documents between commands. **sidedb chooses the place
 | A change to several items | several files: a crash can leave some written | the same | atomic | atomic (one commit) |
 | The index and the documents agreeing | two places, made to agree after a crash | the same | always: one transaction | the index rebuilt from the ref |
 | 50,000 items | 50,000 files: slow to list and scan on Windows (NTFS, antivirus on every small file) | 100,000 files | one file | git's pack |
-| Readable from the shell | `sidedb export` either way | the same | the same, or `sqlite3` | `git cat-file`, still Loro |
+| Readable from the shell | `sidedb item list --json` either way | the same | the same, or `sqlite3` | `git cat-file`, still Loro |
 | New dependency | none | none | none beyond the index's (SQLite, §2.4) | none |
 
 **C:** documents, pending updates and the index live in one SQLite file. A command reads only the rows it needs, and
@@ -804,12 +658,13 @@ a write is one transaction that also updates the index, so the two can never dis
 most on Windows. D makes every command pay for git processes, and applications like atm run many short commands.
 
 - **The change log and the sync schedule** (§3.5) are tables in the same file, written in the same transactions; so
-  are the set-aside documents of a deleted database (§3.6), and the name its application opens it by, which is how
-  `sidedb listdbs` finds it without a readable path.
-- **With the git transport, the ref is the shared record:** the SQLite file holds what the last sync merged plus the
-  changes not yet pushed (S10 dropped the plan to commit each write to a local ref: two records to keep in step, for
-  nothing a sync needs). It isn't in the working tree, and is never committed.
-- **Without git,** the SQLite file is the replica, and the folder transport is what replicas share.
+  are the set-aside documents of a deleted database (§3.6), its settings (§3.5), and its name, which is how
+  `Repository::databases` (`sidedb db list`) finds it without a readable path.
+- **The ref is the shared record:** the SQLite file holds what the last sync merged plus the changes not yet pushed
+  (S10 dropped the plan to commit each write to a local ref: two records to keep in step, for nothing a sync needs).
+  It isn't in the working tree, and is never committed.
+- **In memory,** each replica's SQLite database is its copy, and a copy held in the process's memory is what its
+  replicas share.
 
 ### 4.2 No archive: history trimmed instead
 
@@ -821,9 +676,8 @@ most on Windows. D makes every command pay for git processes, and applications l
   showed it: such an edit is refused whole, and the document is unchanged.
 - **So sidedb trims an item only:**
   - behind every replica's last known version: `store.json` records each replica's version at its last push;
-  - and only when an item's history is large (by default over 1 MB), or on demand;
-  - a replica not seen for a long time (90 days by default) is dropped from that record, which is said when it
-    happens.
+  - and only when an item's history is large (over 1 MiB), or on demand (`Items::trim`, `sidedb item trim`);
+  - a replica not seen for 90 days is dropped from that record, which is said when it happens.
 
 **As built (S7):**
 - **A replica has an ID** (`ReplicaId`), drawn when its SQLite file is created and kept in it. Its Loro peer is still
@@ -838,13 +692,12 @@ most on Windows. D makes every command pay for git processes, and applications l
   - On an empty remote it's the zero ID: nothing is held yet.
 - **The floor:** an item may be trimmed up to the version every live record's commit holds of it (each peer's lowest
   counter). If a commit lacks the item, or the clone lacks the commit, what that replica holds can't be told, and the
-  item isn't trimmed. The folder transport keeps no history, so its items are never trimmed (`Transport::trim_floor`
-  says `None`).
-- **When:** a document being pushed whose snapshot is over `SyncLimits::history_bytes`, or one `Store::trim` asked for.
+  item isn't trimmed.
+- **When:** a document being pushed whose snapshot is over 1 MiB, or one `Items::trim` asked for.
   The trimming replica replaces its own copy with the shallow snapshot, and so does a replica that receives one and
   has nothing to add to it. A replica with changes the trimmed copy lacks merges it and keeps its own whole.
 - **Too far behind:** Loro refuses, and changes nothing, when one side's changes depend on history the other trimmed
-  (S7 measured both directions). The sync reports `Refusal::TooFarBehind` and doesn't push over the transport's copy.
+  (S7 measured both directions). The sync reports `Refusal::TooFarBehind` and doesn't push over the remote's copy.
   Both copies are kept, so nothing is lost silently. It happens only to a replica dropped from the record, or one that
   edited before its first record.
 - `SyncReport::trimmed` names the items trimmed and `SyncReport::dropped_replicas` the replicas dropped.
@@ -873,96 +726,76 @@ Loro's docs state no promise that 1.x stays able to read what an earlier 1.x wro
   fails when the pinned version has none. An upgrade writes its own with the ignored
   `write_fixtures_for_the_pinned_loro`, which never rewrites a folder, and commits them.
 - **The local store** records the Loro version in its `meta` table (set at open when it's this one's or earlier). One
-  a later Loro wrote opens, and reads, queries and searches work. A put or a sync is refused with `Error::NewerLoro`.
+  a later Loro wrote opens, and reads, queries and searches work. A write or a sync is refused with `Error::NewerLoro`.
   The index may still be rebuilt from the documents, since it's derived.
 - **The git ref:** a `store.json` naming a later Loro (or one that doesn't parse) lets a sync pull. Its push is refused
   with `TransportError::NewerLoro`, and nothing is committed, not even the replica's record. The change stays in the
   local store.
-- **The folder transport** records no version: an older sidedb that can't read a newer document refuses it as corrupt
-  (§3.3) and reports it, so nothing is lost silently.
-- **The application's schema versions** (§2.6) are in the documents too: the `schema` map and the commit message's
-  first line. A document without them reads at version 0.
+- **The schema versions** (§2.6) are in the documents too: the `schema` map. A document without one reads as
+  recording none.
 
 ### 4.4 Readable without Loro
 
-`sidedb export --json` writes every item as JSON: its fields, links and history summary. It's the way out, the input
-for debugging, and what an application's checks read against its schema.
+`sidedb item list --json` writes every item as JSON, one line per item: an `Item`'s serialization (the crate docs'
+"Items as JSON"), with its fields, links, schema version, who created and last updated it and when, and `"derived"`,
+what the schema derives for it (a boolean as 1 or 0). It's the way out, the input for debugging, and what an
+application's checks read against its schema.
 
-**As built (S11):**
-- `Store::export(out)` writes the JSON, item by item in creation order, deleted ones included. The format is in the
-  crate's docs and is numbered (`sidedb_export: 1`).
-- `Store::open_read_only` opens a store's folder without a schema, never rebuilds the index and changes nothing in it.
-  Writes and syncs are refused with `Error::ReadOnly`.
-- `Store::history(id)` lists the item's commits from Loro's change metadata: peer, Lamport time, time, message,
+**As built (S11, ADR-006):**
+- A database's handle opens its store on first use, read-only for a read and writable at the first write, so no
+  caller chooses. A database read as it was (`Database::at`) refuses writes and syncs with `Error::ReadOnly`.
+- `Items::history(id)` lists the item's commits from Loro's change metadata: peer, Lamport time, time, message,
   operation count, and whether the document was trimmed.
   - A write records its time from 0.1, to the second. Documents written before that have none.
   - Loro may fold a peer's consecutive commits without a message into one.
   - From SDB-39 each commit also has its author and its time to the millisecond, from the stamp line its message
     starts with, and the fields it changed (§2.1). The message `history` gives is the application's alone.
-- The export gives each item, after `schema_version`, `created_by` and `last_updated_by` (`{"name", "email"}`, the
-  email `null` when the author gave none; `null` when the item records none) and `created_at` and `last_updated_at`
-  (UTC milliseconds, or `null`): an addition, so still `sidedb_export: 1`.
+- An item's JSON has `created_by` and `last_updated_by` (`{"name", "email"}`, the email `null` when the author gave
+  none or the database records names only; `null` when the item records none) and `created_at` and `last_updated_at`
+  (UTC milliseconds, or `null`).
 
-**The command (SDB-21; CR-25):** `sidedb`, in its own crate (`crates/sidedb-cli`, clap and anyhow), runs in a clone
-and never takes a store's path. Every command names a database by the name its application opened it with, and works
-on the clone's own copy: a user works with a database and its sync, never with remotes or refs. A command that reads
-one takes `--db <name>`; without it the clone's only database is read, and none or several fail, saying so.
-- **It syncs on its own (SDB-26):** sync is sidedb's, not an application's. Before a command reads a database, and
-  after one writes it, the database syncs when a sync is due, by the schedule every store of the database shares
-  (§3.5, `SyncPolicy::default`: a write no sync pushed is due at once). `Store::sync_if_due_in_repository(repo, name)`.
-  A failure warns on stderr and the command goes on with the clone's copy; the backoff keeps the next ones quiet.
-  `git config sidedb.<name>.sync manual` turns it off; a clone without the database's remote (`origin`, or
-  `sidedb.<name>.remote`) syncs nothing, silently.
-- `sidedb sync [name]` syncs now, whatever the schedule (`Store::sync_in_repository`); without a name, every database
-  the clone holds, deleted ones too, and every one its `origin` shares under `refs/sidedb/db/`
-  (`Store::databases_to_sync_in_repository`): a new clone gets the shared databases this way. It prints a line per
-  database (`synced tasks: 2 items in, 1 item out`), and a refused document on stderr, exiting with 1.
-- `sidedb status [--db <name>]` (SDB-40) shows how syncing goes, a line per database: its last success, a failure
-  since (when, how many in a row, the first line of what the transport said, escaped as `log` escapes it), when it
-  syncs next and whether writes wait. It syncs nothing: it reads what the database's file records
-  (`Store::sync_status_in_repository`, a `DatabaseSyncStatus`: the `SyncStatus` and the clone's `SyncSchedule`, due
-  by `SyncPolicy::default`, asked for only when manual, never without the remote). A failure the backoff keeps quiet
-  shows here. It names no remote, ref or path of its own; a transport's message may, as `sidedb sync`'s does.
-- **Without the application:** the command's sync opens the store with `Schema::merging_only` (crate-internal): the
-  database's head, no hook. It merges documents, pushes, applies deletions and restores, and writes the change log
-  (so an application waiting on `changes` hears of it), but never writes the index or derives: §2.4 says how the
-  application's store catches up. A concurrent write it finds is logged as any merge logs one; no hook resolves it.
-  No git merge driver is involved: the documents merge as any sync merges them.
-- **The clone's databases** (§3.6): `sidedb listdbs [--include-deleted]` prints each name the clone's applications
-  opened a store by, with its item count; a deleted one, only with `--include-deleted`, with how many items a restore
-  brings back. `sidedb deletedb <name>` and `sidedb restoredb <name>` delete and restore one.
-- `sidedb export --json [--db <name>] [ID ...]` prints a database's items, every one without IDs, from the clone's
-  store (`Store::open_read_only_in_repository`, then `Store::export_items`), writes not yet synced included. An ID the
-  database doesn't hold fails, naming it, before anything is printed.
-- `export --derived` adds to each item what the database's schema derives for it (§2.5), `"derived": {"fields":
-  {...}, "events": [{"event", "time", "subject", "group", "actor"}]}`, through `Store::export_items_derived`: computed from the
-  documents, never the index, which the command's own sync leaves behind them. The hook's fields are the
-  application's, so not there. Not with `--at`.
-- `sidedb history [--db <name>] <ID>` (SDB-39) prints an item's commits from the clone's store, oldest first, a line
-  each, separated by tabs: the time in UTC, the author (`Name <email>`, or `-`), the fields it changed (`-` for
-  none, `?` when a trim left them unknown) and the message's first line, its control characters escaped as `log`'s
-  are. A trimmed document says so on a line first. An ID the database doesn't hold fails.
-- `export --at` and `log` read the database's shared history as the clone's last sync left it
-  (`GitRepository::last_sync_of(repo, name)`, then `database(name)`, §3.2's ref); a database that never synced has
-  none, and they say so. The database's own record (§3.6, the nil ID) is never exported, counted or logged as an item.
-- **Reading never writes,** beyond the sync when due: no store file, no ref of its own. Each document read from the
-  shared history gets the checks a sync gives it (§5): one that fails is left out of the export and named on stderr,
-  and the command exits with 1.
-- Until CR-25, `export` and `log` read the remote's refs (`--remote`, `--offline`), and `--db` named a ref. The
-  library keeps that reading for an application that wants it: `GitRepository::new` with a `RefSource`,
-  `databases`, `export`, and the table below.
-- **Where the library reads the refs from,** and what each costs:
-
-  | Source | How | Cost | Sees |
-  |---|---|---|---|
-  | The remote (the default; `--remote` names it, `origin` by default, or a URL) | `git ls-remote`, then one `git fetch` of the refs that may hold a database, with no destination ref | two round trips, and the objects the clone lacks; the fetch adds objects to the clone (pruned by git's gc while no ref holds them) and writes no ref, not even `FETCH_HEAD` | the remote as it is now, also from a clone that never synced |
-  | The last sync (`--offline`) | `git for-each-ref` on the refs a `GitTransport` fetched (`refs/sidedb/<the remote's hash>/<ref>`), named back as the remote names them | no network, nothing written | the remote as the clone's last sync left it; nothing in a clone that never synced |
-
-  The command reads the last sync: what it shows is what the clone merged, and the sync (§4.1) is what brings it up to
-  date.
-- A remote's refs that may hold a database are those under `refs/`, outside `refs/heads/`, `refs/tags/` and the refs
-  hosts keep for reviews and builds (GitHub's `refs/pull/`; GitLab's `refs/merge-requests/`, `refs/keep-around/`,
-  `refs/pipelines/`, `refs/environments/`; Gerrit's `refs/changes/`). Each is read with one `git ls-tree`.
+**The command (SDB-21; CR-25; [ADR-006](adr/ADR-006-one-shape-for-the-api-and-the-command.md)):** `sidedb`, in its
+own crate (`crates/sidedb-cli`, clap and anyhow), runs in a clone (`--repo <path>` names another) and never takes a
+store's path. It is the API's tree: a group is a handle, a subcommand its method, and its flags the method's arguments,
+parsed by the library's `cli` module. It prints what the method returns: a line each, one value in full for `show`, and
+JSON with `--json`, a line per item or entry. A user works with a database and its sync, never with remotes or refs.
+- **Its commands:** `sidedb db list|show|create|update|delete|restore|revert|set-default|show-default|clear-default`;
+  `sidedb item list|search|show|links|create|update|delete|restore|import|history|revert|trim`;
+  `sidedb schema list|show|update`; `sidedb event list|count`; and `sidedb sync`, `status`, `log` and `changes`. Reads
+  take `--at <commit or tag>` (`Database::at`) and `--schema-version <V>` (`Database::at_schema`).
+- **A database by name:** a command about one database takes `--db <name>`, or uses the clone's default
+  (`sidedb db set-default`, kept by sidedb in the clone and never synced). Without either it fails, saying to name
+  one or set a default (`Error::NoDefaultDatabase`): nothing is guessed, not even when the clone has one database.
+- **It syncs on its own (SDB-26):** every method syncs first when a sync is due, by the database's schedule (§3.5), so
+  the command does nothing about sync but `sidedb sync`. A failure doesn't fail the command: it goes on with the
+  clone's copy, the backoff keeps the next tries quiet, and `sidedb status` shows it. `sidedb db update --sync manual`
+  turns it off; a clone without the database's remote (`origin`, or `sidedb.<name>.remote`) syncs nothing.
+- `sidedb sync` syncs now, whatever the schedule (`Repository::sync`): every database the clone holds, and every one
+  its remote shares under `refs/sidedb/db/`, so a new clone gets the shared databases this way; `--db <name>` syncs one
+  (`Database::sync`). It prints a line per database (`synced tasks: 2 items in, 1 item out`).
+- `sidedb status` (SDB-40; `Repository::status`, `Database::status`) shows how syncing goes, a line per database: its
+  last success, a failure since (when, how many in a row, the first line of what git said, escaped as `log` escapes
+  it), when it syncs next and whether writes wait. It syncs nothing: it reads what the database's file records (a
+  `DatabaseStatus`: the `SyncStatus` and the database's `SyncSchedule`). A failure the backoff keeps quiet shows here.
+  It names no remote, ref or path of its own; git's message may, as `sidedb sync`'s does.
+- **The same database an application opens:** the command opens a `LoroSqliteDatabase` at the database's schema head,
+  as any program does, so it indexes, derives and settles clashes by the schema's rules (§2.5, §3.3). No git merge
+  driver is involved: the documents merge as any sync merges them.
+- **The clone's databases** (§3.6): `sidedb db list [--include-deleted]` (`Repository::databases`) prints each by
+  name, with its item count, those the remote shares that the clone hasn't synced yet included; a deleted one, only
+  with `--include-deleted`. `sidedb db delete` and `sidedb db restore` delete and restore one.
+- `sidedb item list --json` prints a database's items, writes not yet synced included; `sidedb item show <ID>...`
+  prints the items named, and an ID the database doesn't hold fails, naming it (`Error::ItemNotFound`). Each item's
+  `"derived"` is what the schema derives for it (§2.5).
+- `sidedb item history <ID>` (SDB-39) prints an item's commits from the clone's copy, oldest first, a line each: its
+  commit, the time in UTC, the author (`Name <email>`, or `-`), the fields it changed (`-` for none, `?` when a trim
+  left them unknown) and the message's first line, its control characters escaped as `log`'s are. A trimmed document
+  says so first. An ID the database doesn't hold fails.
+- `--at` and `sidedb log` read the database's shared history as far as the clone's last sync brought it in: its
+  last-sync refs and its local tags, with no remote listing and no tag fetch. A database that never synced has none.
+  The database's own record (§3.6, the nil ID) is never listed, counted or logged as an item.
+- **Reading never writes,** beyond the sync when due. Each document read from the shared history gets the checks a
+  sync gives it (§5).
 
 ### 4.5 Going back in time
 
@@ -974,24 +807,24 @@ the whole database then: a full snapshot per item, readable alone. Trimming (§4
 the old commits keep their old blobs: git's history is a backup Loro's trimming never touches. A git tag on a commit
 names a point and keeps it alive (a forced rewrite of the remote ref would otherwise leave it to the server's gc).
 - *Granularity:* a push, not a write. Unpushed edits aren't in git. Within one item, Loro's own history has every
-  write back to the last trim (`Store::history`), and one item can be set back to any of them (*One item, to one of
+  write back to the last trim (`Items::history`), and one item can be set back to any of them (*One item, to one of
   its commits*, below). Loro folds a peer's consecutive writes with one message made in one second into one commit
   (as built, SDB-33).
 
 #### Reading a past state
 
-- `GitRepository::log(&db, limit) -> Vec<DataCommit>`: the ref's commits, newest first: the commit ID, its time, its
-  author, its message (the application's `with_message`, never item text) and the IDs of the items it changed. One
+- `Database::log(limit)`: the ref's commits, newest first, as far as the clone's last sync brought them in (`DataCommit`:
+  the commit ID, its time, its author, its message, never item text, and the IDs of the items it changed). One
   `git log --format=… -z --raw --no-renames <commit> -- items` call; `limit` caps it (100 by default in the command).
-- `GitRepository::database_at(&db, rev) -> GitDatabase`: the same database at `rev`, a commit ID or a tag name.
-  - The tag is resolved on the source the repository reads (§4.4's table): from the remote, fetched as
-    `refs/tags/<name>` by name on stdin, with no destination ref; offline, from the clone.
+- `Database::at(&revision)`: the same database at a commit ID or a tag name, read-only: every read works on it (items,
+  search, links, history, the schema, events), and a write or a sync fails with `Error::ReadOnly`.
+  - It reads only what the clone's last sync brought in: its last-sync refs and its local tags. No remote is listed
+    and no tag is fetched for it.
   - A commit ID must be in the database's history (`git merge-base --is-ancestor`), so `--at` can't read another
     ref's data by mistake. A tag may point anywhere, since naming one is choosing it, but its tree must hold
     `store.json`, like any database.
-  - The `GitDatabase` it returns works with `export` as it is: an export at a point is `export(&database_at(…))`.
-- The command: `sidedb log [--db <name>] [--limit N]`, and `sidedb export --at <commit or tag>`, on the clone's last
-  sync (§4.4). Both write nothing, like the rest of the command.
+- The command: `sidedb log [--db <name>] [--limit N]`, and `--at <commit or tag>` on every read
+  (`sidedb item list --at v1.2 --json`), on the clone's last sync (§4.4). Both write nothing.
 
 *As built (SDB-32):*
 - **`DataCommit`** has `id`, `time` (milliseconds, from the commit time), `author`, `message` and `items`. `author`
@@ -1001,11 +834,10 @@ names a point and keeps it alive (a forced rewrite of the remote ref would other
   no configuration changes what it prints. Each field is cut at its NUL, so a message's bytes can't pass for a field.
 - **A `rev` of 4 to 64 hex digits is a commit ID.** Anything else is a tag name, which reaches git only as
   `refs/tags/<rev>`.
-- **A remote's tag** is found with `git ls-remote --tags`, which gives the peeled commit for an annotated tag, then
-  fetched by name.
 - **Refusals** are `TransportError::Revision` with a `RevisionRefusal`: `Malformed`, `Unknown`, `OutsideHistory` or
   `NoStore`.
-- **`PastState`** holds the checked documents and the refused ones, and shares `export`'s batched reading and checks.
+- **A past state** is read whole: every document of the commit, each checked as a sync checks it, the refused ones
+  kept apart. Listing the commit's items reads only its `store.json` entry, then each item document.
 - **`sidedb log`** prints a line per commit and escapes the remote's control characters.
 
 #### Setting the database back
@@ -1015,14 +847,9 @@ and its next sync merges them over the old state and pushes them back (§5: Loro
 Going back is a **forward change**: one that makes each item what it was.
 
 ```rust
-impl Store {
-    /// Writes, for each item in `ids` (all when `None`), the changes that make it what it was in `past`.
-    pub fn revert_to(&mut self, past: &PastState, ids: Option<&[ItemId]>) -> Result<RevertReport>;
-}
-impl GitRepository {
-    /// Every item of the database at that point, each checked as a sync checks it (§5).
-    pub fn past_state(&self, db: &GitDatabase) -> Result<PastState>;
-}
+let to: Revision = "v1.2".parse()?;      // a commit or a tag `sidedb log` lists
+db.revert(&to)?;                         // every item, as it was then (`sidedb db revert --to v1.2`)
+db.items().revert(&ids, &to)?;           // these items only (`sidedb item revert <ID>... --to v1.2`)
 ```
 
 For each item, sidedb compares the past item `P` (read from its blob, never imported into the store's document) with
@@ -1031,20 +858,20 @@ the current one `C`, and writes the difference as one commit, `revert to <commit
 - **Text:** `LoroText::update` with `P`'s text, a diff that deletes and inserts only what changed, so a concurrent edit
   elsewhere in the text survives the merge.
 - **Lists:** the entries `C` has and `P` lacks are deleted; `P`'s entries `C` lacks are inserted where they were, by a
-  diff of the two sequences of values (a deleted Loro entry can't come back, only an equal one). `Change` gains the
-  list delete this needs, for `revert_to` alone.
+  diff of the two sequences of values (a deleted Loro entry can't come back, only an equal one). `Change` has the
+  list delete this needs, for a revert alone.
 - **Counters:** incremented by `P − C`, so concurrent increments still count.
 - **Links:** `C`'s links `P` lacks are removed; `P`'s links `C` lacks are added back under their own link IDs.
 - **The tombstone:** as in `P`. An item created after `P` gets one, so the revert can itself be undone: `restore`, or
-  a `revert_to` the commit the revert pushed.
-- **The schema version:** `P` and `C` are both read at the store's version (§2.6), whichever version wrote each, and
+  a revert to the commit the revert pushed.
+- **The schema version:** `P` and `C` are both read at the database's version (§2.6), whichever version wrote each, and
   compared field by field by that version's names; the revert is written at it, like any write.
 - **Fields the schema doesn't know** (a newer application's) are left as they are, and counted in the report: the
   application can't write them.
 - **An item in `P` that the store lacks** (it never synced it) is imported as it was in `P`; nothing is set back.
 
-All of it is one transaction: the documents, the index, and the derive hook on every item changed. The application's
-next sync pushes the revert like any edit. A replica that edited concurrently merges as with any edit, and a scalar
+All of it is one transaction: the documents, the index, and deriving every item changed. The next sync pushes the
+revert like any edit. A replica that edited concurrently merges as with any edit, and a scalar
 both sides wrote is a concurrent write, reported (§3.3).
 
 `RevertReport`: the items changed, those deleted (created since), those unchanged, and those whose unknown fields were
@@ -1053,17 +880,15 @@ kept.
 #### One item, to one of its commits
 
 The ref's history goes back by push; an item's own history goes back by write, the undo a person expects ("put this
-task back as it was before my last two edits"), and works without git, on the folder transport too.
+task back as it was before my last two edits"), and works without git, in memory too.
 
 ```rust
-impl Store {
-    /// Sets the item back to what it was right after `commit`, one of its history's commits.
-    pub fn revert_item(&mut self, id: ItemId, commit: CommitId) -> Result<RevertReport>;
-}
+let to: Revision = "1234:56".parse()?;   // one of the item's commits, as `sidedb item history` lists them
+db.items().revert(&[id], &to)?;          // `sidedb item revert <ID> --to 1234:56`
 ```
 
-- **`Commit::id`** (a `CommitId`: its peer and its last operation's counter) names a commit in `Store::history`, so
-  an application lists an item's commits and reverts to one.
+- **`Commit::id`** (a `CommitId`: its peer and its last operation's counter) names a commit in `Items::history`, so
+  an application lists an item's commits and reverts to one (`Revision::Item`, for one item only).
 - **The past item** is `LoroDoc::fork_at` the commit's frontier: the document with that commit and everything it
   depended on, and nothing after. Read from that fork, it's compared with the current item exactly as above: the same
   rules for every value type, the tombstone, the version, and unknown fields. One commit,
@@ -1074,10 +899,8 @@ impl Store {
   concurrently with it isn't in that state, so the revert undoes it too; the application shows the commits in order
   (by Lamport time) so a person sees what they go back past.
 
-**Not in the command:** `sidedb` writes nothing (§4.4), and a revert needs the application's schema and hook. The
-application offers it (the task manager example: `tasks revert --git <clone> --to <commit or tag>`, and
-`tasks undo <task> [--to <commit>]`, which sets a task back to its commit before the last, or to the one named from
-`tasks history`).
+**In the command too:** `sidedb db revert --to <commit or tag>` and `sidedb item revert <ID>... --to <rev>`, since the
+schema lives in the database and every program derives (§2.5). The task manager example offers `undo` and `revert`.
 
 **Before a schema change you may want to undo** (§2.6), tag the data ref: the tag is a readable backup. A schema
 version itself is never rewritten either: a bad one is followed by another lens.
@@ -1085,7 +908,7 @@ version itself is never rewritten either: a bad one is followed by another lens.
 **Untrusted input:** the past blobs come from git like any other and get the same checks (§5): size, header, the item
 they claim to be. A `rev` from the user reaches git after `--end-of-options`, resolved with
 `git rev-parse --verify --end-of-options <rev>^{commit}`; a tag name is checked with `git check-ref-format` as
-`refs/tags/<name>`.
+`refs/tags/<name>`, and found among the clone's local tags, never fetched.
 
 *As built (SDB-33):*
 - **`RevertReport`** lists, in ID order: `changed`, `deleted` (created since), `unchanged`, `imported` (the store
@@ -1107,14 +930,14 @@ they claim to be. A `rev` from the user reaches git after `--end-of-options`, re
   Loro's import still folds those with one message written in the same second; an application that wants each write
   apart gives each its own message.
 - **`refused` past items** are left alone, never deleted as if created since.
-- **The task manager example:** `tasks undo <task> [--to <commit>]`, `tasks revert --git <clone> --to <commit or tag>`,
-  and `tasks history` prints each commit's ID.
+- **The task manager example:** `undo` and `revert`, and `history` prints each commit's ID.
 
-**Tests** (SDB-32, SDB-33): unit tests with the scripted git for `log`, `database_at` (a commit in the history, one
-outside it, a tag, a tag without `store.json`, a malformed `rev`) and `past_state`; `revert_to` for each value type,
-each case above, and a revert undone; `revert_item` to each commit of an item's history, to its first, to its last
-(nothing changes), to one a trim dropped (refused), past a concurrent commit, and on a store without git; integration on real git: a revert synced to a second replica that edited
-concurrently, both converging, and `sidedb log` and `export --at` on a real clone.
+**Tests** (SDB-32, SDB-33): unit tests with the scripted git for `Database::log` and `Database::at` (a commit in the
+history, one outside it, a tag, a tag without `store.json`, a malformed `rev`); `Database::revert` for each value type,
+each case above, and a revert undone; `Items::revert` to each commit of an item's history, to its first, to its last
+(nothing changes), to one a trim dropped (refused), past a concurrent commit, and in memory, without git; integration
+on real git: a revert synced to a second replica that edited concurrently, both converging, and `sidedb log` and
+`--at` on a real clone.
 
 ## 5. Security
 
@@ -1128,10 +951,11 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   left out. A forged line can hold trims back, or move a real replica's record forward so a trim goes past its edits.
   Those edits are then refused as too far behind and kept on that replica, not lost. Anyone who can push could do worse
   to the ref itself.
-- **git runs with fixed arguments,** never with item text: an item ID, a blob ID or a ref name the application gave
-  (checked with `git check-ref-format`, and refused under `refs/heads/` or `refs/tags/`), always after `--` where git
-  takes one. Its errors carry git's stderr, never item text. The push's `git fast-import` stream (SDB-42) carries the
-  documents and the application's message as data, each framed by its length, so no byte of them is read as a
+- **git runs with fixed arguments,** never with item text: an item ID, a blob ID or a database's ref,
+  `refs/sidedb/db/<name>` (the name checked by git's ref-name rules where the database is created,
+  `Repository::create`), always after `--` where git takes one. Its errors carry git's stderr, never item text. The
+  push's `git fast-import` stream (SDB-42) carries the documents and the sync's message as data, each framed by its
+  length, so no byte of them is read as a
   command; its paths are made from item IDs, and its author is the clone's git user with the angle brackets and line
   breaks git leaves out of an identity left out.
 - **The clone's git config doesn't reach sidedb's own work** (§3.2): data commits are committed by sidedb's fixed
@@ -1150,28 +974,24 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
     as none over `core.askPass` and `SSH_ASKPASS`);
   - **no Git Credential Manager dialog** (`GCM_INTERACTIVE=never`): it answers from what it stored, or fails;
   - **ssh in batch mode** (`ssh -o BatchMode=yes`) when the user names no ssh command of their own
-    (`GIT_SSH_COMMAND`, `GIT_SSH`, `core.sshCommand`, read once per transport, before the first command that reaches
-    the remote). One the user names runs as it is, sidedb adding nothing: making it never ask is theirs.
+    (`GIT_SSH_COMMAND`, `GIT_SSH`, `core.sshCommand`, read once, before the first command that reaches the
+    remote). One the user names runs as it is, sidedb adding nothing: making it never ask is theirs.
     `SSH_ASKPASS_REQUIRE=never` keeps OpenSSH from opening a dialog either way.
 
   What sidedb can't reach: a credential helper other than Git Credential Manager that shows its own dialog (a keychain
   asking to be unlocked), and a user's own ssh command that asks. A user fixes a credential by running git themselves
   (`git fetch`), once, then sidedb's next sync uses what the helper stored.
-- **The `sidedb` command** (SDB-21) reads the remote's refs, all of them, not only an application's own. A ref name
-  from `git ls-remote` is the remote's: one that isn't under `refs/` with only letters, digits, `-`, `_`, `.` and `/`
-  (no `..`, `//`, or trailing `/` or `.lock`) is ignored, and the names kept reach git on stdin, never as arguments.
-  A ref's tree is read whatever it holds: without `store.json` it isn't a database. Each exported document is checked
-  as a sync checks it (its size, its header, the item it claims to be), and one that fails is left out and named.
-  Blobs are read 16 at a time, at most 256 MiB with every one at the document limit; as in a sync, a blob is read
-  whole before its size is checked. Reading writes nothing: no ref, no store file, no push.
-- **The command's own sync** (SDB-26, §4.4) takes in the remote's documents as any sync does, through the same checked
-  merge, with the same limits; it differs only in what it doesn't do (index, derive, resolve). It runs before every
-  command when due, so a command reached through a script also pulls: what it pulls is data, as always. `sidedb sync`
-  without a name also takes the database names `origin` advertises under `refs/sidedb/db/` (`git ls-remote --refs`):
-  each is a ref name git accepted, so it holds no control character, and a database the clone lacks is made for each,
-  a folder under the clone's git folder named by a hash. A remote with very many such refs makes that many stores; a
-  person runs this command, and sees a line for each. The remote and the schedule come from the clone's own git
-  configuration (`sidedb.<name>.remote`, `sidedb.<name>.sync`), which only its user writes.
+- **The databases a remote shares** are listed from it: `git ls-remote --refs origin refs/sidedb/db/*`, by
+  `Repository::databases`, `Repository::database` and `Repository::sync`. Each name is the remote's: it is a valid git
+  ref name by git's own rules, so it holds no control character, no space and no `..`. sidedb keeps a database in a
+  folder under the clone's git folder named by a hash of its name, never the name itself; passes its ref to git only
+  after `--`; and escapes the name when it prints it. Item text is never a name. A remote with very many such refs
+  makes that many databases at `Repository::sync`; a person running `sidedb sync` sees a line for each.
+- **The command's own sync** (SDB-26, §4.4) is a database's sync like any other: it takes in the remote's documents
+  through the same checked merge, with the same limits. It runs inside every command when due, so a command reached
+  through a script also pulls: what it pulls is data, as always. Which remote a database syncs with comes from the
+  clone's own git configuration (`origin`, or `sidedb.<name>.remote`), which only its user writes; its schedule and
+  author mode come from its `Settings`, kept in its local store, never synced.
 - **The versions a push keeps** (SDB-46, §3.2): a blob ID is the hash of the blob's bytes, so the version this
   replica read from a document's header before pushing it is the version of the blob with that ID, wherever it is
   fetched from: no remote can put other bytes under it. The cache is in the clone's git folder, the user's own, as
@@ -1179,20 +999,22 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   the sync; before SDB-46 it stopped the process.
 - **A database's history** (SDB-32, §4.5): `git log`'s commits are the remote's, and anyone who can push wrote them.
   Their author, email and message are read as data, each field cut at its NUL. `sidedb log` prints them with control
-  characters escaped, so a message can't drive the terminal. A past commit's blobs get a sync's checks, in
-  `export --at` and in `past_state`. The `rev` a person gives reaches git only as hex digits or as
-  `refs/tags/<rev>` that `git check-ref-format` accepted, after `--end-of-options` (or as a pattern after `--`). A
-  commit ID must be in the database's history, so `--at` can't read another ref's data. A tag may name any commit, but
-  its tree must hold `store.json`. A remote's tag is fetched by name on stdin, with no destination ref.
-- **The folder transport** (S5): a folder replicas share, written by anyone who can write to it. Its documents and
-  version files get the same checks as the ref's; a file not named after an item ID is ignored.
+  characters escaped, so a message can't drive the terminal. The past is read only from what the clone's last sync
+  brought in, its last-sync refs and its local tags: no remote is listed and no tag fetched for it. The `rev` a person
+  gives reaches git only as hex digits or as `refs/tags/<rev>` that `git check-ref-format` accepted, after
+  `--end-of-options` (or as a pattern after `--`). A commit ID must be in the database's history, so `--at` can't read
+  another ref's data. A tag may name any commit, but its tree must hold `store.json`.
 - **Malformed input:** a corrupt or hostile document must fail to import with an error, never crash the application or
-  grow without bound. Each blob is checked before its import (§3.3); sidedb caps a document's size (16 MiB by default)
-  and a pull's total (256 MiB, the rest waiting for the next sync); the import is fuzzed.
+  grow without bound. Each blob is checked before its import (§3.3); sidedb caps a document's size at 16 MiB and a
+  pull's total at 256 MiB, the rest waiting for the next sync; the import is fuzzed. The limits are fixed, not
+  settings.
   - **As built (S9):** `fuzz/` (its own crate, never published) has three `cargo fuzz` targets, run with
     `cargo make fuzz`. They go through a transport held in memory, and the whole sync runs: the checks, the merge,
     the index and the push. The fuzz schema has a second version whose lens renames and converts fields, so every
     item is read through it.
+    - The engine's own types (the store, the schema given in code, the transport, the sync limits) are visible only to
+      sidedb's tests and to the fuzzer: cargo-fuzz builds with `--cfg fuzzing`, which alone has the hidden module
+      `sidedb::fuzzing`. No other build has them, and the public API is the traits.
     - `import_document` takes one document of any bytes, seeded with the encoding fixtures.
     - `pull` takes up to 16 documents, each listed under any ID and version, sometimes with small limits.
     - `schema_record` (CR-25) takes a database record holding the fuzzer's schema changes (made as any replica may)
@@ -1205,18 +1027,22 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
       error: every bad document must be refused, never stop the sync.
     - A run is 5 minutes a target; longer runs are by hand, never over 15 minutes.
 - **An item's schema version** (§2.6) comes with its document: a value that isn't a version id reads as none, and a
-  forged one changes only the notice an application shows; the item reads at the reader's version all the same.
-- **Past states** (§4.5): `log`, `database_at` and `past_state` read old commits of the ref, and a tag the user names.
-  The blobs get the same checks as a sync's; a `rev` reaches git after `--end-of-options`, and a tag name is checked
-  as a ref name. A commit ID must be in the database's history. `revert_to` writes forward changes only: it never
-  moves or forces a ref. A past item the store lacks is imported through the same checked merge a sync uses; one
-  whose document claims another item or kind is refused (`Refusal::WrongItem`) (SDB-33).
+  forged one changes only what `schema_version` reads; the item reads at the reader's version all the same.
+- **Past states** (§4.5): `Database::log`, `Database::at` and the reverts read old commits of the ref, and a tag the
+  user names, among the clone's local tags. Listing a past commit's items reads only its `store.json` entry
+  (`git ls-tree -z <commit> -- store.json`), then each item document, checked as a sync checks it: its size against
+  the 16 MiB limit, its header, the item it claims to be. Reading the past (`Database::at`, and `Database::revert`,
+  which reads the same past state) imports every document of the commit with no limit on the total: a pull's 256 MiB
+  doesn't apply. A `rev` reaches git after `--end-of-options`, and a tag name is checked as a ref name. A commit ID
+  must be in the database's history. A revert writes forward changes only: it never moves or forces a ref. A past
+  item the store lacks is imported through the same checked merge a sync uses; one whose document claims another
+  item or kind is refused (`Refusal::WrongItem`) (SDB-33).
 - **A document stored under another item's name** is refused: its `id` is read from the document alone before it's
   merged, since merged into ours it would be a concurrent write ours could win, unseen (found in S2).
 - **One bad item doesn't stop a sync:** it's refused and reported, the others merge, and it isn't pushed over, since
-  the transport's copy may hold changes this replica lacks.
-- **No item text in commit messages** or in the index's file names; and no application name in the store's path,
-  which is a hash of it (§4.1).
+  the remote's copy may hold changes this replica lacks.
+- **No item text in commit messages** or in the index's file names; and no database name in the store's path, which
+  is a hash of it (§4.1).
 - **A database's record** (§3.6) comes from the remote like any item, with a sync's checks. Anyone who can push can
   delete a database for every replica: its items are set aside, never removed, and anyone can restore them; what a
   replica hadn't pushed is pushed set aside first. A field that doesn't read is left out, and the record's size is a
@@ -1224,29 +1050,30 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
 - **The schema's versions** (ADR-004, §2.6) come from the remote in the database's record: anyone who can push can
   add a version for every replica. Each is at most 64 KiB, parsed by a strict reader (an unknown field or operation
   is refused), and kept only when its name is its JSON's hash and its kinds can be reached (its parent there, and
-  every lens on its path applying). Any other is counted, and a store whose chain has one reads and never writes
+  every lens on its path applying). Any other is counted, and a database whose chain has one reads and never writes
   (`Error::NewerSchema`): the open and every read keep working. The chain is resolved once, each version from its
   parent's, so a long one costs one pass. A version never rewrites data, so a bad one is followed by another; and an
-  application opens at its own version, so a version added from elsewhere changes how `Schema::stored()` and
-  `sidedb` read, not how the application does. Field names and defaults in it are data, as item text is.
+  application opens at its own version (`Database::at_schema`), so a version added from elsewhere changes how a
+  database opened at its head (the `sidedb` command's) reads, not how the application does. Field names and defaults in it are data, as item text is.
   - *What isn't checked:* the hash is FNV-1a, not a cryptographic one: a name says which JSON a version is, against
     mistakes, not against a forger, who could make another JSON with the same name. Since anyone who can push can
     add a version anyway, that forger gains only a version that looks like another.
 - **The schema's expressions** (SDB-38, ADR-005, §2.5) are code from whoever set the schema, and every replica runs
   them on its items. They are CEL: no I/O, no clock, no loops but bounded macros, and nothing beyond the item and its
-  neighbors. `sidedb setschema`, `Store::set_schema` and an application's schema check each one where it's set: it
-  must compile, read only `item`, `neighbors` and CEL's own names, and keep within the limits. Versions read from a
-  remote aren't checked again (the user's decision: whoever writes past `setschema` takes the consequences). What
-  holds anyway, since every store compiles an expression to evaluate it, with the same limits: at most 4,096 bytes;
+  neighbors. `Schema::update` and `Repository::create` (`sidedb schema update`, `sidedb db create --schema`) check
+  each one where it's set: it must compile, read only `item`, `neighbors` and CEL's own names, and keep within the
+  limits. Versions read from a remote aren't checked again (the user's decision: whoever writes past `Schema::update`
+  takes the consequences). What holds anyway, since every database compiles an expression to evaluate it, with the
+  same limits: at most 4,096 bytes;
   brackets nested at most 8 deep, counted outside strings and comments before cel's parser runs (it overflowed a debug
   build's 2 MiB stack at 12); the parser at most 32 deep; each evaluation at most 100,000 steps of the list macros;
   values given to it nested at most 16 deep. An expression that doesn't compile derives nothing; one that errors or
   runs out of steps gives no value. A long-running expression can still slow every write and every merge by up to its
   budget. The fuzz target `schema_record` forges versions holding any expression under their true name, past
-  `setschema`.
+  `Schema::update`.
 - **The rules that settle concurrent writes** (ADR-006, §3.3) are such expressions too, with the same checks and
   limits; a rule reads `item` and `values`, never `neighbors`. A rule is set only for a scalar field the kind has
-  (`setschema`, `Store::set_schema`, an application's schema and every lens check it). What it may do: choose one of
+  (`Schema::update`, `Repository::create` and every lens check it). What it may do: choose one of
   the two values the replicas wrote, which the replica that found the clash writes as its own change, at its version
   and as its author. It can't write any other value or field: a result that isn't one of the values declines. A
   forged version's rule on a field that isn't a scalar is skipped. A settling write is marked by its commit's message
@@ -1257,9 +1084,10 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
   git configuration or application gave, nothing checks them, and anyone who can push can write any author, or a
   document's `created` and `updated` values or a commit's stamp line by hand. They are data, as item text is: a
   record that doesn't read (not a map, no integer `at`) is none, a name or email that isn't a string is left out, and
-  each is cut at 256 characters. `sidedb history` escapes the author and the message's control characters, as `log`
-  does. An application that must know who wrote something signs it itself. An author's email syncs to every replica
-  and can't be purged (§3.6): `sidedb.<name>.author name-only` keeps it out.
+  each is cut at 256 characters. `sidedb item history` escapes the author and the message's control characters, as
+  `log` does. An application that must know who wrote something signs it itself. An author's email syncs to every
+  replica and can't be purged (§3.6): a database whose author mode is name-only (`sidedb db update --author-mode
+  name-only`) keeps it out.
 - **The store's folder** is in the clone's git folder, which only the clone's user writes: sidedb trusts it as it
   trusts the clone itself. It is never committed or pushed, so nothing in it reaches another replica except through
   a sync's checked documents.
@@ -1270,30 +1098,45 @@ concurrently, both converging, and `sidedb log` and `export --at` on a real clon
 ## 6. The crate in public
 
 - **Its own repository,** `solo-swe/sidedb`, Apache-2.0, on crates.io. Applications depend on it by version.
-- **No application in it:** kinds, rules and transports beyond git ref and folder are the application's. Its tests use
-  their own kinds.
-- **Its API, in one breath:** `Store::open_in_repository(repo, name, schema)` (or `Store::open(folder, schema)`
-  without git; §4.1, ADR-002), `get`, `put` (a change: fields, links, a message),
-  `query`, `links_of`, `search`, `history`, `sync(transport)`, `export`. Plus the `Transport` trait and the hooks.
-  As built (S11), also `Store::open_read_only`, `derived`, `events`, `event_counts` and `trim`; and (SDB-21)
-  `GitRepository` with `databases` and `export`, which read a git ref's database without a store (§4.4). And
-  (ADR-004, CR-25) `Schema::lens` and `stored`, `Lens`, `Mapping`, `VersionId`, `SchemaChange`,
-  `Store::set_schema`, `set_schema_in_repository`, `schema_version` and `knows_version`, `Item::schema_version`, and
-  the errors `LensRefused`, `SchemaNotInChain`, `NewerSchema` and the others a schema change is refused with (§2.6).
-  And (SDB-32, SDB-33) `GitRepository::log`, `database_at` and
-  `past_state`, `Store::revert_to` and `revert_item`, and `Commit::id` (§4.5). And (SDB-35, SDB-36)
-  `Store::watch`, `watching`, `sync_if_due`, `Update` and `Notice`, over `Store::changes`, `sync_through`,
-  `SyncPolicy`, `Since`, `Cursor`, `Changes`, `ItemChange`, `ChangeSource` and `SyncStatus` (§3.5). And (CR-25)
-  `Store::databases_in_repository`, `delete_in_repository` and `restore_in_repository`, `DatabaseSummary`, and the
-  errors `DatabaseNotFound`, `DatabaseDeleted` and `DatabaseNotDeleted` (§3.6); `GitTransport::for_database`,
-  `GitRepository::last_sync_of` and `GitRepository::database`, by the database's name (§3.2). And (SDB-38,
-  ADR-005) `KindSchema::derived_as` and `event`, `EventRule`, `Lens::derive_as`, `add_event` and `drop_event`, and
-  the error `ExpressionRefused` (§2.5). And (SDB-26) `Store::sync_in_repository`, `sync_if_due_in_repository`,
-  `databases_to_sync_in_repository` and `export_items_derived`, and the errors `DatabaseNotShared` and `NoRemote`
-  (§4.4). And (SDB-39) `Author`, `Store::with_author`, `Item::created_by`, `created_at`, `last_updated_by` and
-  `last_updated_at`, `Commit::author` and `changed`, `Query::created_by`, `last_updated_by`, `created_between`,
-  `last_updated_between` and `order`, and `Order` (§2.1, §2.4). And (SDB-40)
-  `Store::sync_status_in_repository`, `DatabaseSyncStatus` and `SyncSchedule` (§4.4).
+- **No application in it:** kinds and rules are the application's, given as its schema. Its tests use their own
+  kinds.
+- **Its API** ([ADR-006](adr/ADR-006-one-shape-for-the-api-and-the-command.md)), all at the crate root (`sidedb::X`),
+  one tree with the `sidedb` command's (§4.4):
+  - **The traits:** `Repository`, databases by name (`databases`, `database(Option<&str>)`, `set_default`,
+    `show_default`, `clear_default`, `create(name, Option<&SchemaChange>)`, `sync(&SyncOptions)`, `status`);
+    `Database` (`show`, `update(&Settings)`, `delete`, `restore`, `revert(&Revision)`, `at(&Revision)`,
+    `at_schema(&VersionId)`, `log`, `changes(&ChangesQuery)`, `with_author`, `sync(&SyncOptions)`, `status`, and its
+    handles `items()`, `schema()` and `events()`); `Items` (`list(&Query)`, `search`, `show(&[ItemId])`, `links`,
+    `history`, `create(&Kind, &Change)`, `update(id, &Change)`, `delete`, `restore`, `import`,
+    `revert(ids, &Revision)`, `trim`); `Schema`, the schema handle (`list`, `show(Option<&VersionId>)`,
+    `update(&SchemaChange)`); `Events` (`list(&EventQuery)`, `count(&EventQuery, Width)`). A list returns an iterator,
+    each entry loading as it's reached.
+  - **The implementations:** `GitRepository::open(&RepositoryOptions::new(path))`, a git clone (§4.1, ADR-002), and
+    `InMemoryRepository::new()`, for unit tests (`.replica()` gives another replica syncing in memory), both handing
+    out `LoroSqliteDatabase`.
+  - **The schema:** `SchemaChange::first().kind("task", KindSchema::new()...)` for a first schema, and
+    `SchemaChange::new(Lens::new()...)` for a lens from the head (`SchemaChange::parent`, `SchemaChange::from_json`);
+    `KindSchema` (`derived`, `event`, `resolve`), `FieldType`, `Lens`, `Mapping`, `EventRule`, `VersionId`,
+    `SchemaVersion`, `SchemaDescription` (§2.3, §2.5, §2.6).
+  - **Writes and reads:** `Change::new().set(..).set_text(..)` and the other operations, given to `Items::create` or
+    `Items::update`; `Query`, `Order`, `Direction`, `Edge`; `Item`, `ItemId`, `Kind`, `Link`, `LinkId`, `Scalar`,
+    `Value`, `Author`; `History`, `Commit`, `CommitId` and `Revision` (§2.1, §2.4, §4.5).
+  - **The changes feed:** `Database::changes(&ChangesQuery)` yields `Update`s (`Reset`, `Item`, `Removed`, `Clash`,
+    `Refused`, `SyncFailed`), each with a `Cursor`; `ChangesQuery::new().since(cursor).kind(k).follow().timeout(d)`
+    (§3.5).
+  - **Settings and sync:** `Settings` (the sync mode, `SyncMode`, manual or scheduled; the `SyncPolicy` schedule;
+    `AuthorMode`, full or name-only), changed with `Database::update`, each replica's own and never synced; `SyncOptions`,
+    `SyncReport`, `SyncStatus`, `SyncFailure`, `SyncSchedule`, `DatabaseStatus`, `DatabaseInfo`, `DatabaseSummary`,
+    `ConcurrentWrite`, `RefusedItem`, `Refusal`, `DataCommit`, `RevertReport` and `EventCount` (§3.5, §3.6, §4.5).
+  - **The command's arguments:** the `cli` module, one argument type per subcommand converted into the domain types
+    the methods take.
+  - **Errors:** `Error` and `TransportError`, among them `DatabaseNotFound`, `NoDefaultDatabase`, `DatabaseExists`,
+    `DatabaseDeleted`, `DatabaseNotDeleted`, `NoRemote`, `ReadOnly`, `NewerSchema`, `NewerLoro`, `LensRefused`,
+    `ExpressionRefused` and the others a schema change is refused with (§2.6).
+  - **Not public:** the store, the transport and the sync limits are the engine's, visible only to sidedb's tests and
+    to the fuzzer (§5). An application never syncs a database itself: every method syncs first when one is due by
+    the schedule; `Database::sync` syncs now, and `Repository::sync` syncs every database kept and every one the
+    remote shares.
 - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
 
 ## 7. Implementation, in order
@@ -1347,31 +1190,35 @@ flowchart LR
    GitHub repositories use the name (`Viesha/sidedb`, last changed 2022, and `Parkchansik/sideDb`, 2023).
 2. **One document per item** (§2.1, CR-422).
 3. **The index:** SQLite with FTS5 (§2.4, CR-422).
-4. **What changed, and when to sync** (§3.5; Hakan, in chat on 2026-12-16): sidedb schedules syncs, inside one
-   long-polling call every application uses, short-lived or not, with no thread of its own. `Since::Now`, an opaque
-   cursor, and the remote's commit reported beside it, never as it. Replaces "syncing is the application's to
-   schedule" (§3.1).
+4. **What changed, and when to sync** (§3.5; Hakan, in chat on 2026-12-16): sidedb schedules syncs, with no thread
+   of its own; an opaque cursor, and the remote's commit reported beside it, never as it. Replaces "syncing is the
+   application's to schedule" (§3.1). ADR-006 puts the sync inside every method and the feed in `Database::changes`.
 5. **sidedb keeps the store** (§4.1; Hakan, in CR-25 on 2026-12-16;
    [ADR-002](adr/ADR-002-sidedb-keeps-the-store.md)): an application names a repository, never a file; the place is
    a hash in the clone's git folder, and its contents are no API. Replaces "the application's folder" of §4.1
-   (`.git/atm/items.sqlite`) and `Store::open(path)` on a file.
+   (`.git/atm/items.sqlite`) and a store opened on a file.
 6. **Deleting and restoring a database are changes like any other** (§3.6; Hakan, in CR-25 on 2026-12-16;
-   [ADR-003](adr/ADR-003-deleting-and-restoring-a-database.md)): `sidedb deletedb` and `restoredb` by the database's
-   name, carried by sync; a deletion sets items aside and never removes them, so it can be undone, and nothing in
-   sidedb purges data. `sidedb listdbs` lists the clone's databases by name (`--include-deleted` the deleted ones);
-   `export` and `log` keep reading the shared refs.
+   [ADR-003](adr/ADR-003-deleting-and-restoring-a-database.md)): by the database's name (`sidedb db delete`,
+   `sidedb db restore`), carried by sync; a deletion sets items aside and never removes them, so it can be undone, and
+   nothing in sidedb purges data. `sidedb db list` lists the clone's databases by name (`--include-deleted` the
+   deleted ones).
 7. **The schema lives in the database, and sidedb migrates by lenses** (§2.6; Hakan, in CR-25 on 2026-12-16;
    [ADR-004](adr/ADR-004-the-schema-lives-in-the-database.md)): the schema is a synced chain of versions, set with
-   `setschema`; each change is a declarative, bidirectional lens (add, drop, rename, convert), not additive-only;
-   items are translated on read, never rewritten, so sidedb works without an application. Replaces §2.6's migrations
+   `Schema::update` (`sidedb schema update`); each change is a declarative, bidirectional lens (add, drop, rename,
+   convert), not additive-only; items are translated on read, never rewritten, so sidedb works without an application. Replaces §2.6's migrations
    by application code.
 8. **Derived fields and events are expressions in the schema** (§2.5; Hakan, in SDB-38 on 2026-12-16;
    [ADR-005](adr/ADR-005-derived-fields-as-expressions-in-the-schema.md)): CEL, through the pinned `cel` crate,
    checked where a schema is set and evaluated by sidedb in every store, so any program derives what the schema says.
-   The application's hook stays for what CEL can't say, and for resolving concurrent writes.
+9. **One shape for the API and the command** (§3.5, §4.4, §6; Hakan, in CR-39 on 2026-12-18;
+   [ADR-006](adr/ADR-006-one-shape-for-the-api-and-the-command.md)): a `Repository` of databases, each a `Database`
+   with `Items`, `Schema` and `Events` handles, and the `sidedb` command the same tree (a group a handle, a subcommand
+   its method); `GitRepository` and `InMemoryRepository`; a database's settings kept in it; one changes feed; the
+   rules settling concurrent writes in the schema (`KindSchema::resolve`). Replaces §6's API and narrows ADR-001's
+   "kinds, rules and hooks are the application's" to nothing: every rule is the schema's.
 
 What sidedb's first ADR ([ADR-001](adr/ADR-001-the-model-sync-and-storage.md)) records:
 - sidedb's model (§2) and its sync (§3), with Loro as the merge.
-- Concurrent writes found from Loro's history, and handed to the application's rules (§3.3).
+- Concurrent writes found from Loro's history, and handed to the rules (§3.3; the schema's since ADR-006).
 - No archive: history trimmed behind every replica's version instead (§4.2).
 - The encoding policy (§4.3).

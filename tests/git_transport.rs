@@ -11,11 +11,11 @@ use common::{
     DATA_REF, NAME, Scratch, create, create_titled, field, git, holds, item, open, open_named,
     open_without_schema, remote_head, sync, update,
 };
-use sidedb::api::{Database, GitRepository, Items, Repository, RepositoryOptions, SyncOptions};
 use sidedb::{Change, Error, ItemId, Query, TransportError, Value};
+use sidedb::{Database, GitRepository, Items, Repository, RepositoryOptions, SyncOptions};
 
 /// The tasks the database holds.
-fn count(db: &sidedb::api::LoroSqliteDatabase) -> usize {
+fn count(db: &sidedb::LoroSqliteDatabase) -> usize {
     db.items().list(&Query::kind("task")).unwrap().count()
 }
 

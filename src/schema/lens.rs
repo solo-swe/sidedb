@@ -17,11 +17,11 @@ use crate::{FieldType, Kind, Scalar, Value};
 /// [The schema guide]: https://github.com/solo-swe/sidedb/blob/main/docs/SideDBSchemaGuide.md
 ///
 /// ```
-/// use sidedb::{FieldType, KindSchema, Lens, Schema};
+/// use sidedb::{FieldType, Lens, SchemaChange};
 ///
-/// let schema = Schema::new()
-///     .kind("task", KindSchema::new().field("title", FieldType::Scalar))
-///     .lens(Lens::new().rename_field("task", "title", "name").add_field("task", "due", FieldType::Scalar, None));
+/// let change = SchemaChange::new(
+///     Lens::new().rename_field("task", "title", "name").add_field("task", "due", FieldType::Scalar, None),
+/// );
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -349,7 +349,7 @@ impl Lens {
     }
 
     /// The first of its expressions refused (ADR-005), by its operation's position, and why: checked where a schema is
-    /// set, by `setschema` or an application, never when a database's versions are read.
+    /// set, by a schema update, never when a database's versions are read.
     pub(crate) fn check_expressions(&self) -> Result<(), (usize, String)> {
         for (at, op) in self.0.iter().enumerate() {
             match op {

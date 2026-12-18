@@ -5,8 +5,8 @@
 mod common;
 
 use common::{DATA_REF, Scratch, create, field, git, item, open, sync, update};
-use sidedb::api::{Database, Items};
 use sidedb::{Change, Revision, Value};
+use sidedb::{Database, Items};
 
 #[test]
 fn a_revert_to_a_tag_merges_with_concurrent_edits_and_can_be_undone() {

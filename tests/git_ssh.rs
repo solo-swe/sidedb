@@ -13,7 +13,7 @@ use std::process::Command;
 
 use common::{Scratch, create, git, open};
 use sidedb::Change;
-use sidedb::api::{Database, SyncOptions};
+use sidedb::{Database, SyncOptions};
 
 /// The clone the child syncs, whose `origin` is reached over ssh.
 const CLONE_ENV: &str = "SIDEDB_SSH_TEST_CLONE";

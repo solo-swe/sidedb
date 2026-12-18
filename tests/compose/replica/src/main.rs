@@ -7,7 +7,7 @@ use std::process::Command;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use sidedb::api::{
+use sidedb::{
     Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
     SyncOptions,
 };

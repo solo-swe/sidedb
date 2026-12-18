@@ -5,10 +5,9 @@
 
 use proptest::prelude::*;
 
-use crate::{
-    Change, Direction, FieldType, Item, ItemId, KindSchema, LinkId, Query, Scalar, Schema, Store,
-    Value,
-};
+use crate::schema::Schema;
+use crate::store::Store;
+use crate::{Change, Direction, FieldType, Item, ItemId, KindSchema, LinkId, Query, Scalar, Value};
 
 const STATUSES: [&str; 3] = ["todo", "doing", "done"];
 
@@ -310,7 +309,8 @@ fn reverted_while_others_edit(
         }
     }
     if whole {
-        let state = crate::PastState::of("c", vec![(id, past_doc, past.clone())], vec![]);
+        let state =
+            crate::sync::PastState::from_documents("c", vec![(id, past_doc, past.clone())], vec![]);
         stores[0].revert_to(&state, Some(&[id])).unwrap();
     } else {
         stores[0].revert_item(id, commit).unwrap();

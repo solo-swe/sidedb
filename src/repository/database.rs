@@ -18,7 +18,9 @@ use crate::store::{DatabaseSettings, Store};
 use crate::sync::git::{
     GitConfig, GitHandle, GitRepository as GitReader, database_transport, synced_remote,
 };
-use crate::sync::{CommitSnapshot, MemoryRemote, MemoryTransport, RemoteHandle, Transport};
+use crate::sync::{
+    CommitSnapshot, MemoryRemote, MemoryTransport, PastState, RemoteHandle, SyncLimits, Transport,
+};
 use crate::{
     Author, Change, DataCommit, Direction, Edge, Error, Event, EventQuery, History, Item, ItemId,
     Kind, Query, Result, RevertReport, Revision, SchemaChange, SchemaDescription, SchemaVersion,
@@ -182,9 +184,9 @@ impl LoroSqliteDatabase {
             Store::open_named_database(&location, &self.name, KindsAtVersion::stored())?;
         // Every document at once, each checked (its size, its header, that it is the item it's stored as): the clone
         // holds them all already, as the past state read them before (design §5)
-        let limits = crate::SyncLimits {
+        let limits = SyncLimits {
             pull_bytes: usize::MAX,
-            ..crate::SyncLimits::default()
+            ..SyncLimits::default()
         };
         let mut transport = MemoryTransport::new(remote.clone(), &self.name);
         let refused = store.sync_with(&mut transport, limits)?.refused;
@@ -214,11 +216,10 @@ impl LoroSqliteDatabase {
     }
 
     /// Every item as it was at `revision`, a database revision: what a revert sets items back to.
-    fn past_state(&self, revision: &Revision) -> Result<crate::PastState> {
+    fn past_state(&self, revision: &Revision) -> Result<PastState> {
         let (past, refused, commit) = self.past_at(revision)?;
-        let data_ref = crate::sync::git::database_ref(&self.name);
         let store = past.store.borrow();
-        store.past_state(&data_ref, &commit, refused)
+        store.past_state(&commit, refused)
     }
 
     /// Its name in its repository.

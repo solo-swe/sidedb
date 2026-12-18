@@ -17,16 +17,11 @@ mod revert;
 mod settings;
 mod sync;
 mod versions;
-mod watch;
 
-pub use databases::{DatabaseSummary, DatabaseSyncStatus, SyncSchedule};
-pub(crate) use databases::{
-    delete_in, open_read_only_named, restore_in, set_schema_in, summaries_in, sync_if_due,
-    sync_now, sync_status_in,
-};
+pub(crate) use databases::summaries_in;
+pub use databases::{DatabaseSummary, SyncSchedule};
 pub use revert::RevertReport;
 pub(crate) use settings::DatabaseSettings;
-pub use watch::{Notice, Update, Watch};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -43,10 +38,11 @@ use crate::item::{
     self, COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, Link, SCHEMA, TEXT_PREFIX, VERSION,
 };
 use crate::query::{Direction, Edge, Query};
-use crate::schema::{FieldSpec, held};
+use crate::schema::{FieldSpec, Schema, held};
+use crate::sync::PastState;
 use crate::{
-    Author, Change, Error, FieldType, Item, ItemId, Kind, KindSchema, Result, Schema, SchemaChange,
-    Value, VersionId,
+    Author, Change, Error, FieldType, Item, ItemId, Kind, KindSchema, Result, SchemaChange, Value,
+    VersionId,
 };
 
 /// The most items a search returns.
@@ -136,11 +132,8 @@ enum ReadOnlyCause {
 }
 
 impl Store {
-    /// Opens the store kept in `folder`, creating both when there are none. Most applications want
-    /// [`Store::open_in_repository`] instead, which keeps the store where sidedb chooses.
-    ///
-    /// The folder's contents are sidedb's own: their names and their format are no API, and change between releases
-    /// (design §4.1). Read and change a store through this type, never through its files.
+    /// Opens the store kept in `folder`, creating both when there are none: the engine alone, for its tests and the
+    /// fuzzer. Applications open a [`Database`](crate::Database) through a [`Repository`](crate::Repository).
     ///
     /// The store opens at the schema's version (ADR-004): every item, whatever version wrote it, reads at that one.
     /// The schema's versions the database lacks are added to it, and sync to every replica; [`Schema::stored`] opens at
@@ -153,7 +146,8 @@ impl Store {
     /// - [`Error::NewerStoreFormat`] when a later sidedb wrote it in a format this one doesn't know;
     /// - [`Error::LensRefused`] for a lens of the schema's that doesn't apply, or holds an expression that is refused;
     /// - [`Error::ExpressionRefused`] for an expression of the schema's first version that is refused (ADR-005);
-    /// - [`Error::SchemaNotInChain`] for a schema whose first version isn't the database's: a schema changes by a lens.
+    /// - [`Error::SchemaChangeRefused`] for a schema whose first version isn't the database's: a schema changes by a lens.
+    #[cfg(any(test, fuzzing))]
     pub fn open(folder: impl AsRef<Path>, schema: Schema) -> Result<Self> {
         let folder = folder.as_ref();
         std::fs::create_dir_all(folder)?;
@@ -240,10 +234,11 @@ impl Store {
         Self::with_connection(Connection::open(database)?, schema)
     }
 
-    /// A store in memory, gone when it is dropped.
+    /// A store in memory, gone when it is dropped: for the engine's tests and the fuzzer.
     ///
     /// # Errors
     /// [`Error::Sqlite`] when SQLite can't create it.
+    #[cfg(any(test, fuzzing))]
     pub fn in_memory(schema: Schema) -> Result<Self> {
         Self::with_connection(Connection::open_in_memory()?, schema)
     }
@@ -332,10 +327,8 @@ impl Store {
 
     /// The store, writing as `author` (SDB-39): each change it writes records it, with its time, as who wrote it
     /// ([`Item::created_by`], [`Item::last_updated_by`], [`crate::Commit::author`]). Without one, changes record their
-    /// time alone. [`Store::open_in_repository`] writes as the clone's git user.
-    ///
-    /// The author syncs to every replica, and sidedb can't purge it (design §3.6): an application that would rather
-    /// not share an email gives the name alone.
+    /// time alone.
+    #[cfg(any(test, fuzzing))]
     #[must_use]
     pub fn with_author(mut self, author: Author) -> Self {
         self.author = Some(author);
@@ -353,13 +346,14 @@ impl Store {
     }
 
     /// Opens the store kept in `folder` (as [`Store::open`] keeps one) to read it, at the database's own schema
-    /// ([`Schema::stored`]), without its application's: [`Store::get`], [`Store::history`], [`Store::export`] and the
-    /// index's queries work, and nothing in the store changes, not even its index. A write or a sync is refused with
+    /// ([`Schema::stored`]), without its application's: [`Store::get`], [`Store::history`] and the index's queries
+    /// work, and nothing in the store changes, not even its index. A write or a sync is refused with
     /// [`Error::ReadOnly`].
     ///
     /// # Errors
     /// - [`Error::Sqlite`] when the folder holds no store, or it can't be opened;
     /// - [`Error::NewerStoreFormat`] or [`Error::OlderStoreFormat`] for a store in another format than this sidedb's.
+    #[cfg(any(test, fuzzing))]
     pub fn open_read_only(folder: impl AsRef<Path>) -> Result<Self> {
         let conn = db::open_read_only(&database_in(folder.as_ref()))?;
         // A store opened read-only never syncs: an ID drawn here is only ever reported
@@ -390,14 +384,13 @@ impl Store {
         self.read_only.is_some()
     }
 
-    /// Every item it holds, each with its document, in ID order, as a past state at `commit` of the database
-    /// `data_ref` names: what [`Store::revert_to`] sets another store back to.
+    /// Every item it holds, each with its document, in ID order, as the database's past state at `commit`: what
+    /// [`Store::revert_to`] sets another store back to.
     pub(crate) fn past_state(
         &self,
-        data_ref: &str,
         commit: &str,
         refused: Vec<crate::RefusedItem>,
-    ) -> Result<crate::PastState> {
+    ) -> Result<PastState> {
         // The items it lists, each with its document; the database's record is kept apart, never listed (design §3.6)
         let items = db::versions(&self.conn)?
             .into_iter()
@@ -408,9 +401,7 @@ impl Store {
                 Ok((id, doc, item))
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(crate::PastState::from_documents(
-            data_ref, commit, items, refused,
-        ))
+        Ok(PastState::from_documents(commit, items, refused))
     }
 
     /// Refuses a write to a store opened read-only, or one a later Loro wrote: its documents may be in an encoding
@@ -432,13 +423,6 @@ impl Store {
     #[must_use]
     pub fn schema_version(&self) -> Option<&VersionId> {
         self.schema.version()
-    }
-
-    /// Whether `version` is the store's schema version or one before it: `false` for one a newer application, or
-    /// another branch of the schema, wrote an item at. Such an item reads at the store's version all the same.
-    #[must_use]
-    pub fn knows_version(&self, version: &VersionId) -> bool {
-        self.schema.knows(version)
     }
 
     /// Adds a version to the database's schema (ADR-004): a write to its record like any other, which its next sync
@@ -465,80 +449,6 @@ impl Store {
         // A store at the database's head reads and writes at the one it just set
         self.follow_head()?;
         Ok(id)
-    }
-
-    /// Writes every item as JSON to `out` (design §4.4), in creation order, deleted ones too: its fields, links and a
-    /// summary of its history. The format is in the crate's docs.
-    ///
-    /// # Errors
-    /// [`Error::Io`] when `out` can't be written; [`Error::Sqlite`], [`Error::Loro`] or
-    /// [`Error::MalformedDocument`] when an item can't be read.
-    pub fn export(&self, out: &mut dyn std::io::Write) -> Result<()> {
-        self.export_items(&[], out)
-    }
-
-    /// Writes the items `ids` as JSON to `out`, as [`Store::export`] does, each once and in creation order; every item
-    /// when `ids` is empty.
-    ///
-    /// # Errors
-    /// [`Error::ItemNotFound`] for the first of `ids` the store doesn't hold, before anything is written; otherwise as
-    /// [`Store::export`].
-    pub fn export_items(&self, ids: &[ItemId], out: &mut dyn std::io::Write) -> Result<()> {
-        self.write_export(ids, out, false)
-    }
-
-    /// [`Store::export_items`], each item with what the store's schema derives for it, under `derived`: its
-    /// expressions' fields and events (ADR-005), from the items as the store holds them. What `sidedb export --derived`
-    /// prints.
-    ///
-    /// # Errors
-    /// As [`Store::export_items`].
-    pub fn export_items_derived(&self, ids: &[ItemId], out: &mut dyn std::io::Write) -> Result<()> {
-        self.write_export(ids, out, true)
-    }
-
-    fn write_export(
-        &self,
-        ids: &[ItemId],
-        out: &mut dyn std::io::Write,
-        derived: bool,
-    ) -> Result<()> {
-        let mut chosen: Vec<ItemId> = db::versions(&self.conn)?
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        if !ids.is_empty() {
-            if let Some(missing) = ids.iter().find(|id| chosen.binary_search(id).is_err()) {
-                return Err(Error::ItemNotFound(*missing));
-            }
-            chosen.retain(|id| ids.contains(id));
-        }
-        // Derived from the documents, not the index: a sync with no application open leaves its index behind them
-        let graph = if derived {
-            Some(derive::Graph::read(&self.conn, &self.schema)?)
-        } else {
-            None
-        };
-        crate::export::write_header(out)?;
-        let mut first = true;
-        for id in chosen {
-            if let Some(doc) = db::load(&self.conn, id)? {
-                let item = self.schema.read(id, &doc)?;
-                let derived = graph
-                    .as_ref()
-                    .map(|graph| graph.derive(&self.schema, &item));
-                crate::export::write_item(
-                    out,
-                    &item,
-                    &crate::History::of(&doc),
-                    derived.as_ref(),
-                    first,
-                )?;
-                first = false;
-            }
-        }
-        crate::export::write_footer(out)?;
-        Ok(())
     }
 
     /// This replica's ID, kept in its file: transports record replicas by it (design §4.2).
@@ -634,9 +544,9 @@ impl Store {
     /// # Errors
     /// - [`Error::ReadOnly`], [`Error::NewerLoro`] or [`Error::NewerSchema`] for a store this one may not write;
     /// - [`Error::Sqlite`] or [`Error::Loro`] when the store can't be read or written.
-    pub fn revert_to(
+    pub(crate) fn revert_to(
         &mut self,
-        past: &crate::PastState,
+        past: &PastState,
         ids: Option<&[ItemId]>,
     ) -> Result<RevertReport> {
         self.writable()?;

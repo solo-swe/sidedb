@@ -6,8 +6,10 @@ use rusqlite::Connection;
 
 use crate::changes::{ChangeSource, Since, SyncPolicy};
 use crate::clock::{Clock, FakeClock};
+use crate::schema::Schema;
+use crate::store::Store;
 use crate::store::memory_transport_tests::SharedTransport;
-use crate::{Change, Error, FieldType, KindSchema, Refusal, Scalar, Schema, Store};
+use crate::{Change, Error, FieldType, KindSchema, Refusal, Scalar};
 
 const START: u64 = 1_765_000_000_000;
 /// The clock's start, as the status gives a time

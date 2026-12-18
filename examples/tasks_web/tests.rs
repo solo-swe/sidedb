@@ -1,7 +1,7 @@
 //! The web app's JSON, its checks and its API on a database in memory (`cargo test --example tasks_web`). The built
 //! server, called over HTTP, is in `tests/example_tasks_web.rs`.
 
-use sidedb::api::{InMemoryRepository, LoroSqliteDatabase, Repository};
+use sidedb::{InMemoryRepository, LoroSqliteDatabase, Repository};
 
 use crate::api::{self, Response};
 use crate::json::Json;
@@ -711,7 +711,7 @@ fn the_page_loads_nothing_from_elsewhere_and_shows_task_text_as_text() {
 
 #[test]
 fn the_live_view_counts_changes_keeps_the_last_status_and_numbers_its_notices() {
-    use sidedb::api::{ChangesQuery, Database, Update};
+    use sidedb::{ChangesQuery, Database, Update};
     use sidedb::{Refusal, RefusedItem, SyncStatus};
 
     let (_repo, store) = store();

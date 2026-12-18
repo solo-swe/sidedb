@@ -1,5 +1,5 @@
-//! What changed in a store, and when it syncs (design §3.5): [`Store::changes`](crate::Store::changes) returns the
-//! items changed since a [`Cursor`], and syncs when its [`SyncPolicy`] says one is due.
+//! What changed in a database, and when it syncs (design §3.5): [`Database::changes`](crate::Database::changes)
+//! returns the updates since a [`Cursor`], and syncs when its [`SyncPolicy`] says one is due.
 
 use std::fmt;
 use std::str::FromStr;
@@ -7,10 +7,17 @@ use std::time::Duration;
 
 use crate::{ConcurrentWrite, ItemId, Kind, RefusedItem, ReplicaId};
 
-/// Where [`Store::changes`](crate::Store::changes) starts from.
+/// Where a store's changes start from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Since {
+pub(crate) enum Since {
     /// Nothing from before the call: what its own sync brought, and what changes during it.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "a database's changes start after a cursor; the engine's tests start from now"
+        )
+    )]
     Now,
     /// Everything after the cursor a call returned.
     After(Cursor),
@@ -100,7 +107,7 @@ pub struct ItemChange {
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum ChangeSource {
-    /// A write through a store on this file: [`Store::put`](crate::Store::put), a revert.
+    /// A write to this copy of the database: an item's create, update, deletion or revert.
     Write,
     /// A merge of another replica's changes, from a sync.
     Pull,
@@ -155,7 +162,7 @@ pub struct SyncFailure {
     pub message: String,
 }
 
-/// When a store attached with [`Store::sync_through`](crate::Store::sync_through) syncs.
+/// When a scheduled database syncs ([`Settings`](crate::Settings)).
 ///
 /// Due when no sync has run; when the interval has passed since the last attempt; or when a write is pending and its
 /// delay has passed. After failures in a row the interval doubles per failure, up to the cap, and a pending write

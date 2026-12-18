@@ -31,8 +31,8 @@ pub struct Event {
     pub actor: Option<String>,
     /// The text a timeline shows for it (the item's title); empty when none is set.
     pub subject: String,
-    /// What it is counted and filtered by (atm: the task's sprint), indexed: [`EventQuery::group`] and
-    /// [`Store::event_counts_by_group`](crate::Store::event_counts_by_group).
+    /// What it is counted and filtered by (a task's sprint), indexed: [`EventQuery::group`] and
+    /// [`EventQuery::by_group`].
     pub group: Option<String>,
 }
 
@@ -67,7 +67,7 @@ impl Event {
     }
 }
 
-/// Which events [`Store::events`](crate::Store::events) and [`Store::event_counts`](crate::Store::event_counts) read:
+/// Which events [`Events::list`](crate::Events::list) and [`Events::count`](crate::Events::count) read:
 /// all of them by default, narrowed by each condition given.
 #[derive(Debug, Clone, Default)]
 pub struct EventQuery {
@@ -127,7 +127,7 @@ impl EventQuery {
         self
     }
 
-    /// Counted for each group apart ([`Events::count`](crate::api::Events::count)): events without a group aren't
+    /// Counted for each group apart ([`Events::count`](crate::Events::count)): events without a group aren't
     /// counted then.
     #[must_use]
     pub fn by_group(mut self) -> Self {
@@ -136,7 +136,7 @@ impl EventQuery {
     }
 }
 
-/// The width of the buckets [`Events::count`](crate::api::Events::count) counts in: a whole number of milliseconds,
+/// The width of the buckets [`Events::count`](crate::Events::count) counts in: a whole number of milliseconds,
 /// never zero. Each bucket starts at a multiple of it since the Unix epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Width(std::num::NonZeroU64);

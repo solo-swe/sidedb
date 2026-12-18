@@ -1,4 +1,4 @@
-//! The in-memory remote (ADR-006): what the replicas of one [`InMemoryRepository`](crate::api::InMemoryRepository)
+//! The in-memory remote (ADR-006): what the replicas of one [`InMemoryRepository`](crate::InMemoryRepository)
 //! push to and pull from, held in the process's memory. Nothing on disk, no git, no process, no network.
 
 use std::collections::BTreeMap;

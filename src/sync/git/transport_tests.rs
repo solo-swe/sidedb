@@ -352,54 +352,8 @@ fn a_configuration_git_cant_read_fails_with_its_message() {
 #[test]
 fn a_database_syncs_through_a_ref_named_after_it_with_the_remote_git_config_names() {
     let dir = GitDir::new();
-    // origin when the configuration names none
-    for (entries, remote) in [
-        (&[][..], "origin"),
-        (&[("sidedb.tasks.remote", "upstream")][..], "upstream"),
-        (&[("sidedb.notes.remote", "upstream")][..], "origin"),
-    ] {
-        let git = ScriptedGit::default();
-        git.expect(&CONFIG_LIST, config_list(entries));
-        git.expect(&["check-ref-format", "refs/sidedb/db/tasks"], prints(""));
-        git.expect(
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            prints(&dir.0.display().to_string()),
-        );
-        let t = GitTransport::for_database_with_git(Box::new(git.clone()), "tasks").unwrap();
-        git.assert_done();
-        assert_eq!(
-            (
-                t.remote.as_str(),
-                t.data_ref.as_str(),
-                t.database.as_deref()
-            ),
-            (remote, "refs/sidedb/db/tasks", Some("tasks"))
-        );
-    }
-    // A configuration git can't read, and a name that makes no ref, fail with git's message
-    let git = ScriptedGit::default();
-    git.expect(&CONFIG_LIST, Answer::Fails("fatal: bad config line 1"));
-    assert!(matches!(
-        GitTransport::for_database_with_git(Box::new(git), "tasks"),
-        Err(TransportError::Git { command, stderr }) if command == "config" && stderr == "fatal: bad config line 1"
-    ));
-    let git = ScriptedGit::default();
-    git.expect(&CONFIG_LIST, config_list(&[]));
-    git.expect(
-        &["check-ref-format", "refs/sidedb/db/a..b"],
-        Answer::Fails("fatal: bad ref"),
-    );
-    assert!(matches!(
-        GitTransport::for_database_with_git(Box::new(git), "a..b"),
-        Err(TransportError::Git { command, .. }) if command == "check-ref-format"
-    ));
-}
-
-#[test]
-fn a_database_syncs_on_schedule_or_manually_as_git_config_says_and_never_without_its_remote() {
-    let dir = GitDir::new();
     // The configuration as the caller read it, once: no git command for it here
-    let sync_of = |entries: &[(&str, &str)]| {
+    let remote_of = |entries: &[(&str, &str)]| {
         let git = ScriptedGit::default();
         git.expect(&["check-ref-format", "refs/sidedb/db/tasks"], prints(""));
         git.expect(
@@ -407,65 +361,58 @@ fn a_database_syncs_on_schedule_or_manually_as_git_config_says_and_never_without
             prints(&dir.0.display().to_string()),
         );
         let config = GitConfig::parse(&config_bytes(entries));
-        let sync = DatabaseSync::of(Box::new(git.clone()), &config, "tasks").unwrap();
+        let t = database_transport(Box::new(git.clone()), &config, "tasks")
+            .unwrap()
+            .unwrap();
         git.assert_done();
-        sync
+        assert_eq!(t.data_ref, "refs/sidedb/db/tasks");
+        t.remote
     };
     let origin = ("remote.origin.url", "/srv/repo.git");
-    // Unset, or anything but manual, is the schedule
-    for mode in [None, Some("auto"), Some("Manual"), Some("")] {
-        let mut entries = vec![("remote.backup.url", "/b.git"), origin];
-        entries.extend(mode.map(|mode| ("sidedb.tasks.sync", mode)));
-        let DatabaseSync::Scheduled(t) = sync_of(&entries) else {
-            panic!("{mode:?}");
-        };
-        assert_eq!(
-            (
-                t.remote.as_str(),
-                t.data_ref.as_str(),
-                t.database.as_deref()
-            ),
-            ("origin", "refs/sidedb/db/tasks", Some("tasks"))
-        );
-    }
-    assert!(matches!(
-        sync_of(&[origin, ("sidedb.tasks.sync", "manual")]),
-        DatabaseSync::Manual(t) if t.remote == "origin"
-    ));
-    // The last setting wins
-    assert!(matches!(
-        sync_of(&[
-            origin,
-            ("sidedb.tasks.sync", "manual"),
-            ("sidedb.tasks.sync", "scheduled")
-        ]),
-        DatabaseSync::Scheduled(_)
-    ));
+    let upstream = ("remote.upstream.url", "/srv/up.git");
+    // origin when the configuration names none, or names one for another database
+    assert_eq!(remote_of(&[upstream, origin]), "origin");
+    assert_eq!(
+        remote_of(&[origin, upstream, ("sidedb.notes.remote", "upstream")]),
+        "origin"
+    );
+    assert_eq!(
+        remote_of(&[origin, upstream, ("sidedb.tasks.remote", "upstream")]),
+        "upstream"
+    );
     // A URL or a path isn't among the remotes, and is one all the same
     for url in [
         "git@example.com:team/repo.git",
         "/srv/git/repo.git",
         r"C:\repo",
     ] {
-        assert!(matches!(
-            sync_of(&[origin, ("sidedb.tasks.remote", url)]),
-            DatabaseSync::Scheduled(t) if t.remote == url
-        ));
+        assert_eq!(remote_of(&[origin, ("sidedb.tasks.remote", url)]), url);
     }
     // A clone without that remote: nothing is asked of git
     for entries in [
         &[][..],
-        &[("remote.upstream.url", "/u.git")][..],
+        &[upstream][..],
         &[("remote.origin-old.url", "/o.git")][..],
     ] {
         let git = ScriptedGit::default();
         let config = GitConfig::parse(&config_bytes(entries));
         assert!(matches!(
-            DatabaseSync::of(Box::new(git.clone()), &config, "tasks"),
-            Ok(DatabaseSync::NoRemote(remote)) if remote == "origin"
+            database_transport(Box::new(git.clone()), &config, "tasks"),
+            Ok(Err(remote)) if remote == "origin"
         ));
         git.assert_done();
     }
+    // A name that makes no ref fails with git's message
+    let git = ScriptedGit::default();
+    git.expect(
+        &["check-ref-format", "refs/sidedb/db/a..b"],
+        Answer::Fails("fatal: bad ref"),
+    );
+    let config = GitConfig::parse(&config_bytes(&[origin]));
+    assert!(matches!(
+        database_transport(Box::new(git), &config, "a..b"),
+        Err(TransportError::Git { command, .. }) if command == "check-ref-format"
+    ));
 }
 
 #[test]
@@ -514,12 +461,10 @@ fn the_databases_origin_shares_are_its_refs_named_after_them() {
 }
 
 #[test]
-fn a_databases_author_is_the_clones_git_user() {
+fn the_clones_user_is_its_git_name_and_email() {
     type Case<'a> = (&'a [(&'a str, &'a str)], Option<Author>);
-    let author = |entries: &[(&str, &str)]| {
-        database_author(&GitConfig::parse(&config_bytes(entries)), "tasks")
-    };
-    let cases: [Case; 7] = [
+    let author = |entries: &[(&str, &str)]| clone_user(&GitConfig::parse(&config_bytes(entries)));
+    let cases: [Case; 6] = [
         // A name and an email
         (
             &[
@@ -534,22 +479,12 @@ fn a_databases_author_is_the_clones_git_user() {
             &[("user.name", "Ada"), ("user.email", "")],
             Some(Author::new("Ada")),
         ),
-        // Name only, as the database's config says
+        // How much of it a write records is the database's setting, never git's
         (
             &[
                 ("user.name", "Ada"),
                 ("user.email", "ada@example.com"),
                 ("sidedb.tasks.author", "name-only"),
-            ],
-            Some(Author::new("Ada")),
-        ),
-        // Another database's setting, or another value: the email too
-        (
-            &[
-                ("user.name", "Ada"),
-                ("user.email", "ada@example.com"),
-                ("sidedb.notes.author", "name-only"),
-                ("sidedb.tasks.author", "full"),
             ],
             Some(Author::new("Ada").email("ada@example.com")),
         ),
@@ -1059,45 +994,20 @@ fn a_push_that_lost_a_race_is_a_conflict_and_any_other_refusal_an_error() {
 }
 
 #[test]
-fn a_commit_is_authored_by_the_clones_git_user_as_its_database_says() {
-    type Case<'a> = (
-        Option<&'a str>,
-        &'a [(&'a str, &'a str)],
-        (&'a str, &'a str),
-    );
-    let cases: [Case; 4] = [
-        // A ref of its own: the name and the email
+fn a_commit_is_authored_by_the_clones_git_user() {
+    type Case<'a> = (&'a [(&'a str, &'a str)], (&'a str, &'a str));
+    let cases: [Case; 2] = [
+        // The name and the email
         (
-            None,
             &[("user.name", "Ada"), ("user.email", "ada@example.com")],
             ("Ada", "ada@example.com"),
         ),
         // A name with no email
-        (None, &[("user.name", "Ada")], ("Ada", "")),
-        // A database's, as its setting says: the email too, or the name alone
-        (
-            Some("tasks"),
-            &[
-                ("user.name", "Ada"),
-                ("sidedb.tasks.author", ""),
-                ("user.email", "ada@example.com"),
-            ],
-            ("Ada", "ada@example.com"),
-        ),
-        (
-            Some("tasks"),
-            &[
-                ("user.name", "Ada"),
-                ("user.email", "ada@example.com"),
-                ("sidedb.tasks.author", "name-only"),
-            ],
-            ("Ada", ""),
-        ),
+        (&[("user.name", "Ada")], ("Ada", "")),
     ];
-    for (database, config, (name, email)) in cases {
+    for (config, (name, email)) in cases {
         let dir = GitDir::new();
         let (mut t, git) = listed(&dir, &[], None);
-        t.database = database.map(str::to_owned);
         let doc = document(1, 1);
         t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
             .unwrap();
@@ -1123,7 +1033,6 @@ fn a_commit_is_authored_by_the_author_its_database_gave_without_reading_the_conf
     let dir = GitDir::new();
     let (t, git) = listed(&dir, &[], None);
     let mut t = t.authored_by(Author::new("Bob").email("bob@example.com"));
-    t.database = Some("tasks".into());
     let doc = document(1, 1);
     t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
         .unwrap();

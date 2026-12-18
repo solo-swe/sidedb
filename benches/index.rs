@@ -9,11 +9,11 @@ use std::num::NonZeroU64;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use serde_json::{Value, json};
-use sidedb::api::{Database, Events, InMemoryRepository, Items, LoroSqliteDatabase, Repository};
 use sidedb::{
     Change, Direction, EventQuery, EventRule, FieldType, ItemId, Kind, KindSchema, Query, Scalar,
     SchemaChange, Width,
 };
+use sidedb::{Database, Events, InMemoryRepository, Items, LoroSqliteDatabase, Repository};
 
 const ITEMS: usize = 10_000;
 const STATUSES: [&str; 8] = [

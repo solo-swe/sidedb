@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use crate::{
-    Change, Direction, Error, FieldType, ItemId, KindSchema, Query, Scalar, Schema, Store,
-};
+use crate::schema::Schema;
+use crate::store::Store;
+use crate::{Change, Direction, Error, FieldType, ItemId, KindSchema, Query, Scalar};
 
 fn task_schema() -> KindSchema {
     KindSchema::new()

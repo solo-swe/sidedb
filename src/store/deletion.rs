@@ -14,7 +14,8 @@ use rusqlite::{Connection, Transaction};
 use super::{Committer, db, derive};
 use crate::changes::ChangeSource;
 use crate::item::{FIELDS, ITEM};
-use crate::{Item, ItemId, Refusal, Result, Scalar, Schema, Value};
+use crate::schema::Schema;
+use crate::{Item, ItemId, Refusal, Result, Scalar, Value};
 
 /// The record's kind.
 const RECORD_KIND: &str = "sidedb.database";

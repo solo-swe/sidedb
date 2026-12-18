@@ -424,7 +424,7 @@ struct EventExpressions {
 }
 
 impl KindRules {
-    /// The kind's expressions, compiled; one that doesn't compile (written past `setschema`) derives nothing.
+    /// The kind's expressions, compiled; one that doesn't compile (written past a schema update's check) derives nothing.
     pub(crate) fn compile(schema: &KindSchema) -> Self {
         let fields = schema
             .expressions

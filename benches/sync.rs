@@ -8,7 +8,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use sidedb::api::{
+use sidedb::{
     Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
     SyncOptions,
 };

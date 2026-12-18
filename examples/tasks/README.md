@@ -16,7 +16,7 @@ They show what an application brings to sidedb and what sidedb does with it:
 The tasks belong to a git repository: the one the command runs in, or the one `-C` names. sidedb keeps them for the
 repository, out of its working tree and out of its commits, and syncs them through a ref of its remote. Each clone
 has its own copy, which is what a replica is. Where and how sidedb keeps them is its own business: an application
-only names the repository and the database, through `sidedb::api` (`model::open`):
+only names the repository and the database, through sidedb's `Repository` (`model::open`):
 
 ```rust
 let repository = GitRepository::open(&RepositoryOptions::new(repo))?;

@@ -16,9 +16,8 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, Transaction, params, params_from_iter};
 
 use crate::query::{Condition, Direction, Edge, Order, Query, Write, WriteCondition};
-use crate::{
-    DerivedData, Event, EventQuery, Item, ItemId, KindSchema, Result, Scalar, Schema, Value,
-};
+use crate::schema::Schema;
+use crate::{DerivedData, Event, EventQuery, Item, ItemId, KindSchema, Result, Scalar, Value};
 
 /// The index's own format: a change to its tables or to what it stores bumps it, and every index is rebuilt.
 /// 5 added `item_index.version`; 6, who created each item and who last updated it, and when (SDB-39); 7, an event's

@@ -47,7 +47,7 @@ fails, saying so: it never guesses. `--author 'Name <email>'` writes as someone 
 | `item history <ID>`, `item revert <ID> --to <commit>`, `item trim <ID>` | an item's changes; sets it back; drops its history |
 | `schema list`, `schema show [--version V]`, `schema update <file>` | the schema's versions; one in full; a new one |
 | `event list`, `event count --width D [--by-group]` | the events the schema derives |
-| `sync [--message M]`, `status` | syncs now; how syncing goes |
+| `sync [--if-due] [--message M]`, `status` | syncs now, or only when a sync is due; how syncing goes |
 | `log [--limit N]` | the commits the database's syncs shared, newest first |
 | `changes [--since CURSOR]` | the items, then each change, until stopped |
 

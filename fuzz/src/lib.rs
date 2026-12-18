@@ -7,10 +7,8 @@
 use std::collections::HashMap;
 
 use loro::{LoroDoc, LoroValue};
-use sidedb::{
-    FieldType, ItemId, KindSchema, Lens, Mapping, Query, RemoteItem, Scalar, Schema, Store,
-    SyncLimits, Transport, TransportError, Version,
-};
+use sidedb::fuzzing::{RemoteItem, Schema, Store, SyncLimits, Transport, Version};
+use sidedb::{FieldType, ItemId, KindSchema, Lens, Mapping, Query, Scalar, TransportError};
 
 /// The fixtures written by the pinned Loro (S8): real documents a store already holds before the fuzzed ones arrive,
 /// so an import merges into history and not only into an empty store.

@@ -6,9 +6,10 @@ use rusqlite::{Transaction, TransactionBehavior};
 use super::{DeletionRecord, RECORD_KIND};
 use crate::changes::{ChangeSource, Since};
 use crate::item::{FIELDS, ITEM};
+use crate::schema::Schema;
 use crate::store::memory_transport_tests::SharedTransport;
 use crate::store::{Store, db};
-use crate::{Change, FieldType, ItemId, KindSchema, Query, Refusal, Schema};
+use crate::{Change, FieldType, ItemId, KindSchema, Query, Refusal};
 
 fn schema() -> Schema {
     Schema::new().kind(
@@ -314,7 +315,7 @@ fn an_item_a_deletion_in_force_names_is_set_aside_again_wherever_it_turns_up() {
 fn a_revert_leaves_set_aside_items_as_they_are() {
     let mut store = store();
     let kept = add(&mut store, "kept");
-    let past = crate::PastState::of("abc", Vec::new(), Vec::new());
+    let past = crate::sync::PastState::from_documents("abc", Vec::new(), Vec::new());
     delete(&store);
     let report = store.revert_to(&past, None).unwrap();
     assert!(

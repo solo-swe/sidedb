@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::{Change, FieldType, ItemId, Query, Schema, Store};
+use crate::schema::Schema;
+use crate::store::Store;
+use crate::{Change, FieldType, ItemId, Query};
 
 /// `source` evaluated for `item` and `neighbors`, as the index keeps it.
 fn eval(source: &str, item: &Item, neighbors: &[Neighbor]) -> Option<Scalar> {

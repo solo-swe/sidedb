@@ -11,12 +11,12 @@ use std::time::Duration;
 
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 
-use crate::api::{DatabaseInfo, DatabaseStatus, EventCount, Update};
 use crate::{
     AuthorMode, Commit, ConcurrentWrite, DataCommit, DatabaseSummary, Edge, Event, History, Item,
     ItemId, LinkId, RevertReport, Scalar, SchemaDescription, SchemaVersion, SyncMode, SyncReport,
     SyncSchedule, SyncStatus, Value,
 };
+use crate::{DatabaseInfo, DatabaseStatus, EventCount, Update};
 
 impl Display for DatabaseSummary {
     /// `name`, then its items; for a deleted database, that it is and how many items a restore brings back; for one
@@ -34,7 +34,7 @@ impl Display for DatabaseSummary {
 }
 
 impl Display for DatabaseStatus {
-    /// The name, then its syncing, as [`sync_state`] writes it.
+    /// The name, then its syncing: when it last synced, its failure since, when it syncs next, and whether writes wait.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{}\t", escaped(&self.name))?;
         sync_state(f, self.schedule, &self.status)

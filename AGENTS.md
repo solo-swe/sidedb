@@ -87,7 +87,8 @@ From the repository root:
   missing, malformed, too large; at and past each limit), each state, and where two meet. Tables of cases for one rule
   over many inputs.
 - **No abstraction only for a test.** A trait earns its place when it names something real the code works with (a
-  transport, a clock).
+  transport, a clock). `InMemoryRepository` is a repository applications test against, not a fake of sidedb's
+  (ADR-006).
 - **Property tests** (`proptest`) for the merge: any order of the same changes converges.
 - **Fuzzing** (`cargo fuzz`) for everything that imports bytes from a remote (S9).
 - CI runs on Linux, macOS and Windows (S1).

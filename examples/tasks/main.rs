@@ -13,8 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use model::{Date, Due, Edit, NewTask, Project, Task, TaskFilter, TaskUpdate};
-use sidedb::api::{Database, Items as _, LoroSqliteDatabase, SyncOptions};
 use sidedb::{CommitId, ItemId, RevertReport, Revision, SyncReport};
+use sidedb::{Database, Items as _, LoroSqliteDatabase, SyncOptions};
 
 #[derive(Debug, Parser)]
 #[command(name = "tasks", about = "A task manager on sidedb")]

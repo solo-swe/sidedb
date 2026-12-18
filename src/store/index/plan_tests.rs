@@ -9,7 +9,9 @@ use super::{
     event_counts_by_group_statement, event_counts_statement, events_statement, links_statement,
     query_statement, search_statement,
 };
-use crate::{Direction, EventQuery, FieldType, ItemId, KindSchema, Query, Scalar, Schema, Store};
+use crate::schema::Schema;
+use crate::store::Store;
+use crate::{Direction, EventQuery, FieldType, ItemId, KindSchema, Query, Scalar};
 
 fn store() -> Store {
     Store::in_memory(

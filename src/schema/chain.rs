@@ -236,8 +236,7 @@ impl VersionEntry {
     }
 }
 
-/// A new schema version, as [`Store::set_schema_in_repository`](crate::Store::set_schema_in_repository) and
-/// `sidedb setschema` take it. [The schema guide] has the file's forms and every operation.
+/// A new schema version, as [`Schema::update`](crate::Schema::update) and `sidedb schema update` take it. [The schema guide] has the file's forms and every operation.
 ///
 /// [The schema guide]: https://github.com/solo-swe/sidedb/blob/main/docs/SideDBSchemaGuide.md
 ///
@@ -324,7 +323,7 @@ impl SchemaChange {
     }
 }
 
-/// One version a database keeps ([`Schema::list`](crate::api::Schema::list)): its parent and what it changed.
+/// One version a database keeps ([`Schema::list`](crate::Schema::list)): its parent and what it changed.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct SchemaVersion {
@@ -337,7 +336,7 @@ pub struct SchemaVersion {
     pub head: bool,
 }
 
-/// A version's kinds in full ([`Schema::show`](crate::api::Schema::show)): each kind's fields, links, indexed and
+/// A version's kinds in full ([`Schema::show`](crate::Schema::show)): each kind's fields, links, indexed and
 /// searched fields, derived fields, events and the rules that settle a concurrent write. In JSON, its `kinds` are a
 /// first schema's, as [`SchemaChange::from_json`] reads them.
 #[derive(Debug, Clone, PartialEq, Serialize)]

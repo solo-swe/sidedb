@@ -63,7 +63,8 @@ pub(crate) struct GitOutput {
 mod command_line;
 mod repository;
 
-pub use repository::{DataCommit, GitDatabase, GitRepository, PastState, RefSource};
+pub use repository::DataCommit;
+pub(crate) use repository::{GitRepository, PastState};
 
 /// sidedb's own identity (design §3.2): every data commit's committer, the same on every machine, so a sync needs no
 /// git user; and its author when the clone has no git user, which [`DataCommit::author`] reads back as none.
@@ -77,9 +78,6 @@ pub struct GitTransport {
     data_ref: String,
     tracking_ref: String,
     git_dir: PathBuf,
-    /// The database it syncs, when it was opened by the database's name: whose `sidedb.<name>.author` its commits'
-    /// author follows.
-    database: Option<String>,
     /// Its commits' author, when its database gave one (ADR-006): over what the clone's configuration says.
     author: Option<Author>,
     message: String,
@@ -112,7 +110,7 @@ struct ReplicaLine {
 }
 
 impl GitTransport {
-    /// [`GitTransport::new`], running its commands through `git`.
+    /// The ref `data_ref` of `remote` (a remote's name or URL), running its commands through `git`.
     pub(crate) fn with_git(
         git: Box<dyn Git>,
         remote: String,
@@ -148,7 +146,6 @@ impl GitTransport {
             data_ref,
             tracking_ref,
             git_dir,
-            database: None,
             author: None,
             message: "sidedb sync".into(),
             versions: HashMap::new(),
@@ -165,20 +162,6 @@ impl GitTransport {
         };
         transport.load_versions();
         Ok(transport)
-    }
-
-    /// [`GitTransport::for_database`], running its commands through `git`.
-    pub(crate) fn for_database_with_git(
-        git: Box<dyn Git>,
-        name: &str,
-    ) -> Result<Self, TransportError> {
-        let remote = database_remote(&GitConfig::read(&*git)?, name);
-        Ok(Self::with_git(git, remote, database_ref(name))?.of_database(name))
-    }
-
-    fn of_database(mut self, name: &str) -> Self {
-        self.database = Some(name.to_owned());
-        self
     }
 
     /// Its commits authored by `author`, as its database's writes are.
@@ -637,11 +620,11 @@ impl GitTransport {
         replicas: &BTreeMap<ReplicaId, ReplicaLine>,
     ) -> Result<(), TransportError> {
         // Committed by sidedb, so a sync needs no git user; authored by the clone's git user when it has one, as its
-        // writes to items are (without the email where the database is name-only), and by sidedb otherwise
+        // writes to items are (as much of it as the database's author mode records), and by sidedb otherwise
         let (sidedb, sidedb_email) = DATA_COMMIT_IDENTITY;
         let author = match &self.author {
             Some(author) => Some(author.clone()),
-            None => clone_author(&GitConfig::read(&*self.git)?, self.database.as_deref()),
+            None => clone_user(&GitConfig::read(&*self.git)?),
         };
         let author = match author {
             Some(author) => identity(&author.name, author.email.as_deref().unwrap_or_default()),
@@ -895,40 +878,6 @@ fn database_remote(config: &GitConfig, name: &str) -> String {
         .to_owned()
 }
 
-/// How the database `name` of a clone syncs with no application open (the `sidedb` command), as git's configuration
-/// says.
-#[derive(Debug)]
-pub(crate) enum DatabaseSync {
-    /// When it is due, and when asked: through this transport.
-    Scheduled(GitTransport),
-    /// Only when asked (`git config sidedb.<name>.sync manual`): through this transport.
-    Manual(GitTransport),
-    /// Never: the remote it would sync with, by this name, is neither one of the clone's remotes nor a URL or a path.
-    NoRemote(String),
-}
-
-impl DatabaseSync {
-    /// The database `name` as the clone's configuration says it syncs: the remote [`GitTransport::for_database`]
-    /// picks, and `sidedb.<name>.sync`, which is `manual` or anything else for the schedule.
-    pub(crate) fn of(
-        git: Box<dyn Git>,
-        config: &GitConfig,
-        name: &str,
-    ) -> Result<Self, TransportError> {
-        let transport = match database_transport(git, config, name)? {
-            Ok(transport) => transport,
-            Err(remote) => return Ok(Self::NoRemote(remote)),
-        };
-        Ok(
-            if config.get(&format!("sidedb.{name}.sync")) == Some("manual") {
-                Self::Manual(transport)
-            } else {
-                Self::Scheduled(transport)
-            },
-        )
-    }
-}
-
 /// The transport the database `name` syncs through: its ref on the remote the clone's configuration names
 /// (`sidedb.<name>.remote`, `origin` without one); or that remote's name, when it is neither one of the clone's remotes
 /// nor a URL or a path.
@@ -938,9 +887,7 @@ pub(crate) fn database_transport(
     name: &str,
 ) -> Result<Result<GitTransport, String>, TransportError> {
     Ok(match synced_remote(config, name) {
-        Ok(remote) => {
-            Ok(GitTransport::with_git(git, remote, database_ref(name))?.of_database(name))
-        }
+        Ok(remote) => Ok(GitTransport::with_git(git, remote, database_ref(name))?),
         Err(remote) => Err(remote),
     })
 }
@@ -956,28 +903,12 @@ pub(crate) fn synced_remote(config: &GitConfig, name: &str) -> Result<String, St
     }
 }
 
-/// Who the clone's writes to the database `name` are by (SDB-39): git's `user.name` and `user.email`, as git's
-/// configuration gives them (the clone's, the user's, the system's); the name alone when `sidedb.<name>.author` is
-/// `name-only`. `None` without a name, as git takes no author without one.
-pub(crate) fn database_author(config: &GitConfig, name: &str) -> Option<Author> {
-    clone_author(config, Some(name))
-}
-
-/// The clone's git user, the name and the email both; `None` without a name.
+/// The clone's git user (SDB-39): `user.name` and `user.email`, as git's configuration gives them (the clone's, the
+/// user's, the system's); `None` without a name, as git takes no author without one. How much of it a write records is
+/// the database's author mode ([`Settings`](crate::Settings)).
 pub(crate) fn clone_user(config: &GitConfig) -> Option<Author> {
-    clone_author(config, None)
-}
-
-/// The clone's git user, as [`database_author`] reads it for `database`; with no database, the name and email both.
-fn clone_author(config: &GitConfig, database: Option<&str>) -> Option<Author> {
     let user = config.get("user.name").filter(|user| !user.is_empty())?;
-    let author = Author::new(user);
-    if let Some(name) = database
-        && config.get(&format!("sidedb.{name}.author")) == Some("name-only")
-    {
-        return Some(author);
-    }
-    Some(author.email(config.get("user.email").unwrap_or_default()))
+    Some(Author::new(user).email(config.get("user.email").unwrap_or_default()))
 }
 
 /// The databases the clone's `origin` shares, by name: its refs under `refs/sidedb/db/`. None without an `origin`.

@@ -4,8 +4,8 @@
 //! [`Error`]. The command's `main` parses, converts, calls the method and prints its result; an application taking the
 //! same input from a person (a web form's `f=v`, a duration) can use the conversions too.
 //!
-//! The tree is the API's: a group is a handle (`sidedb item` is [`Items`](crate::api::Items)), a subcommand its method
-//! of the same name (`item list` is [`Items::list`](crate::api::Items::list)), one flag per field of the method's
+//! The tree is the API's: a group is a handle (`sidedb item` is [`Items`](crate::Items)), a subcommand its method
+//! of the same name (`item list` is [`Items::list`](crate::Items::list)), one flag per field of the method's
 //! argument (`--created-by` is [`Query::created_by`]).
 
 mod change;
@@ -16,11 +16,11 @@ use std::path::PathBuf;
 
 pub use change::{ChangeArgs, Operation};
 
-use crate::api::{ChangesQuery, Database, Repository, RepositoryOptions, SyncOptions};
 use crate::{
     AuthorMode, Change, Direction, Error, EventQuery, ItemId, Kind, Query, Result, Revision,
     SchemaChange, Settings, SyncMode, VersionId, Width,
 };
+use crate::{ChangesQuery, Database, Repository, RepositoryOptions, SyncOptions};
 
 /// `sidedb`: a git clone's sidedb databases, by name.
 #[derive(Debug, clap::Parser)]
@@ -38,6 +38,10 @@ pub struct Cli {
 
 /// The flags every subcommand takes.
 #[derive(Debug, Clone, clap::Args)]
+#[allow(
+    rustdoc::invalid_html_tags,
+    reason = "a field's doc is its --help text, printed as written: `Name <email>` is no tag"
+)]
 pub struct GlobalArgs {
     /// The clone, or any folder in one
     #[arg(long, value_name = "PATH", default_value = ".", global = true)]
@@ -368,6 +372,10 @@ impl TryFrom<&DbRevertArgs> for Revision {
 
 /// `item list`.
 #[derive(Debug, Clone, Default, clap::Args)]
+#[allow(
+    rustdoc::broken_intra_doc_links,
+    reason = "a field's doc is its --help text, printed as written: [THH:MM] is a time's syntax, no link"
+)]
 pub struct ItemListArgs {
     #[command(flatten)]
     pub read: ReadArgs,
@@ -498,7 +506,7 @@ pub struct ItemLinksArgs {
     pub direction: String,
 }
 
-/// What [`Items::links`](crate::api::Items::links) takes: the item, the relation and the direction.
+/// What [`Items::links`](crate::Items::links) takes: the item, the relation and the direction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LinkQuery {
@@ -600,7 +608,7 @@ pub struct ItemImportArgs {
 }
 
 impl ItemImportArgs {
-    /// What [`Items::import`](crate::api::Items::import) reads: the file, or the standard input for `-`.
+    /// What [`Items::import`](crate::Items::import) reads: the file, or the standard input for `-`.
     ///
     /// # Errors
     /// [`Error::Io`] for a file that can't be opened.
@@ -721,6 +729,10 @@ impl TryFrom<&SchemaUpdateArgs> for SchemaChange {
 
 /// The filters `event list` and `event count` take.
 #[derive(Debug, Clone, Default, clap::Args)]
+#[allow(
+    rustdoc::broken_intra_doc_links,
+    reason = "a field's doc is its --help text, printed as written: [THH:MM] is a time's syntax, no link"
+)]
 pub struct EventFilterArgs {
     /// Only events of this kind; repeatable, for any of them
     #[arg(long, value_name = "KIND")]

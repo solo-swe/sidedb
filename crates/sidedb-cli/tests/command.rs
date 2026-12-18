@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::Value as Json;
-use sidedb::api::{
-    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
-    SyncOptions,
-};
 use sidedb::{
     Change, Error, FieldType, ItemId, Kind, KindSchema, Query, Scalar, SchemaChange, Settings,
     SyncMode, Value,
+};
+use sidedb::{
+    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
+    SyncOptions,
 };
 
 const NAME: &str = "tasks";

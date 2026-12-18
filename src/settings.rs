@@ -12,7 +12,7 @@ pub enum SyncMode {
     /// When a sync is due by its policy, inside its methods: what a database does unless told otherwise.
     #[default]
     Scheduled,
-    /// Only when asked ([`Database::sync`](crate::api::Database::sync)).
+    /// Only when asked ([`Database::sync`](crate::Database::sync)).
     Manual,
 }
 
@@ -39,7 +39,7 @@ impl AuthorMode {
     }
 }
 
-/// A change to a database's settings ([`Database::update`](crate::api::Database::update)): what it names changes,
+/// A change to a database's settings ([`Database::update`](crate::Database::update)): what it names changes,
 /// and the rest stays as it is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Settings {

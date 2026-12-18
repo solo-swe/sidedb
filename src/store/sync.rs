@@ -12,11 +12,12 @@ use super::{Committer, Store, db, derive, put_in_all};
 use crate::changes::ChangeSource;
 use crate::history::commit_of;
 use crate::item::FIELDS;
+use crate::schema::Schema;
 use crate::sync::{
     ConcurrentWrite, Refusal, RefusedItem, ReplicaRecord, SyncLimits, SyncReport, Transport,
     TransportError, Version,
 };
-use crate::{Change, CommitId, FieldType, Item, ItemId, KindSchema, Result, Scalar, Schema, Value};
+use crate::{Change, CommitId, FieldType, Item, ItemId, KindSchema, Result, Scalar, Value};
 
 /// How many times a sync pulls and pushes again when another replica's push beats its own.
 const PUSH_ATTEMPTS: u32 = 3;

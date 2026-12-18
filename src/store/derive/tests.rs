@@ -3,11 +3,13 @@ use std::num::NonZeroU64;
 
 use super::DeriveScope;
 use crate::query::Direction;
+use crate::schema::Schema;
+use crate::store::Store;
 use crate::store::index;
 use crate::store::memory_transport_tests::SharedTransport;
 use crate::{
     Change, DerivedData, Error, Event, EventQuery, EventRule, FieldType, Item, ItemId, KindSchema,
-    Lens, Query, Scalar, Schema, SchemaChange, Store, Value,
+    Lens, Query, Scalar, SchemaChange, Value,
 };
 
 /// The tasks a task depends on that aren't done and aren't deleted.
@@ -922,7 +924,7 @@ fn an_application_schema_with_a_refused_expression_doesnt_open() {
 }
 
 #[test]
-fn setschema_refuses_an_expression_and_writes_nothing() {
+fn a_schema_update_refuses_an_expression_and_writes_nothing() {
     let dir = tempdir();
     let mut store = Store::open(dir.join("store"), Schema::stored()).unwrap();
     let first = SchemaChange::from_json(
@@ -1043,15 +1045,8 @@ fn the_readmes_derived_data_example_derives_what_it_says() {
     );
 }
 
-/// The export's line for the item `id`.
-fn export_line(json: &str, id: ItemId) -> &str {
-    json.lines()
-        .find(|line| line.starts_with(&format!("{{\"id\":\"{id}\"")))
-        .unwrap()
-}
-
 #[test]
-fn a_derived_export_gives_what_the_expressions_derive_from_the_documents() {
+fn the_expressions_derive_fields_and_events_from_an_items_neighbors() {
     let blocked = "neighbors.exists(n, n.edge.from == item.id && n.edge.rel == 'depends_on' \
         && !(has(n.item.fields.status) && n.item.fields.status == 'done'))";
     let schema = Schema::new().kind(
@@ -1079,39 +1074,48 @@ fn a_derived_export_gives_what_the_expressions_derive_from_the_documents() {
                 .link("depends_on", b),
         )
         .unwrap();
-    let mut out = Vec::new();
-    store.export_items_derived(&[], &mut out).unwrap();
-    let json = String::from_utf8(out).unwrap();
-    // The expressions' fields, and the events with their actor
-    assert!(
-        export_line(&json, b).ends_with(
-            r#""derived":{"fields":{"blocked":false,"dependents":1,"ready":true,"waiting_on":0},"events":[{"event":"doing","time":5,"subject":"status","group":null,"actor":"ada"}]}},"#
+    // The expressions' fields (a boolean as the index keeps one), and the events with their actor
+    let fields = |pairs: [(&str, i64); 4]| {
+        pairs
+            .into_iter()
+            .map(|(field, value)| (field.to_owned(), Scalar::Int(value)))
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(
+        derived(&store, b),
+        fields([
+            ("blocked", 0),
+            ("dependents", 1),
+            ("ready", 1),
+            ("waiting_on", 0)
+        ])
+    );
+    assert_eq!(
+        derived(&store, c),
+        fields([
+            ("blocked", 1),
+            ("dependents", 0),
+            ("ready", 0),
+            ("waiting_on", 1)
+        ])
+    );
+    assert_eq!(derived(&store, a)["dependents"], Scalar::Int(1));
+    let events = store.events(&EventQuery::new().kind("doing")).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0, b);
+    assert_eq!(
+        (
+            events[0].1.time,
+            events[0].1.subject.as_str(),
+            events[0].1.actor.as_deref()
         ),
-        "{json}"
+        (5, "status", Some("ada"))
     );
-    assert!(
-        export_line(&json, c).ends_with(
-            r#""derived":{"fields":{"blocked":true,"dependents":0,"ready":false,"waiting_on":1},"events":[]}}"#
-        ),
-        "{json}"
-    );
-    // Only the items asked for; and nothing derived without asking
-    let mut out = Vec::new();
-    store.export_items_derived(&[a], &mut out).unwrap();
-    let json = String::from_utf8(out).unwrap();
-    assert_eq!(json.matches("\"derived\"").count(), 1);
-    assert!(
-        export_line(&json, a).contains(r#""dependents":1"#),
-        "{json}"
-    );
-    let mut out = Vec::new();
-    store.export_items(&[], &mut out).unwrap();
-    assert!(!String::from_utf8(out).unwrap().contains("derived"));
 }
 
 #[test]
-fn a_derived_export_reads_what_a_sync_with_no_application_open_merged() {
-    // A store at the database's head, as the sidedb command opens one, syncs: it indexes and derives what it merged
+fn a_store_at_the_databases_head_derives_what_its_sync_merged() {
+    // A store at the database's head, as a database opens one, syncs: it indexes and derives what it merged
     let remote = SharedTransport::default();
     let mut writer = Store::in_memory(expression_schema()).unwrap();
     let parent = writer
@@ -1127,13 +1131,6 @@ fn a_derived_export_reads_what_a_sync_with_no_application_open_merged() {
     let reader = Store::open_read_only(&folder).unwrap();
     assert_eq!(reader.query(&Query::kind("task")).unwrap().len(), 2);
     assert_eq!(open_subtasks(&reader, parent), Some(Scalar::Int(1)));
-    let mut out = Vec::new();
-    reader.export_items_derived(&[parent], &mut out).unwrap();
-    let json = String::from_utf8(out).unwrap();
-    assert!(
-        json.contains(r#""derived":{"fields":{"open_subtasks":1},"events":[]}"#),
-        "{json}"
-    );
     drop(reader);
     std::fs::remove_dir_all(folder).unwrap();
 }
@@ -1314,21 +1311,13 @@ fn a_kind_whose_expressions_dont_read_neighbors_derives_the_same_without_them() 
 }
 
 #[test]
-fn a_derived_export_gives_nothing_derived_for_a_kind_without_rules() {
+fn a_kind_without_rules_derives_nothing() {
     let mut store = Store::in_memory(sprint_schema(false)).unwrap();
     let (sprint, tasks) = sprint(&mut store, 2);
-    let mut out = Vec::new();
-    store
-        .export_items_derived(&[sprint, tasks[0]], &mut out)
-        .unwrap();
-    let json = String::from_utf8(out).unwrap();
-    assert!(
-        export_line(&json, sprint).contains(r#""derived":{"fields":{},"events":[]}"#),
-        "{json}"
-    );
-    assert!(
-        export_line(&json, tasks[0]).contains(r#""fields":{"neighbors":1}"#),
-        "{json}"
+    assert_eq!(derived(&store, sprint), BTreeMap::new());
+    assert_eq!(
+        derived(&store, tasks[0]),
+        BTreeMap::from([("neighbors".to_owned(), Scalar::Int(1))])
     );
 }
 

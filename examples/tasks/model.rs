@@ -16,13 +16,13 @@ use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
-use sidedb::api::{
-    Database, Events as _, GitRepository, Items as _, LoroSqliteDatabase, Repository,
-    RepositoryOptions, Schema as _,
-};
 use sidedb::{
     Change, Direction, Error, EventQuery, EventRule, FieldType, Item, ItemId, Kind, KindSchema,
     Query, Scalar, SchemaChange, Value,
+};
+use sidedb::{
+    Database, Events as _, GitRepository, Items as _, LoroSqliteDatabase, Repository,
+    RepositoryOptions, Schema as _,
 };
 
 pub const TASK: &str = "task";

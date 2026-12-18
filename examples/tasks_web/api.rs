@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
 use sidedb::ItemId;
-use sidedb::api::LoroSqliteDatabase;
+use sidedb::LoroSqliteDatabase;
 
 use crate::json::Json;
 use crate::model::{self, Date, Due, Edit, NewTask, Task, TaskFilter, TaskUpdate};

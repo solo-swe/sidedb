@@ -1,14 +1,15 @@
 //! Deriving (design §2.5): the schema's expressions run after a write or a merge, in its transaction, for each item it
 //! changed and the items one link away from them, before or after it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use rusqlite::{Connection, Transaction};
 
 use super::{db, index};
 use crate::expression::KindRules;
-use crate::query::{Direction, Edge};
-use crate::{DerivedData, Item, ItemId, Kind, Neighbor, Result, Schema};
+use crate::query::Direction;
+use crate::schema::Schema;
+use crate::{DerivedData, Item, ItemId, Kind, Neighbor, Result};
 
 /// The items a write, a merge or a rebuild changed, by what deriving them again takes in.
 #[derive(Debug, Default)]
@@ -83,64 +84,6 @@ fn derive(schema: &Schema, item: &Item, neighbors: &[Neighbor]) -> DerivedData {
         rules.apply(item, neighbors, &mut derived);
     }
     derived
-}
-
-/// Every item the store holds, read at the schema's version, with the links between them: derived from the documents
-/// alone, never the index. What reading the past (`db.at`) derives with.
-pub(crate) struct Graph {
-    items: BTreeMap<ItemId, Item>,
-    /// The links to each item, by the item they point to: in the order of the items they're from.
-    incoming: BTreeMap<ItemId, Vec<Edge>>,
-}
-
-impl Graph {
-    pub(crate) fn read(conn: &Connection, schema: &Schema) -> Result<Self> {
-        let mut items = BTreeMap::new();
-        for (id, _) in db::versions(conn)? {
-            if let Some(item) = read(conn, schema, id)? {
-                items.insert(id, item);
-            }
-        }
-        let mut incoming: BTreeMap<ItemId, Vec<Edge>> = BTreeMap::new();
-        for (id, item) in &items {
-            for (link, to) in item.links() {
-                incoming.entry(to.target).or_default().push(Edge {
-                    link,
-                    rel: to.rel.clone(),
-                    from: *id,
-                    to: to.target,
-                });
-            }
-        }
-        Ok(Self { items, incoming })
-    }
-
-    /// What the schema's expressions derive for `item`, as [`refresh`] does: only the fields its kind declares.
-    pub(crate) fn derive(&self, schema: &Schema, item: &Item) -> DerivedData {
-        let outgoing = item.links().map(|(link, to)| Edge {
-            link,
-            rel: to.rel.clone(),
-            from: item.id(),
-            to: to.target,
-        });
-        let incoming = self.incoming.get(&item.id()).into_iter().flatten().cloned();
-        let neighbors: Vec<Neighbor> = outgoing
-            .map(|edge| (edge.to, edge))
-            .chain(incoming.map(|edge| (edge.from, edge)))
-            .filter_map(|(other, edge)| {
-                Some(Neighbor {
-                    item: self.items.get(&other)?.clone(),
-                    edge,
-                })
-            })
-            .collect();
-        let mut derived = derive(schema, item, &neighbors);
-        let kind = schema.get(item.kind());
-        derived
-            .fields
-            .retain(|field, _| kind.is_some_and(|kind| kind.is_derived(field)));
-        derived
-    }
 }
 
 #[cfg(test)]

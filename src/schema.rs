@@ -249,7 +249,7 @@ impl KindSchema {
         self
     }
 
-    /// Makes [`Store::query`](crate::Store::query) able to filter on the field: a scalar or a counter. A scalar's
+    /// Makes [`Items::list`](crate::Items::list) able to filter on the field: a scalar or a counter. A scalar's
     /// list or map value isn't indexed.
     #[must_use]
     pub fn index(mut self, field: impl Into<String>) -> Self {
@@ -257,7 +257,7 @@ impl KindSchema {
         self
     }
 
-    /// Makes [`Store::search`](crate::Store::search) find words in the field: a text, or a scalar's string.
+    /// Makes [`Items::search`](crate::Items::search) find words in the field: a text, or a scalar's string.
     #[must_use]
     pub fn search(mut self, field: impl Into<String>) -> Self {
         self.searched.insert(field.into());
@@ -401,16 +401,16 @@ pub(crate) struct VersionKinds {
     pub(crate) dropped: BTreeMap<(Kind, String), Scalar>,
 }
 
-/// Every kind an application registers, and the lenses that changed them since. [The schema guide] says how to define
-/// one and change it.
-///
-/// [The schema guide]: https://github.com/solo-swe/sidedb/blob/main/docs/SideDBSchemaGuide.md
+/// The schema a store opens at: the database's own ([`Schema::stored`], what a [`Database`](crate::Database) opens),
+/// one version it keeps, or, for the engine's tests and the fuzzer, kinds and lenses given in code.
 ///
 /// The kinds given with [`Schema::kind`] are the database's first version; each [`Schema::lens`] makes the next, in
 /// order. The database keeps every version, and an item written under one reads under any other.
 #[derive(Debug, Clone, Default)]
 pub struct Schema {
+    #[cfg(any(test, fuzzing))]
     declared: BTreeMap<Kind, KindSchema>,
+    #[cfg(any(test, fuzzing))]
     lenses: Vec<Lens>,
     /// [`Schema::stored`]: the database's own head, whatever it is.
     stored: bool,
@@ -430,17 +430,16 @@ pub struct Schema {
     by_key: BTreeMap<Kind, Kind>,
     /// What a dropped field reads as for an older version, by the kind's and the field's physical names.
     dropped: BTreeMap<(Kind, String), Scalar>,
-    /// [`Schema::version`] and every version before it.
-    known: BTreeSet<VersionId>,
 }
 
 impl Schema {
+    #[cfg(any(test, fuzzing))]
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// The schema the database keeps: its head, as its last `setschema` or application left it. What the `sidedb`
+    /// The schema the database keeps: its head, as its last schema update left it. What the `sidedb`
     /// command opens a database with. A store opened with it follows the head: one a sync pulls, or another process
     /// sets, it reads, writes and indexes at from then on.
     #[must_use]
@@ -466,6 +465,7 @@ impl Schema {
     }
 
     /// A kind of the first version.
+    #[cfg(any(test, fuzzing))]
     #[must_use]
     pub fn kind(mut self, kind: impl Into<Kind>, schema: KindSchema) -> Self {
         self.declared.insert(kind.into(), schema);
@@ -475,6 +475,7 @@ impl Schema {
 
     /// The next version: this lens applied to the last. A lens that doesn't apply (a field it names isn't there, a
     /// conversion it can't make) fails the open with [`Error::LensRefused`].
+    #[cfg(any(test, fuzzing))]
     #[must_use]
     pub fn lens(mut self, lens: Lens) -> Self {
         self.lenses.push(lens);
@@ -532,6 +533,7 @@ impl Schema {
 
     /// Resolves the declared kinds and lenses into the versions they make, and the kinds at the last. Run after a kind
     /// or a lens is added, so there is a first version.
+    #[cfg(any(test, fuzzing))]
     fn resolve(&mut self) {
         self.entries.clear();
         self.refused = None;
@@ -548,7 +550,7 @@ impl Schema {
         let mut id = first.id();
         let mut kinds = chain::first_kinds(first.kinds.as_ref().expect("just set"));
         self.entries.push((id.clone(), first));
-        // Where an application sets its schema, as `setschema` is for the command: its expressions are checked here
+        // Where an application sets its schema, as `schema update` is for the command: its expressions are checked here
         if let Some((kind, (name, reason))) = self
             .declared
             .iter()
@@ -589,17 +591,11 @@ impl Schema {
             self.entries.push((id.clone(), entry));
         }
         self.dropped.clone_from(&kinds.dropped);
-        let known = self.entries.iter().map(|(id, _)| id.clone()).collect();
-        self.set_kinds(Some(id), kinds.kinds, known);
+        self.set_kinds(Some(id), kinds.kinds);
     }
 
-    /// Puts the schema at version `id`, with its kinds; `known` is it and the versions before it.
-    pub(crate) fn set_kinds(
-        &mut self,
-        id: Option<VersionId>,
-        kinds: BTreeMap<Kind, KindSchema>,
-        known: BTreeSet<VersionId>,
-    ) {
+    /// Puts the schema at version `id`, with its kinds.
+    pub(crate) fn set_kinds(&mut self, id: Option<VersionId>, kinds: BTreeMap<Kind, KindSchema>) {
         self.by_key = kinds
             .iter()
             .map(|(name, schema)| (schema.physical(name), name.clone()))
@@ -611,12 +607,6 @@ impl Schema {
             .collect();
         self.kinds = kinds;
         self.version = id;
-        self.known = known;
-    }
-
-    /// Whether `version` is this schema's or one before it: an item another wrote may hold what this one doesn't know.
-    pub(crate) fn knows(&self, version: &VersionId) -> bool {
-        self.known.contains(version)
     }
 
     /// Adds what the database's chain says a dropped field reads as.
@@ -711,8 +701,15 @@ impl Schema {
     }
 }
 
-/// Why an application's schema is refused, kept until a store opens with it.
+/// Why a schema given in code is refused, kept until a store opens with it.
 #[derive(Debug, Clone)]
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "only a schema given in code, for the engine's tests and the fuzzer, is refused here"
+    )
+)]
 enum SchemaRefusal {
     Lens {
         version: String,

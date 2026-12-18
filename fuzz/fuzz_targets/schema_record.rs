@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use libfuzzer_sys::arbitrary::{self, Arbitrary};
 use libfuzzer_sys::fuzz_target;
 use loro::{ExportMode, LoroDoc, LoroValue};
-use sidedb::{Change, Error, ItemId, Query, SchemaChange, Store, SyncLimits};
+use sidedb::fuzzing::{Store, SyncLimits};
+use sidedb::{Change, Error, ItemId, Query, SchemaChange};
 use sidedb_fuzz::{ListedDocument, MemoryTransport, header_version, schema, sync_and_read};
 
 /// The database's record: under the nil ID

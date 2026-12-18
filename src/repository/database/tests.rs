@@ -1,7 +1,7 @@
-use crate::api::{Database, Events, InMemoryRepository, Items, Repository, Schema, SyncOptions};
 use crate::{
-    Author, Change, Direction, Error, EventQuery, EventRule, FieldType, Item, ItemId, Kind,
-    KindSchema, Query, Scalar, SchemaChange, SyncSchedule, Value, Width,
+    Author, Change, Database, Direction, Error, EventQuery, EventRule, Events, FieldType,
+    InMemoryRepository, Item, ItemId, Items, Kind, KindSchema, Query, Repository, Scalar, Schema,
+    SchemaChange, SyncOptions, SyncSchedule, Value, Width,
 };
 use crate::{AuthorMode, Lens, SchemaVersion, Settings, SyncMode, SyncPolicy, VersionId};
 use std::time::Duration;
@@ -142,10 +142,10 @@ fn every_read_gives_an_item_its_derived_fields_from_the_index() {
         items.search("sign").unwrap().map(loud).collect::<Vec<_>>(),
         std::slice::from_ref(&want)
     );
-    let feed = db.changes(&crate::api::ChangesQuery::new()).unwrap();
+    let feed = db.changes(&crate::ChangesQuery::new()).unwrap();
     let from_feed: Vec<_> = feed
         .filter_map(|update| match update.unwrap() {
-            crate::api::Update::Item { item, .. } => Some(item.derived_field("loud").cloned()),
+            crate::Update::Item { item, .. } => Some(item.derived_field("loud").cloned()),
             _ => None,
         })
         .collect();
@@ -682,7 +682,7 @@ fn a_clones_database_reads_its_past_from_the_last_sync() {
         );
         let store_json = git.object(b"{\"format\":1}");
         git.expect(
-            &["ls-tree", "-r", "-z", commit, "--", "items", "store.json"],
+            &["ls-tree", "-z", commit, "--", "store.json"],
             tree(&[("store.json", &store_json)]),
         );
         git.expect(&["cat-file", "--batch"], Answer::Objects);
@@ -722,7 +722,7 @@ fn a_clones_database_reads_its_past_from_the_last_sync() {
     git.expect(&["merge-base", "--is-ancestor", commit, commit], prints(""));
     let store_json = git.object(b"{\"format\":1}");
     git.expect(
-        &["ls-tree", "-r", "-z", commit, "--", "items", "store.json"],
+        &["ls-tree", "-z", commit, "--", "store.json"],
         tree(&[("store.json", &store_json)]),
     );
     git.expect(&["cat-file", "--batch"], Answer::Objects);

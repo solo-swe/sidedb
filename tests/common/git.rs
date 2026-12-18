@@ -6,13 +6,13 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use sidedb::api::{
-    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
-    SyncOptions,
-};
 use sidedb::{
     Change, Error, FieldType, Item, ItemId, Kind, KindSchema, SchemaChange, Settings, SyncMode,
     SyncReport, Value,
+};
+use sidedb::{
+    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
+    SyncOptions,
 };
 
 pub const NAME: &str = "tasks";

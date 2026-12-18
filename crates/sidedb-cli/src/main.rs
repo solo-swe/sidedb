@@ -13,14 +13,14 @@ use std::process::ExitCode;
 use anyhow::Context;
 use clap::Parser;
 use serde::Serialize;
-use sidedb::api::{
-    ChangesQuery, Database, Events, GitRepository, Items, Repository, RepositoryOptions, Schema,
-    SyncOptions,
-};
 use sidedb::cli::{
     Cli, Command, DatabaseView, DbCommand, EventCommand, ItemCommand, LinkQuery, SchemaCommand,
 };
 use sidedb::{Change, EventQuery, ItemId, Kind, Query, Revision, SchemaChange, Settings};
+use sidedb::{
+    ChangesQuery, Database, Events, GitRepository, Items, Repository, RepositoryOptions, Schema,
+    SyncOptions,
+};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();

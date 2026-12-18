@@ -4,8 +4,8 @@
 
 use super::*;
 use model::{Date, Due, NewTask, TaskFilter, TaskUpdate};
-use sidedb::api::{InMemoryRepository, Repository};
 use sidedb::{Change, Kind, Scalar, Settings, SyncMode};
+use sidedb::{InMemoryRepository, Repository};
 
 /// The tasks of `repo`, made there, at the example's schema version. They sync only when a test says `sync`, so what
 /// each command pulls and pushes is the test's to say.

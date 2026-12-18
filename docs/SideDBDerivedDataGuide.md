@@ -22,9 +22,10 @@ example of each. For the reasons behind it, see
 
 Two things a schema can derive for each item of a kind:
 - **A derived field:** a value computed from the item and the items linked to it, such as how many of a task's
-  subtasks are open. It goes into the index: `Store::query` filters on it and `Store::derived` reads it.
+  subtasks are open. It goes into the index: a `Query` filters on it, and every item carries it
+  (`Item::derived_field`, and `"derived"` in its JSON).
 - **An event:** a fact with a time, such as a task completed at the time it was. Events go into the index's event
-  table, which timelines and statistics are built from (`Store::events`, `Store::event_counts`).
+  table, which timelines and statistics are built from (`Events::list`, `Events::count`).
 
 Neither is stored in the items. sidedb computes them again after every write and every merge, for each item that
 changed and every item one link away from it, before or after: a link removed derives its former target again too.
@@ -33,21 +34,20 @@ Every replica, and every rebuild of the index, derives the same from the same it
 What that costs follows what you derive. An item of a kind that derives nothing is never derived again, however many
 items link to it. One whose expressions never name `neighbors` is derived from itself alone, without reading the
 items linked to it. Only a kind that reads `neighbors` reads them all: a sprint that counts its tasks this way reads
-every task in it whenever one changes, so keep such fields on kinds with a modest number of links. With an
-application's `Hook`, say which kinds it derives for (`Hook::derives`), so the kinds it doesn't are left alone too.
+every task in it whenever one changes, so keep such fields on kinds with a modest number of links.
 
 Each is an expression in the schema, so it syncs with the database and every program that opens the database at that
 version derives it, not only the application that wrote the rule.
 
 ## Defining it
 
-**In an application's schema** (the first version), with `KindSchema::derived_as` for a field and `KindSchema::event`
+**In an application's schema** (the first version), with `KindSchema::derived` for a field and `KindSchema::event`
 for an event:
 
 ```rust
-use sidedb::{EventRule, FieldType, KindSchema, Schema};
+use sidedb::{EventRule, FieldType, KindSchema, SchemaChange};
 
-let schema = Schema::new().kind(
+let schema = SchemaChange::first().kind(
     "task",
     KindSchema::new()
         .field("title", FieldType::Scalar)
@@ -55,12 +55,12 @@ let schema = Schema::new().kind(
         .field("completed_at", FieldType::Scalar)
         .field("owner", FieldType::Scalar)
         .link("subtask_of", ["task"])
-        .derived_as(
+        .derived(
             "open_subtasks",
             "size(neighbors.filter(n, n.edge.rel == 'subtask_of' && n.edge.to == item.id \
              && !n.item.deleted && !(has(n.item.fields.done) && n.item.fields.done)))",
         )
-        .derived_as(
+        .derived(
             "subtasks",
             "size(neighbors.filter(n, n.edge.rel == 'subtask_of' && n.edge.to == item.id && !n.item.deleted))",
         )
@@ -84,9 +84,9 @@ An event has up to five expressions:
 | `group` | no | what it is counted and filtered by (a sprint, a project), a string; indexed |
 | `actor` | no | who did it, a string |
 
-A kind has as many derived fields and events as it likes: call `derived_as` and `event` once for each.
+A kind has as many derived fields and events as it likes: call `derived` and `event` once for each.
 
-**The same in JSON,** for `sidedb setschema` on a database with no schema yet: a kind's `derive` maps each derived
+**The same in JSON,** for `sidedb db create --schema` or `sidedb schema update` on a database with no schema yet: a kind's `derive` maps each derived
 field to its expression, and its `events` map each event to its parts. Each field has one expression, which gives one
 value: a boolean, a number or a string (a list gives no value, [What it gives](#what-it-gives)).
 
@@ -118,7 +118,7 @@ value: a boolean, a number or a string (a list gives no value, [What it gives](#
 
 ```rust
 let lens = Lens::new()
-    .derive_as("task", "unowned", "!has(item.fields.owner)")
+    .derive("task", "unowned", "!has(item.fields.owner)")
     .add_event(
         "task",
         "estimated",
@@ -139,29 +139,43 @@ let lens = Lens::new()
 ]}
 ```
 
-`sidedb setschema tasks change.json` adds such a version, and `Store::set_schema` does the same in a program. An
-application gets a new version by adding the lens to its schema in code: `schema().lens(lens)`.
+`sidedb schema update --db tasks change.json` adds such a version, and `db.schema().update(&SchemaChange::new(lens))`
+does the same in a program. An application gets a new version by keeping the lens in its code, after its parent:
+`SchemaChange::new(lens).parent(version)`, given to `Schema::update`, and opens the database at the version it returns
+(`Database::at_schema`). The [schema guide](SideDBSchemaGuide.md#changing-the-schema) has the whole chain.
 
 ## Reading it
 
 ```rust
-use sidedb::{EventQuery, Query, Scalar};
+use std::num::NonZeroU64;
+use sidedb::{Database, EventQuery, Events, Items, Query, Width};
 
-let fields = store.derived(task)?;                                  // {"open_subtasks": Int(1)}
-let ready = store.query(&Query::kind("task").eq("open_subtasks", 0))?;
-let done = store.events(&EventQuery::new().kind("completed").from(start).until(end))?;
-let day = NonZeroU64::new(86_400_000).unwrap();
-let buckets = store.event_counts(&EventQuery::new().kind("completed"), day)?;
-let sprint = store.event_counts(&EventQuery::new().kind("completed").group("Sprint 4"), day)?;
-let sprints = store.event_counts_by_group(&EventQuery::new().kind("completed"), day)?; // (group, bucket, count)
+let item = db.items().show(&[task])?.next().expect("asked for one")?;
+let open = item.derived_field("open_subtasks");                    // Some(Int(1))
+let ready = db.items().list(&Query::kind("task").eq("open_subtasks", 0))?;
+let done = db.events().list(&EventQuery::new().kind("completed").from(start).until(end))?;
+let day = Width::from_millis(NonZeroU64::new(86_400_000).unwrap());
+let buckets = db.events().count(&EventQuery::new().kind("completed"), day)?;
+let sprint = db.events().count(&EventQuery::new().kind("completed").group("Sprint 4"), day)?;
+let sprints = db.events().count(&EventQuery::new().kind("completed").by_group(), day)?; // by group, then bucket
 ```
 
-- `Store::derived(id)` gives the item's derived fields, as the index holds them: a boolean as `0` or `1`.
-- `Store::query` filters on a derived field as on an indexed one.
-- `Store::events` gives `(item, Event)` pairs; an `EventQuery` narrows them by kind, item, actor, group and time.
-- `Store::event_counts` counts them in fixed-width time buckets; `Store::event_counts_by_group` counts every group's at
-  once, by group, then time, and leaves out events with no group. A group is indexed, so a sprint's counts are one
-  query, whatever the project's size.
+- `Item::derived_field(name)` and `Item::derived_fields()` give the item's derived fields, as the index holds them: a
+  boolean as `0` or `1`. A field the expression gave no value for isn't there.
+- A `Query` filters on a derived field as on an indexed one.
+- `Events::list` gives `(item, Event)` pairs; an `EventQuery` narrows them by kind, item, actor, group and time.
+- `Events::count` counts them in fixed-width time buckets, each an `EventCount`; with `EventQuery::by_group` it counts
+  every group's at once, by group, then time, and leaves out events with no group. A group is indexed, so a sprint's
+  counts are one query, whatever the project's size.
+
+From the command line, an item's derived fields are in its JSON, under `"derived"`, booleans as 1 or 0:
+
+```sh
+sidedb item show --json 0190f0e0-…          # {"id":"0190f0e0-…","kind":"task",…,"derived":{"open_subtasks":1,"subtasks":2}}
+sidedb item list --kind task --eq open_subtasks=0 --json
+sidedb event list --kind completed --from 2026-12-01 --until 2026-12-08
+sidedb event count --kind completed --width 1d --by-group
+```
 
 ## What an expression reads
 
@@ -417,14 +431,14 @@ is set:
 
 Some things have no function at all:
 - **No sum, minimum or maximum over a list,** and no sort: `neighbors` can be counted, filtered and tested, not added
-  up. A total over linked items (a project's remaining estimate) is a counter field the application keeps, or a hook's.
+  up. A total over linked items (a project's remaining estimate) is a counter field the application keeps.
 - **No reading past one link.** A neighbor's neighbors aren't there. To use them, derive a field on the neighbor; but
   an expression reads its neighbors' fields, not their derived fields.
 
 ## Checks and limits
 
-**Checked where it's set.** `sidedb setschema`, `Store::set_schema`, and an application's own schema when its store
-opens, check every expression they set, and refuse the whole version, saying which expression and why, when one:
+**Checked where it's set.** `Schema::update`, `Repository::create` and `sidedb schema update` (and `sidedb db create
+--schema`) check every expression they set, and refuse the whole version, saying which expression and why, when one:
 - doesn't compile;
 - calls a function CEL's standard library doesn't have, anywhere in it (`now()`, `title.lowerAscii()`);
 - reads a name that is neither `item`, `neighbors` nor CEL's own (`itme.id`). This is found by running the expression
@@ -438,8 +452,8 @@ The refusal is `Error::ExpressionRefused` for a kind of the first version, namin
 and `Error::LensRefused` in a lens, by the operation's position:
 
 ```text
-Error: changing the schema of tasks: schema version 045f1b1d…: the lens's operation 0 is refused: subtasks: subtasks isn't known: an expression reads item and neighbors, with CEL's standard functions
-Error: changing the schema of tasks: schema version f2623a32…: the lens's operation 0 is refused: label: lowerAscii() isn't a function: an expression has CEL's standard functions
+Error: schema version 045f1b1d…: the lens's operation 0 is refused: subtasks: subtasks isn't known: an expression reads item and neighbors, with CEL's standard functions
+Error: schema version f2623a32…: the lens's operation 0 is refused: label: lowerAscii() isn't a function: an expression has CEL's standard functions
 ```
 
 A version that has been set isn't checked again where it's read.
@@ -519,8 +533,8 @@ On the sample: `'Plan the trip: 1 open'`.
 ]}
 ```
 
-A task with no sprint gets a `done` event with no group (`item.fields.sprint` gives no string): `Store::events` still
-gives it, and `Store::event_counts_by_group` leaves it out.
+A task with no sprint gets a `done` event with no group (`item.fields.sprint` gives no string): `Events::list` still
+gives it, and `Events::count` by group (`EventQuery::by_group`) leaves it out.
 
 An event follows the item: when `when` stops being true (the task reopened), the event leaves the index at the next
 write. To keep a history of every time a task was done, keep the times in a list field, and derive from the item what
@@ -535,7 +549,5 @@ the timeline needs.
   taking its first entry.
 - **`neighbors` come in no promised order** either: count, filter and test them; don't index them.
 - **Events are replaced whole** each time an item is derived: an expression gives what is true of the item now.
-- **An application's hook** (`Schema::hook`, in Rust) still works, for what CEL can't say. A field with an expression
-  is sidedb's: the hook's value for it is ignored. Only applications with the hook derive the hook's fields.
 - **A schema with expressions** puts the CEL engine's version in the index's signature: a sidedb that upgrades it
   rebuilds the index once.

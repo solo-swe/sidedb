@@ -22,13 +22,14 @@ pub struct History {
     pub trimmed: bool,
 }
 
-/// One commit: a write a replica made, as [`Store::put`](crate::Store::put) wrote it.
+/// One commit: a write a replica made to an item ([`Items::create`](crate::Items::create), [`Items::update`](
+/// crate::Items::update) and the like).
 ///
 /// Loro may fold a peer's consecutive commits without a message into one, so a commit can hold several writes.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct Commit {
-    /// Names it for [`Store::revert_item`](crate::Store::revert_item).
+    /// Names it for [`Items::revert`](crate::Items::revert) ([`Revision::Item`]).
     pub id: CommitId,
     /// The Loro peer that wrote it: a store draws a new one each time it opens (design §3.4).
     pub peer: u64,
@@ -37,9 +38,9 @@ pub struct Commit {
     /// the writer recorded its stamp (SDB-39), to the second for one written before; `None` when the writer recorded
     /// no time.
     pub time: Option<i64>,
-    /// Who wrote it, as its writer claimed: [`Store::with_author`](crate::Store::with_author)'s author, the clone's
-    /// git user for [`Store::open_in_repository`](crate::Store::open_in_repository). `None` when the writer had none,
-    /// or wrote before sidedb recorded one.
+    /// Who wrote it, as its writer claimed: [`Database::with_author`](crate::Database::with_author)'s author, or the
+    /// clone's git user for a [`GitRepository`](crate::GitRepository)'s database. `None` when the writer had none, or
+    /// wrote before sidedb recorded one.
     pub author: Option<Author>,
     /// The [`Change::message`](crate::Change::message) it was written with.
     pub message: Option<String>,
@@ -47,7 +48,7 @@ pub struct Commit {
     pub operations: u32,
     /// The fields it changed, by name at the store's schema version (a field the version doesn't know, by the key the
     /// document holds it under), in order; `links` when it changed a link, `deleted` when it set or took away the
-    /// tombstone. Only [`Store::history`](crate::Store::history) reads them: `None` elsewhere, and for a commit whose
+    /// tombstone. Only [`Items::history`](crate::Items::history) reads them: `None` elsewhere, and for a commit whose
     /// state before it a trim dropped.
     pub changed: Option<Vec<String>>,
 }
@@ -95,15 +96,15 @@ impl FromStr for CommitId {
     }
 }
 
-/// A point in a database's past (ADR-006), read from text: what [`Database::at`](crate::api::Database::at),
-/// [`Database::revert`](crate::api::Database::revert) and [`Items::revert`](crate::api::Items::revert) go back to.
+/// A point in a database's past (ADR-006), read from text: what [`Database::at`](crate::Database::at),
+/// [`Database::revert`](crate::Database::revert) and [`Items::revert`](crate::Items::revert) go back to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Revision {
-    /// One of the database's syncs, as [`Database::log`](crate::api::Database::log) lists them, by its ID (hex digits,
+    /// One of the database's syncs, as [`Database::log`](crate::Database::log) lists them, by its ID (hex digits,
     /// abbreviated or not), or a tag's name: every item as that sync left them.
     Database(String),
-    /// One of an item's history commits ([`Items::history`](crate::api::Items::history)), `<peer>:<counter>`: that item
+    /// One of an item's history commits ([`Items::history`](crate::Items::history)), `<peer>:<counter>`: that item
     /// right after it. A tag's name never holds a `:`.
     Item(CommitId),
 }

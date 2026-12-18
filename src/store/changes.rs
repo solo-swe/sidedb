@@ -11,7 +11,8 @@ use super::{Store, db};
 use crate::changes::{
     self, Changes, Cursor, ItemChange, Since, SyncFailure, SyncPolicy, SyncStatus,
 };
-use crate::{Error, ItemId, RefusedItem, Result, SyncLimits, SyncReport, Transport};
+use crate::sync::{SyncLimits, Transport};
+use crate::{Error, ItemId, RefusedItem, Result, SyncReport};
 
 /// How often a waiting store looks for another connection's commit and for its stop flag (design §3.5).
 pub(crate) const POLL: Duration = Duration::from_millis(100);
@@ -35,13 +36,22 @@ impl fmt::Debug for SyncTarget {
 }
 
 impl Store {
+    /// Where the log ends now, as a cursor.
+    pub(crate) fn cursor(&self) -> Result<Cursor> {
+        Ok(Cursor {
+            replica: self.replica,
+            seq: db::log_bounds(&self.conn)?.0,
+        })
+    }
+
     /// Attaches the transport the store syncs through, and when: [`Store::changes`] and [`Store::sync_if_due`] then
     /// sync whenever `policy` says one is due. Every process on the store shares one schedule, kept in it.
     ///
     /// # Errors
     /// [`Error::InvalidPolicy`] for an interval under [`SyncPolicy::MIN_INTERVAL`], a delay after a write over the
     /// interval, or a backoff cap under it.
-    pub fn sync_through(
+    #[cfg(test)]
+    pub(crate) fn sync_through(
         &mut self,
         transport: impl Transport + Send + 'static,
         policy: SyncPolicy,
@@ -70,7 +80,8 @@ impl Store {
     ///
     /// # Errors
     /// The store's own errors: [`Error::Sqlite`], [`Error::Loro`], [`Error::MalformedDocument`].
-    pub fn changes(&mut self, since: Since, timeout: Duration) -> Result<Changes> {
+    #[cfg(test)]
+    pub(crate) fn changes(&mut self, since: Since, timeout: Duration) -> Result<Changes> {
         self.changes_until(since, timeout, None)
     }
 
@@ -129,7 +140,8 @@ impl Store {
     ///
     /// # Errors
     /// As [`Store::changes`].
-    pub fn sync_if_due(&mut self) -> Result<SyncStatus> {
+    #[cfg(test)]
+    pub(crate) fn sync_if_due(&mut self) -> Result<SyncStatus> {
         Ok(self.changes(Since::Now, Duration::ZERO)?.sync)
     }
 

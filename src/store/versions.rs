@@ -8,8 +8,8 @@ use rusqlite::{Connection, Transaction};
 
 use super::{Committer, db, deletion};
 use crate::schema::KindDecl;
-use crate::schema::{SchemaChain, VersionEntry};
-use crate::{Error, ItemId, Result, Scalar, Schema, SchemaChange, Value, VersionId};
+use crate::schema::{Schema, SchemaChain, VersionEntry};
+use crate::{Error, ItemId, Result, Scalar, SchemaChange, Value, VersionId};
 
 /// The record's fields that hold the versions: `schema:<version>`.
 const PREFIX: &str = "schema:";
@@ -95,21 +95,19 @@ pub(crate) fn settle(conn: &Connection, mut schema: Schema) -> Result<SettledSch
         let kinds = chain
             .kinds_at(&version)
             .ok_or_else(|| Error::UnknownSchemaVersion(version.clone()))?;
-        let known = chain.lineage(&version);
-        schema.set_kinds(Some(version), kinds.kinds.clone(), known);
+        schema.set_kinds(Some(version), kinds.kinds.clone());
     } else if schema.is_stored() {
         // Every version the chain keeps has its kinds
         if let Some(head) = chain.heads().pop()
             && let Some(kinds) = chain.kinds_at(&head)
         {
-            let known = chain.lineage(&head);
-            schema.set_kinds(Some(head), kinds.kinds.clone(), known);
+            schema.set_kinds(Some(head), kinds.kinds.clone());
         }
     } else if let Some((first, _)) = declared.first() {
         if !chain.entries.is_empty() && !chain.entries.contains_key(first) {
-            return Err(Error::SchemaNotInChain {
-                version: first.clone(),
-            });
+            return Err(Error::SchemaChangeRefused(format!(
+                "the schema's first version {first} isn't the database's: change the schema with a lens from the one it has"
+            )));
         }
         missing = declared
             .into_iter()

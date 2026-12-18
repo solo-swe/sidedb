@@ -6,16 +6,47 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
 ## Unreleased
 
 ### Breaking
-- **An event's `what` is now `subject`**: `Event::subject`, `EventRule::subject`, `"subject"` in a schema's JSON and in
-  `sidedb export --json --derived`. There is no alias: a schema version that names `what` doesn't read. A database
-  whose schema has one opens read-only, as one whose schema a later sidedb wrote (`Error::NewerSchema` on a write).
-  The index is rebuilt from the documents at the first open.
+- **One shape for the API and the command** ([ADR-006](docs/adr/ADR-006-one-shape-for-the-api-and-the-command.md)).
+  A `Repository` keeps databases by name; a `Database`'s items, schema and events are handles of their own (`Items`,
+  `Schema`, `Events`). `GitRepository` (a clone) and `InMemoryRepository` (unit tests) hand out the same
+  `LoroSqliteDatabase`. Everything is at the crate root: there is no `sidedb::api`.
+  - `Store` and its methods are gone: `Store::open_in_repository` is `GitRepository::open` then
+    `Repository::database` or `Repository::create`; `put` is `Items::create` or `Items::update`; `get`, `query`,
+    `search` are `Items::show`, `Items::list`, `Items::search`; `revert_to` and `revert_item` are `Database::revert`
+    and `Items::revert`; `set_schema` is `Schema::update`; `delete_in_repository` and `restore_in_repository` are
+    `Database::delete` and `Database::restore`; `events` and `event_counts` are `Events::list` and `Events::count`.
+  - The schema struct is gone: a first schema is `SchemaChange::first().kind(...)`, a new version
+    `SchemaChange::new(lens)`; `Schema` is now the schema handle. An older build opens at its own version with
+    `Database::at_schema`. `Error::SchemaNotInChain` is gone with it: a first schema for a database that has one is
+    `Error::SchemaChangeRefused`.
+  - Sync is sidedb's: every method syncs first when one is due, and `Database::sync` syncs now.
+    `Store::sync_through`, `sync_if_due`, `changes` and `watch` are gone; `Database::changes` is one feed of
+    `Update`s (items, clashes no rule settled, refused documents, sync failures), each at a cursor.
+  - A database's settings (manual or scheduled sync, the schedule, the author mode) are each replica's own, kept in
+    its copy of the database and never synced, and changed with `Database::update`. The git config keys `sidedb.<name>.sync` and `sidedb.<name>.author` are no longer
+    read.
+  - Hooks are gone. The resolve hook is a CEL rule, `KindSchema::resolve`.
+  - The folder transport is gone. `Transport`, `GitTransport` and `SyncLimits` are internal.
+  - The export is gone (`sidedb export`, `Store::export*`, `GitRepository::export` and the `sidedb_export` format):
+    an item's JSON is the `Item`'s, what `sidedb item list --json` and `item show --json` print, one line per item. It
+    has no history summary, and adds `"derived"`, what the schema derives for it (a boolean as 1 or 0).
+  - The command is the same tree as the API: `sidedb db`, `item`, `schema` and `event` groups, and `sync`, `status`,
+    `log` and `changes`. `listdbs`, `deletedb`, `restoredb`, `setschema` and `export` are gone; reads take
+    `--at <commit or tag>` and `--schema-version <V>`.
+- **The store's file is in format 7**, which records the commits that wrote each value of a clash. A file in an
+  earlier format is upgraded when the database is first opened; an earlier sidedb refuses it
+  (`Error::NewerStoreFormat`).
+- **An event's `what` is now `subject`**: `Event::subject`, `EventRule::subject`, `"subject"` in a schema's JSON.
+  There is no alias: a schema version that names `what` doesn't read. A database whose schema has one opens read-only,
+  as one whose schema a later sidedb wrote (`Error::NewerSchema` on a write). The index is rebuilt from the documents
+  at the first open.
 
 ### Added
-- **An event's group:** `EventRule::group` (an expression) and `Event::group` (a hook's), indexed. `EventQuery::group`
-  narrows any event query to one group, and `Store::event_counts_by_group` counts every group's events in time buckets
-  at once. The export's events have a `"group"` key.
+- **An event's group:** `EventRule::group` (an expression), indexed. `EventQuery::group` narrows any event query to
+  one group, and `EventQuery::by_group` makes `Events::count` count every group's events in time buckets at once.
+- **A clash names its commits:** `ConcurrentWrite::our_commit` and `their_commit`, so the same clash found on two
+  replicas reads as the same.
 
 ### Fixed
-- `Store::event_counts` with a width past half of `i64`'s range, or times near its earliest, failed with a SQLite
-  type error: the bucket overflowed. A bucket that would start before the earliest `i64` now starts there.
+- Counting events with a width past half of `i64`'s range, or times near its earliest, failed with a SQLite type
+  error: the bucket overflowed. A bucket that would start before the earliest `i64` now starts there.

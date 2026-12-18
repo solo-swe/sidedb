@@ -5,9 +5,12 @@ use loro::{ExportMode, LoroDoc};
 use super::{LIST_DIFF_CELLS, Step, align, list_ops, past_of};
 use crate::change::FieldOp;
 use crate::item::ITEM;
+use crate::schema::Schema;
+use crate::store::Store;
+use crate::sync::PastState;
 use crate::{
-    Change, CommitId, Error, FieldType, Item, ItemId, Kind, KindSchema, Lens, PastState, Refusal,
-    RefusedItem, RevertReport, Scalar, Schema, Store, Value,
+    Change, CommitId, Error, FieldType, Item, ItemId, Kind, KindSchema, Lens, Refusal, RefusedItem,
+    RevertReport, Scalar, Value,
 };
 
 /// A task kind with a field of each type and a link relation
@@ -79,7 +82,7 @@ fn past(store: &Store, ids: &[ItemId], refused: Vec<RefusedItem>) -> PastState {
             (*id, doc, item)
         })
         .collect();
-    PastState::of("abc123", items, refused)
+    PastState::from_documents("abc123", items, refused)
 }
 
 fn create(store: &mut Store, title: &str) -> ItemId {
@@ -334,7 +337,7 @@ fn a_database_is_set_back_item_by_item() {
         .into_iter()
         .collect::<Vec<_>>();
     past_items.extend(past(&elsewhere, &[lacking], vec![]).items);
-    let past = PastState::of("abc123", past_items, vec![]);
+    let past = PastState::from_documents("abc123", past_items, vec![]);
     let then = get(&store, changed);
 
     store
@@ -437,7 +440,7 @@ fn a_past_document_of_another_kind_or_item_is_refused() {
     let other_kind = forged(id, "note");
     let lacking = ItemId::generate();
     let claims_another = forged(ItemId::generate(), "task");
-    let past = PastState::of(
+    let past = PastState::from_documents(
         "abc123",
         vec![
             (id, other_kind.fork(), Item::read(id, &other_kind).unwrap()),
@@ -586,7 +589,7 @@ fn a_store_opened_to_read_is_never_reverted() {
     };
     let mut store = Store::open_read_only(&path).unwrap();
     assert!(matches!(store.revert_item(id, at), Err(Error::ReadOnly)));
-    let past = PastState::of("abc123", vec![], vec![]);
+    let past = PastState::from_documents("abc123", vec![], vec![]);
     assert!(matches!(store.revert_to(&past, None), Err(Error::ReadOnly)));
     drop(store);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();

@@ -9,12 +9,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use sidedb::api::{
-    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
-};
 use sidedb::{
     Change, Error, FieldType, ItemId, Kind, KindSchema, Lens, Query, SchemaChange, Settings,
     SyncMode, Value, VersionId,
+};
+use sidedb::{
+    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
 };
 
 const WRITER_ENV: &str = "SIDEDB_VERSIONS_WRITER";

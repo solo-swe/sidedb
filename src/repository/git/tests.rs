@@ -4,9 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::*;
-use crate::api::Items;
 use crate::sync::git::scripted::{Answer, ScriptedGit, prints};
-use crate::{Change, FieldType, ItemId, Kind, KindSchema, Lens, TransportError};
+use crate::{Change, FieldType, ItemId, Items, Kind, KindSchema, Lens, TransportError};
 
 const GIT_DIR: [&str; 3] = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
 const CONFIG: [&str; 3] = ["config", "--list", "-z"];

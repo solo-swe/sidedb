@@ -4,8 +4,7 @@ use clap::Parser;
 
 use super::parse;
 use super::*;
-use crate::api::{InMemoryRepository, Items, Schema};
-use crate::{Direction, FieldType, KindSchema, Order, Scalar};
+use crate::{Direction, FieldType, InMemoryRepository, Items, KindSchema, Order, Scalar, Schema};
 
 fn command(args: &[&str]) -> Command {
     let mut line = vec!["sidedb"];

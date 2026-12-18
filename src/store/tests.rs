@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use super::*;
+use crate::changes::Since;
 use crate::clock::FakeClock;
-use crate::{FieldType, Lens, LinkId, Mapping, Scalar, Since, Value};
+use crate::{FieldType, Lens, LinkId, Mapping, Scalar, Value};
 
 fn schema() -> Schema {
     Schema::new()
@@ -513,14 +514,14 @@ fn a_store_a_later_loro_wrote_is_read_and_never_written() {
         matches!(&refused, Err(Error::NewerLoro { found, .. }) if found == "99.0.0"),
         "{refused:?}"
     );
-    let mut folder = crate::FolderTransport::new(dir.join("shared"));
+    let mut remote = crate::store::memory_transport_tests::MemoryTransport::default();
     assert!(matches!(
-        store.sync(&mut folder),
+        store.sync(&mut remote),
         Err(Error::NewerLoro { .. })
     ));
     drop(store);
     assert_eq!(loro_marker(&path), "99.0.0");
-    assert!(!dir.join("shared").exists());
+    assert!(remote.items.is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -994,130 +995,6 @@ fn a_merged_history_holds_both_replicas_commits() {
 }
 
 #[test]
-fn an_empty_store_exports_no_items() {
-    let mut out = Vec::new();
-    memory(schema()).export(&mut out).unwrap();
-    assert_eq!(
-        String::from_utf8(out).unwrap(),
-        "{\"sidedb_export\":1,\"items\":[\n]}\n"
-    );
-}
-
-#[test]
-fn every_item_is_exported_with_its_fields_links_and_history() {
-    let mut store =
-        memory(schema()).with_author(crate::Author::new("Ada \"A\"").email("ada@example.com"));
-    let first = task(&mut store, "Say \"hi\"", "Line one\nline two");
-    let second = store
-        .put(
-            Change::create("task")
-                .set("title", "Second")
-                .push("notes", Scalar::Int(7))
-                .increment("votes", 2.5)
-                .link("depends_on", first)
-                .message("second"),
-        )
-        .unwrap();
-    store.put(Change::update(second).delete()).unwrap();
-    let link = store
-        .get(second)
-        .unwrap()
-        .unwrap()
-        .links()
-        .next()
-        .unwrap()
-        .0;
-    let review = store
-        .put(Change::create("review").set("title", "R"))
-        .unwrap();
-
-    let mut out = Vec::new();
-    store.export(&mut out).unwrap();
-    let out = String::from_utf8(out).unwrap();
-    let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 5, "{out}");
-    assert_eq!(lines[0], "{\"sidedb_export\":1,\"items\":[");
-    assert_eq!(lines[4], "]}");
-    let version = store.schema_version().unwrap();
-    let history = |id| {
-        let h = store.history(id).unwrap().unwrap();
-        let times: Vec<i64> = h.commits.iter().filter_map(|c| c.time).collect();
-        format!(
-            "\"history\":{{\"commits\":{},\"peers\":1,\"first\":{},\"last\":{},\"trimmed\":false}}}}",
-            h.commits.len(),
-            times.iter().min().unwrap(),
-            times.iter().max().unwrap()
-        )
-    };
-    // Who wrote it and when, after its schema version
-    let stamps = |id| {
-        let item = store.get(id).unwrap().unwrap();
-        let ada = r#"{"name":"Ada \"A\"","email":"ada@example.com"}"#;
-        format!(
-            "\"created_by\":{ada},\"created_at\":{},\"last_updated_by\":{ada},\"last_updated_at\":{}",
-            item.created_at().unwrap(),
-            item.last_updated_at().unwrap()
-        )
-    };
-    assert_eq!(
-        lines[1],
-        format!(
-            "{{\"id\":\"{first}\",\"kind\":\"task\",\"deleted\":false,\"schema_version\":\"{version}\",{},\"fields\":{{\"description\":\"Line one\\nline two\",\"status\":\"todo\",\"title\":\"Say \\\"hi\\\"\"}},\"links\":[],{},",
-            stamps(first),
-            history(first)
-        )
-    );
-    assert_eq!(
-        lines[2],
-        format!(
-            "{{\"id\":\"{second}\",\"kind\":\"task\",\"deleted\":true,\"schema_version\":\"{version}\",{},\"fields\":{{\"notes\":[7],\"title\":\"Second\",\"votes\":2.5}},\"links\":[{{\"id\":\"{link}\",\"rel\":\"depends_on\",\"target\":\"{first}\",\"attrs\":{{}}}}],{},",
-            stamps(second),
-            history(second)
-        )
-    );
-    assert_eq!(
-        lines[3],
-        format!(
-            "{{\"id\":\"{review}\",\"kind\":\"review\",\"deleted\":false,\"schema_version\":\"{version}\",{},\"fields\":{{\"title\":\"R\"}},\"links\":[],{}",
-            stamps(review),
-            history(review)
-        )
-    );
-}
-
-#[test]
-fn an_items_links_are_exported_in_order_separated_by_commas() {
-    let mut store = memory(schema());
-    let (a, b) = (task(&mut store, "A", ""), task(&mut store, "B", ""));
-    let id = store
-        .put(
-            Change::create("task")
-                .set("title", "C")
-                .link("depends_on", a)
-                .link("depends_on", b),
-        )
-        .unwrap();
-    let links: Vec<_> = store
-        .get(id)
-        .unwrap()
-        .unwrap()
-        .links()
-        .map(|(l, e)| (l, e.target))
-        .collect();
-    let mut out = Vec::new();
-    store.export(&mut out).unwrap();
-    let out = String::from_utf8(out).unwrap();
-    let expected = links
-        .iter()
-        .map(|(link, target)| {
-            format!("{{\"id\":\"{link}\",\"rel\":\"depends_on\",\"target\":\"{target}\",\"attrs\":{{}}}}")
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    assert!(out.contains(&format!("\"links\":[{expected}]")), "{out}");
-}
-
-#[test]
 fn a_store_opened_read_only_reads_and_changes_nothing() {
     let dir = tempdir();
     let path = dir.join("store");
@@ -1131,19 +1008,16 @@ fn a_store_opened_read_only_reads_and_changes_nothing() {
     assert_eq!(field(&store, id, "description"), text("Readable."));
     assert_eq!(store.query(&Query::kind("task")).unwrap(), [id]);
     assert_eq!(store.history(id).unwrap().unwrap().commits.len(), 1);
-    let mut out = Vec::new();
-    store.export(&mut out).unwrap();
-    assert!(String::from_utf8(out).unwrap().contains(&id.to_string()));
     assert!(matches!(
         store.put(Change::update(id).set("title", "No")),
         Err(Error::ReadOnly)
     ));
-    let mut folder = crate::FolderTransport::new(dir.join("shared"));
-    assert!(matches!(store.sync(&mut folder), Err(Error::ReadOnly)));
+    let mut remote = crate::store::memory_transport_tests::MemoryTransport::default();
+    assert!(matches!(store.sync(&mut remote), Err(Error::ReadOnly)));
     drop(store);
 
     assert_eq!(std::fs::read(database_in(&path)).unwrap(), before);
-    assert!(!dir.join("shared").exists());
+    assert!(remote.items.is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1251,17 +1125,7 @@ fn an_item_another_version_wrote_is_written_by_this_one() {
         )
         .unwrap();
     let mut old = replica_of(&new, id, first_version());
-    // A newer version wrote it: the older store doesn't know that version; the newer one knows both
-    let written = new
-        .get(id)
-        .unwrap()
-        .unwrap()
-        .schema_version()
-        .cloned()
-        .unwrap();
-    assert!(!old.knows_version(&written) && new.knows_version(&written));
-    assert!(new.knows_version(old.schema_version().unwrap()));
-    // The older application sees the state as its status, not the priority, and writes the item all the same
+    // A newer version wrote it: the older application sees the state as its status, not the priority, and writes the item all the same
     assert_eq!(field(&old, id, "status"), scalar("todo"));
     assert_eq!(field(&old, id, "priority"), scalar(2));
     old.put(Change::update(id).set("status", "done").delete())
@@ -1389,7 +1253,7 @@ fn a_database_opens_only_with_a_schema_that_starts_from_its_first_version() {
     let first = other.entries().unwrap()[0].0.clone();
     assert!(matches!(
         Store::open(&path, other),
-        Err(Error::SchemaNotInChain { version }) if version == first
+        Err(Error::SchemaChangeRefused(reason)) if reason.contains(&first.to_string())
     ));
     // A schema with no version at all opens, adds none, and knows no kind
     let mut empty = Store::open(&path, Schema::new()).unwrap();

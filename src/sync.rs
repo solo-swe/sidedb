@@ -1,10 +1,8 @@
 //! Sync (design §3): what a transport does, and what a sync reports.
 //!
-//! A transport holds one document per item, each with its version. [`Store::sync`](crate::Store::sync) pulls every
-//! item the transport has changes for, checks each document before it imports it, merges, and pushes every item it
-//! has changes for.
+//! A transport holds one document per item, each with its version. A database's sync pulls every item the transport
+//! has changes for, checks each document before it imports it, merges, and pushes every item it has changes for.
 
-mod folder;
 pub(crate) mod git;
 mod memory;
 #[cfg(test)]
@@ -17,8 +15,8 @@ use loro::{LoroDoc, VersionVector};
 
 use crate::{CommitId, Item, ItemId, ReplicaId, Scalar};
 
-pub use folder::FolderTransport;
-pub use git::{DataCommit, GitDatabase, GitRepository, GitTransport, PastState, RefSource};
+pub use git::DataCommit;
+pub(crate) use git::PastState;
 pub(crate) use memory::{CommitSnapshot, MemoryRemote, MemoryTransport, RemoteHandle};
 /// The document `bytes` hold, read on its own, and its item: every document from a transport is checked so before it's
 /// merged or read (design §5). Its size is checked first, by the caller, against [`SyncLimits::document_bytes`].
@@ -209,7 +207,7 @@ pub enum TransportError {
     /// A git command failed: its arguments and what it printed on stderr, never item text.
     #[error("git {command}: {stderr}")]
     Git { command: String, stderr: String },
-    /// A revision [`GitRepository::database_at`] doesn't read the database at: the one asked for, and why.
+    /// A revision [`Database::at`](crate::Database::at) doesn't read the database at: the one asked for, and why.
     #[error("{rev}: {reason}")]
     Revision {
         rev: String,
@@ -217,7 +215,7 @@ pub enum TransportError {
     },
 }
 
-/// Why [`GitRepository::database_at`] refused a revision (design §4.5).
+/// Why [`Database::at`](crate::Database::at) refused a revision (design §4.5).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RevisionRefusal {
@@ -275,7 +273,7 @@ pub struct SyncReport {
     pub deferred: Vec<ItemId>,
     /// Items whose history this sync trimmed (design §4.2), here and in what it pushed.
     pub trimmed: Vec<ItemId>,
-    /// Replicas the transport dropped from its record: unseen for [`SyncLimits::replica_ttl`]. An edit such a replica
+    /// Replicas the transport dropped from its record: unseen for 90 days (design §4.2). An edit such a replica
     /// made before then may be refused as [`Refusal::TooFarBehind`] when it syncs.
     pub dropped_replicas: Vec<ReplicaId>,
 }
@@ -306,7 +304,7 @@ pub struct RefusedItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Refusal {
-    /// Larger than [`SyncLimits::document_bytes`].
+    /// Larger than the largest document a sync imports, `limit` (16 MiB; design §5).
     TooLarge { bytes: usize, limit: usize },
     /// Not a Loro document, or one whose checksum or encoding is broken.
     Corrupt,

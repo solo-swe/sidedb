@@ -6,13 +6,13 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use sidedb::api::{
-    ChangesQuery, Database, GitRepository, Items, LoroSqliteDatabase, Repository,
-    RepositoryOptions, Schema, Update,
-};
 use sidedb::{
     Change, Error, FieldType, ItemId, Kind, KindSchema, Scalar, SchemaChange, Settings, SyncMode,
     Value,
+};
+use sidedb::{
+    ChangesQuery, Database, GitRepository, Items, LoroSqliteDatabase, Repository,
+    RepositoryOptions, Schema, Update,
 };
 
 /// What the following thread hands over: a reset, an item's title, a deleted item, or anything else

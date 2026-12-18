@@ -4,7 +4,8 @@
 
 use libfuzzer_sys::arbitrary::{self, Arbitrary};
 use libfuzzer_sys::fuzz_target;
-use sidedb::{ItemId, SyncLimits, Version};
+use sidedb::ItemId;
+use sidedb::fuzzing::{SyncLimits, Version};
 use sidedb_fuzz::{
     FIXTURES, ListedDocument, MemoryTransport, claimed_id, header_version, store_with_fixtures,
     sync_and_read,

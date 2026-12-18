@@ -58,41 +58,46 @@ Choose a type for how the field should merge, not only for what it holds:
 
 ## Defining the first version
 
-In an application, the first version is the kinds the code declares:
+In an application, the first version is the kinds the code declares, a `SchemaChange::first()`:
 
 ```rust
-use sidedb::{FieldType, KindSchema, Schema, Store};
+use sidedb::{Database, FieldType, KindSchema, Repository, Schema, SchemaChange};
 
-fn schema() -> Schema {
-    Schema::new()
+fn schema() -> SchemaChange {
+    SchemaChange::first()
         .kind(
             "task",
             KindSchema::new()
                 .field("title", FieldType::Text)
                 .field("status", FieldType::Scalar)
                 .field("labels", FieldType::List)
-                .index("status")    // Store::query can filter on it: a scalar or a counter
-                .search("title")    // Store::search finds words in it: a text, or a scalar's string
+                .index("status")    // a Query can filter on it: a scalar or a counter
+                .search("title")    // Items::search finds words in it: a text, or a scalar's string
                 .link("project", ["project"]), // a relation; its targets' kinds (none: any kind)
         )
         .kind("project", KindSchema::new().field("name", FieldType::Scalar).index("name"))
 }
 
-let mut store = Store::open_in_repository(".", "tasks", schema())?;
+let db = repo.database(Some("tasks"))?;
+let version = db.schema().update(&schema())?; // nothing added when the database has it already
+let db = db.at_schema(&version)?;
 ```
 
 - **`.derived("field", "expression")`** is a field sidedb derives from the item and its neighbors, by an expression
   in CEL, wherever the database is opened; **`.event("kind", EventRule::new(when, time))`** is an event it derives.
   See [Derived fields and events](#derived-fields-and-events).
-- A derived field is kept in the index, where `Store::query` filters on it, and read with `Store::derived`. A change
+- A derived field is kept in the index, where a `Query` filters on it, and read with `Item::derived_field`. A change
   can't write it.
 - **`.resolve("field", "expression")`** settles two replicas' concurrent writes of a scalar field: the expression
   reads `item` and `values`, the values written, and gives the one to keep, or `null` to leave the clash to the
   merge and report it. See [Settling concurrent writes](#settling-concurrent-writes).
-- **Opening the store** adds nothing yet. The application's first write, or its first sync, adds the version to the
-  database. That sync then shares it with every clone.
+- **`Schema::update`** adds the version to the database, or nothing when the database has it already, so an
+  application ensures its schema at each start. The database's next sync shares it with every clone.
+- **`Database::at_schema`** opens the database at the application's version, whatever versions others add later.
+- **A new database** takes its first version when it is made: `repo.create("tasks", Some(&schema()))`.
 
-Without an application, `sidedb setschema` sets the first version of a database that has none. The file holds the
+Without an application, `sidedb db create tasks --schema first.json` makes a database with its first version, and
+`sidedb schema update --db tasks first.json` sets the first version of a database that has none. The file holds the
 same kinds in JSON:
 
 ```json
@@ -108,7 +113,7 @@ same kinds in JSON:
 ```
 
 ```sh
-sidedb setschema tasks first.json
+sidedb schema update --db tasks first.json
 ```
 
 A kind's JSON may have `fields`, `links`, `index`, `search`, `derive` (derived fields by their expressions), `events`
@@ -118,39 +123,45 @@ and `resolve` (the rules that settle concurrent writes, by field). Every one is 
 
 A change is a lens. There are two ways to make one, and both give the same version.
 
-**In the application's code:** add the lens after the kinds, and keep every earlier lens. The code holds the whole
-chain, from the first version to its own.
+**In the application's code:** add the lens after the kinds, and keep every earlier lens. Each is a
+`SchemaChange::new(lens)` from its parent, the version the one before returned. The code holds the whole chain, from
+the first version to its own, and opens the database at its own.
 
 ```rust
-use sidedb::{FieldType, Lens, Scalar};
+use sidedb::{Database, FieldType, Lens, LoroSqliteDatabase, Scalar, Schema, SchemaChange};
 
-fn schema() -> Schema {
-    first_version()
-        // Version 2
-        .lens(Lens::new().rename_field("task", "status", "state"))
-        // Version 3
-        .lens(Lens::new().add_field("task", "priority", FieldType::Scalar, Some(Scalar::Int(4))))
+fn at_own_version(db: &LoroSqliteDatabase) -> sidedb::Result<LoroSqliteDatabase> {
+    let v1 = db.schema().update(&schema())?;
+    // Version 2
+    let rename = Lens::new().rename_field("task", "status", "state");
+    let v2 = db.schema().update(&SchemaChange::new(rename).parent(v1))?;
+    // Version 3
+    let priority = Lens::new().add_field("task", "priority", FieldType::Scalar, Some(Scalar::Int(4)));
+    let v3 = db.schema().update(&SchemaChange::new(priority).parent(v2))?;
+    db.at_schema(&v3)
 }
 ```
 
-- The build that has the new lens opens the database at the new version.
-- Its first write or sync adds the version to the database.
+- The build that has the new lens adds the version to the database, unless another has already, and opens the
+  database at it.
+- The database's next sync shares the version.
 - Builds without the lens stay at their own version, and keep working.
 
-**From the command line,** with no application: put the lens in a file, and give the database's name.
+**From the command line,** with no application: put the lens in a file, and name the database.
 
 ```json
 {"lens": [{"op": "rename_field", "kind": "task", "from": "status", "to": "state"}]}
 ```
 
 ```sh
-sidedb setschema tasks rename.json   # set the schema of tasks: version <its id>, shared by its next sync
+sidedb schema update --db tasks rename.json   # prints the new version's id; the next sync shares it
 ```
 
-- The `sidedb` command reads the database at its latest version, so `sidedb export` shows the change at once.
+- The `sidedb` command reads the database at its latest version, so `sidedb item list` shows the change at once.
 - An application doesn't change version this way. Its version is set in its code. A build whose code has the same lens
-  gets exactly the version `setschema` added, so the two agree.
-- In a program, `Store::set_schema(&SchemaChange::new(lens))` does the same.
+  from the same version gets exactly the version `schema update` added, so the two agree.
+- In a program, `db.schema().update(&SchemaChange::new(lens))` does the same: a lens without a parent applies to the
+  latest version.
 
 **A version is named by its content:** 32 hex digits, a hash of the lens and the version before it. The same lens on
 the same version is the same version, however it was made. Adding it twice adds nothing.
@@ -213,7 +224,7 @@ What each one does, and when it is refused:
 - **`drop_link`:** the relation can't be written any more. Links already made stay, and read as before.
   - Refused when there is no such relation.
 - **`index`, `search`, `derive`** and their reverses change only what the index keeps. No translation is involved. A
-  store that opens at the new version rebuilds its index.
+  database opened at the new version rebuilds its index.
   - `index` and `search` are refused for a field the kind doesn't have; `derive` names a derived field, which isn't one
     of the kind's fields.
   - Refused when the field is already so, or (for a reverse) isn't.
@@ -285,11 +296,11 @@ The schema holds them as expressions in [CEL](https://cel.dev), so sidedb comput
 is opened: in every application, and in the `sidedb` command.
 
 ```rust
-use sidedb::{EventRule, FieldType, KindSchema, Schema};
+use sidedb::{EventRule, FieldType, KindSchema, SchemaChange};
 
 let open_subtasks = "size(neighbors.filter(n, n.edge.rel == 'subtask_of' && n.edge.to == item.id \
     && !n.item.deleted && !(has(n.item.fields.done) && n.item.fields.done)))";
-let schema = Schema::new().kind(
+let schema = SchemaChange::first().kind(
     "task",
     KindSchema::new()
         .field("title", FieldType::Scalar)
@@ -328,9 +339,9 @@ To add one to a schema that has a version already, use a lens:
 
 An expression reads `item` (its `id`, `kind`, `deleted` and `fields`, by the names the version has) and `neighbors`,
 the items one link away with their links. A derived field keeps a boolean, a number or a string; an event is derived
-when `when` is true, at `time`, an integer. `sidedb setschema`, `Store::set_schema` and an application's own schema
-check every expression they set, and refuse the version with `ExpressionRefused` or `LensRefused`, saying which
-expression and why.
+when `when` is true, at `time`, an integer. `Schema::update` and `sidedb schema update` check every expression they
+set, and refuse the version with `ExpressionRefused` or `LensRefused`, saying which expression and why. An item's
+derived fields are in its JSON, under `"derived"` (`sidedb item show --json`).
 
 **[The derived data guide](SideDBDerivedDataGuide.md)** has the rest: what an expression reads and gives, the
 language and every function sidedb supports, each with an example, what isn't there, the checks and limits, and
@@ -342,7 +353,8 @@ field an expression reads, `underive` and `derive` the field again in the same l
 ## Settling concurrent writes
 
 Two replicas that write the same scalar field before they sync clash: the merge keeps one of the values, the same on
-every replica, and the sync reports the clash (`ConcurrentWrite`, with the commits that wrote each value). A rule in
+every replica, and the changes feed reports the clash (`Update::Clash`, a `ConcurrentWrite` with the commits that
+wrote each value). A rule in
 the schema can settle it instead, by the application's own logic, wherever the database is opened:
 
 ```rust
@@ -371,7 +383,8 @@ let task = KindSchema::new()
 
 ## The schema file
 
-`sidedb setschema <name> <file>` takes one JSON object, at most 64 KiB, in one of two forms.
+`sidedb schema update <file>` takes one JSON object, at most 64 KiB, in one of two forms; `sidedb db create <name>
+--schema <file>` takes the first. In a program, `SchemaChange::from_json` reads the same file.
 
 **The first version,** for a database with no schema yet:
 
@@ -407,31 +420,32 @@ Any other key is refused, and so is a file that is neither form.
 
 ## What each reader sees
 
-- **An application** reads and writes at the version its code declares, whatever version wrote an item.
+- **An application** reads and writes at the version it opens the database at (`Database::at_schema`), whatever
+  version wrote an item.
   - An item written at a newer version reads at the application's version: its fields renamed back, converted back,
     defaulted.
   - A field the application doesn't know is left as it is when the application writes the item.
-  - `Store::schema_version()` is the application's version.
+  - `Database::show` gives the version the database reads and writes at (`DatabaseInfo::schema_version`).
   - `Item::schema_version()` is the version an item was last written at.
-  - `Store::knows_version(v)` says whether a version is the application's own or one before it.
-- **A newer version's items.** `Store::watch` tells the application when items were written at a version its code
-  doesn't know (`Notice::NewerVersion`): "2 items were changed by a newer version of this application: update it to
-  see all of them". The application can show that, so a person on an old build knows to upgrade.
-- **The `sidedb` command** and `Schema::stored()` read at the database's latest version.
+- **A newer version's items.** `Schema::list` gives every version the database keeps, the latest ones marked `head`.
+  A version the application's code doesn't declare is a newer build's, and an item whose `schema_version()` is one was
+  written by it. The application can say so ("2 items were changed by a newer version of this application: update it
+  to see all of them"), so a person on an old build knows to upgrade.
+- **The `sidedb` command** reads at the database's latest version, or at an older one with `--schema-version <V>`.
+  `sidedb schema show` and `Schema::show` give a version's kinds in full, the latest by default.
 
 ## Errors
 
 | Error | When | What to do |
 |---|---|---|
-| `LensRefused { version, op, reason }` | an application's lens doesn't apply to the version before it (`op` is the operation's position, from 0); or `setschema`'s lens doesn't | fix the operation named |
+| `LensRefused { version, op, reason }` | a lens doesn't apply to the version before it (`op` is the operation's position, from 0) | fix the operation named |
 | `ExpressionRefused { kind, name, reason }` | an expression of a first version's kinds is refused (a lens's is a `LensRefused`) | fix the expression named |
-| `SchemaNotInChain` | an application's first version isn't the database's first version | start from the database's first version, and change it with lenses |
 | `SchemaMismatch` | a lens given with `kinds` leads elsewhere | fix the lens or the kinds |
-| `SchemaChangeRefused` | the first version for a database that has one; or a lens for one that has none | a lens, or the kinds first |
+| `SchemaChangeRefused` | a first version for a database that has another one; or a lens for one that has none | start from the database's first version and change it with lenses; or give the kinds first |
 | `SeveralSchemaHeads` | two clones each added a version concurrently, so the database has several latest versions, and the change names no `parent` | give `parent`: the error lists the latest versions |
 | `UnknownSchemaVersion` | the `parent` isn't in the database | check the version |
 | `MalformedSchema` | the file isn't a schema change, or is over 64 KiB | fix the file |
-| `NewerSchema(n)` | the database holds `n` versions this sidedb can't read (a later sidedb's operation, or a damaged version) | upgrade sidedb; until then the store reads and never writes |
+| `NewerSchema(n)` | the database holds `n` versions this sidedb can't read (a later sidedb's operation, or a damaged version) | upgrade sidedb; until then the database reads and never writes |
 
 ## Recommendations
 
@@ -448,12 +462,12 @@ Any other key is refused, and so is a file that is neither form.
 - **Choose a field's type for how it merges.** It is hard to change later: text and counters can't be converted.
 - **Keep every lens in the application's code**, in order, from the first version. Never edit a lens that has shipped:
   that is another version, and the old one stays in the database.
-- **Make the change in code or with `setschema`, the same lens.** Either gives the same version. Use `setschema` for a
-  database you share with applications you don't build, or with none.
+- **Make the change in code or with `schema update`, the same lens.** Either gives the same version. Use `schema
+  update` for a database you share with applications you don't build, or with none.
 - **Check a long lens with `kinds`** in the schema file.
-- **Keep a copy before a big change:** `sidedb export --json > before.json`. Nothing is rewritten, but a readable copy
-  of what was there costs little.
-- **Tell people on old builds.** Show `Notice::NewerVersion` from `Store::watch`, so they upgrade.
+- **Keep a copy before a big change:** `sidedb item list --json > before.json`. Nothing is rewritten, but a readable
+  copy of what was there costs little.
+- **Tell people on old builds.** When `Schema::list` holds a version the code doesn't declare, say so, so they upgrade.
 
 ## Worked examples
 
@@ -463,13 +477,16 @@ Version 1 gives a task one owner. Version 2 lets it have several, and adds a pri
 next week.
 
 ```rust
-let version_2 = version_1().lens(
+// version_1: the VersionId Schema::update returned for the first version
+let version_2 = SchemaChange::new(
     Lens::new()
         // One owner becomes a list of them: an owner reads as a list of one, a list as its first owner
         .convert_field("task", "owner", FieldType::List, Mapping::Wrap, Mapping::Head)
         .rename_field("task", "owner", "owners")
         .add_field("task", "priority", FieldType::Scalar, Some(Scalar::Int(4))),
-);
+)
+.parent(version_1);
+let db = db.at_schema(&db.schema().update(&version_2)?)?;
 ```
 
 ```json
@@ -482,9 +499,9 @@ let version_2 = version_1().lens(
 
 What happens, machine by machine:
 - **Alice upgrades her laptop.**
-  - Opening the store rewrites nothing. Every task reads at version 2 as it is, and the index answers by version 2's
-    names.
-  - Her first write adds version 2 to the database, and her next sync shares it.
+  - Opening the database at version 2 rewrites nothing. Every task reads at version 2 as it is, and the index
+    answers by version 2's names.
+  - Her build adds version 2 to the database when it starts, and the next sync shares it.
 - **Her desktop still runs version 1.** It reads every task at version 1, those the laptop wrote too, and goes on
   writing them. It sets the owner, the only shape it knows, and the laptop reads that owner as a list of one.
 - **The laptop adds a second owner,** and the desktop reads the first. No write of either is lost, and both machines
