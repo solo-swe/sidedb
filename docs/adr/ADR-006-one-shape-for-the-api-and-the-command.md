@@ -65,7 +65,10 @@ remove.
 pub trait Repository {
     type Database: Database;
     fn databases(&self, include_deleted: bool) -> Result<impl Iterator<Item = Result<DatabaseSummary>>>;
-    fn database(&self, name: &str) -> Result<Self::Database>;
+    fn database(&self, name: Option<&str>) -> Result<Self::Database>;   // None: the default
+    fn set_default(&self, name: &str) -> Result<()>;
+    fn get_default(&self) -> Result<Option<String>>;
+    fn clear_default(&self) -> Result<()>;
     fn create(&self, name: &str, schema: Option<&SchemaChange>) -> Result<Self::Database>;
     fn sync(&self, options: &SyncOptions) -> Result<impl Iterator<Item = (String, Result<SyncReport>)>>;
     fn status(&self) -> Result<impl Iterator<Item = Result<DatabaseStatus>>>;
@@ -155,13 +158,23 @@ line: `InMemoryRepository` is a repository applications test against, not a fake
 ### 3. The command tree, and what each calls
 
 The global flags: `--repo <path>` and `--author 'Name <email>'` (`RepositoryOptions`), `--json`. Commands about one
-database take `--db <name>` (open question 1: required, or the only database by default), and the reads among them `--at <rev>`
-(`db.at`) and `--schema-version <V>` (`db.at_schema`).
+database take `--db <name>`, and the reads among them `--at <rev>` (`db.at`) and `--schema-version <V>`
+(`db.at_schema`).
+
+**`--db` is required, unless the clone has a default database.** `sidedb db set-default <name>` sets one,
+`get-default` shows it, `clear-default` takes it away. The default is the clone's own: kept by sidedb in the clone,
+never synced, and not a git config key. Without `--db` and with no default, a command fails with an error saying to
+name one or set a default; nothing is guessed, not even when the clone has one database. Deleting the default
+database clears the default. In the API, `repo.database(None)` opens the default, so the command passes its `--db`
+as it is and still only calls.
 
 | Command | Today's API | New API |
 |---|---|---|
 | `db list [--include-deleted]` | `Store::databases_in_repository`; `databases_to_sync_in_repository` for the shared ones | `repo.databases(include_deleted)`: every database, the ones others shared but this clone hasn't synced yet too, so no `--shared` |
 | `db show` | `schema_version`, `replica`, `sync_status_in_repository`, in pieces | `db.show()` → `DatabaseInfo` (items, replica, schema version, settings, sync status) |
+| `db set-default <name>` | none | `repo.set_default(name)` |
+| `db get-default` | none | `repo.get_default()` |
+| `db clear-default` | none | `repo.clear_default()` |
 | `db create <name> [--schema <file>]` | none: made at first open, or by `setschema` | `repo.create(name, schema)` |
 | `db update --sync manual\|scheduled --sync-every 5m --sync-after-write 2s --backoff-cap 10m --author-mode name-only\|full` | `git config sidedb.<name>.*`; `SyncPolicy` given per call | `db.update(&Settings)`, kept in the database's local store |
 | `db delete` | `Store::delete_in_repository` | `db.delete()` |
@@ -269,13 +282,10 @@ break is made in place). `export --json` is `item list --json`: one item per lin
 
 ## Open questions for the review
 
-1. **`--db` required, or the only database by default.** (A `SIDEDB_DB` default is dropped: no use case beyond
-   saving typing in a shell, and a variable left set acts on the wrong database.) Required is no logic at all; "the
-   only one when the clone has one, an error naming them when it has several" suits the common clone with one
-   database, and would be the library's `Repository::database(Option<&str>)`, so the command still only calls.
-2. **`Lens::resolve`.** Build it now (parity with `Hook::resolve`, and atm's statuses need it), or drop `resolve`
-   with `Hook` and add the rule when an application asks. The kept clashes and their place in the changes feed (§5)
-   are needed either way: without a rule every clash is unsettled.
+1. ~~`--db` required, or the only database by default~~: decided in review, `--db` required unless the clone has
+   a default set with `db set-default` (§3). No `SIDEDB_DB` variable: no use case beyond saving typing, and a
+   variable left set acts on the wrong database.
+2. ~~`Lens::resolve`~~: decided in review, built in this change with the kept clashes (§5).
 3. **`item show` and `list` text.** One line per item (ID, kind, its scalar fields) for a list, the full item with
    `{:#}` for `show`, or a per-kind "title field" in the schema that the line shows.
 4. **The `cli` feature,** or `clap` as a plain dependency of the library.
