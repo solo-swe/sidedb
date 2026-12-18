@@ -54,7 +54,7 @@
       "state": "injected",
       "created_at": "2026-12-17T19:06:15Z",
       "created_by": "claude:04883633",
-      "updated_at": "2026-12-17T20:11:38Z",
+      "updated_at": "2026-12-18T08:19:01Z",
       "from_project": "ATM",
       "tasks": [
         "SDB-48",
@@ -69,6 +69,13 @@
           "by": "claude:dfa9ff76",
           "at": "2026-12-17T20:11:38Z",
           "body": "Became SDB-48 (an ADR, written with the maintainer: how one commit is inverted over later ones) and SDB-49 (undo and get_at, after the ADR), both backlog, P2."
+        },
+        {
+          "id": "r2",
+          "kind": "note",
+          "by": "claude:dfa9ff76",
+          "at": "2026-12-18T08:19:01Z",
+          "body": "Decided in sidedb's ADR-007 (review CR-43, 2026-12-18): sidedb won't undo one change while keeping the later ones. An application's undo and redo depend on its own units: one field, a burst of typing, or one action that writes several items. So does its stack. That makes undo the application's to build, not the data layer's.\n\nWhat sidedb offers instead:\n- `Items::history(id)`: an item's revisions (`ItemRevision`: ID, time, author, message, the fields each changed).\n- `Items::revert(&[id], &Revision::Item(rev))`: set an item back to one of its revisions. It also undoes every later revision.\n- `Database::at` and `Database::revert`: the same for the whole database, at a sync or a tag.\n\nSo atm builds its undo on top: from its own record of what each action changed, written back as an ordinary `Change`. The same ADR renames the API's commit types: `Commit` is now `ItemRevision`, `CommitId` is `ItemRevisionId`, and `History::commits` is `History::revisions` (see the CHANGELOG). SDB-48 was the ADR, and SDB-49 (undo and get_at) is skipped. If atm's history view needs to read an item at a revision, ask for `Items::at(id, &Revision)` in a new inbox item."
         }
       ]
     },

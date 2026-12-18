@@ -1234,8 +1234,8 @@ flowchart LR
    its method); `GitRepository` and `InMemoryRepository`; a database's settings kept in it; one changes feed; the
    rules settling concurrent writes in the schema (`KindSchema::resolve`). Replaces §6's API and narrows ADR-001's
    "kinds, rules and hooks are the application's" to nothing: every rule is the schema's.
-10. **Revisions, not commits; undoing one change is the application's** (§4.5, §6; Hakan, in CR-43 on 2026-12-18,
-    proposed; [ADR-007](adr/ADR-007-revisions-not-commits.md)): sidedb goes back to a database's or an item's
+10. **Revisions, not commits; undoing one change is the application's** (§4.5, §6; Hakan, in CR-43 on 2026-12-18;
+    [ADR-007](adr/ADR-007-revisions-not-commits.md)): sidedb goes back to a database's or an item's
     revision and takes back no single change; the API names revisions (`ItemRevision`, `ItemRevisionId`,
     `DatabaseRevision`), never commits; Loro folds a peer's changes as it does by default.
 

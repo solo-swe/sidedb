@@ -1,6 +1,6 @@
 # ADR-007: sidedb works with revisions; undoing one change is the application's
 
-- **Status:** proposed, 2026-12-18 (SDB-48, from SDB-IN-3: atm's ATM-1108 spike; shaped by Hakan in CR-43).
+- **Status:** accepted, 2026-12-18 (SDB-48, from SDB-IN-3: atm's ATM-1108 spike; decided by Hakan in CR-43).
   Changes the vocabulary of [ADR-006](ADR-006-one-shape-for-the-api-and-the-command.md)'s API and the design's
   §4.5
 - **Design:** §4.5, §6
@@ -73,7 +73,7 @@ document for each write already folded those.
 
 ## Consequences
 
-- SDB-49 (undo, and reading an item at a revision) is dropped. atm's inbox item gets this answer: sidedb won't undo
+- SDB-49 (undo, and reading an item at a revision) is skipped. atm's inbox item got this answer: sidedb won't undo
   one change; atm builds its undo in its own units.
 - A breaking change to the API before 1.0, made in place, with no aliases. The CHANGELOG names each rename. JSON
   output changes with it: `history --json` has `revisions`, a clash `our_revision` and `their_revision`, a status
