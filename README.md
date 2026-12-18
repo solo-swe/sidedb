@@ -240,6 +240,8 @@ from the command line.
 
 ## Read more
 
+- [What you get from a local-first database](docs/guides/consistency.md), for those who know MySQL or DynamoDB:
+  merges, local transactions, uniqueness, counting, eventual consistency, and a table of concepts side by side.
 - [The schema guide](docs/SideDBSchemaGuide.md): defining a schema, and changing it.
 - [The derived data guide](docs/SideDBDerivedDataGuide.md): derived fields and events, and the CEL they're written
   in, every function with an example.

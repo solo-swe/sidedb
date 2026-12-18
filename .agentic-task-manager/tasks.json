@@ -3824,14 +3824,14 @@
       "description": "From SDB-IN-3 (atm's ATM-1108 spike). atm wants an Undo for an item, as a document editor has: take back one commit while keeping every later change, a concurrent one from another replica included. Today `Store::revert_item` and `revert_to` set whole items back, undoing later changes too, and `history` holds only the names of the fields a commit changed.\n\nWrite the ADR (`docs/adr/ADR-006-...md`) with the maintainer, deciding:\n- **How one commit is inverted over later ones:** Loro's diff between the commit's versions applied as its inverse to the current state, against what Loro's `UndoManager` does (it undoes local operations only); texts and lists rebased so others' edits around the change stay.\n- **Scalars a later commit set again:** keep the later value and report the field (`UndoReport::kept_later`), as the item proposes, or another rule.\n- **Links and the tombstone:** a link added is removed, one removed is added back, a delete undone.\n- **The undo itself:** one new commit, by the store's author, with a message naming the commit undone; synced like any write, so every replica ends the same; undoable in turn.\n- **Reading an item at a commit** (`get_at`), and whether `history` gains each scalar's before and after values instead or as well.\n- The API: `Store::undo(id, commit) -> Result<UndoReport>`, `Store::get_at(id, commit) -> Result<Option<Item>>`.\n\nThe ADR follows the template of the existing ones (status, context, decision, consequences). The design (§6, the public API) is updated in the same change.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [],
       "files": [
         "docs/design.md",
-        "docs/adr/ADR-007-revert-one-commit.md"
+        "docs/adr/ADR-007-revisions-not-commits.md"
       ],
       "created_at": "2026-12-17T20:11:33Z",
-      "updated_at": "2026-12-18T08:19:20Z",
+      "updated_at": "2026-12-18T08:21:56Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "with": "user",
@@ -3852,11 +3852,15 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "commit": "ffa8950a959613a675a03217d17e503e93713b57",
+      "commit": "9225461f2c1152559200da427f32aa13a29da9fe",
       "code_reviews": [
         {
           "id": "01a28800-a979-74a2-9d05-6480c9306a6f",
           "ref": "CR-43"
+        },
+        {
+          "id": "01a2883c-568c-77e6-8920-c956df44ac67",
+          "ref": "CR-44"
         }
       ],
       "notes": [
@@ -3871,6 +3875,24 @@
           "kind": "note",
           "text": "Approved: in CR-43 (round 3)",
           "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-18T08:19:45Z",
+          "kind": "review",
+          "text": "CR-44: ADR-007 accepted: its status lines",
+          "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-18T08:21:50Z",
+          "kind": "note",
+          "text": "Approved: in CR-44 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-18T08:21:56Z",
+          "kind": "outcome",
+          "text": "Approved in CR-43 and CR-44. ADR-007: sidedb works with revisions and takes back no single change, undo is the application. The API now names revisions, never commits, and Loro folding is back on.",
+          "by": "claude:dfa9ff76"
         }
       ],
       "reviews": [
@@ -3878,8 +3900,20 @@
           "from": "2026-12-18T07:14:34Z",
           "to": "2026-12-18T08:19:07Z",
           "outcome": "approved"
+        },
+        {
+          "from": "2026-12-18T08:19:45Z",
+          "to": "2026-12-18T08:21:50Z",
+          "outcome": "approved"
         }
-      ]
+      ],
+      "review_requested_at": "2026-12-18T08:19:45Z",
+      "completed_at": "2026-12-18T08:21:56Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a285a1-a608-751a-bdd8-f36b4e5bd254",
@@ -4093,17 +4127,30 @@
       "description": "A page for developers who know MySQL, RDS or DynamoDB (`docs/guides/consistency.md`, linked from the README): what sidedb promises and what it can't.\n\n- **Merges always converge:** every replica ends the same, whatever order changes arrive in (with an example per field type: a scalar, a text, a list, a link, a counter).\n- **Transactions are local:** a write is atomic on the device; nothing is atomic across devices.\n- **No uniqueness across devices:** two offline devices can both create `username = ada`; how an application deals with it (ids sidedb makes, a check after sync, a merge rule).\n- **Counters:** what one adds when replicas count the same change (see the inbox item SDB-IN-7 if it lands here), and aggregates as the alternative (SDB-50).\n- **Reads are local and eventually consistent,** in DynamoDB's terms; what a sync does and when.\n- A table: MySQL / DynamoDB concept against sidedb's.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [],
       "files": [
         "docs/guides/consistency.md",
         "README.md"
       ],
       "created_at": "2026-12-17T20:33:40Z",
-      "updated_at": "2026-12-17T20:33:40Z",
+      "updated_at": "2026-12-18T08:21:50Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
-      "number": 55
+      "number": 55,
+      "sprint_history": [
+        {
+          "sprint": "0.2",
+          "from": "2026-12-18T08:21:44Z"
+        }
+      ],
+      "sprint": "0.2",
+      "started_at": "2026-12-18T08:21:50Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a28697-91d2-73ee-b4b3-ca4224e11967",
