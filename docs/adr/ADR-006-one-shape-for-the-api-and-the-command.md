@@ -164,7 +164,8 @@ database take `--db <name>`, and the reads among them `--at <rev>` (`db.at`) and
 **`--db` is required, unless the clone has a default database.** `sidedb db set-default <name>` sets one,
 `get-default` shows it, `clear-default` takes it away. The default is the clone's own: kept by sidedb in the clone,
 never synced, and not a git config key. Without `--db` and with no default, a command fails with an error saying to
-name one or set a default; nothing is guessed, not even when the clone has one database. Deleting the default
+name one or set a default; nothing is guessed, not even when the clone has one database. `set-default` refuses a
+database the clone doesn't know (`db list` lists them). Deleting the default
 database clears the default. In the API, `repo.database(None)` opens the default, so the command passes its `--db`
 as it is and still only calls.
 
