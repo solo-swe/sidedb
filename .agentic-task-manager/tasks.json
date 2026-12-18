@@ -4662,7 +4662,7 @@
       "description": "Every database call, a read of one item too, first brings the store in line with its record and checks whether a sync is due (`Store::sync_due_through`, `src/store/changes.rs`). Two parts of that grow with the database, so in 0.2.0 a read of one item takes 2.7 ms at 10,000 items on Linux and 27 ms at 30,000 on Windows (0.1: 0.4 ms).\n\n## Causes\n1. `deletion::due` (`src/store/deletion.rs`) reads and decodes every item's version (`db::versions`) only to see whether one of them is in the set-aside list, even with no deletion in force.\n2. `db::schedule` (`src/store/db.rs`) is read before the sync mode is looked at, and its query of the writes not pushed yet (`change_log` since `pushed_through`, by `source`) scans the change log; never pushed, that is all of it.\n\n## Change\n- Decide `due` from the deletion record and the items it names: look up only the IDs in force or set aside, never every item's version.\n- Check the sync mode before reading the schedule, so a database synced by hand pays nothing for it per call.\n- Index what the pending-writes query reads (a stored-format change: break in place, before 1.0).\n- Root cause first: find every other per-call path that reads all items, and fix them in the same change.\n\n## Tests\nUnit tests: every case of `due` (nothing deleted; a deletion in force, applied and not; an item set aside, and one restored), and that a manual sync reads no schedule. A criterion bench for a read of one item at 1,000, 10,000 and 30,000 items (`benches/`), by hand; no test asserts on time.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [],
       "files": [
         "src/store/deletion.rs",
@@ -4671,7 +4671,7 @@
         "CHANGELOG.md"
       ],
       "created_at": "2026-12-18T19:10:04Z",
-      "updated_at": "2026-12-18T19:26:23Z",
+      "updated_at": "2026-12-18T20:28:19Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 59,
@@ -4691,7 +4691,7 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "commit": "cdef807c5cef98e32b1bf51b29442a795cedae30",
+      "commit": "469675b7e802a5a8c0acdac9364dffcf42a83188",
       "code_reviews": [
         {
           "id": "01a28a9e-a796-769a-81d9-574cc4eb782e",
@@ -4699,15 +4699,39 @@
         }
       ],
       "review_requested_at": "2026-12-18T19:26:23Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-18T19:26:23Z",
           "kind": "review",
           "text": "CR-51: A call costs the same whatever the database's size",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-18T20:28:12Z",
+          "kind": "note",
+          "text": "Approved: in CR-51 (round 2)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-18T20:28:19Z",
+          "kind": "outcome",
+          "text": "A call costs the same whatever the size: read of one item 0.04 ms at 10k and 30k (from 2.1 and 5.3 ms). A restore drops what its deletion set aside from the record, replicas drop any that come back, and syncs trim the record history: record read 0.43 ms from 5.5 ms at 10k. CR-51 approved.",
+          "by": "claude:dfa9ff76"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-18T19:26:23Z",
+          "to": "2026-12-18T20:28:12Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-18T20:28:19Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a28a8f-b97d-737c-9b24-3a5006fc54d8",
