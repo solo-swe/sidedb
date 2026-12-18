@@ -155,7 +155,7 @@ line: `InMemoryRepository` is a repository applications test against, not a fake
 ### 3. The command tree, and what each calls
 
 The global flags: `--repo <path>` and `--author 'Name <email>'` (`RepositoryOptions`), `--json`. Commands about one
-database take `--db <name>`, its default from `SIDEDB_DB` (clap's `env`), and the reads among them `--at <rev>`
+database take `--db <name>` (open question 1: required, or the only database by default), and the reads among them `--at <rev>`
 (`db.at`) and `--schema-version <V>` (`db.at_schema`).
 
 | Command | Today's API | New API |
@@ -269,8 +269,10 @@ break is made in place). `export --json` is `item list --json`: one item per lin
 
 ## Open questions for the review
 
-1. **`--db` from `SIDEDB_DB`, or the only database by default.** An env default is declarative; "the only one when
-   the clone has one" is friendlier but is logic in the command, or a `Repository` method for it.
+1. **`--db` required, or the only database by default.** (A `SIDEDB_DB` default is dropped: no use case beyond
+   saving typing in a shell, and a variable left set acts on the wrong database.) Required is no logic at all; "the
+   only one when the clone has one, an error naming them when it has several" suits the common clone with one
+   database, and would be the library's `Repository::database(Option<&str>)`, so the command still only calls.
 2. **`Lens::resolve`.** Build it now (parity with `Hook::resolve`, and atm's statuses need it), or drop `resolve`
    with `Hook` and add the rule when an application asks. The kept clashes and their place in the changes feed (§5)
    are needed either way: without a rule every clash is unsettled.
