@@ -294,6 +294,48 @@ fn a_limit_keeps_the_first_items() {
 }
 
 #[test]
+fn a_count_is_of_what_the_query_lists_in_each_form() {
+    let mut store = store();
+    assert_eq!(store.count(&Query::all()).unwrap(), 0, "an empty store");
+    let todo = task(&mut store, "todo", "S1");
+    for (status, sprint) in [("todo", "S2"), ("done", "S1"), ("in_progress", "S1")] {
+        task(&mut store, status, sprint);
+    }
+    store
+        .put(Change::create("review").set("status", "todo"))
+        .unwrap();
+    store.put(Change::update(todo).delete()).unwrap();
+    let cases = [
+        Query::all(),
+        Query::kind("task"),
+        Query::kind("comment"),
+        Query::kind("task").eq("status", "done"),
+        Query::kind("task").eq("status", "blocked"),
+        Query::kind("task").is_in("status", [Scalar::from("todo"), Scalar::from("done")]),
+        Query::kind("task").is_in("status", []),
+        Query::kind("task").eq("title", "not indexed"),
+        Query::kind("task").eq("status", "todo").eq("sprint", "S2"),
+        Query::kind("task").eq("status", Scalar::Null),
+        Query::kind("task").with_deleted(),
+        Query::kind("task").eq("status", "todo").with_deleted(),
+        Query::kind("task").limit(2),
+        Query::kind("task").limit(0),
+        Query::kind("task").limit(9),
+        Query::kind("task")
+            .order(crate::Order::LastUpdateNewestFirst)
+            .limit(1),
+        Query::all().created_between(0, i64::MAX),
+        Query::all().created_between(0, 1),
+        Query::all().last_updated_by("nobody"),
+    ];
+    for query in cases {
+        let listed = store.query(&query).unwrap().len();
+        assert_eq!(store.count(&query).unwrap(), listed, "{query:?}");
+    }
+    assert_eq!(store.count(&Query::kind("task")).unwrap(), 3);
+}
+
+#[test]
 fn links_are_found_from_both_ends() {
     let mut store = store();
     let a = task(&mut store, "todo", "S1");

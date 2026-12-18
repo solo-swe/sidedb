@@ -1142,7 +1142,8 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `show_default`, `clear_default`, `create(name, Option<&SchemaChange>)`, `sync(&SyncOptions)`, `status`);
     `Database` (`show`, `update(&Settings)`, `delete`, `restore`, `revert(&Revision)`, `at(&Revision)`,
     `at_schema(&VersionId)`, `log`, `changes(&ChangesQuery)`, `with_author`, `sync(&SyncOptions)`, `status`, and its
-    handles `items()`, `schema()` and `events()`); `Items` (`list(&Query)`, `search`, `show(&[ItemId])`, `links`,
+    handles `items()`, `schema()` and `events()`); `Items` (`list(&Query)`, `ids(&Query)` and `count(&Query)`, answered
+    from the index without loading an item, `search`, `show(&[ItemId])`, `links`,
     `history`, `create(&Kind, &Change)`, `update(id, &Change)`, `delete`, `restore`, `import`,
     `revert(ids, &Revision)`, `trim`); `Schema`, the schema handle (`list`, `show(Option<&VersionId>)`,
     `update(&SchemaChange)`); `Events` (`list(&EventQuery)`, `count(&EventQuery, Width)`). A list returns an iterator,

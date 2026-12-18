@@ -94,6 +94,17 @@ fn queries(c: &mut Criterion) {
     c.bench_function("query: a status in two, one sprint, of 10,000", |b| {
         b.iter(|| black_box(items.list(&open).unwrap().count()));
     });
+    // A filter's count and a set of IDs, without loading the items (SDB-60): the items in four statuses, half of them
+    let done = Query::kind("task").eq("status", "done");
+    c.bench_function("query: 5,000 of 10,000, listed and counted", |b| {
+        b.iter(|| black_box(items.list(&done).unwrap().count()));
+    });
+    c.bench_function("query: 5,000 of 10,000, their IDs", |b| {
+        b.iter(|| black_box(items.ids(&done).unwrap().len()));
+    });
+    c.bench_function("query: 5,000 of 10,000, counted", |b| {
+        b.iter(|| black_box(items.count(&done).unwrap()));
+    });
     c.bench_function("links to one item, 9,999 of them", |b| {
         b.iter(|| {
             black_box(

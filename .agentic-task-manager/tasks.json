@@ -4662,7 +4662,7 @@
       "description": "Every database call, a read of one item too, first brings the store in line with its record and checks whether a sync is due (`Store::sync_due_through`, `src/store/changes.rs`). Two parts of that grow with the database, so in 0.2.0 a read of one item takes 2.7 ms at 10,000 items on Linux and 27 ms at 30,000 on Windows (0.1: 0.4 ms).\n\n## Causes\n1. `deletion::due` (`src/store/deletion.rs`) reads and decodes every item's version (`db::versions`) only to see whether one of them is in the set-aside list, even with no deletion in force.\n2. `db::schedule` (`src/store/db.rs`) is read before the sync mode is looked at, and its query of the writes not pushed yet (`change_log` since `pushed_through`, by `source`) scans the change log; never pushed, that is all of it.\n\n## Change\n- Decide `due` from the deletion record and the items it names: look up only the IDs in force or set aside, never every item's version.\n- Check the sync mode before reading the schedule, so a database synced by hand pays nothing for it per call.\n- Index what the pending-writes query reads (a stored-format change: break in place, before 1.0).\n- Root cause first: find every other per-call path that reads all items, and fix them in the same change.\n\n## Tests\nUnit tests: every case of `due` (nothing deleted; a deletion in force, applied and not; an item set aside, and one restored), and that a manual sync reads no schedule. A criterion bench for a read of one item at 1,000, 10,000 and 30,000 items (`benches/`), by hand; no test asserts on time.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [],
       "files": [
         "src/store/deletion.rs",
@@ -4671,7 +4671,7 @@
         "CHANGELOG.md"
       ],
       "created_at": "2026-12-18T19:10:04Z",
-      "updated_at": "2026-12-18T19:12:48Z",
+      "updated_at": "2026-12-18T19:26:23Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 59,
@@ -4690,7 +4690,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "cdef807c5cef98e32b1bf51b29442a795cedae30",
+      "code_reviews": [
+        {
+          "id": "01a28a9e-a796-769a-81d9-574cc4eb782e",
+          "ref": "CR-51"
+        }
+      ],
+      "review_requested_at": "2026-12-18T19:26:23Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-18T19:26:23Z",
+          "kind": "review",
+          "text": "CR-51: A call costs the same whatever the database's size",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     },
     {
       "id": "01a28a8f-b97d-737c-9b24-3a5006fc54d8",
@@ -4704,7 +4721,7 @@
       "description": "`Items::list` loads and decodes every item a query matches, so counting or collecting a set costs a load per match: a query matching 2,000 of 10,000 tasks takes about 58 ms, matching all 10,000 about 200 ms (0.1, which returned IDs: 1.4 ms). An application needs the set or the number without the items: a filter's count, the tasks in a sprint, whether anything depends on one.\n\n## Change\n- `Items::ids(&Query) -> Result<Vec<ItemId>>` and `Items::count(&Query) -> Result<usize>`, answered from the index (`src/store/index.rs` already finds the IDs) without loading items, with exactly `list`'s matches: deleted items, limit, order.\n- **Provided methods** on the trait (a default body through `list`), overridden by the database with the index-only path: this ships in 0.2.1, a patch release, so an application implementing `Items` must not break.\n- The CLI's matching forms, so the API and the CLI keep one shape.\n- The query guide and the CHANGELOG.\n\n## Tests\nUnit tests for both against `list`'s results: no match, one, many; a limit; deleted items; every query form. The default bodies too. The CLI's forms.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [],
       "files": [
         "src/repository.rs",
@@ -4713,7 +4730,7 @@
         "CHANGELOG.md"
       ],
       "created_at": "2026-12-18T19:10:04Z",
-      "updated_at": "2026-12-18T19:12:23Z",
+      "updated_at": "2026-12-18T19:26:25Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 60,
@@ -4726,7 +4743,13 @@
           "from": "2026-12-18T19:12:03Z"
         }
       ],
-      "sprint": "bugfix 0.2"
+      "sprint": "bugfix 0.2",
+      "started_at": "2026-12-18T19:26:25Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a28a91-bd41-709b-93d3-3f617bc9ff35",

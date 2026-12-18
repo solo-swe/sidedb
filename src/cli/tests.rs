@@ -337,6 +337,21 @@ fn the_global_flags_name_the_clone_and_its_author() {
 }
 
 #[test]
+fn item_ids_and_item_count_take_item_lists_filters() {
+    let filters = ["--kind", "task", "--eq", "status=open", "--limit", "5"];
+    let want = format!("{:?}", Query::kind("task").eq("status", "open").limit(5));
+    for subcommand in ["ids", "count"] {
+        let parsed = command(&[&["item", subcommand][..], &filters[..]].concat());
+        let (("ids", Command::Item(ItemCommand::Ids(args)))
+        | ("count", Command::Item(ItemCommand::Count(args)))) = (subcommand, parsed)
+        else {
+            panic!("not item {subcommand}");
+        };
+        assert_eq!(format!("{:?}", Query::try_from(&args).unwrap()), want);
+    }
+}
+
+#[test]
 fn an_item_list_is_one_query_with_every_filter_given() {
     let Command::Item(ItemCommand::List(args)) = command(&[
         "item",

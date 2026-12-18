@@ -940,6 +940,45 @@ fn create(solo: &Path, flags: &[&str]) -> String {
 }
 
 #[test]
+fn item_ids_and_item_count_are_of_what_item_list_lists_a_line_each_or_json() {
+    let scratch = Scratch::new("ids");
+    let solo = items_repository(&scratch);
+    assert_eq!(ok(&solo, &["item", "ids"]), "");
+    assert_eq!(ok(&solo, &["item", "count"]), "0\n");
+    let first = create(&solo, &["--set", "status=open"]);
+    let second = create(&solo, &["--set", "status=done"]);
+    let deleted = create(&solo, &["--set", "status=done"]);
+    ok(&solo, &["item", "delete", &deleted]);
+    assert_eq!(
+        ok(&solo, &["item", "ids", "--order", "created:desc"]),
+        format!("{second}\n{first}\n")
+    );
+    assert_eq!(
+        json_lines(&ok(
+            &solo,
+            &[
+                "item",
+                "ids",
+                "--json",
+                "--eq",
+                "status=done",
+                "--include-deleted"
+            ]
+        )),
+        [Json::from(second), Json::from(deleted)]
+    );
+    assert_eq!(ok(&solo, &["item", "count"]), "2\n");
+    assert_eq!(
+        ok(&solo, &["item", "count", "--json", "--limit", "1"]),
+        "1\n"
+    );
+    assert_eq!(
+        ok(&solo, &["item", "count", "--eq", "status=blocked"]),
+        "0\n"
+    );
+}
+
+#[test]
 fn item_commands_write_link_query_and_delete_through_their_methods() {
     let scratch = Scratch::new("items");
     let solo = items_repository(&scratch);

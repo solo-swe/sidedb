@@ -610,6 +610,17 @@ pub(crate) fn query(conn: &Connection, query: &Query) -> Result<Vec<ItemId>> {
     }
 }
 
+/// How many items [`query`] lists, counted by SQLite: no ID leaves it.
+pub(crate) fn count(conn: &Connection, query: &Query) -> Result<usize> {
+    let Some((sql, args)) = query_statement(query) else {
+        return Ok(0);
+    };
+    let count: i64 = conn
+        .prepare_cached(&format!("SELECT count(*) FROM ({sql})"))?
+        .query_row(params_from_iter(args), |r| r.get(0))?;
+    Ok(usize::try_from(count).unwrap_or(usize::MAX))
+}
+
 /// The SQL of a query and its arguments; `None` when a condition can't match anything (only values that aren't
 /// indexed).
 fn query_statement(query: &Query) -> Option<(String, Vec<SqlValue>)> {

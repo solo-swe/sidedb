@@ -682,6 +682,11 @@ impl Store {
         index::query(&self.conn, query)
     }
 
+    /// How many items the query matches: [`Store::query`]'s, counted by the index.
+    pub(crate) fn count(&self, query: &Query) -> Result<usize> {
+        index::count(&self.conn, query)
+    }
+
     /// The item's links of relation `rel` (any relation for `None`): those it holds, or those pointing to it.
     ///
     /// # Errors

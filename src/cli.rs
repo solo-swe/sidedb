@@ -123,6 +123,10 @@ pub enum DbCommand {
 pub enum ItemCommand {
     /// List the items matching the filters, in ID order unless --order says another
     List(ItemListArgs),
+    /// The IDs of the items `item list` lists, without reading the items
+    Ids(ItemListArgs),
+    /// How many items `item list` lists, without reading them
+    Count(ItemListArgs),
     /// Search the items' searched fields: an FTS5 query, best match first
     Search(ItemSearchArgs),
     /// Show items in full, by ID
@@ -370,7 +374,7 @@ impl TryFrom<&DbRevertArgs> for Revision {
     }
 }
 
-/// `item list`.
+/// `item list`, `item ids` and `item count`: one query's filters.
 #[derive(Debug, Clone, Default, clap::Args)]
 #[allow(
     rustdoc::broken_intra_doc_links,

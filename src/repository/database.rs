@@ -497,6 +497,14 @@ impl<'a> Items for DatabaseItems<'a> {
             .filter_map(move |id| db.item_now(id).transpose()))
     }
 
+    fn ids(&self, query: &Query) -> Result<Vec<ItemId>> {
+        self.0.store()?.query(query)
+    }
+
+    fn count(&self, query: &Query) -> Result<usize> {
+        self.0.store()?.count(query)
+    }
+
     fn search(&self, text: &str) -> Result<impl Iterator<Item = Result<Item>> + use<'a>> {
         let ids = self.0.store()?.search(text)?;
         let db = self.0;

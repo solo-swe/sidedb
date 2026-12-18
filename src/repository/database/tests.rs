@@ -106,6 +106,128 @@ fn items_are_written_read_listed_searched_and_linked() {
     );
 }
 
+/// Items that answer [`Items::ids`] and [`Items::count`] by their provided bodies, through `list`: as an application's
+/// own implementation of [`Items`] would.
+struct ThroughList<'a, I: Items>(&'a I);
+
+impl<'a, I: Items> Items for ThroughList<'a, I> {
+    fn list(
+        &self,
+        query: &Query,
+    ) -> crate::Result<impl Iterator<Item = crate::Result<Item>> + use<'a, I>> {
+        self.0.list(query)
+    }
+    fn search(
+        &self,
+        text: &str,
+    ) -> crate::Result<impl Iterator<Item = crate::Result<Item>> + use<'a, I>> {
+        self.0.search(text)
+    }
+    fn show(
+        &self,
+        ids: &[ItemId],
+    ) -> crate::Result<impl Iterator<Item = crate::Result<Item>> + use<'a, I>> {
+        self.0.show(ids)
+    }
+    fn links(
+        &self,
+        id: ItemId,
+        rel: Option<&str>,
+        direction: Direction,
+    ) -> crate::Result<Vec<crate::Edge>> {
+        self.0.links(id, rel, direction)
+    }
+    fn history(&self, id: ItemId) -> crate::Result<crate::History> {
+        self.0.history(id)
+    }
+    fn create(&self, kind: &Kind, change: &Change) -> crate::Result<ItemId> {
+        self.0.create(kind, change)
+    }
+    fn update(&self, id: ItemId, change: &Change) -> crate::Result<()> {
+        self.0.update(id, change)
+    }
+    fn delete(&self, ids: &[ItemId], message: Option<&str>) -> crate::Result<()> {
+        self.0.delete(ids, message)
+    }
+    fn restore(&self, ids: &[ItemId], message: Option<&str>) -> crate::Result<()> {
+        self.0.restore(ids, message)
+    }
+    fn import(&self, changes: &mut dyn std::io::Read) -> crate::Result<Vec<ItemId>> {
+        self.0.import(changes)
+    }
+    fn revert(&self, ids: &[ItemId], to: &crate::Revision) -> crate::Result<crate::RevertReport> {
+        self.0.revert(ids, to)
+    }
+    fn trim(&self, id: ItemId) -> crate::Result<()> {
+        self.0.trim(id)
+    }
+}
+
+#[test]
+fn ids_and_a_count_are_of_what_the_list_lists_from_the_index_and_by_the_provided_bodies() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let items = db.items();
+    let through_list = ThroughList(&items);
+    let listed = |query: &Query| -> Vec<ItemId> {
+        items
+            .list(query)
+            .unwrap()
+            .map(|item| item.unwrap().id())
+            .collect()
+    };
+    let (none, one) = (
+        Query::all().eq("status", "blocked"),
+        Query::all().eq("status", "done"),
+    );
+    let queries = [
+        Query::all(),
+        none.clone(),
+        one.clone(),
+        Query::kind("task").limit(2),
+        Query::all().with_deleted(),
+        Query::all().order(crate::Order::CreationNewestFirst),
+    ];
+    // Empty, then with items: one done, one deleted, three open
+    for query in &queries {
+        assert_eq!(items.ids(query).unwrap(), Vec::<ItemId>::new());
+        assert_eq!(items.count(query).unwrap(), 0);
+        assert_eq!(through_list.count(query).unwrap(), 0);
+    }
+    let created: Vec<ItemId> = ["a", "b", "c", "d", "e"]
+        .into_iter()
+        .map(|t| {
+            items
+                .create(&task(), &titled(t).set("status", "open"))
+                .unwrap()
+        })
+        .collect();
+    items
+        .update(created[0], &Change::new().set("status", "done"))
+        .unwrap();
+    items.delete(&[created[4]], None).unwrap();
+    for query in &queries {
+        let expected = listed(query);
+        assert_eq!(items.ids(query).unwrap(), expected, "{query:?}");
+        assert_eq!(through_list.ids(query).unwrap(), expected, "{query:?}");
+        assert_eq!(items.count(query).unwrap(), expected.len(), "{query:?}");
+        assert_eq!(
+            through_list.count(query).unwrap(),
+            expected.len(),
+            "{query:?}"
+        );
+    }
+    assert_eq!(items.ids(&one).unwrap(), [created[0]]);
+    assert_eq!(items.count(&none).unwrap(), 0);
+    assert_eq!(items.count(&Query::all()).unwrap(), 4);
+    assert_eq!(items.count(&Query::all().with_deleted()).unwrap(), 5);
+    // Each syncs first, as every method does: an item another store of the database wrote is counted
+    let other = repo.database(Some("tasks")).unwrap();
+    other.items().create(&task(), &titled("f")).unwrap();
+    assert_eq!(items.count(&Query::all()).unwrap(), 5);
+    assert_eq!(items.ids(&Query::all()).unwrap().len(), 5);
+}
+
 #[test]
 fn every_read_gives_an_item_its_derived_fields_from_the_index() {
     let repo = InMemoryRepository::new();

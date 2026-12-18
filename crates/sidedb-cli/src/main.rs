@@ -217,6 +217,16 @@ fn item(
             let db = DatabaseView::try_from(&args.read)?.open(repo)?;
             print.lines(db.items().list(&query)?)?;
         }
+        ItemCommand::Ids(args) => {
+            let query = Query::try_from(args)?;
+            let db = DatabaseView::try_from(&args.read)?.open(repo)?;
+            print.lines(db.items().ids(&query)?.into_iter().map(Ok))?;
+        }
+        ItemCommand::Count(args) => {
+            let query = Query::try_from(args)?;
+            let db = DatabaseView::try_from(&args.read)?.open(repo)?;
+            print.line(&db.items().count(&query)?)?;
+        }
         ItemCommand::Search(args) => {
             let db = DatabaseView::try_from(&args.read)?.open(repo)?;
             print.lines(db.items().search(&args.text)?)?;
