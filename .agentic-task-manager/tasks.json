@@ -128,7 +128,7 @@
         "id": "bugfix 0.2",
         "state": "active",
         "goal": "A database call costs the same whatever its size: no per-call scan, and queries answered with IDs or a count",
-        "release": "0.2.1",
+        "release": "0.3.0",
         "due": "2026-12-19",
         "start": "2026-12-18T19:12:43Z"
       }
@@ -142,7 +142,7 @@
         "state": "planned"
       },
       {
-        "id": "0.2.1",
+        "id": "0.3.0",
         "state": "planned",
         "target": "2026-12-19"
       }
@@ -4730,7 +4730,7 @@
         "CHANGELOG.md"
       ],
       "created_at": "2026-12-18T19:10:04Z",
-      "updated_at": "2026-12-18T19:31:41Z",
+      "updated_at": "2026-12-18T19:50:28Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 60,
@@ -4750,7 +4750,7 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "commit": "82ac057b8a246214a0fddacb7bbeef40d77b2c47",
+      "commit": "f6abc96ead264aab4b01c08a334dfadd902b328d",
       "code_reviews": [
         {
           "id": "01a28aa3-8450-71a6-b0a1-fadf8bae839a",
@@ -4770,10 +4770,10 @@
     },
     {
       "id": "01a28a91-bd41-709b-93d3-3f617bc9ff35",
-      "name": "Release 0.2.1 on crates.io",
+      "name": "Release 0.3.0 on crates.io",
       "type": "infra",
       "priority": "P1",
-      "description": "Release sidedb and sidedb-cli 0.2.1 as [RELEASING.md](RELEASING.md) says. A patch release: nothing in it may break 0.2.0's API or data (new trait methods are provided ones).\n\n## Steps\n1. Bump `[workspace.package]` in `Cargo.toml` and the `sidedb` dependency in `crates/sidedb-cli/Cargo.toml` to 0.2.1, and the lock files. `CHANGELOG.md`'s *Unreleased* section becomes *0.2.1* with today's date.\n2. `cargo make check` and `cargo publish --workspace --dry-run`. Commit.\n3. Push `main`, on the maintainer's approval (check first that no commit mentions an AI session). Wait for CI on Linux, macOS and Windows.\n4. Tag `v0.2.1` on `main` and push the tag, on the maintainer's approval.\n5. The maintainer approves the `release` deployment in GitHub. Never approved by an agent.\n6. Check both crates are on crates.io at 0.2.1.",
+      "description": "Release sidedb and sidedb-cli 0.3.0 as [RELEASING.md](RELEASING.md) says. A minor release: `Items` has two more required methods, `ids` and `count` (SDB-60), so an application's own implementation of `Items` breaks. Data is unchanged: 0.2.0 and 0.3.0 open each other's files.\n\n## Steps\n1. Bump `[workspace.package]` in `Cargo.toml` and the `sidedb` dependency in `crates/sidedb-cli/Cargo.toml` to 0.3.0, and the lock files. `CHANGELOG.md`'s *Unreleased* section becomes *0.3.0* with today's date, and names every break under *Breaking*. The README's `sidedb = \"0.2\"` becomes `\"0.3\"`.\n2. `cargo make check` and `cargo publish --workspace --dry-run`. Commit.\n3. Push `main`, on the maintainer's approval (check first that no commit mentions an AI session). Wait for CI on Linux, macOS and Windows.\n4. Tag `v0.3.0` on `main` and push the tag, on the maintainer's approval.\n5. The maintainer approves the `release` deployment in GitHub. Never approved by an agent.\n6. Check both crates are on crates.io at 0.3.0.\n",
       "requirements": [],
       "use_cases": [],
       "status": "todo",
@@ -4785,10 +4785,11 @@
         "Cargo.toml",
         "crates/sidedb-cli/Cargo.toml",
         "CHANGELOG.md",
-        "Cargo.lock"
+        "Cargo.lock",
+        "README.md"
       ],
       "created_at": "2026-12-18T19:12:16Z",
-      "updated_at": "2026-12-18T19:12:16Z",
+      "updated_at": "2026-12-18T19:50:51Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
