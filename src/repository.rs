@@ -214,6 +214,15 @@ pub trait Items {
     /// As [`Items::delete`].
     fn restore(&self, ids: &[ItemId], message: Option<&str>) -> Result<()>;
 
+    /// Writes the changes `changes` reads, one JSON object a line ([`Change::from_json`]; blank lines left out), in one
+    /// transaction: all of them or none. Returns each change's item, in order.
+    ///
+    /// # Errors
+    /// [`Error::MalformedChange`](crate::Error::MalformedChange) naming the line that isn't a change, nothing
+    /// written; [`Error::Io`](crate::Error::Io) when `changes` can't be read; as [`Items::create`] and
+    /// [`Items::update`] for a change the schema refuses.
+    fn import(&self, changes: &mut dyn std::io::Read) -> Result<Vec<ItemId>>;
+
     /// Asks the next sync to trim the item's history, as far as every replica the remote has recorded holds, never
     /// further (design §4.2).
     ///

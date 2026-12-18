@@ -330,6 +330,20 @@ impl Items for DatabaseItems<'_> {
         })
     }
 
+    fn import(&self, changes: &mut dyn std::io::Read) -> Result<Vec<ItemId>> {
+        use std::io::BufRead;
+        let mut parsed = Vec::new();
+        // Every line read and checked before anything is written
+        for (n, line) in std::io::BufReader::new(changes).lines().enumerate() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            parsed.push(Change::from_json_at(&line, Some(n + 1))?);
+        }
+        self.0.store()?.put_all(parsed)
+    }
+
     fn trim(&self, id: ItemId) -> Result<()> {
         let mut store = self.0.store()?;
         store.get(id)?.ok_or(Error::ItemNotFound(id))?;

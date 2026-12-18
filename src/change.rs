@@ -226,4 +226,154 @@ impl Change {
         self.message = Some(message.into());
         self
     }
+
+    /// The change `json` writes: an item to create (`"create"`, its kind) or update (`"update"`, its ID), its
+    /// operations in order as the schema's lens writes its own, each named by `"op"`, and a message:
+    /// ```json
+    /// {"create": "task", "ops": [{"op": "set", "field": "title", "value": "Sign-in page"},
+    ///                            {"op": "link", "rel": "depends_on", "target": "<an item's ID>"}],
+    ///  "message": "plan the sign-in"}
+    /// ```
+    /// The operations: `set` and `push` (`field`, `value`), `unset` (`field`), `set_text` (`field`, `text`),
+    /// `insert_text` (`field`, `at`, `text`), `delete_text` (`field`, `at`, `len`), `increment` (`field`, `by`), `link`
+    /// (`rel`, `target`, and `attrs`, a map), `unlink` (`link`, its ID), `delete` and `restore`.
+    ///
+    /// # Errors
+    /// [`Error::MalformedChange`](crate::Error::MalformedChange) for JSON that isn't a change: neither or both of
+    /// `create` and `update`, an operation it doesn't know, a malformed ID.
+    pub fn from_json(json: &str) -> crate::Result<Self> {
+        Self::from_json_at(json, None)
+    }
+
+    /// [`Change::from_json`] of the JSON at `line` of what an import reads, which a refusal names.
+    pub(crate) fn from_json_at(json: &str, line: Option<usize>) -> crate::Result<Self> {
+        let malformed = |reason: String| crate::Error::MalformedChange { line, reason };
+        let line: json::ChangeJson =
+            serde_json::from_str(json).map_err(|e| malformed(e.to_string()))?;
+        line.change().map_err(malformed)
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+/// [`Change::from_json`]'s form.
+mod json {
+    use std::collections::BTreeMap;
+
+    use serde::Deserialize;
+
+    use super::{Change, ChangeTarget, FieldOp};
+    use crate::schema::JsonScalar;
+    use crate::{ItemId, Kind, LinkId};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct ChangeJson {
+        create: Option<String>,
+        update: Option<String>,
+        #[serde(default)]
+        ops: Vec<OpJson>,
+        message: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+    enum OpJson {
+        Set {
+            field: String,
+            value: JsonScalar,
+        },
+        Unset {
+            field: String,
+        },
+        SetText {
+            field: String,
+            text: String,
+        },
+        InsertText {
+            field: String,
+            at: usize,
+            text: String,
+        },
+        DeleteText {
+            field: String,
+            at: usize,
+            len: usize,
+        },
+        Push {
+            field: String,
+            value: JsonScalar,
+        },
+        Increment {
+            field: String,
+            by: f64,
+        },
+        Link {
+            rel: String,
+            target: String,
+            #[serde(default)]
+            attrs: BTreeMap<String, JsonScalar>,
+        },
+        Unlink {
+            link: String,
+        },
+        Delete,
+        Restore,
+    }
+
+    impl ChangeJson {
+        pub(super) fn change(self) -> Result<Change, String> {
+            let target = match (self.create, self.update) {
+                (Some(kind), None) => ChangeTarget::Create(Kind::new(kind)),
+                (None, Some(id)) => ChangeTarget::Update(item_id(&id)?),
+                _ => {
+                    return Err(
+                        "a change either creates (\"create\") or updates (\"update\")".into(),
+                    );
+                }
+            };
+            let ops = self
+                .ops
+                .into_iter()
+                .map(OpJson::op)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Change {
+                target,
+                ops,
+                message: self.message,
+            })
+        }
+    }
+
+    impl OpJson {
+        fn op(self) -> Result<FieldOp, String> {
+            Ok(match self {
+                Self::Set { field, value } => FieldOp::Set(field, value.0),
+                Self::Unset { field } => FieldOp::Unset(field),
+                Self::SetText { field, text } => FieldOp::SetText(field, text),
+                Self::InsertText { field, at, text } => FieldOp::InsertText(field, at, text),
+                Self::DeleteText { field, at, len } => FieldOp::DeleteText(field, at, len),
+                Self::Push { field, value } => FieldOp::Push(field, value.0),
+                Self::Increment { field, by } => FieldOp::Increment(field, by),
+                Self::Link { rel, target, attrs } => FieldOp::Link {
+                    id: LinkId::generate(),
+                    rel,
+                    target: item_id(&target)?,
+                    attrs: attrs.into_iter().map(|(k, v)| (k, v.0)).collect(),
+                },
+                Self::Unlink { link } => FieldOp::Unlink(
+                    link.parse::<LinkId>()
+                        .map_err(|_| format!("{link} is not a link's ID"))?,
+                ),
+                Self::Delete => FieldOp::Delete,
+                Self::Restore => FieldOp::Restore,
+            })
+        }
+    }
+
+    fn item_id(text: &str) -> Result<ItemId, String> {
+        text.parse()
+            .map_err(|_| format!("{text} is not an item's ID"))
+    }
 }

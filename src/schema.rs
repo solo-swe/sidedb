@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) use chain::{KindDecl, SchemaChain, VersionEntry};
 pub use chain::{MalformedVersionId, SchemaChange, SchemaDescription, SchemaVersion, VersionId};
+pub(crate) use lens::JsonScalar;
 pub use lens::{Lens, Mapping};
 
 use crate::expression::{self, Expression, KindRules};

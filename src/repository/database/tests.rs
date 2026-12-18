@@ -198,6 +198,55 @@ fn events_are_listed_and_counted_in_buckets_whole_or_by_group() {
 }
 
 #[test]
+fn an_import_writes_every_line_in_one_transaction_or_none() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let items = db.items();
+    let page = items.create(&task(), &titled("Sign-in page")).unwrap();
+    let lines = format!(
+        "{{\"create\": \"task\", \"ops\": [{{\"op\": \"set\", \"field\": \"title\", \"value\": \"Form\"}}, {{\"op\": \"link\", \"rel\": \"depends_on\", \"target\": \"{page}\"}}]}}
+
+{{\"update\": \"{page}\", \"ops\": [{{\"op\": \"set\", \"field\": \"status\", \"value\": \"done\"}}], \"message\": \"shipped\"}}
+"
+    );
+    let ids = items.import(&mut lines.as_bytes()).unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[1], page);
+    assert_eq!(titles(items.show(&[ids[0]]).unwrap()), ["Form"]);
+    assert_eq!(
+        items.links(page, None, Direction::Incoming).unwrap()[0].from,
+        ids[0]
+    );
+    assert_eq!(
+        titles(items.list(&Query::all().eq("status", "done")).unwrap()),
+        ["Sign-in page"]
+    );
+
+    // A line that isn't a change, or one the schema refuses: nothing is written
+    let before = items.list(&Query::all()).unwrap().count();
+    let malformed = "{\"create\": \"task\"}\n\n{\"create\": \"task\", \"update\": \"x\"}\n";
+    assert!(matches!(
+        items.import(&mut malformed.as_bytes()),
+        Err(Error::MalformedChange { line: Some(3), .. })
+    ));
+    let refused = "{\"create\": \"task\"}\n{\"create\": \"bug\"}\n";
+    assert!(items.import(&mut refused.as_bytes()).is_err());
+    assert_eq!(items.list(&Query::all()).unwrap().count(), before);
+    // What can't be read
+    assert!(matches!(items.import(&mut Unreadable), Err(Error::Io(_))));
+    // Nothing to write
+    assert_eq!(items.import(&mut "\n \n".as_bytes()).unwrap(), []);
+}
+
+struct Unreadable;
+
+impl std::io::Read for Unreadable {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("unreadable"))
+    }
+}
+
+#[test]
 fn a_schema_version_the_database_keeps_adds_nothing() {
     let repo = InMemoryRepository::new();
     let db = repo.create("tasks", None).unwrap();

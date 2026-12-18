@@ -53,6 +53,10 @@ pub enum Error {
     /// large.
     #[error("not a schema: {0}")]
     MalformedSchema(String),
+    /// A change in JSON ([`Change::from_json`](crate::Change::from_json)) that isn't one; `line` is its line in what
+    /// [`Items::import`](crate::api::Items::import) read, from 1.
+    #[error("not a change{}: {reason}", line.map(|n| format!(" at line {n}")).unwrap_or_default())]
+    MalformedChange { line: Option<usize>, reason: String },
     /// An application's schema whose versions don't lead from the database's (ADR-004): a schema changes by a
     /// [`Lens`](crate::Lens) from the one the database has, never by declaring other kinds.
     #[error(
