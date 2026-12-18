@@ -303,7 +303,7 @@ impl LoroSqliteDatabase {
 
     /// The item `id` as it is now, the tombstone included; `None` when it isn't there.
     pub(super) fn item_now(&self, id: ItemId) -> Result<Option<Item>> {
-        self.store.borrow().get(id)
+        read_item(&self.store.borrow(), id)
     }
 
     /// Every item it holds, deleted ones left out, and the cursor taken before they were read: what changes while
@@ -313,14 +313,14 @@ impl LoroSqliteDatabase {
         let cursor = store.cursor()?;
         let mut items = Vec::new();
         for id in store.query(&Query::all())? {
-            items.extend(store.get(id)?);
+            items.extend(read_item(&store, id)?);
         }
         Ok((cursor, items))
     }
 
     /// The item `id`, which must be there.
     fn item(&self, id: ItemId) -> Result<Item> {
-        self.store.borrow().get(id)?.ok_or(Error::ItemNotFound(id))
+        read_item(&self.store.borrow(), id)?.ok_or(Error::ItemNotFound(id))
     }
 
     /// Writes one change to each of `ids`, `change` made for each, in one transaction.
@@ -328,6 +328,15 @@ impl LoroSqliteDatabase {
         self.store()?.put_all(ids.iter().map(|id| change(*id)))?;
         Ok(())
     }
+}
+
+/// The item `id` as every read gives it: its document, read at the store's version, and its derived fields from the
+/// index (ADR-006); `None` for an item the store doesn't have.
+fn read_item(store: &Store, id: ItemId) -> Result<Option<Item>> {
+    store
+        .get(id)?
+        .map(|item| Ok(item.with_derived(store.derived(id)?)))
+        .transpose()
 }
 
 /// Pushes what no sync pushed yet, when its schedule allows; a failure is recorded in the schedule, never raised.
@@ -358,7 +367,8 @@ impl Database for LoroSqliteDatabase {
 
     fn update(&self, settings: &Settings) -> Result<DatabaseInfo> {
         {
-            let mut store = self.store()?;
+            // A setting is this replica's own, applied before any sync: a database set to manual syncs no more
+            let mut store = self.store.borrow_mut();
             store.update_settings(settings)?;
             self.settle(&mut store)?;
         }
@@ -479,7 +489,7 @@ impl<'a> Items for DatabaseItems<'a> {
         // An ID the index gives has its document: a missing one was set aside since
         Ok(ids
             .into_iter()
-            .filter_map(move |id| db.store.borrow().get(id).transpose()))
+            .filter_map(move |id| db.item_now(id).transpose()))
     }
 
     fn search(&self, text: &str) -> Result<impl Iterator<Item = Result<Item>> + use<'a>> {
@@ -487,7 +497,7 @@ impl<'a> Items for DatabaseItems<'a> {
         let db = self.0;
         Ok(ids
             .into_iter()
-            .filter_map(move |id| db.store.borrow().get(id).transpose()))
+            .filter_map(move |id| db.item_now(id).transpose()))
     }
 
     fn show(&self, ids: &[ItemId]) -> Result<impl Iterator<Item = Result<Item>> + use<'a>> {

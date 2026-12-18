@@ -19,7 +19,7 @@ use crate::{
 pub(crate) const NAME: &str = "name";
 
 /// A database of a clone, as `sidedb listdbs` lists it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct DatabaseSummary {
     /// The name its application opens it by ([`Store::open_in_repository`](crate::Store::open_in_repository)).
@@ -127,7 +127,8 @@ impl Store {
 }
 
 /// How a clone syncs one of its databases, as its git config says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SyncSchedule {
     /// When a sync is due, by [`SyncPolicy::default`]: as the `sidedb` command syncs it before and after each command.
     WhenDue,

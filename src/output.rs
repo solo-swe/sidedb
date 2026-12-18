@@ -1,0 +1,622 @@
+//! What the `sidedb` command prints a method's result as (ADR-006 §1): `Display` for one line (a list's entries), its
+//! alternate form `{:#}` for one value in full (`show`), and `Serialize` for `--json`. The impls of the types that
+//! derive neither are here.
+//!
+//! Text another replica wrote (a message, an author, a field's value, a name) comes from a remote (design §5): it is
+//! printed with its control characters escaped, so it can't drive the terminal or forge a line.
+
+use std::collections::BTreeMap;
+use std::fmt::{self, Display, Formatter};
+use std::time::Duration;
+
+use serde::ser::{Serialize, SerializeStruct, Serializer};
+
+use crate::api::{DatabaseInfo, DatabaseStatus, EventCount, Update};
+use crate::{
+    AuthorMode, Commit, ConcurrentWrite, DataCommit, DatabaseSummary, Edge, Event, History, Item,
+    ItemId, LinkId, RevertReport, Scalar, SchemaDescription, SchemaVersion, SyncMode, SyncReport,
+    SyncSchedule, SyncStatus, Value,
+};
+
+impl Display for DatabaseSummary {
+    /// `name`, then its items; for a deleted database, that it is and how many items a restore brings back; for one
+    /// the remote shares that the repository hasn't synced, that it hasn't.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let name = escaped(&self.name);
+        if self.deleted {
+            write!(f, "{name}\tdeleted\t{} to restore", items(self.restorable))
+        } else if self.kept {
+            write!(f, "{name}\t{}", items(self.items))
+        } else {
+            write!(f, "{name}\tshared, not synced yet")
+        }
+    }
+}
+
+impl Display for DatabaseStatus {
+    /// The name, then its syncing, as [`sync_state`] writes it.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}\t", escaped(&self.name))?;
+        sync_state(f, self.schedule, &self.status)
+    }
+}
+
+/// When it last synced; its failure since, if any (when, how many in a row, and the first line of what was said: git's
+/// stderr is a remote's text too); when it syncs next; and whether it has writes no sync shared. Separated by tabs.
+fn sync_state(f: &mut Formatter<'_>, schedule: SyncSchedule, status: &SyncStatus) -> fmt::Result {
+    match status.last_success {
+        Some(at) => write!(f, "synced {}", utc(at))?,
+        None => f.write_str("never synced")?,
+    }
+    let failure = status.last_failure.as_ref().filter(|failure| {
+        status
+            .last_success
+            .is_none_or(|success| failure.time > success)
+    });
+    if let Some(failure) = failure {
+        write!(
+            f,
+            "\tfailed {} ({} in a row): {}",
+            utc(failure.time),
+            status.failures,
+            escaped(first_line(&failure.message))
+        )?;
+    }
+    match (schedule, status.next_due) {
+        (SyncSchedule::WhenDue, Some(due)) => write!(f, "\tnext sync {}", utc(due))?,
+        (SyncSchedule::WhenDue, None) => f.write_str("\tsyncs when due")?,
+        (SyncSchedule::WhenAsked, _) => f.write_str("\tsyncs when asked (sidedb sync)")?,
+        (SyncSchedule::Never, _) => f.write_str("\tcan't sync (sidedb sync says why)")?,
+    }
+    if status.pending_writes {
+        f.write_str("\twrites not shared yet")?;
+    }
+    Ok(())
+}
+
+impl Display for DatabaseInfo {
+    /// Its summary's line; in full (`{:#}`), a line for each of its name, items, replica, schema version, settings and
+    /// syncing.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if !f.alternate() {
+            return self.summary.fmt(f);
+        }
+        let summary = &self.summary;
+        writeln!(f, "name: {}", escaped(&summary.name))?;
+        if summary.deleted {
+            writeln!(f, "deleted: {} to restore", items(summary.restorable))?;
+        } else {
+            writeln!(f, "items: {}", summary.items)?;
+        }
+        writeln!(f, "replica: {}", self.replica)?;
+        match &self.schema_version {
+            Some(version) => writeln!(f, "schema version: {version}")?,
+            None => writeln!(f, "schema version: none")?,
+        }
+        match self.sync {
+            SyncMode::Scheduled => writeln!(
+                f,
+                "sync: scheduled, every {}, {} after a write, backing off up to {}",
+                duration(self.policy.every),
+                duration(self.policy.after_write),
+                duration(self.policy.backoff_cap)
+            )?,
+            SyncMode::Manual => writeln!(f, "sync: manual, only when asked (sidedb sync)")?,
+        }
+        match self.author_mode {
+            AuthorMode::Full => writeln!(f, "author: name and email")?,
+            AuthorMode::NameOnly => writeln!(f, "author: name only")?,
+        }
+        f.write_str("status: ")?;
+        sync_state(f, self.status.schedule, &self.status.status)
+    }
+}
+
+impl Display for SyncReport {
+    /// What it took in and pushed out, the clashes it found, what it left for the next sync and what it refused.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} in, {} out",
+            items(self.pulled.len()),
+            items(self.pushed.len())
+        )?;
+        let fields = self.concurrent_writes.len();
+        if fields > 0 {
+            write!(
+                f,
+                "; {fields} field{} written on both sides, one value kept",
+                plural(fields)
+            )?;
+        }
+        if !self.deferred.is_empty() {
+            write!(f, "; {} left for its next sync", items(self.deferred.len()))?;
+        }
+        if !self.refused.is_empty() {
+            write!(f, "; {} refused", items(self.refused.len()))?;
+        }
+        Ok(())
+    }
+}
+
+impl Display for RevertReport {
+    /// How many items it set back, deleted, brought back, left alone and refused; `nothing to set back` when none.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let parts: Vec<String> = [
+            (self.changed.len(), "set back"),
+            (self.deleted.len(), "deleted, created since"),
+            (self.imported.len(), "brought back"),
+            (self.unchanged.len(), "already as they were"),
+            (
+                self.unknown_kind.len(),
+                "of a kind the schema doesn't have, left alone",
+            ),
+            (self.refused.len(), "refused"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{} {what}", items(count)))
+        .collect();
+        if parts.is_empty() {
+            f.write_str("nothing to set back")
+        } else {
+            f.write_str(&parts.join("; "))
+        }
+    }
+}
+
+impl Display for Item {
+    /// Its ID, its kind (and that it is deleted), and its scalar fields as `name=value`, each value in JSON. In full
+    /// (`{:#}`), a line for each of what it records: who wrote it when, every field, its links and its derived fields.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if f.alternate() {
+            return self.fmt_full(f);
+        }
+        write!(f, "{}\t{}", self.id(), escaped(self.kind().as_str()))?;
+        if self.is_deleted() {
+            f.write_str(" (deleted)")?;
+        }
+        f.write_str("\t")?;
+        let scalars = self.fields().filter_map(|(name, value)| match value {
+            Value::Scalar(scalar) => Some((name, scalar)),
+            _ => None,
+        });
+        for (n, (name, scalar)) in scalars.enumerate() {
+            if n > 0 {
+                f.write_str(" ")?;
+            }
+            write!(f, "{}={}", escaped(name), json(scalar))?;
+        }
+        Ok(())
+    }
+}
+
+impl Item {
+    fn fmt_full(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "id: {}\nkind: {}",
+            self.id(),
+            escaped(self.kind().as_str())
+        )?;
+        if self.is_deleted() {
+            f.write_str("\ndeleted: yes")?;
+        }
+        match self.schema_version() {
+            Some(version) => write!(f, "\nschema version: {version}")?,
+            None => f.write_str("\nschema version: none")?,
+        }
+        for (what, at, by) in [
+            ("created", self.created_at(), self.created_by()),
+            (
+                "last updated",
+                self.last_updated_at(),
+                self.last_updated_by(),
+            ),
+        ] {
+            write!(f, "\n{what}: {}", at.map_or_else(|| "-".to_owned(), utc))?;
+            if let Some(author) = by {
+                write!(f, " by {}", escaped(&author.to_string()))?;
+            }
+        }
+        if self.fields().next().is_some() {
+            f.write_str("\nfields:")?;
+            for (name, value) in self.fields() {
+                write!(f, "\n  {}: {}", escaped(name), json(value))?;
+            }
+        }
+        if self.links().next().is_some() {
+            f.write_str("\nlinks:")?;
+            for (id, link) in self.links() {
+                write!(f, "\n  {id}\t{}\t{}", escaped(&link.rel), link.target)?;
+                if !link.attrs.is_empty() {
+                    write!(f, "\t{}", json(&link.attrs))?;
+                }
+            }
+        }
+        if self.derived_fields().next().is_some() {
+            f.write_str("\nderived:")?;
+            for (name, value) in self.derived_fields() {
+                write!(f, "\n  {}: {}", escaped(name), json(value))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Display for Edge {
+    /// The link's ID, its relation, the item holding it and its target.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}\t{}\t{}\t{}",
+            self.link,
+            escaped(&self.rel),
+            self.from,
+            self.to
+        )
+    }
+}
+
+impl Display for History {
+    /// How many commits, and whether a trim dropped older ones; in full (`{:#}`), a line per commit, oldest first.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if !f.alternate() {
+            let count = self.commits.len();
+            write!(f, "{count} commit{}", plural(count))?;
+            return if self.trimmed {
+                f.write_str(", trimmed")
+            } else {
+                Ok(())
+            };
+        }
+        let mut first = true;
+        if self.trimmed {
+            f.write_str("(trimmed: the changes before these are merged into its state)")?;
+            first = false;
+        }
+        for commit in &self.commits {
+            if !first {
+                f.write_str("\n")?;
+            }
+            first = false;
+            commit.fmt(f)?;
+        }
+        Ok(())
+    }
+}
+
+impl Display for Commit {
+    /// Its ID (what `item revert --to` takes), its time, who wrote it, the fields it changed and its message's first
+    /// line; `-` for what it doesn't record, `?` for fields a trim left unknown.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let changed = match self.changed.as_deref() {
+            Some([]) => "-".to_owned(),
+            Some(fields) => fields.join(", "),
+            None => "?".to_owned(),
+        };
+        write!(
+            f,
+            "{}\t{}\t{}\t{}\t{}",
+            self.id,
+            self.time.map_or_else(|| "-".to_owned(), utc),
+            self.author
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), |author| escaped(&author.to_string())),
+            escaped(&changed),
+            escaped(self.message.as_deref().map(first_line).unwrap_or_default())
+        )
+    }
+}
+
+impl Display for SchemaVersion {
+    /// Its ID, the version it comes from (`first` for the one that declares the kinds), and `head` for one no version
+    /// comes from.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}\t", self.id)?;
+        match &self.parent {
+            Some(parent) => write!(f, "from {parent}")?,
+            None => f.write_str("first")?,
+        }
+        if self.head {
+            f.write_str("\thead")?;
+        }
+        Ok(())
+    }
+}
+
+impl Display for SchemaDescription {
+    /// Its version and its kinds' names; in full (`{:#}`), its kinds as a schema file, the JSON `schema update` and
+    /// `db create --schema` read.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if f.alternate() {
+            let json =
+                serde_json::to_string_pretty(&self.first_schema()).map_err(|_| fmt::Error)?;
+            return f.write_str(&json);
+        }
+        match &self.version {
+            Some(version) => write!(f, "{version}\t")?,
+            None => f.write_str("none\t")?,
+        }
+        let kinds: Vec<String> = self.kinds().map(escaped).collect();
+        f.write_str(&kinds.join(", "))
+    }
+}
+
+impl Display for Event {
+    /// Its time, kind, actor and group (`-` for none), and subject.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let or_dash =
+            |text: &Option<String>| text.as_deref().map_or_else(|| "-".to_owned(), escaped);
+        write!(
+            f,
+            "{}\t{}\t{}\t{}\t{}",
+            utc(self.time),
+            escaped(&self.kind),
+            or_dash(&self.actor),
+            or_dash(&self.group),
+            escaped(&self.subject)
+        )
+    }
+}
+
+impl Display for EventCount {
+    /// The bucket's start, its group when counted by group, and the count.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}\t", utc(self.bucket))?;
+        if !self.group.is_empty() {
+            write!(f, "{}\t", escaped(&self.group))?;
+        }
+        write!(f, "{}", self.count)
+    }
+}
+
+impl Display for DataCommit {
+    /// Its ID, its time, who synced it (`unknown` for a clone with no git user), how many items it changed and its
+    /// message's first line.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}\t{}\t{}\t{}\t{}",
+            escaped(&self.id),
+            utc(self.time),
+            self.author.as_ref().map_or_else(
+                || "unknown".to_owned(),
+                |author| escaped(&author.to_string())
+            ),
+            items(self.items.len()),
+            escaped(first_line(&self.message))
+        )
+    }
+}
+
+impl Display for ConcurrentWrite {
+    /// The item and the field; the value kept; each side's value, with the commit that wrote it when known.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let value =
+            |value: &Option<Scalar>| value.as_ref().map_or_else(|| "unset".to_owned(), json);
+        write!(
+            f,
+            "{}\t{}\tkept {}\tours {}",
+            self.item,
+            escaped(&self.field),
+            value(&self.kept),
+            value(&self.ours)
+        )?;
+        if let Some(commit) = self.our_commit {
+            write!(f, " ({commit})")?;
+        }
+        write!(f, "\ttheirs {}", value(&self.theirs))?;
+        if let Some(commit) = self.their_commit {
+            write!(f, " ({commit})")?;
+        }
+        Ok(())
+    }
+}
+
+impl Display for Update {
+    /// Its cursor, what it is, and what it says: an item's line, a clash's, a refusal's reason, a failure's message.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}\t", self.cursor())?;
+        match self {
+            Self::Reset { .. } => f.write_str("reset"),
+            Self::Item { item, sources, .. } => {
+                if sources.is_empty() {
+                    f.write_str("item")?;
+                } else {
+                    let sources: Vec<&str> = sources.iter().map(|s| s.as_str()).collect();
+                    f.write_str(&sources.join(","))?;
+                }
+                write!(f, "\t{item}")
+            }
+            Self::Removed { id, .. } => write!(f, "removed\t{id}"),
+            Self::Clash { clash, .. } => write!(f, "clash\t{clash}"),
+            Self::Refused { refused, .. } => {
+                write!(f, "refused\t{}\t{}", refused.item, refused.reason)
+            }
+            Self::SyncFailed { failure, .. } => write!(
+                f,
+                "sync failed\t{}\t{}",
+                utc(failure.time),
+                escaped(first_line(&failure.message))
+            ),
+        }
+    }
+}
+
+/// JSON's values: a float that isn't finite is `null`, as JSON has no other.
+impl Serialize for Scalar {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::Bool(b) => serializer.serialize_bool(*b),
+            Self::Int(i) => serializer.serialize_i64(*i),
+            Self::Float(x) => number(*x, serializer),
+            Self::String(text) => serializer.serialize_str(text),
+            Self::List(entries) => serializer.collect_seq(entries),
+            Self::Map(entries) => serializer.collect_map(entries),
+        }
+    }
+}
+
+/// As its shape is: a text a string, a list an array, a counter a number.
+impl Serialize for Value {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Scalar(scalar) => scalar.serialize(serializer),
+            Self::Text(text) => serializer.serialize_str(text),
+            Self::List(entries) => serializer.collect_seq(entries),
+            Self::Counter(count) => number(*count, serializer),
+        }
+    }
+}
+
+fn number<S: Serializer>(x: f64, serializer: S) -> Result<S::Ok, S::Error> {
+    if x.is_finite() {
+        serializer.serialize_f64(x)
+    } else {
+        serializer.serialize_unit()
+    }
+}
+
+/// The item as the export format has it (design §4.4): `id`, `kind`, `deleted`, `schema_version`, who created it and
+/// last updated it and when, its `fields` by name, its `links`, and its `derived` fields by name.
+impl Serialize for Item {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut item = serializer.serialize_struct("Item", 11)?;
+        item.serialize_field("id", &self.id())?;
+        item.serialize_field("kind", self.kind())?;
+        item.serialize_field("deleted", &self.is_deleted())?;
+        item.serialize_field("schema_version", &self.schema_version())?;
+        item.serialize_field("created_by", &self.created_by())?;
+        item.serialize_field("created_at", &self.created_at())?;
+        item.serialize_field("last_updated_by", &self.last_updated_by())?;
+        item.serialize_field("last_updated_at", &self.last_updated_at())?;
+        item.serialize_field("fields", &FieldMap(self))?;
+        item.serialize_field("links", &LinkList(self))?;
+        item.serialize_field("derived", &DerivedFieldMap(self))?;
+        item.end()
+    }
+}
+
+/// An item's fields, by name.
+struct FieldMap<'a>(&'a Item);
+
+impl Serialize for FieldMap<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.fields())
+    }
+}
+
+/// An item's derived fields, by name.
+struct DerivedFieldMap<'a>(&'a Item);
+
+impl Serialize for DerivedFieldMap<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.derived_fields())
+    }
+}
+
+/// An item's links, each with its ID.
+struct LinkList<'a>(&'a Item);
+
+impl Serialize for LinkList<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.links().map(|(id, link)| LinkEntry {
+            id,
+            rel: &link.rel,
+            target: link.target,
+            attrs: &link.attrs,
+        }))
+    }
+}
+
+#[derive(serde::Serialize)]
+struct LinkEntry<'a> {
+    id: LinkId,
+    rel: &'a str,
+    target: ItemId,
+    attrs: &'a BTreeMap<String, Scalar>,
+}
+
+/// A count of items, as a person reads it.
+fn items(count: usize) -> String {
+    format!("{count} item{}", plural(count))
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or_default()
+}
+
+/// A value as JSON, on one line, its control characters escaped: JSON leaves DEL and the C1 controls as they are.
+fn json(value: &impl Serialize) -> String {
+    escaped(&serde_json::to_string(value).unwrap_or_default())
+}
+
+/// Text from a remote, its control characters (a newline, a tab, an escape) written as Rust escapes.
+pub(crate) fn escaped(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// A duration as the command reads one (`cli`): in its largest unit that divides it, `d`, `h`, `m`, `s` or `ms`.
+pub(crate) fn duration(duration: Duration) -> String {
+    let millis = duration.as_millis();
+    for (unit, size) in [
+        ("d", 86_400_000),
+        ("h", 3_600_000),
+        ("m", 60_000),
+        ("s", 1000),
+    ] {
+        if millis >= size && millis.is_multiple_of(size) {
+            return format!("{}{unit}", millis / size);
+        }
+    }
+    format!("{millis}ms")
+}
+
+/// A time in milliseconds since the Unix epoch, as `YYYY-MM-DD HH:MM:SS UTC`: the civil date by Howard Hinnant's
+/// algorithm, so no date library is needed.
+pub(crate) fn utc(millis: i64) -> String {
+    let seconds = millis.div_euclid(1000);
+    let (days, of_day) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        of_day / 3600,
+        of_day % 3600 / 60,
+        of_day % 60
+    )
+}
+
+/// The date `days` after 1970-01-01, as year, month and day.
+pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    (year_of_era + era * 400 + i64::from(month <= 2), month, day)
+}
+
+#[cfg(test)]
+mod tests;

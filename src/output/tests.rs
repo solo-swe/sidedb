@@ -1,0 +1,660 @@
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use super::{civil_from_days, duration, escaped, utc};
+use crate::api::{
+    Database, DatabaseInfo, DatabaseStatus, EventCount, InMemoryRepository, Items, Repository,
+    Schema, Update,
+};
+use crate::changes::{ChangeSource, Cursor, SyncFailure};
+use crate::{
+    Author, AuthorMode, Change, Commit, CommitId, ConcurrentWrite, DataCommit, DatabaseSummary,
+    Edge, Event, FieldType, History, Item, ItemId, Kind, KindSchema, LinkId, Refusal, RefusedItem,
+    ReplicaId, RevertReport, Scalar, SchemaChange, SchemaVersion, SyncMode, SyncPolicy, SyncReport,
+    SyncSchedule, SyncStatus, Value, VersionId,
+};
+
+const NOON: i64 = 1_797_595_200_000; // 2026-12-18 12:00:00 UTC
+
+fn json(value: &impl serde::Serialize) -> String {
+    serde_json::to_string(value).unwrap()
+}
+
+fn summary(name: &str) -> DatabaseSummary {
+    DatabaseSummary {
+        name: name.to_owned(),
+        items: 2,
+        deleted: false,
+        restorable: 0,
+        kept: true,
+    }
+}
+
+#[test]
+fn a_database_is_its_name_and_its_items_or_what_keeps_it_from_having_them() {
+    let deleted = DatabaseSummary {
+        deleted: true,
+        items: 0,
+        restorable: 1,
+        ..summary("old")
+    };
+    let shared = DatabaseSummary {
+        kept: false,
+        items: 0,
+        ..summary("theirs")
+    };
+    let one = DatabaseSummary {
+        items: 1,
+        ..summary("one")
+    };
+    let cases = [
+        (summary("tasks"), "tasks\t2 items"),
+        (one, "one\t1 item"),
+        (deleted, "old\tdeleted\t1 item to restore"),
+        (shared, "theirs\tshared, not synced yet"),
+        (summary("a\u{1b}[31m"), "a\\u{1b}[31m\t2 items"),
+    ];
+    for (database, want) in cases {
+        assert_eq!(database.to_string(), want);
+    }
+    assert_eq!(
+        json(&summary("tasks")),
+        r#"{"name":"tasks","items":2,"deleted":false,"restorable":0,"kept":true}"#
+    );
+}
+
+fn status(schedule: SyncSchedule, status: SyncStatus) -> DatabaseStatus {
+    DatabaseStatus {
+        name: "tasks".to_owned(),
+        schedule,
+        status,
+    }
+}
+
+#[test]
+fn a_status_says_when_it_synced_what_failed_since_and_when_it_syncs_next() {
+    let failed = |time| SyncFailure {
+        time,
+        message: "offline\u{1b}[2J\nsecond line".to_owned(),
+    };
+    let cases = [
+        (
+            status(SyncSchedule::WhenDue, SyncStatus::default()),
+            "tasks\tnever synced\tsyncs when due",
+        ),
+        (
+            status(
+                SyncSchedule::WhenDue,
+                SyncStatus {
+                    last_success: Some(NOON),
+                    last_failure: Some(failed(NOON + 1000)),
+                    failures: 2,
+                    next_due: Some(NOON + 60_000),
+                    pending_writes: true,
+                    last_commit: None,
+                },
+            ),
+            "tasks\tsynced 2026-12-18 12:00:00 UTC\tfailed 2026-12-18 12:00:01 UTC (2 in a row): offline\\u{1b}[2J\tnext sync 2026-12-18 12:01:00 UTC\twrites not shared yet",
+        ),
+        // A failure before the last success is over
+        (
+            status(
+                SyncSchedule::WhenAsked,
+                SyncStatus {
+                    last_success: Some(NOON),
+                    last_failure: Some(failed(NOON - 1000)),
+                    ..SyncStatus::default()
+                },
+            ),
+            "tasks\tsynced 2026-12-18 12:00:00 UTC\tsyncs when asked (sidedb sync)",
+        ),
+        (
+            status(
+                SyncSchedule::Never,
+                SyncStatus {
+                    last_failure: Some(failed(NOON)),
+                    failures: 1,
+                    ..SyncStatus::default()
+                },
+            ),
+            "tasks\tnever synced\tfailed 2026-12-18 12:00:00 UTC (1 in a row): offline\\u{1b}[2J\tcan't sync (sidedb sync says why)",
+        ),
+    ];
+    for (status, want) in cases {
+        assert_eq!(status.to_string(), want);
+    }
+    let pending = status(
+        SyncSchedule::WhenDue,
+        SyncStatus {
+            pending_writes: true,
+            ..SyncStatus::default()
+        },
+    );
+    assert_eq!(
+        json(&pending),
+        r#"{"name":"tasks","schedule":"when_due","last_success":null,"last_failure":null,"failures":0,"next_due":null,"pending_writes":true,"last_commit":null}"#
+    );
+}
+
+fn info(sync: SyncMode, author_mode: AuthorMode) -> DatabaseInfo {
+    DatabaseInfo {
+        summary: summary("tasks"),
+        replica: "01a28713-b2d2-73c1-a74b-5921b95c5d67".parse().unwrap(),
+        schema_version: Some(VersionId::of(b"schema")),
+        sync,
+        policy: SyncPolicy::default(),
+        author_mode,
+        status: status(SyncSchedule::WhenDue, SyncStatus::default()),
+    }
+}
+
+#[test]
+fn a_database_shown_in_full_is_a_line_for_each_of_what_it_is_and_how_it_syncs() {
+    let version = VersionId::of(b"schema");
+    let scheduled = info(SyncMode::Scheduled, AuthorMode::Full);
+    assert_eq!(scheduled.to_string(), "tasks\t2 items");
+    assert_eq!(
+        format!("{scheduled:#}"),
+        format!(
+            "name: tasks\nitems: 2\nreplica: 01a28713-b2d2-73c1-a74b-5921b95c5d67\nschema version: {version}\nsync: scheduled, every 1m, 5s after a write, backing off up to 15m\nauthor: name and email\nstatus: never synced\tsyncs when due"
+        )
+    );
+    let manual = DatabaseInfo {
+        summary: DatabaseSummary {
+            deleted: true,
+            items: 0,
+            restorable: 3,
+            ..summary("tasks")
+        },
+        schema_version: None,
+        ..info(SyncMode::Manual, AuthorMode::NameOnly)
+    };
+    assert_eq!(
+        format!("{manual:#}"),
+        "name: tasks\ndeleted: 3 items to restore\nreplica: 01a28713-b2d2-73c1-a74b-5921b95c5d67\nschema version: none\nsync: manual, only when asked (sidedb sync)\nauthor: name only\nstatus: never synced\tsyncs when due"
+    );
+    let json = json(&manual);
+    assert!(json.starts_with(r#"{"name":"tasks","items":0,"deleted":true,"restorable":3,"kept":true,"replica":"01a28713-b2d2-73c1-a74b-5921b95c5d67","schema_version":null,"sync":"manual","policy":{"every_ms":60000,"after_write_ms":5000,"backoff_cap_ms":900000},"author_mode":"name_only","status":{"name":"tasks","schedule":"when_due","#), "{json}");
+}
+
+#[test]
+fn a_sync_report_counts_what_it_took_in_pushed_out_found_left_and_refused() {
+    let id = ItemId::generate();
+    let clash = ConcurrentWrite {
+        item: id,
+        field: "title".to_owned(),
+        ours: None,
+        theirs: None,
+        kept: None,
+        our_commit: None,
+        their_commit: None,
+    };
+    let quiet = SyncReport::default();
+    assert_eq!(quiet.to_string(), "0 items in, 0 items out");
+    let busy = SyncReport {
+        pulled: vec![id],
+        pushed: vec![id, id],
+        concurrent_writes: vec![clash.clone()],
+        refused: vec![RefusedItem {
+            item: id,
+            reason: Refusal::Corrupt,
+        }],
+        deferred: vec![id],
+        ..SyncReport::default()
+    };
+    assert_eq!(
+        busy.to_string(),
+        "1 item in, 2 items out; 1 field written on both sides, one value kept; 1 item left for its next sync; 1 item refused"
+    );
+    let two = SyncReport {
+        concurrent_writes: vec![clash.clone(), clash],
+        ..SyncReport::default()
+    };
+    assert!(two.to_string().contains("; 2 fields written"));
+    assert!(json(&busy).contains(r#""refused":[{"item":"#));
+    assert!(json(&busy).contains(r#""reason":"its document is corrupt"}"#));
+}
+
+#[test]
+fn a_revert_report_counts_each_outcome_it_had() {
+    let id = ItemId::generate();
+    assert_eq!(RevertReport::default().to_string(), "nothing to set back");
+    let report = RevertReport {
+        changed: vec![id, id],
+        deleted: vec![id],
+        unchanged: vec![id],
+        imported: vec![id],
+        unknown_kind: vec![id],
+        unknown_kept: vec![id],
+        refused: vec![RefusedItem {
+            item: id,
+            reason: Refusal::WrongItem,
+        }],
+    };
+    assert_eq!(
+        report.to_string(),
+        "2 items set back; 1 item deleted, created since; 1 item brought back; 1 item already as they were; 1 item of a kind the schema doesn't have, left alone; 1 item refused"
+    );
+    assert!(json(&report).starts_with(r#"{"changed":[""#));
+}
+
+/// An item of every shape: a scalar, a text, a list, a counter and a link with attributes, and a derived field.
+fn rich_item() -> (Item, ItemId, LinkId) {
+    let repo = InMemoryRepository::new();
+    let schema = SchemaChange::first().kind(
+        "task",
+        KindSchema::new()
+            .field("title", FieldType::Scalar)
+            .field("status", FieldType::Scalar)
+            .field("note\u{7}", FieldType::Text)
+            .field("tags", FieldType::List)
+            .field("votes", FieldType::Counter)
+            .link("blocks", ["task"])
+            .derived("open", "true"),
+    );
+    let db = repo.create("tasks", Some(&schema)).unwrap();
+    let items = db.items();
+    let other = items.create(&Kind::new("task"), &Change::new()).unwrap();
+    let mut attrs = BTreeMap::new();
+    attrs.insert("weight".to_owned(), Scalar::Int(2));
+    let id = items
+        .create(
+            &Kind::new("task"),
+            &Change::new()
+                .set("title", "Tab\there")
+                .set("status", 3)
+                .set_text("note\u{7}", "line\nbreak")
+                .push("tags", "a")
+                .increment("votes", 1.5)
+                .link_with("blocks", other, attrs),
+        )
+        .unwrap();
+    let item = items.show(&[id]).unwrap().next().unwrap().unwrap();
+    let link = item.links().next().unwrap().0;
+    (item.without_stamps(), other, link)
+}
+
+#[test]
+fn an_item_is_a_line_of_its_scalars_or_in_full_every_field_link_and_derived_field() {
+    let (item, other, link) = rich_item();
+    let id = item.id();
+    assert_eq!(
+        item.to_string(),
+        format!("{id}\ttask\tstatus=3 title=\"Tab\\there\"")
+    );
+    assert_eq!(
+        format!("{item:#}"),
+        format!(
+            "id: {id}\nkind: task\nschema version: {}\ncreated: -\nlast updated: -\nfields:\n  note\\u{{7}}: \"line\\nbreak\"\n  status: 3\n  tags: [\"a\"]\n  title: \"Tab\\there\"\n  votes: 1.5\nlinks:\n  {link}\tblocks\t{other}\t{{\"weight\":2}}\nderived:\n  open: 1",
+            item.schema_version().unwrap()
+        )
+    );
+    assert_eq!(
+        json(&item),
+        format!(
+            r#"{{"id":"{id}","kind":"task","deleted":false,"schema_version":"{}","created_by":null,"created_at":null,"last_updated_by":null,"last_updated_at":null,"fields":{{"note\u0007":"line\nbreak","status":3,"tags":["a"],"title":"Tab\there","votes":1.5}},"links":[{{"id":"{link}","rel":"blocks","target":"{other}","attrs":{{"weight":2}}}}],"derived":{{"open":1}}}}"#,
+            item.schema_version().unwrap()
+        )
+    );
+}
+
+#[test]
+fn a_bare_item_shows_who_wrote_it_and_that_it_is_deleted() {
+    let repo = InMemoryRepository::new();
+    let db = repo
+        .create(
+            "tasks",
+            Some(&SchemaChange::first().kind("task", KindSchema::new())),
+        )
+        .unwrap()
+        .with_author(Author::new("Ada").email("ada@example.com"));
+    let items = db.items();
+    let id = items.create(&Kind::new("task"), &Change::new()).unwrap();
+    items.delete(&[id], None).unwrap();
+    let mut shown = items.list(&crate::Query::all().with_deleted()).unwrap();
+    let item = shown.next().unwrap().unwrap();
+    assert_eq!(item.to_string(), format!("{id}\ttask (deleted)\t"));
+    let full = format!("{item:#}");
+    assert!(
+        full.starts_with(&format!(
+            "id: {id}\nkind: task\ndeleted: yes\nschema version: "
+        )),
+        "{full}"
+    );
+    assert!(
+        full.contains(" UTC by Ada <ada@example.com>\nlast updated: "),
+        "{full}"
+    );
+    assert!(!full.contains("fields:") && !full.contains("links:") && !full.contains("derived:"));
+    let unversioned = Item::read(id, &loro_item(id)).unwrap();
+    assert!(format!("{unversioned:#}").contains("schema version: none"));
+}
+
+/// A document holding only the item's ID and kind: no schema version, no stamps.
+fn loro_item(id: ItemId) -> loro::LoroDoc {
+    let doc = loro::LoroDoc::new();
+    let meta = doc.get_map(crate::item::ITEM);
+    meta.insert("id", id.to_string()).unwrap();
+    meta.insert("kind", "task").unwrap();
+    doc
+}
+
+#[test]
+fn scalars_and_values_are_their_json() {
+    let cases = [
+        (Scalar::Null, "null"),
+        (Scalar::Bool(false), "false"),
+        (Scalar::Int(-3), "-3"),
+        (Scalar::Float(3.0), "3.0"),
+        (Scalar::Float(f64::NAN), "null"),
+        (Scalar::String("a\"b".into()), r#""a\"b""#),
+        (Scalar::List(vec![Scalar::Int(1), Scalar::Null]), "[1,null]"),
+        (
+            Scalar::Map(BTreeMap::from([("k".to_owned(), Scalar::Bool(true))])),
+            r#"{"k":true}"#,
+        ),
+    ];
+    for (scalar, want) in cases {
+        assert_eq!(json(&scalar), want, "{scalar:?}");
+    }
+    let values = [
+        (Value::Scalar(Scalar::Int(1)), "1"),
+        (Value::Text("t".into()), r#""t""#),
+        (Value::List(vec![Scalar::from("a")]), r#"["a"]"#),
+        (Value::Counter(2.5), "2.5"),
+        (Value::Counter(f64::INFINITY), "null"),
+    ];
+    for (value, want) in values {
+        assert_eq!(json(&value), want, "{value:?}");
+    }
+}
+
+#[test]
+fn an_edge_is_its_link_relation_and_both_ends() {
+    let (link, from, to) = (LinkId::generate(), ItemId::generate(), ItemId::generate());
+    let edge = Edge {
+        link,
+        rel: "blocks\n".to_owned(),
+        from,
+        to,
+    };
+    assert_eq!(edge.to_string(), format!("{link}\tblocks\\n\t{from}\t{to}"));
+    assert_eq!(
+        json(&edge),
+        format!(r#"{{"link":"{link}","rel":"blocks\n","from":"{from}","to":"{to}"}}"#)
+    );
+}
+
+fn commit(changed: Option<Vec<String>>, message: Option<&str>, author: Option<Author>) -> Commit {
+    Commit {
+        id: CommitId {
+            peer: 7,
+            counter: 3,
+        },
+        peer: 7,
+        lamport: 1,
+        time: author.as_ref().map(|_| NOON),
+        author,
+        message: message.map(str::to_owned),
+        operations: 1,
+        changed,
+    }
+}
+
+#[test]
+fn a_history_is_its_count_or_in_full_a_line_per_commit() {
+    let ada = Some(Author::new("Ada"));
+    let cases = [
+        (
+            commit(
+                Some(vec!["title".into(), "status".into()]),
+                Some("finish\nit"),
+                ada.clone(),
+            ),
+            "7:3\t2026-12-18 12:00:00 UTC\tAda\ttitle, status\tfinish",
+        ),
+        (commit(Some(vec![]), None, None), "7:3\t-\t-\t-\t"),
+        (
+            commit(None, Some("\u{1b}x"), None),
+            "7:3\t-\t-\t?\t\\u{1b}x",
+        ),
+    ];
+    for (commit, want) in &cases {
+        assert_eq!(commit.to_string(), *want);
+    }
+    let one = History {
+        commits: vec![cases[0].0.clone()],
+        trimmed: false,
+    };
+    assert_eq!(one.to_string(), "1 commit");
+    assert_eq!(format!("{one:#}"), cases[0].1);
+    let trimmed = History {
+        commits: cases.iter().map(|(commit, _)| commit.clone()).collect(),
+        trimmed: true,
+    };
+    assert_eq!(trimmed.to_string(), "3 commits, trimmed");
+    assert_eq!(
+        format!("{trimmed:#}"),
+        format!(
+            "(trimmed: the changes before these are merged into its state)\n{}\n{}\n{}",
+            cases[0].1, cases[1].1, cases[2].1
+        )
+    );
+    let empty = History {
+        commits: vec![],
+        trimmed: false,
+    };
+    assert_eq!(format!("{empty:#}"), "");
+    assert!(json(&one).starts_with(r#"{"commits":[{"id":"7:3","peer":7,"#));
+}
+
+#[test]
+fn a_schema_version_says_where_it_comes_from_and_a_description_is_a_schema_file() {
+    let (first, second) = (VersionId::of(b"1"), VersionId::of(b"2"));
+    let root = SchemaVersion {
+        id: first.clone(),
+        parent: None,
+        lens: None,
+        head: false,
+    };
+    let head = SchemaVersion {
+        id: second.clone(),
+        parent: Some(first.clone()),
+        lens: None,
+        head: true,
+    };
+    assert_eq!(root.to_string(), format!("{first}\tfirst"));
+    assert_eq!(head.to_string(), format!("{second}\tfrom {first}\thead"));
+
+    let repo = InMemoryRepository::new();
+    let empty = repo.create("empty", None).unwrap();
+    assert_eq!(empty.schema().show(None).unwrap().to_string(), "none\t");
+    let schema = SchemaChange::first()
+        .kind("task", KindSchema::new().field("title", FieldType::Scalar))
+        .kind("note", KindSchema::new());
+    let db = repo.create("tasks", Some(&schema)).unwrap();
+    let description = db.schema().show(None).unwrap();
+    let version = description.version.clone().unwrap();
+    assert_eq!(description.to_string(), format!("{version}\tnote, task"));
+    let file = format!("{description:#}");
+    assert_eq!(
+        SchemaChange::from_json(&file).unwrap(),
+        description.first_schema()
+    );
+    assert!(file.contains("\n  \"kinds\": {"), "{file}");
+}
+
+#[test]
+fn events_and_their_counts_are_a_line_each() {
+    let event = Event::new(NOON, "finished")
+        .actor("ada")
+        .group("S1")
+        .subject("Sign-in\tpage");
+    assert_eq!(
+        event.to_string(),
+        "2026-12-18 12:00:00 UTC\tfinished\tada\tS1\tSign-in\\tpage"
+    );
+    assert_eq!(
+        Event::new(NOON, "started").to_string(),
+        "2026-12-18 12:00:00 UTC\tstarted\t-\t-\t"
+    );
+    assert_eq!(
+        json(&event),
+        r#"{"time":1797595200000,"kind":"finished","actor":"ada","subject":"Sign-in\tpage","group":"S1"}"#
+    );
+    let count = |group: &str| EventCount {
+        bucket: NOON,
+        group: group.to_owned(),
+        count: 4,
+    };
+    assert_eq!(count("").to_string(), "2026-12-18 12:00:00 UTC\t4");
+    assert_eq!(count("S1").to_string(), "2026-12-18 12:00:00 UTC\tS1\t4");
+    assert_eq!(
+        json(&count("S1")),
+        r#"{"bucket":1797595200000,"group":"S1","count":4}"#
+    );
+}
+
+#[test]
+fn a_sync_in_the_log_is_its_id_time_author_items_and_message() {
+    let id = ItemId::generate();
+    let synced = DataCommit {
+        id: "abc123".to_owned(),
+        time: NOON,
+        author: Some(Author::new("Ada").email("ada@example.com")),
+        message: "sync\nmore".to_owned(),
+        items: vec![id],
+    };
+    assert_eq!(
+        synced.to_string(),
+        "abc123\t2026-12-18 12:00:00 UTC\tAda <ada@example.com>\t1 item\tsync"
+    );
+    let anonymous = DataCommit {
+        author: None,
+        message: "\u{1b}]0;title".to_owned(),
+        items: vec![],
+        ..synced.clone()
+    };
+    assert_eq!(
+        anonymous.to_string(),
+        "abc123\t2026-12-18 12:00:00 UTC\tunknown\t0 items\t\\u{1b}]0;title"
+    );
+    assert!(json(&synced).contains(r#""author":{"name":"Ada","email":"ada@example.com"}"#));
+}
+
+#[test]
+fn each_update_is_its_cursor_what_it_is_and_what_it_says() {
+    let cursor = Cursor {
+        replica: ReplicaId::generate(),
+        seq: 4,
+    };
+    let (item, ..) = rich_item();
+    let id = item.id();
+    let clash = ConcurrentWrite {
+        item: id,
+        field: "title".to_owned(),
+        ours: Some(Scalar::from("a")),
+        theirs: None,
+        kept: Some(Scalar::from("a")),
+        our_commit: Some(CommitId {
+            peer: 1,
+            counter: 2,
+        }),
+        their_commit: Some(CommitId {
+            peer: 3,
+            counter: 4,
+        }),
+    };
+    let unknown = ConcurrentWrite {
+        our_commit: None,
+        their_commit: None,
+        ..clash.clone()
+    };
+    assert_eq!(
+        unknown.to_string(),
+        format!("{id}\ttitle\tkept \"a\"\tours \"a\"\ttheirs unset")
+    );
+    let cases = [
+        (Update::Reset { cursor }, "reset".to_owned()),
+        (
+            Update::Item {
+                cursor,
+                item: item.clone(),
+                sources: vec![],
+            },
+            format!("item\t{item}"),
+        ),
+        (
+            Update::Item {
+                cursor,
+                item: item.clone(),
+                sources: vec![ChangeSource::Pull, ChangeSource::Write],
+            },
+            format!("pull,write\t{item}"),
+        ),
+        (Update::Removed { cursor, id }, format!("removed\t{id}")),
+        (
+            Update::Clash {
+                cursor,
+                clash: clash.clone(),
+            },
+            format!("clash\t{id}\ttitle\tkept \"a\"\tours \"a\" (1:2)\ttheirs unset (3:4)"),
+        ),
+        (
+            Update::Refused {
+                cursor,
+                refused: RefusedItem {
+                    item: id,
+                    reason: Refusal::TooFarBehind,
+                },
+            },
+            format!("refused\t{id}\tone side's history was trimmed past the other's changes"),
+        ),
+        (
+            Update::SyncFailed {
+                cursor,
+                failure: SyncFailure {
+                    time: NOON,
+                    message: "offline\nmore".to_owned(),
+                },
+            },
+            "sync failed\t2026-12-18 12:00:00 UTC\toffline".to_owned(),
+        ),
+    ];
+    for (update, want) in cases {
+        assert_eq!(update.to_string(), format!("{cursor}\t{want}"));
+    }
+    assert_eq!(
+        json(&Update::Removed { cursor, id }),
+        format!(r#"{{"update":"removed","cursor":"{cursor}","id":"{id}"}}"#)
+    );
+    assert!(json(&Update::Clash { cursor, clash }).contains(r#""our_commit":"1:2""#));
+}
+
+#[test]
+fn times_are_utc_to_the_second_and_durations_in_their_largest_whole_unit() {
+    let times = [
+        (0, "1970-01-01 00:00:00 UTC"),
+        (-1, "1969-12-31 23:59:59 UTC"),
+        (951_782_400_000, "2000-02-29 00:00:00 UTC"),
+        (NOON + 999, "2026-12-18 12:00:00 UTC"),
+    ];
+    for (millis, want) in times {
+        assert_eq!(utc(millis), want);
+    }
+    assert_eq!(civil_from_days(-719_468), (0, 3, 1));
+    let durations = [
+        (Duration::ZERO, "0ms"),
+        (Duration::from_millis(1500), "1500ms"),
+        (Duration::from_secs(5), "5s"),
+        (Duration::from_secs(90), "90s"),
+        (Duration::from_mins(15), "15m"),
+        (Duration::from_hours(2), "2h"),
+        (Duration::from_hours(48), "2d"),
+    ];
+    for (given, want) in durations {
+        assert_eq!(duration(given), want);
+    }
+    assert_eq!(escaped("plain ✓"), "plain ✓");
+    assert_eq!(escaped("a\tb\u{9b}c\u{7f}"), "a\\tb\\u{9b}c\\u{7f}");
+}

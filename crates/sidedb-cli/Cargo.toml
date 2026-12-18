@@ -3,7 +3,7 @@ name = "sidedb-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "The sidedb command: the databases in a clone's git refs, listed and exported as JSON, without writing"
+description = "The sidedb command: a git clone's sidedb databases, their items, schema and events, synced with every replica"
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
@@ -17,8 +17,11 @@ path = "src/main.rs"
 [dependencies]
 # Errors in applications (docs/guides/rust.md, Errors)
 anyhow = "1"
-# Argument parsing for CLIs (docs/guides/rust.md, Crates and modules): derive only, the default features otherwise
+# The parser the library's `cli` module derives (Cli::parse); derive only, the default features otherwise
 clap = { version = "4.6", features = ["derive"] }
+# Printing --json
+serde = "1"
+serde_json = "1"
 sidedb = { version = "0.1.0", path = "../.." }
 
 [lints]

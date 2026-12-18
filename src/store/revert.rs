@@ -19,7 +19,7 @@ const LIST_DIFF_CELLS: usize = 1 << 20;
 
 /// What [`Store::revert_to`](crate::Store::revert_to) or [`Store::revert_item`](crate::Store::revert_item) did, each list
 /// in ID order.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct RevertReport {
     /// Items written back to what they were, one commit each.

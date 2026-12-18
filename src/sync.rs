@@ -261,7 +261,7 @@ impl Default for SyncLimits {
 }
 
 /// What one sync did.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize)]
 pub struct SyncReport {
     /// Items whose changes from the transport were merged.
     pub pulled: Vec<ItemId>,
@@ -283,7 +283,7 @@ pub struct SyncReport {
 /// A field both replicas wrote concurrently that no rule settled (ADR-006), with each side's value, the commit that
 /// wrote it, and the value the merge kept; `None` is a field unset. The item, the field and the two commits name the
 /// clash on every replica: two replicas that each find it report the same ones, the sides swapped.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ConcurrentWrite {
     pub item: ItemId,
     pub field: String,
@@ -297,7 +297,7 @@ pub struct ConcurrentWrite {
 }
 
 /// An item a sync didn't import.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RefusedItem {
     pub item: ItemId,
     pub reason: Refusal,
@@ -316,6 +316,13 @@ pub enum Refusal {
     /// from the transport's record or never recorded, made changes before the trim. Neither copy is changed and
     /// nothing is lost: this store keeps its own, and doesn't push it over the transport's.
     TooFarBehind,
+}
+
+/// As its text: why, in words.
+impl serde::Serialize for Refusal {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
 }
 
 impl fmt::Display for Refusal {

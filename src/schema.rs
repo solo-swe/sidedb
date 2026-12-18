@@ -22,7 +22,8 @@ use crate::expression::{self, Expression, KindRules};
 use crate::{Error, Item, ItemId, Result, Scalar, Value};
 
 /// The application's name for what an item is (atm: `task`, `review`): set when the item is created, never changed.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
 pub struct Kind(String);
 
 impl Kind {

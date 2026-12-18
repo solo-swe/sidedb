@@ -57,7 +57,8 @@ impl ChangesQuery {
 
 /// One thing a database's changes feed says, at the cursor a feed resumes after ([`ChangesQuery::since`]). Updates that
 /// came together share their cursor: an application keeps it once it handled the last of them.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(tag = "update", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Update {
     /// Forget what was read: every item follows, as [`Update::Item`]. First without a cursor, and when the cursor was one

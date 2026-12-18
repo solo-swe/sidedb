@@ -1,4 +1,4 @@
-# The library at the root; the command-line tool in its own crate, so the library's users never build clap
+# The library at the root, its `cli` module the command's arguments (ADR-006); the command itself in its own crate
 [workspace]
 members = ["crates/sidedb-cli"]
 default-members = [".", "crates/sidedb-cli"]
@@ -32,6 +32,8 @@ include = ["src/**", "README.md", "LICENSE", "Cargo.toml"]
 
 [dependencies]
 cel = { version = "=0.16.1", default-features = false }
+# The command's arguments, in the library's `cli` module (ADR-006): derive only, the default features otherwise
+clap = { version = "4.6", features = ["derive"] }
 # Pinned at an exact version: Loro states no compatibility promise for its encoding across 1.x (design §4.3)
 loro = "=1.21.1"
 # Bundled SQLite, built with FTS5 (design §2.4)
@@ -53,9 +55,8 @@ opt-level = 3
 workspace = true
 
 [dev-dependencies]
-# The task manager examples (examples/tasks, examples/tasks_web): errors and arguments, as an application's
+# The task manager examples (examples/tasks, examples/tasks_web): errors, as an application's (clap is a dependency)
 anyhow = "1"
-clap = { version = "4.6", features = ["derive"] }
 # The benchmarks in benches/ (the Rust guide); no plots or HTML reports
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 # The merge's property tests (AGENTS.md); no forking or timeouts, so fewer crates

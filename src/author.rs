@@ -26,7 +26,7 @@ pub(crate) const UPDATED: &str = "updated";
 /// Who wrote a change: the name and the email of the person, as the writer's git configuration (`user.name`,
 /// `user.email`) or its application gave them. It is the writer's claim: anyone who can push to a database can write
 /// any name.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 #[non_exhaustive]
 pub struct Author {
     pub name: String,

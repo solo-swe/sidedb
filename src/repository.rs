@@ -404,20 +404,22 @@ impl SyncOptions {
 }
 
 /// A database's syncing: how its repository syncs it, and how syncing has gone, as its file records it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct DatabaseStatus {
     pub name: String,
     pub schedule: SyncSchedule,
     /// Its `next_due` is set when the schedule is [`SyncSchedule::WhenDue`].
+    #[serde(flatten)]
     pub status: SyncStatus,
 }
 
 /// A database as one replica holds it ([`Database::show`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct DatabaseInfo {
     /// Its name, items and deletion, as [`Repository::databases`] lists it.
+    #[serde(flatten)]
     pub summary: DatabaseSummary,
     /// The replica this copy writes as.
     pub replica: ReplicaId,
@@ -431,7 +433,7 @@ pub struct DatabaseInfo {
 }
 
 /// How many events one bucket holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct EventCount {
     /// The bucket's start, a multiple of the width, in milliseconds since the Unix epoch.

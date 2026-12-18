@@ -71,6 +71,13 @@ macro_rules! uuid_id {
                 Uuid::parse_str(s).map(Self)
             }
         }
+
+        /// As its text, hyphenated.
+        impl serde::Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_str(self)
+            }
+        }
     };
 }
 
@@ -105,9 +112,30 @@ pub struct Item {
     version: Option<VersionId>,
     created: Option<Stamp>,
     updated: Option<Stamp>,
+    /// What the schema's expressions derive for it, from the index (ADR-005): never in its document.
+    derived: BTreeMap<String, Scalar>,
 }
 
 impl Item {
+    /// Its derived fields (ADR-005), as the schema's expressions last gave them, by name: a field an expression gave no
+    /// value for is left out. Read from the database's index, so they are what every read of the item sees.
+    pub fn derived_fields(&self) -> impl Iterator<Item = (&str, &Scalar)> {
+        self.derived
+            .iter()
+            .map(|(name, value)| (name.as_str(), value))
+    }
+
+    #[must_use]
+    pub fn derived_field(&self, name: &str) -> Option<&Scalar> {
+        self.derived.get(name)
+    }
+
+    /// The item with `derived` as its derived fields.
+    pub(crate) fn with_derived(mut self, derived: BTreeMap<String, Scalar>) -> Self {
+        self.derived = derived;
+        self
+    }
+
     /// Who wrote the change that created it, as its writer claimed (SDB-39); `None` when the writer recorded no
     /// author, or wrote before sidedb recorded one.
     #[must_use]
@@ -259,6 +287,7 @@ impl Item {
             version,
             created,
             updated,
+            derived: BTreeMap::new(),
         })
     }
 }

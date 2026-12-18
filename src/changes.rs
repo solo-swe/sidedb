@@ -35,6 +35,13 @@ impl fmt::Display for Cursor {
 #[error("not a cursor: expected the text a Changes::cursor wrote")]
 pub struct MalformedCursor;
 
+/// As its text.
+impl serde::Serialize for Cursor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 impl FromStr for Cursor {
     type Err = MalformedCursor;
 
@@ -89,7 +96,8 @@ pub struct ItemChange {
 }
 
 /// Where a change came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum ChangeSource {
     /// A write through a store on this file: [`Store::put`](crate::Store::put), a revert.
@@ -122,7 +130,7 @@ impl ChangeSource {
 }
 
 /// How syncing goes, as of a call: for a status line ("synced 2 min ago", "offline, retrying at 10:15").
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize)]
 #[non_exhaustive]
 pub struct SyncStatus {
     /// When the last sync succeeded, in milliseconds since the epoch.
@@ -139,7 +147,7 @@ pub struct SyncStatus {
 }
 
 /// A sync that failed: when, and what the transport said (offline, a rejected push, a remote refusing).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct SyncFailure {
     /// In milliseconds since the epoch.
@@ -168,6 +176,18 @@ impl Default for SyncPolicy {
             after_write: Duration::from_secs(5),
             backoff_cap: Duration::from_mins(15),
         }
+    }
+}
+
+/// Its durations in milliseconds: `every_ms`, `after_write_ms`, `backoff_cap_ms`.
+impl serde::Serialize for SyncPolicy {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut policy = serializer.serialize_struct("SyncPolicy", 3)?;
+        policy.serialize_field("every_ms", &millis(self.every))?;
+        policy.serialize_field("after_write_ms", &millis(self.after_write))?;
+        policy.serialize_field("backoff_cap_ms", &millis(self.backoff_cap))?;
+        policy.end()
     }
 }
 

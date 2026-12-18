@@ -6,7 +6,8 @@ use std::time::Duration;
 use crate::{Author, SyncPolicy};
 
 /// Whether a database syncs on its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SyncMode {
     /// When a sync is due by its policy, inside its methods: what a database does unless told otherwise.
     #[default]
@@ -17,7 +18,8 @@ pub enum SyncMode {
 
 /// How much of its author a database's writes record. An author syncs to every replica and is never purged
 /// (design §3.6): a person who would rather not share an email records the name alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AuthorMode {
     /// The name and the email.
     #[default]

@@ -24,7 +24,7 @@ pub(crate) struct DerivedData {
 
 /// A fact a timeline or a statistic is built from (atm: a task started). Its time is the application's, read from the
 /// item (a status's time), never the clock's when it's derived: milliseconds since the Unix epoch by convention.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Event {
     pub time: i64,
     pub kind: String,

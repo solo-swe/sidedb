@@ -107,6 +107,60 @@ fn items_are_written_read_listed_searched_and_linked() {
 }
 
 #[test]
+fn every_read_gives_an_item_its_derived_fields_from_the_index() {
+    let repo = InMemoryRepository::new();
+    let schema = SchemaChange::first().kind(
+        "task",
+        KindSchema::new()
+            .field("title", FieldType::Scalar)
+            .search("title")
+            .derived(
+                "loud",
+                "has(item.fields.title) ? item.fields.title + '!' : null",
+            ),
+    );
+    let db = repo.create("tasks", Some(&schema)).unwrap();
+    let items = db.items();
+    let id = items.create(&task(), &titled("Sign-in")).unwrap();
+    let bare = items.create(&task(), &Change::new()).unwrap();
+    let loud = |item: crate::Result<Item>| item.unwrap().derived_field("loud").cloned();
+    let want = Some(Scalar::from("Sign-in!"));
+
+    assert_eq!(
+        items.show(&[id]).unwrap().map(loud).collect::<Vec<_>>(),
+        std::slice::from_ref(&want)
+    );
+    assert_eq!(
+        items
+            .list(&Query::all())
+            .unwrap()
+            .map(loud)
+            .collect::<Vec<_>>(),
+        [want.clone(), None]
+    );
+    assert_eq!(
+        items.search("sign").unwrap().map(loud).collect::<Vec<_>>(),
+        std::slice::from_ref(&want)
+    );
+    let feed = db.changes(&crate::api::ChangesQuery::new()).unwrap();
+    let from_feed: Vec<_> = feed
+        .filter_map(|update| match update.unwrap() {
+            crate::api::Update::Item { item, .. } => Some(item.derived_field("loud").cloned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(from_feed, [want.clone(), None]);
+    let shown = items.show(&[id]).unwrap().next().unwrap().unwrap();
+    assert_eq!(
+        shown.derived_fields().collect::<Vec<_>>(),
+        [("loud", &Scalar::from("Sign-in!"))]
+    );
+    // An expression giving null leaves the field out
+    let bare = items.show(&[bare]).unwrap().next().unwrap().unwrap();
+    assert_eq!(bare.derived_fields().count(), 0);
+}
+
+#[test]
 fn an_item_the_database_lacks_is_refused_where_it_is_named() {
     let repo = InMemoryRepository::new();
     let db = repo.create("tasks", Some(&schema())).unwrap();
@@ -748,7 +802,7 @@ fn a_database_shows_its_items_replica_schema_settings_and_syncing() {
 #[test]
 fn settings_change_what_they_name_and_stay_with_this_replica() {
     let ours = InMemoryRepository::new();
-    let db = ours.create("tasks", Some(&schema())).unwrap();
+    let db = ours.create("tasks", None).unwrap();
     let policy = SyncPolicy::default()
         .every(Duration::from_secs(300))
         .after_write(Duration::from_secs(2))
@@ -763,9 +817,12 @@ fn settings_change_what_they_name_and_stay_with_this_replica() {
         )
         .unwrap();
     assert_eq!((info.sync, info.policy), (SyncMode::Manual, policy));
+    // Set before any sync: a database never synced, due at once, isn't synced by being set to manual
+    assert_eq!(info.status.status.last_success, None);
     // A manual database syncs only when asked: nothing is due, and nothing it wrote is pushed when it is dropped
     assert_eq!(info.status.schedule, SyncSchedule::WhenAsked);
     assert_eq!(info.status.status.next_due, None);
+    db.schema().update(&schema()).unwrap();
     let id = db.items().create(&task(), &titled("A")).unwrap();
     drop(db);
     let theirs = ours.replica();

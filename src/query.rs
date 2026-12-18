@@ -165,7 +165,7 @@ pub enum Direction {
 }
 
 /// A link as the index has it: from the item that holds it to its target.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Edge {
     pub link: LinkId,
     pub rel: String,

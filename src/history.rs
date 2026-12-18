@@ -14,7 +14,7 @@ use crate::author::Stamp;
 use crate::item::{COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, TEXT_PREFIX};
 
 /// The commits of an item's document, oldest first: by Lamport time, then peer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct History {
     pub commits: Vec<Commit>,
@@ -25,7 +25,7 @@ pub struct History {
 /// One commit: a write a replica made, as [`Store::put`](crate::Store::put) wrote it.
 ///
 /// Loro may fold a peer's consecutive commits without a message into one, so a commit can hold several writes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct Commit {
     /// Names it for [`Store::revert_item`](crate::Store::revert_item).
@@ -69,6 +69,13 @@ impl CommitId {
 impl fmt::Display for CommitId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.peer, self.counter)
+    }
+}
+
+/// As its text, `<peer>:<counter>`.
+impl serde::Serialize for CommitId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
     }
 }
 

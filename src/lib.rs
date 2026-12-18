@@ -195,6 +195,7 @@
 mod author;
 mod change;
 mod changes;
+pub mod cli;
 mod clock;
 mod derive;
 mod encoding;
@@ -203,6 +204,7 @@ mod export;
 mod expression;
 mod history;
 mod item;
+mod output;
 mod query;
 mod repository;
 mod schema;

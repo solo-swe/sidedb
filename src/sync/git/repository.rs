@@ -72,7 +72,7 @@ impl GitDatabase {
 
 /// One commit of a database's ref (design §4.5): one push. Everything in it is the remote's, unchecked: shown, never
 /// acted on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct DataCommit {
     pub id: String,
