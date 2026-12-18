@@ -4127,14 +4127,14 @@
       "description": "A page for developers who know MySQL, RDS or DynamoDB (`docs/guides/consistency.md`, linked from the README): what sidedb promises and what it can't.\n\n- **Merges always converge:** every replica ends the same, whatever order changes arrive in (with an example per field type: a scalar, a text, a list, a link, a counter).\n- **Transactions are local:** a write is atomic on the device; nothing is atomic across devices.\n- **No uniqueness across devices:** two offline devices can both create `username = ada`; how an application deals with it (ids sidedb makes, a check after sync, a merge rule).\n- **Counters:** what one adds when replicas count the same change (see the inbox item SDB-IN-7 if it lands here), and aggregates as the alternative (SDB-50).\n- **Reads are local and eventually consistent,** in DynamoDB's terms; what a sync does and when.\n- A table: MySQL / DynamoDB concept against sidedb's.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [],
       "files": [
         "docs/guides/consistency.md",
         "README.md"
       ],
       "created_at": "2026-12-17T20:33:40Z",
-      "updated_at": "2026-12-18T08:21:50Z",
+      "updated_at": "2026-12-18T08:24:08Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 55,
@@ -4150,7 +4150,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "7c67ae3362a5520b2957eb5eec1e116c3491bc36",
+      "code_reviews": [
+        {
+          "id": "01a28840-5838-71a0-a16b-1571dc83337b",
+          "ref": "CR-45"
+        }
+      ],
+      "review_requested_at": "2026-12-18T08:24:08Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-18T08:24:08Z",
+          "kind": "review",
+          "text": "CR-45: Guide: what you get from a local-first database",
+          "by": "claude:dfa9ff76"
+        }
+      ]
     },
     {
       "id": "01a28697-91d2-73ee-b4b3-ca4224e11967",

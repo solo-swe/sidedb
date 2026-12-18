@@ -50,6 +50,24 @@ An application that keeps its data next to a repository (tasks, reviews, notes) 
   over it). One item goes back to any of its own revisions, write by write, with `Items::revert`. Undoing one change
   while keeping the later ones is the application's to build (ADR-007).
 
+## What it promises, and what it can't
+
+Every machine reads and writes its own copy, offline, and syncs when it can. Two machines' changes always merge, and
+every copy that has seen the same changes holds the same data, whatever order they came in. That costs what a central
+database gives you:
+- **Transactions are local.** A write is atomic on its machine; nothing is atomic across machines, and there are no
+  locks.
+- **Fields merge one by one.** A scalar both sides wrote keeps one value, which the schema's rule or a person settles;
+  text, lists, links and counters merge. A rule spanning two fields can break after a merge.
+- **Nothing is unique across machines.** Two offline machines can both create `username = ada`.
+- **A counter adds every machine's increments.** Use it for facts each machine adds on its own; derive counts of
+  items' state instead.
+- **Reads are eventually consistent.** You see your own writes at once, and another machine's after both have synced,
+  about a minute by default.
+
+[What you get from a local-first database](docs/guides/consistency.md) has each of these in full, how to design for
+them, and a table of MySQL and DynamoDB concepts beside sidedb's.
+
 ## Use
 
 ```toml
