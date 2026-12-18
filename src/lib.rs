@@ -204,10 +204,19 @@ mod expression;
 mod history;
 mod item;
 mod query;
+mod repository;
 mod schema;
 mod store;
 mod sync;
 mod value;
+
+/// The repositories, databases and their handles (ADR-006): the API the `sidedb` command mirrors.
+pub mod api {
+    pub use crate::repository::{
+        Database, DatabaseStatus, EventCount, Events, GitRepository, InMemoryRepository, Items,
+        LoroSqliteDatabase, Repository, RepositoryOptions, Schema, SyncOptions,
+    };
+}
 
 pub use author::Author;
 pub use change::Change;

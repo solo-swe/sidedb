@@ -1,0 +1,184 @@
+//! [`GitRepository`]: a git clone's databases, kept in its git folder and synced over its remotes (ADR-002).
+
+use std::path::PathBuf;
+
+use super::database::Origin;
+use super::{Database, DatabaseStatus, LoroSqliteDatabase, Repository, Schema, SyncOptions};
+use crate::schema::Schema as KindsAtVersion;
+use crate::store::{Store, summaries_in};
+use crate::sync::git::{
+    GitConfig, GitHandle, database_author, shared_databases, store_folder, stores_folder,
+};
+use crate::{Author, DatabaseSummary, Error, Result, SchemaChange, SyncReport};
+
+/// The file in the clone's folder of stores that names its default database: the clone's own, never committed or
+/// synced, and no git config key (ADR-006).
+const DEFAULT_FILE: &str = "default";
+
+/// A git clone's databases (ADR-002): each kept in the clone's git folder, never committed and shared by its
+/// worktrees, and synced through a ref of its own on the clone's `origin` (`sidedb.<name>.remote` names another). The
+/// place and what it holds are sidedb's own.
+#[derive(Debug)]
+pub struct GitRepository {
+    git: GitHandle,
+    /// The author the options gave, over the clone's git user.
+    author: Option<Author>,
+}
+
+impl GitRepository {
+    /// [`GitRepository::open`] (in the git transport's one edge with the system), running `git`.
+    pub(crate) fn with_git(git: GitHandle, author: Option<Author>) -> Result<Self> {
+        let repository = Self { git, author };
+        // A folder that isn't in a clone is refused here, not at the first database
+        repository.stores()?;
+        Ok(repository)
+    }
+
+    fn stores(&self) -> Result<PathBuf> {
+        Ok(stores_folder(&*self.git)?)
+    }
+
+    /// The database `name`'s folder, and whether it is kept there.
+    fn folder(&self, name: &str) -> Result<(PathBuf, bool)> {
+        let folder = store_folder(&*self.git, name)?;
+        let kept = crate::store::database_in(&folder).is_file();
+        Ok((folder, kept))
+    }
+
+    /// Opens the database `name` kept in `folder`, creating it there when it isn't.
+    fn open_at(&self, folder: &std::path::Path, name: &str) -> Result<LoroSqliteDatabase> {
+        let store = Store::open_named(folder, name, KindsAtVersion::stored())?;
+        let author = match &self.author {
+            Some(author) => Some(author.clone()),
+            None => database_author(&GitConfig::read(&*self.git)?, name),
+        };
+        let store = match author {
+            Some(author) => store.with_author(author),
+            None => store,
+        };
+        Ok(LoroSqliteDatabase::new(
+            name,
+            store,
+            Origin::Git(self.git.clone()),
+        ))
+    }
+
+    /// Its databases by name, deleted ones too.
+    fn kept_names(&self) -> Result<Vec<String>> {
+        Ok(summaries_in(&self.stores()?)?
+            .into_iter()
+            .map(|summary| summary.name)
+            .collect())
+    }
+}
+
+impl Repository for GitRepository {
+    type Database = LoroSqliteDatabase;
+
+    fn databases(
+        &self,
+        include_deleted: bool,
+    ) -> Result<impl Iterator<Item = Result<DatabaseSummary>>> {
+        let kept = summaries_in(&self.stores()?)?;
+        let names: Vec<String> = kept.iter().map(|summary| summary.name.clone()).collect();
+        let mut found: Vec<Result<DatabaseSummary>> = kept
+            .into_iter()
+            .filter(|summary| include_deleted || !summary.deleted)
+            .map(Ok)
+            .collect();
+        // Asking the remote may fail (offline): the databases kept here are listed all the same
+        match shared_databases(&*self.git) {
+            Ok(shared) => found.extend(
+                shared
+                    .into_iter()
+                    .filter(|name| !names.contains(name))
+                    .map(|name| Ok(DatabaseSummary::shared(name))),
+            ),
+            Err(e) => found.push(Err(e.into())),
+        }
+        Ok(found.into_iter())
+    }
+
+    fn database(&self, name: Option<&str>) -> Result<LoroSqliteDatabase> {
+        let name = match name {
+            Some(name) => name.to_owned(),
+            None => self.show_default()?.ok_or(Error::NoDefaultDatabase)?,
+        };
+        let (folder, kept) = self.folder(&name)?;
+        if !kept && !shared_databases(&*self.git)?.contains(&name) {
+            return Err(Error::DatabaseNotFound(name));
+        }
+        self.open_at(&folder, &name)
+    }
+
+    fn set_default(&self, name: &str) -> Result<()> {
+        if !self.folder(name)?.1 {
+            return Err(Error::DatabaseNotFound(name.to_owned()));
+        }
+        let stores = self.stores()?;
+        std::fs::create_dir_all(&stores)?;
+        std::fs::write(stores.join(DEFAULT_FILE), name)?;
+        Ok(())
+    }
+
+    fn show_default(&self) -> Result<Option<String>> {
+        match std::fs::read_to_string(self.stores()?.join(DEFAULT_FILE)) {
+            Ok(name) => Ok(Some(name).filter(|name| !name.is_empty())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn clear_default(&self) -> Result<()> {
+        match std::fs::remove_file(self.stores()?.join(DEFAULT_FILE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn create(&self, name: &str, schema: Option<&SchemaChange>) -> Result<LoroSqliteDatabase> {
+        let (folder, kept) = self.folder(name)?;
+        if kept {
+            return Err(Error::DatabaseExists(name.to_owned()));
+        }
+        let database = self.open_at(&folder, name)?;
+        let refused = schema.and_then(|change| database.schema().update(change).err());
+        if let Some(refused) = refused {
+            // Nothing is created then: the folder made for it goes, once its file is closed
+            drop(database);
+            std::fs::remove_dir_all(&folder)?;
+            return Err(refused);
+        }
+        Ok(database)
+    }
+
+    fn sync(
+        &self,
+        options: &SyncOptions,
+    ) -> Result<impl Iterator<Item = (String, Result<SyncReport>)>> {
+        let mut names = self.kept_names()?;
+        names.extend(shared_databases(&*self.git)?);
+        names.sort();
+        names.dedup();
+        let options = options.clone();
+        Ok(names.into_iter().map(move |name| {
+            let report = self
+                .folder(&name)
+                .and_then(|(folder, _)| self.open_at(&folder, &name))
+                .and_then(|db| db.sync(&options));
+            (name, report)
+        }))
+    }
+
+    fn status(&self) -> Result<impl Iterator<Item = Result<DatabaseStatus>>> {
+        let names = self.kept_names()?;
+        Ok(names.into_iter().map(move |name| {
+            self.folder(&name)
+                .and_then(|(folder, _)| self.open_at(&folder, &name))
+                .and_then(|db| db.status())
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests;

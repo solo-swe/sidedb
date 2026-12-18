@@ -1119,6 +1119,24 @@ fn a_commit_is_authored_by_the_clones_git_user_as_its_database_says() {
 }
 
 #[test]
+fn a_commit_is_authored_by_the_author_its_database_gave_without_reading_the_configuration() {
+    let dir = GitDir::new();
+    let (t, git) = listed(&dir, &[], None);
+    let mut t = t.authored_by(Author::new("Bob").email("bob@example.com"));
+    t.database = Some("tasks".into());
+    let doc = document(1, 1);
+    t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
+        .unwrap();
+    git.expect(&FAST_IMPORT, Answer::Imports(commit_static(C2)));
+    git.expect(&["update-ref", "-d", ANY, C2], prints(""));
+    expect_push(&git, C2, prints(""));
+    git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+    t.finish(&record(ReplicaId::generate(), true)).unwrap();
+    git.assert_done();
+    assert_eq!(imported(&git).commit[2], "author Bob <bob@example.com> now");
+}
+
+#[test]
 fn an_identity_leaves_out_what_would_break_its_line() {
     let cases = [
         ("Ada", "ada@example.com", "Ada <ada@example.com>"),

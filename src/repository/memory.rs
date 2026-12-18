@@ -1,0 +1,206 @@
+//! [`InMemoryRepository`]: databases with nothing on disk, and replicas that sync through memory.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rusqlite::Connection;
+
+use super::database::Origin;
+use super::{Database, DatabaseStatus, LoroSqliteDatabase, Repository, Schema, SyncOptions};
+use crate::schema::Schema as KindsAtVersion;
+use crate::store::Store;
+use crate::sync::RemoteHandle;
+use crate::{Author, DatabaseSummary, Error, Result, SchemaChange, SyncReport};
+
+/// Each in-memory database's name among SQLite's shared in-memory databases, unique in the process.
+static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
+
+/// A repository with nothing on disk: no file, no git, no process, no network (ADR-006). The repository unit tests
+/// use, sidedb's and an application's: its databases are the same [`LoroSqliteDatabase`] a [`GitRepository`] gives,
+/// so a test runs the real merge, index and expressions.
+///
+/// [`InMemoryRepository::replica`] makes another repository that syncs with it, as a second clone of one remote
+/// would. Its databases live as long as it does.
+///
+/// [`GitRepository`]: super::GitRepository
+#[derive(Debug, Default)]
+pub struct InMemoryRepository {
+    remote: RemoteHandle,
+    /// Its databases by name: the URI each opens by, and a connection that keeps it in memory while the repository
+    /// lives.
+    databases: RefCell<BTreeMap<String, (String, Connection)>>,
+    default: RefCell<Option<String>>,
+    author: Option<Author>,
+}
+
+impl InMemoryRepository {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Another repository syncing with this one, as another clone of its remote: it holds none of its databases
+    /// until it syncs.
+    #[must_use]
+    pub fn replica(&self) -> Self {
+        Self {
+            remote: self.remote.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// The repository, its databases' writes by `author`.
+    #[must_use]
+    pub fn with_author(mut self, author: Author) -> Self {
+        self.author = Some(author);
+        self
+    }
+
+    /// Opens the database `name`, which it keeps, or makes when it doesn't.
+    fn open(&self, name: &str) -> Result<LoroSqliteDatabase> {
+        let kept = self
+            .databases
+            .borrow()
+            .get(name)
+            .map(|(uri, _)| uri.clone());
+        let uri = if let Some(uri) = kept {
+            uri
+        } else {
+            let uri = format!(
+                "file:sidedb-memory-{}-{}?mode=memory&cache=shared",
+                std::process::id(),
+                NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+            );
+            let keeper = Connection::open(&uri)?;
+            self.databases
+                .borrow_mut()
+                .insert(name.to_owned(), (uri.clone(), keeper));
+            uri
+        };
+        let store = Store::open_named_database(&uri, name, KindsAtVersion::stored())?;
+        let store = match &self.author {
+            Some(author) => store.with_author(author.clone()),
+            None => store,
+        };
+        Ok(LoroSqliteDatabase::new(
+            name,
+            store,
+            Origin::Memory(self.remote.clone()),
+        ))
+    }
+
+    /// Whether its replicas' remote holds the database `name`.
+    fn shared(&self, name: &str) -> bool {
+        self.shared_names().iter().any(|shared| shared == name)
+    }
+
+    fn shared_names(&self) -> Vec<String> {
+        let remote = self
+            .remote
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        remote.names().map(str::to_owned).collect()
+    }
+
+    fn kept(&self, name: &str) -> bool {
+        self.databases.borrow().contains_key(name)
+    }
+}
+
+impl Repository for InMemoryRepository {
+    type Database = LoroSqliteDatabase;
+
+    fn databases(
+        &self,
+        include_deleted: bool,
+    ) -> Result<impl Iterator<Item = Result<DatabaseSummary>>> {
+        let kept: Vec<String> = self.databases.borrow().keys().cloned().collect();
+        let mut found = Vec::new();
+        for name in &kept {
+            let summary = self.open(name)?.store_summary()?;
+            if let Some(summary) = summary.filter(|s| include_deleted || !s.deleted) {
+                found.push(Ok(summary));
+            }
+        }
+        found.extend(
+            self.shared_names()
+                .into_iter()
+                .filter(|name| !kept.contains(name))
+                .map(|name| Ok(DatabaseSummary::shared(name))),
+        );
+        Ok(found.into_iter())
+    }
+
+    fn database(&self, name: Option<&str>) -> Result<LoroSqliteDatabase> {
+        let name = match name {
+            Some(name) => name.to_owned(),
+            None => self
+                .default
+                .borrow()
+                .clone()
+                .ok_or(Error::NoDefaultDatabase)?,
+        };
+        if !self.kept(&name) && !self.shared(&name) {
+            return Err(Error::DatabaseNotFound(name));
+        }
+        self.open(&name)
+    }
+
+    fn set_default(&self, name: &str) -> Result<()> {
+        if !self.kept(name) {
+            return Err(Error::DatabaseNotFound(name.to_owned()));
+        }
+        *self.default.borrow_mut() = Some(name.to_owned());
+        Ok(())
+    }
+
+    fn show_default(&self) -> Result<Option<String>> {
+        Ok(self.default.borrow().clone())
+    }
+
+    fn clear_default(&self) -> Result<()> {
+        *self.default.borrow_mut() = None;
+        Ok(())
+    }
+
+    fn create(&self, name: &str, schema: Option<&SchemaChange>) -> Result<LoroSqliteDatabase> {
+        if self.kept(name) {
+            return Err(Error::DatabaseExists(name.to_owned()));
+        }
+        let database = self.open(name)?;
+        let refused = schema.and_then(|change| database.schema().update(change).err());
+        if let Some(refused) = refused {
+            // Nothing is created then
+            drop(database);
+            self.databases.borrow_mut().remove(name);
+            return Err(refused);
+        }
+        Ok(database)
+    }
+
+    fn sync(
+        &self,
+        options: &SyncOptions,
+    ) -> Result<impl Iterator<Item = (String, Result<SyncReport>)>> {
+        let mut names: Vec<String> = self.databases.borrow().keys().cloned().collect();
+        names.extend(self.shared_names());
+        names.sort();
+        names.dedup();
+        let options = options.clone();
+        Ok(names.into_iter().map(move |name| {
+            let report = self.open(&name).and_then(|db| db.sync(&options));
+            (name, report)
+        }))
+    }
+
+    fn status(&self) -> Result<impl Iterator<Item = Result<DatabaseStatus>>> {
+        let names: Vec<String> = self.databases.borrow().keys().cloned().collect();
+        Ok(names
+            .into_iter()
+            .map(move |name| self.open(&name).and_then(|db| db.status())))
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,330 @@
+//! The API as ADR-006 shapes it: a [`Repository`] of databases, each a [`Database`] whose items, schema and events
+//! are handles of their own ([`Items`], [`Schema`], [`Events`]). The `sidedb` command is the same tree: a group is a
+//! handle, a subcommand its method.
+//!
+//! Two repositories hand out the same [`LoroSqliteDatabase`]: [`GitRepository`], a git clone, for applications and
+//! integration tests; and [`InMemoryRepository`], nothing on disk, for unit tests. What differs is where a database is
+//! kept and how it syncs, never the database.
+
+mod database;
+mod git;
+mod memory;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+pub use database::LoroSqliteDatabase;
+pub use git::GitRepository;
+pub use memory::InMemoryRepository;
+
+use crate::{
+    Author, Change, DatabaseSummary, Direction, Edge, Event, EventQuery, History, Item, ItemId,
+    Kind, Query, Result, SchemaChange, SyncReport, SyncSchedule, SyncStatus, VersionId,
+};
+
+/// A place databases are kept, each by its name, and synced from.
+pub trait Repository {
+    type Database: Database;
+
+    /// Its databases, by name: deleted ones only with `include_deleted` (design §3.6).
+    ///
+    /// # Errors
+    /// What the repository can't read: [`Error::Transport`](crate::Error::Transport) when git can't run,
+    /// [`Error::Io`](crate::Error::Io) when its databases can't be listed.
+    fn databases(
+        &self,
+        include_deleted: bool,
+    ) -> Result<impl Iterator<Item = Result<DatabaseSummary>>>;
+
+    /// The database `name`, or the default one ([`Repository::set_default`]) for `None`: one it keeps, or one its
+    /// remote shares that it hasn't synced yet, which its first sync takes in.
+    ///
+    /// # Errors
+    /// [`Error::NoDefaultDatabase`](crate::Error::NoDefaultDatabase) for `None` with no default set;
+    /// [`Error::DatabaseNotFound`](crate::Error::DatabaseNotFound) for a name neither it nor its remote has;
+    /// otherwise what opening the database refuses ([`Error::NewerStoreFormat`](crate::Error::NewerStoreFormat),
+    /// [`Error::Sqlite`](crate::Error::Sqlite)).
+    fn database(&self, name: Option<&str>) -> Result<Self::Database>;
+
+    /// Makes `name` the database [`Repository::database`] opens for `None`. The default is this repository's own:
+    /// never synced.
+    ///
+    /// # Errors
+    /// [`Error::DatabaseNotFound`](crate::Error::DatabaseNotFound) for a database it doesn't keep.
+    fn set_default(&self, name: &str) -> Result<()>;
+
+    /// The default database's name, when one is set.
+    ///
+    /// # Errors
+    /// What the repository can't read.
+    fn show_default(&self) -> Result<Option<String>>;
+
+    /// Takes the default away: [`Repository::database`] then needs a name.
+    ///
+    /// # Errors
+    /// What the repository can't write.
+    fn clear_default(&self) -> Result<()>;
+
+    /// A new database `name`, with `schema` as its first schema version when one is given.
+    ///
+    /// # Errors
+    /// [`Error::DatabaseExists`](crate::Error::DatabaseExists) for a name it keeps already; as [`Schema::update`] for
+    /// the schema.
+    fn create(&self, name: &str, schema: Option<&SchemaChange>) -> Result<Self::Database>;
+
+    /// Syncs every database it keeps, and those its remote shares that it doesn't keep yet: each by name, with its
+    /// outcome, synced as the iterator reaches it.
+    ///
+    /// # Errors
+    /// What listing the databases refuses, as [`Repository::databases`]; asking its remote what it shares too.
+    fn sync(
+        &self,
+        options: &SyncOptions,
+    ) -> Result<impl Iterator<Item = (String, Result<SyncReport>)>>;
+
+    /// How each database it keeps syncs, and how syncing has gone.
+    ///
+    /// # Errors
+    /// As [`Repository::databases`].
+    fn status(&self) -> Result<impl Iterator<Item = Result<DatabaseStatus>>>;
+}
+
+/// One database of a repository. Each method syncs first when a sync is due, by the database's schedule: the
+/// application never syncs it itself (ADR-006).
+pub trait Database {
+    /// Deletes the database (design §3.6): every item is set aside, kept in its history and in what sync shares, and
+    /// it reads as empty. Its next sync carries the deletion to every replica. Returns how many items it set aside.
+    ///
+    /// # Errors
+    /// [`Error::DatabaseDeleted`](crate::Error::DatabaseDeleted) for a database deleted already.
+    fn delete(&self) -> Result<usize>;
+
+    /// Undoes the database's latest deletion: its items come back. Returns how many.
+    ///
+    /// # Errors
+    /// [`Error::DatabaseNotDeleted`](crate::Error::DatabaseNotDeleted) for a database no deletion is in force for.
+    fn restore(&self) -> Result<usize>;
+
+    /// The database, writing as `author` (SDB-39): each change records it, with its time.
+    #[must_use]
+    fn with_author(self, author: Author) -> Self;
+
+    /// Syncs now, or with [`SyncOptions::if_due`] only when a sync is due. Documents are checked before they are
+    /// merged (design §5), and what came in is indexed and derived in the same transaction.
+    ///
+    /// # Errors
+    /// [`Error::NoRemote`](crate::Error::NoRemote) when the repository has nothing to sync it with;
+    /// [`Error::Transport`](crate::Error::Transport) when the remote fails; [`Error::ReadOnly`](crate::Error::ReadOnly),
+    /// [`Error::NewerLoro`](crate::Error::NewerLoro) or [`Error::NewerSchema`](crate::Error::NewerSchema) for a database
+    /// this sidedb may not write.
+    fn sync(&self, options: &SyncOptions) -> Result<SyncReport>;
+
+    /// How it syncs, and how syncing has gone, as its file records it; nothing is synced.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`](crate::Error::Sqlite) when its file can't be read.
+    fn status(&self) -> Result<DatabaseStatus>;
+
+    /// Its items.
+    fn items(&self) -> impl Items + '_;
+
+    /// Its schema (ADR-004).
+    fn schema(&self) -> impl Schema + '_;
+
+    /// The events its schema derives (ADR-005).
+    fn events(&self) -> impl Events + '_;
+}
+
+/// A database's items.
+pub trait Items {
+    /// The items the query matches, in ID order. The query runs first; each item loads as the iterator reaches it.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read; each entry, when its item can't be.
+    fn list(&self, query: &Query) -> Result<impl Iterator<Item = Result<Item>>>;
+
+    /// The items whose searched fields match `text`, best match first, at most 1,000; deleted items are left out.
+    /// `text` is an [FTS5 query](https://sqlite.org/fts5.html#full_text_query_syntax).
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`](crate::Error::Sqlite) for a query FTS5 can't parse; each entry, when its item can't be read.
+    fn search(&self, text: &str) -> Result<impl Iterator<Item = Result<Item>>>;
+
+    /// The items `ids`, in that order.
+    ///
+    /// # Errors
+    /// Each entry: [`Error::ItemNotFound`](crate::Error::ItemNotFound) for an item the database doesn't have.
+    fn show(&self, ids: &[ItemId]) -> Result<impl Iterator<Item = Result<Item>>>;
+
+    /// The item's links of relation `rel` (any relation for `None`): those it holds, those pointing to it, or both.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
+    fn links(&self, id: ItemId, rel: Option<&str>, direction: Direction) -> Result<Vec<Edge>>;
+
+    /// The item's history: its commits, oldest first, as far back as its document keeps them.
+    ///
+    /// # Errors
+    /// [`Error::ItemNotFound`](crate::Error::ItemNotFound) for an item the database doesn't have.
+    fn history(&self, id: ItemId) -> Result<History>;
+
+    /// Creates an item of `kind` with `change`'s operations, as one commit; its ID.
+    ///
+    /// # Errors
+    /// What the schema refuses: [`Error::UnknownKind`](crate::Error::UnknownKind),
+    /// [`Error::UnknownField`](crate::Error::UnknownField), [`Error::FieldTypeMismatch`](crate::Error::FieldTypeMismatch),
+    /// [`Error::UnknownRelation`](crate::Error::UnknownRelation), [`Error::LinkTargetKind`](crate::Error::LinkTargetKind);
+    /// [`Error::NewerSchema`](crate::Error::NewerSchema) or [`Error::NewerLoro`](crate::Error::NewerLoro) for a database
+    /// this sidedb may not write. Nothing is written then.
+    fn create(&self, kind: &Kind, change: &Change) -> Result<ItemId>;
+
+    /// Writes `change` to the item `id`, as one commit.
+    ///
+    /// # Errors
+    /// [`Error::ItemNotFound`](crate::Error::ItemNotFound) for an item the database doesn't have; what the schema
+    /// refuses, as [`Items::create`], and [`Error::TextOutOfRange`](crate::Error::TextOutOfRange),
+    /// [`Error::UnknownLink`](crate::Error::UnknownLink).
+    fn update(&self, id: ItemId, change: &Change) -> Result<()>;
+
+    /// Gives the items `ids` the tombstone, one commit each with `message`, all in one transaction.
+    ///
+    /// # Errors
+    /// As [`Items::update`], for the first item refused: nothing is written then.
+    fn delete(&self, ids: &[ItemId], message: Option<&str>) -> Result<()>;
+
+    /// Takes the tombstone off the items `ids`, as [`Items::delete`] gives it.
+    ///
+    /// # Errors
+    /// As [`Items::delete`].
+    fn restore(&self, ids: &[ItemId], message: Option<&str>) -> Result<()>;
+
+    /// Asks the next sync to trim the item's history, as far as every replica the remote has recorded holds, never
+    /// further (design §4.2).
+    ///
+    /// # Errors
+    /// [`Error::ItemNotFound`](crate::Error::ItemNotFound) for an item the database doesn't have.
+    fn trim(&self, id: ItemId) -> Result<()>;
+}
+
+/// A database's schema (ADR-004): every version it keeps, which sync to every replica.
+pub trait Schema {
+    /// Adds the version `change` makes, and returns it; a version the database keeps already adds nothing, so an
+    /// application ensures its schema at each start: its first schema, then each lens with its parent
+    /// ([`SchemaChange::parent`], the version the one before returned). A lens without one applies to the head as it
+    /// is then. The database reads and writes at the head from then on; its next sync carries it to every replica.
+    ///
+    /// # Errors
+    /// [`Error::LensRefused`](crate::Error::LensRefused), [`Error::ExpressionRefused`](crate::Error::ExpressionRefused),
+    /// [`Error::SchemaMismatch`](crate::Error::SchemaMismatch), [`Error::UnknownSchemaVersion`](crate::Error::UnknownSchemaVersion),
+    /// [`Error::SeveralSchemaHeads`](crate::Error::SeveralSchemaHeads) or
+    /// [`Error::SchemaChangeRefused`](crate::Error::SchemaChangeRefused) for a change that doesn't apply.
+    fn update(&self, change: &SchemaChange) -> Result<VersionId>;
+}
+
+/// The events a database's schema derives (ADR-005).
+pub trait Events {
+    /// The events the query matches, by time, then item.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
+    fn list(&self, query: &EventQuery) -> Result<impl Iterator<Item = Result<(ItemId, Event)>>>;
+
+    /// How many events the query matches in each bucket of `width`, each starting at a multiple of it; only buckets
+    /// with events, by group (with [`EventQuery::by_group`]) then time.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
+    fn count(&self, query: &EventQuery, width: Duration) -> Result<Vec<EventCount>>;
+}
+
+/// Where a [`GitRepository`] is, and who writes.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct RepositoryOptions {
+    /// The clone, or any folder in one.
+    pub repo: PathBuf,
+    /// Who its databases' writes are by; the clone's git user (`user.name`, `user.email`) without one.
+    pub author: Option<Author>,
+}
+
+impl Default for RepositoryOptions {
+    fn default() -> Self {
+        Self {
+            repo: PathBuf::from("."),
+            author: None,
+        }
+    }
+}
+
+impl RepositoryOptions {
+    /// The clone at `repo`, written as its git user.
+    #[must_use]
+    pub fn new(repo: impl Into<PathBuf>) -> Self {
+        Self {
+            repo: repo.into(),
+            author: None,
+        }
+    }
+
+    /// Its databases' writes by `author`.
+    #[must_use]
+    pub fn author(mut self, author: Author) -> Self {
+        self.author = Some(author);
+        self
+    }
+}
+
+/// How a sync runs.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct SyncOptions {
+    /// Only when a sync is due by the database's schedule (a write no sync pushed is due at once): nothing otherwise.
+    pub if_due: bool,
+    /// The message of what it pushes, in the remote's history; never item text (design §3.2).
+    pub message: Option<String>,
+}
+
+impl SyncOptions {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Only when a sync is due.
+    #[must_use]
+    pub fn if_due(mut self) -> Self {
+        self.if_due = true;
+        self
+    }
+
+    /// The message of what it pushes.
+    #[must_use]
+    pub fn message(mut self, message: impl Into<String>) -> Self {
+        self.message = Some(message.into());
+        self
+    }
+}
+
+/// A database's syncing: how its repository syncs it, and how syncing has gone, as its file records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DatabaseStatus {
+    pub name: String,
+    pub schedule: SyncSchedule,
+    /// Its `next_due` is set when the schedule is [`SyncSchedule::WhenDue`].
+    pub status: SyncStatus,
+}
+
+/// How many events one bucket holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EventCount {
+    /// The bucket's start, a multiple of the width, in milliseconds since the Unix epoch.
+    pub bucket: i64,
+    /// The events' group; empty when not counted by group.
+    pub group: String,
+    pub count: u64,
+}
+
+#[cfg(test)]
+mod tests;

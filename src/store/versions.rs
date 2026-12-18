@@ -110,6 +110,16 @@ pub(crate) fn set(
         return Err(Error::NewerSchema(chain.unreadable));
     }
     let Some(lens) = &change.lens else {
+        let entry = VersionEntry {
+            parent: None,
+            kinds: change.kinds.clone(),
+            lens: None,
+        };
+        let id = entry.id();
+        // The version it makes is there already: an application ensuring its schema at each start
+        if chain.entries.contains_key(&id) {
+            return Ok(id);
+        }
         if !chain.entries.is_empty() {
             return Err(Error::SchemaChangeRefused(
                 "the database has a schema: change it with a lens".into(),
@@ -123,12 +133,6 @@ pub(crate) fn set(
                     reason,
                 })?;
         }
-        let entry = VersionEntry {
-            parent: None,
-            kinds: change.kinds.clone(),
-            lens: None,
-        };
-        let id = entry.id();
         publish(tx, committer, &[(id.clone(), entry)])?;
         return Ok(id);
     };
@@ -175,6 +179,9 @@ pub(crate) fn set(
             )));
         }
     }
-    publish(tx, committer, &[(id.clone(), entry)])?;
+    // Checked as a new one is: a version the database keeps already adds nothing
+    if !chain.entries.contains_key(&id) {
+        publish(tx, committer, &[(id.clone(), entry)])?;
+    }
     Ok(id)
 }

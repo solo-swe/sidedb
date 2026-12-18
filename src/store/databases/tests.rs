@@ -41,6 +41,7 @@ fn summary(name: &str, items: usize, deleted: bool, restorable: usize) -> Databa
         items,
         deleted,
         restorable,
+        kept: true,
     }
 }
 

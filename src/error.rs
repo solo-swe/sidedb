@@ -118,6 +118,15 @@ pub enum Error {
     /// No database of that name in the repository: no application opened one by it there.
     #[error("no database {0} in this repository")]
     DatabaseNotFound(String),
+    /// A database asked for without a name, in a repository with no default (ADR-006): nothing is guessed.
+    #[error("name a database, or set a default one (sidedb db set-default <name>)")]
+    NoDefaultDatabase,
+    /// An argument a method refuses, and why: a value no conversion makes sense of (a zero width, a malformed flag).
+    #[error("{0}")]
+    InvalidArgument(String),
+    /// A database created with a name the repository keeps already.
+    #[error("database {0} exists already")]
+    DatabaseExists(String),
     /// A sync of a database the clone doesn't hold, and its remote doesn't share either.
     #[error("no database {0} in this repository, and none shared by the one it syncs with")]
     DatabaseNotShared(String),

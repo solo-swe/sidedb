@@ -77,6 +77,8 @@ pub struct EventQuery {
     pub(crate) item: Option<ItemId>,
     pub(crate) actor: Option<String>,
     pub(crate) group: Option<String>,
+    /// Counted by group: [`EventQuery::by_group`].
+    pub(crate) by_group: bool,
 }
 
 impl EventQuery {
@@ -122,6 +124,14 @@ impl EventQuery {
     #[must_use]
     pub fn group(mut self, group: impl Into<String>) -> Self {
         self.group = Some(group.into());
+        self
+    }
+
+    /// Counted for each group apart ([`Events::count`](crate::api::Events::count)): events without a group aren't
+    /// counted then.
+    #[must_use]
+    pub fn by_group(mut self) -> Self {
+        self.by_group = true;
         self
     }
 }

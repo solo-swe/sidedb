@@ -161,7 +161,17 @@ impl Store {
     /// [`Store::open`], recording the name its application opens it by: how the `sidedb` command finds it (design
     /// §3.6).
     pub(crate) fn open_named(folder: &Path, name: &str, schema: Schema) -> Result<Self> {
-        let store = Self::open(folder, schema)?;
+        std::fs::create_dir_all(folder)?;
+        Self::open_named_database(database_in(folder), name, schema)
+    }
+
+    /// [`Store::open_named`] of the database itself: a path, or one of SQLite's `file:` URIs.
+    pub(crate) fn open_named_database(
+        database: impl AsRef<Path>,
+        name: &str,
+        schema: Schema,
+    ) -> Result<Self> {
+        let store = Self::open_database(database, schema)?;
         if store.read_only.is_none()
             && db::meta(&store.conn, databases::NAME)?.as_deref() != Some(name)
         {
@@ -319,6 +329,16 @@ impl Store {
         self
     }
 
+    /// Who its writes are by, when it writes as someone.
+    pub(crate) fn author(&self) -> Option<&Author> {
+        self.author.as_ref()
+    }
+
+    /// Who wrote its writes from now on.
+    pub(crate) fn set_author(&mut self, author: Author) {
+        self.author = Some(author);
+    }
+
     /// Opens the store kept in `folder` (as [`Store::open`] keeps one) to read it, at the database's own schema
     /// ([`Schema::stored`]), without its application's: [`Store::get`], [`Store::history`], [`Store::export`] and the
     /// index's queries work, and nothing in the store changes, not even its index. A write or a sync is refused with
@@ -375,7 +395,9 @@ impl Store {
     }
 
     /// Adds a version to the database's schema (ADR-004): a write to its record like any other, which its next sync
-    /// carries to every replica. Stores open at it from then on with [`Schema::stored`]; this one stays at its own.
+    /// carries to every replica. Stores open at it from then on with [`Schema::stored`], and this one does when it
+    /// was opened so; one opened at an application's schema stays at its own. A version the database keeps already
+    /// adds nothing.
     ///
     /// # Errors
     /// - [`Error::LensRefused`] for a lens that doesn't apply to its parent, or holds an expression that is refused;
@@ -393,6 +415,8 @@ impl Store {
         let id = versions::set(&tx, self.committer(), change)?;
         tx.commit()?;
         self.unpublished.clear();
+        // A store at the database's head reads and writes at the one it just set
+        self.follow_head()?;
         Ok(id)
     }
 

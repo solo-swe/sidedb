@@ -5,7 +5,8 @@
 //! has changes for.
 
 mod folder;
-mod git;
+pub(crate) mod git;
+mod memory;
 #[cfg(test)]
 mod tests;
 
@@ -18,6 +19,7 @@ use crate::{CommitId, Item, ItemId, ReplicaId, Scalar};
 
 pub use folder::FolderTransport;
 pub use git::{DataCommit, GitDatabase, GitRepository, GitTransport, PastState, RefSource};
+pub(crate) use memory::{MemoryTransport, RemoteHandle};
 /// The document `bytes` hold, read on its own, and its item: every document from a transport is checked so before it's
 /// merged or read (design §5). Its size is checked first, by the caller, against [`SyncLimits::document_bytes`].
 pub(crate) fn checked_document(id: ItemId, bytes: &[u8]) -> Result<(LoroDoc, Item), Refusal> {
@@ -127,6 +129,43 @@ pub trait Transport {
     ) -> Result<Option<Version>, TransportError> {
         let _ = (id, forget_before);
         Ok(None)
+    }
+}
+
+/// A transport lent for one sync: a store's attached one.
+impl<T: Transport + ?Sized> Transport for &mut T {
+    fn list(&mut self) -> Result<Vec<RemoteItem>, TransportError> {
+        (**self).list()
+    }
+
+    fn fetch(&mut self, id: ItemId) -> Result<Vec<u8>, TransportError> {
+        (**self).fetch(id)
+    }
+
+    fn store(
+        &mut self,
+        id: ItemId,
+        document: &[u8],
+        version: &Version,
+        expected: Option<&Version>,
+    ) -> Result<(), TransportError> {
+        (**self).store(id, document, version, expected)
+    }
+
+    fn finish(&mut self, record: &ReplicaRecord) -> Result<Vec<ReplicaId>, TransportError> {
+        (**self).finish(record)
+    }
+
+    fn last_commit(&self) -> Option<String> {
+        (**self).last_commit()
+    }
+
+    fn trim_floor(
+        &mut self,
+        id: ItemId,
+        forget_before: i64,
+    ) -> Result<Option<Version>, TransportError> {
+        (**self).trim_floor(id, forget_before)
     }
 }
 

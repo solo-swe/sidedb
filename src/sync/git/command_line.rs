@@ -372,6 +372,20 @@ impl crate::Store {
     }
 }
 
+impl crate::api::GitRepository {
+    /// The clone `options.repo` names (or the clone a folder in it belongs to), its databases' writes by
+    /// `options.author` or the clone's git user.
+    ///
+    /// # Errors
+    /// [`Error::Transport`](crate::Error::Transport) when it isn't in a git clone, or git can't run.
+    pub fn open(options: &crate::api::RepositoryOptions) -> crate::Result<Self> {
+        Self::with_git(
+            std::sync::Arc::new(GitCommandLine::new(options.repo.clone())),
+            options.author.clone(),
+        )
+    }
+}
+
 impl GitRepository {
     /// The databases of the git repository at `repo` (a clone, or any folder in one), read from `source`.
     pub fn new(repo: impl Into<PathBuf>, source: RefSource) -> Self {

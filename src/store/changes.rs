@@ -86,11 +86,11 @@ impl Store {
         let deadline = self.clock.now_millis().saturating_add(millis);
         let failing = db::schedule(&self.conn)?.failures > 0;
         loop {
-            if self.read_only.is_none() {
-                // A deletion or restore another process wrote (design §3.6), as any of its writes
-                self.reconcile(crate::changes::ChangeSource::Write)?;
-                self.sync_when_due(timeout.is_zero())?;
-            }
+            // Taken before reading: another store's commit from here on ends the wait, though it lands before the wait
+            // starts. The store's own writes (a sync's) leave it as it is
+            let version = db::data_version(&self.conn)?;
+            // A deletion or restore another process wrote (design §3.6), as any of its writes
+            self.sync_due(timeout.is_zero())?;
             let changes = self.changes_after(since, start)?;
             let now = self.clock.now_millis();
             if timeout.is_zero()
@@ -104,24 +104,23 @@ impl Store {
             }
             // A store that may not write never syncs: only the deadline and other stores' writes wake it
             let due = changes.sync.next_due.filter(|_| self.read_only.is_none());
-            self.wait(due.map_or(deadline, |due| due.min(deadline)), stop)?;
+            self.wait(version, due.map_or(deadline, |due| due.min(deadline)), stop)?;
         }
     }
 
-    /// Waits until `until` (milliseconds since the epoch), another connection's commit to the file, or `stop`, looking
-    /// every [`POLL`].
-    fn wait(&self, until: i64, stop: Option<&AtomicBool>) -> Result<()> {
-        let version = db::data_version(&self.conn)?;
+    /// Waits until `until` (milliseconds since the epoch), `stop`, or another connection's commit to the file since it
+    /// was at `version`, looking every [`POLL`].
+    fn wait(&self, version: i64, until: i64, stop: Option<&AtomicBool>) -> Result<()> {
         loop {
+            if db::data_version(&self.conn)? != version {
+                return Ok(());
+            }
             let now = self.clock.now_millis();
             if now >= until || stopped(stop) {
                 return Ok(());
             }
             let left = u64::try_from(until - now).unwrap_or(u64::MAX);
             self.clock.sleep(POLL.min(Duration::from_millis(left)));
-            if db::data_version(&self.conn)? != version {
-                return Ok(());
-            }
         }
     }
 
@@ -134,32 +133,59 @@ impl Store {
         Ok(self.changes(Since::Now, Duration::ZERO)?.sync)
     }
 
-    fn sync_when_due(&mut self, immediate: bool) -> Result<()> {
+    /// Brings the store in line with its database's record, and syncs through the attached transport when a sync is
+    /// due (at once for a write no sync pushed, with `immediate`): what a database's every method does first (ADR-006).
+    /// The sync's report, when one ran and the transport didn't fail; its failure is recorded in the schedule, never
+    /// returned. A store that may not write does neither.
+    pub(crate) fn sync_due(&mut self, immediate: bool) -> Result<Option<SyncReport>> {
         let Some(mut remote) = self.remote.take() else {
-            return Ok(());
+            // Brought in line with its record all the same; with nothing to sync with, no schedule to read
+            if self.read_only.is_none() {
+                self.reconcile(crate::changes::ChangeSource::Write)?;
+            }
+            return Ok(None);
         };
-        let result = self.sync_when_scheduled(&mut remote, immediate);
+        let policy = remote.policy;
+        let result = self.sync_due_through(&policy, immediate, |_| {
+            Ok(Some(Box::new(&mut *remote.transport)))
+        });
         self.remote = Some(remote);
         result
     }
 
-    fn sync_when_scheduled(&mut self, remote: &mut SyncTarget, immediate: bool) -> Result<()> {
-        let now = self.clock.now_millis();
-        // Read first without the write lock: a waiting store passes here at every other store's commit
-        let unlocked = db::schedule(&self.conn)?;
-        if now < changes::next_due(&remote.policy, &unlocked, self.replica, immediate) {
-            return Ok(());
+    /// Syncs through the transport `transport` makes when a sync is due by `policy` (at once for a write no sync
+    /// pushed, with `immediate`), after bringing the store in line with its database's record: the transport is made
+    /// only then, so a call with nothing due starts no git. `transport` gives `None` when there is nothing to sync with.
+    /// Reported as [`Store::sync_due`] reports.
+    pub(crate) fn sync_due_through<'t>(
+        &mut self,
+        policy: &SyncPolicy,
+        immediate: bool,
+        transport: impl FnOnce(&Self) -> Result<Option<Box<dyn Transport + Send + 't>>>,
+    ) -> Result<Option<SyncReport>> {
+        if self.read_only.is_some() {
+            return Ok(None);
         }
+        self.reconcile(crate::changes::ChangeSource::Write)?;
+        // Read first without the write lock, and before starting git: a waiting store passes here at every other
+        // store's commit, and most calls find nothing due
+        let now = self.clock.now_millis();
+        if now < changes::next_due(policy, &db::schedule(&self.conn)?, self.replica, immediate) {
+            return Ok(None);
+        }
+        let Some(mut transport) = transport(self)? else {
+            return Ok(None);
+        };
         // Taken under the write lock: two processes finding it due at once make one sync
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let schedule = db::schedule(&tx)?;
-        if now < changes::next_due(&remote.policy, &schedule, self.replica, immediate) {
-            return Ok(());
+        if now < changes::next_due(policy, &db::schedule(&tx)?, self.replica, immediate) {
+            return Ok(None);
         }
         db::record_attempt(&tx, now)?;
         tx.commit()?;
-        match self.recorded_sync(&mut *remote.transport, SyncLimits::default()) {
-            Ok(_) | Err(Error::Transport(_)) => Ok(()),
+        match self.recorded_sync(&mut *transport, SyncLimits::default()) {
+            Ok(report) => Ok(Some(report)),
+            Err(Error::Transport(_)) => Ok(None),
             Err(e) => Err(e),
         }
     }

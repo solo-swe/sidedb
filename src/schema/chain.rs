@@ -272,6 +272,29 @@ impl SchemaChange {
         }
     }
 
+    /// A first schema, for a database with none yet: the kinds [`SchemaChange::kind`] gives.
+    #[must_use]
+    pub fn first() -> Self {
+        Self {
+            parent: None,
+            kinds: Some(BTreeMap::new()),
+            lens: None,
+        }
+    }
+
+    /// A kind of a first schema; of a lens, a kind it must lead to, checked when it's applied.
+    #[must_use]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "a builder takes the kind's schema as KindSchema's builders make it"
+    )]
+    pub fn kind(mut self, kind: impl Into<crate::Kind>, schema: crate::KindSchema) -> Self {
+        self.kinds
+            .get_or_insert_default()
+            .insert(kind.into().as_str().to_owned(), KindDecl::of(&schema));
+        self
+    }
+
     /// The version the lens starts from, instead of the head: needed when the database has several heads.
     #[must_use]
     pub fn parent(mut self, parent: VersionId) -> Self {

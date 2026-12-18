@@ -38,6 +38,20 @@ pub(crate) trait Git: std::fmt::Debug + Send {
     ) -> std::io::Result<GitOutput>;
 }
 
+/// One git, run by every transport a repository makes (ADR-006).
+pub(crate) type GitHandle = std::sync::Arc<dyn Git + Sync>;
+
+impl Git for GitHandle {
+    fn run(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> std::io::Result<GitOutput> {
+        (**self).run(args, input, env)
+    }
+}
+
 /// What a git command printed, and whether it exited with success.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GitOutput {
@@ -66,6 +80,8 @@ pub struct GitTransport {
     /// The database it syncs, when it was opened by the database's name: whose `sidedb.<name>.author` its commits'
     /// author follows.
     database: Option<String>,
+    /// Its commits' author, when its database gave one (ADR-006): over what the clone's configuration says.
+    author: Option<Author>,
     message: String,
     /// Blob ID → the version its document's header names.
     versions: HashMap<String, Version>,
@@ -133,6 +149,7 @@ impl GitTransport {
             tracking_ref,
             git_dir,
             database: None,
+            author: None,
             message: "sidedb sync".into(),
             versions: HashMap::new(),
             versions_changed: false,
@@ -161,6 +178,12 @@ impl GitTransport {
 
     fn of_database(mut self, name: &str) -> Self {
         self.database = Some(name.to_owned());
+        self
+    }
+
+    /// Its commits authored by `author`, as its database's writes are.
+    pub(crate) fn authored_by(mut self, author: Author) -> Self {
+        self.author = Some(author);
         self
     }
 
@@ -616,8 +639,11 @@ impl GitTransport {
         // Committed by sidedb, so a sync needs no git user; authored by the clone's git user when it has one, as its
         // writes to items are (without the email where the database is name-only), and by sidedb otherwise
         let (sidedb, sidedb_email) = DATA_COMMIT_IDENTITY;
-        let config = GitConfig::read(&*self.git)?;
-        let author = match clone_author(&config, self.database.as_deref()) {
+        let author = match &self.author {
+            Some(author) => Some(author.clone()),
+            None => clone_author(&GitConfig::read(&*self.git)?, self.database.as_deref()),
+        };
+        let author = match author {
             Some(author) => identity(&author.name, author.email.as_deref().unwrap_or_default()),
             None => identity(sidedb, sidedb_email),
         };
@@ -797,7 +823,7 @@ fn identity(name: &str, email: &str) -> String {
 /// The folder the store of the application named `name` is kept in, for the clone `git` runs in: in the clone's git
 /// folder (shared by its worktrees), never committed and never in the working tree, under a hash of the name, so that
 /// nothing there names what it holds (design §4.1).
-fn store_folder(git: &dyn Git, name: &str) -> Result<PathBuf, TransportError> {
+pub(crate) fn store_folder(git: &dyn Git, name: &str) -> Result<PathBuf, TransportError> {
     let hash = fnv1a(format!("sidedb store\0{name}").as_bytes());
     Ok(stores_folder(git)?.join(format!("{hash:016x}")))
 }
@@ -889,17 +915,44 @@ impl DatabaseSync {
         config: &GitConfig,
         name: &str,
     ) -> Result<Self, TransportError> {
-        let remote = database_remote(config, name);
-        if !config.has_remote(&remote) && !remote.contains(['/', ':', '\\']) {
-            return Ok(Self::NoRemote(remote));
+        let transport = match database_transport(git, config, name)? {
+            Ok(transport) => transport,
+            Err(remote) => return Ok(Self::NoRemote(remote)),
+        };
+        Ok(
+            if config.get(&format!("sidedb.{name}.sync")) == Some("manual") {
+                Self::Manual(transport)
+            } else {
+                Self::Scheduled(transport)
+            },
+        )
+    }
+}
+
+/// The transport the database `name` syncs through: its ref on the remote the clone's configuration names
+/// (`sidedb.<name>.remote`, `origin` without one); or that remote's name, when it is neither one of the clone's remotes
+/// nor a URL or a path.
+pub(crate) fn database_transport(
+    git: Box<dyn Git>,
+    config: &GitConfig,
+    name: &str,
+) -> Result<Result<GitTransport, String>, TransportError> {
+    Ok(match synced_remote(config, name) {
+        Ok(remote) => {
+            Ok(GitTransport::with_git(git, remote, database_ref(name))?.of_database(name))
         }
-        let manual = config.get(&format!("sidedb.{name}.sync")) == Some("manual");
-        let transport = GitTransport::with_git(git, remote, database_ref(name))?.of_database(name);
-        Ok(if manual {
-            Self::Manual(transport)
-        } else {
-            Self::Scheduled(transport)
-        })
+        Err(remote) => Err(remote),
+    })
+}
+
+/// The remote the database `name` syncs with, as [`database_transport`] picks it; `Err` with its name when the clone
+/// has none such.
+pub(crate) fn synced_remote(config: &GitConfig, name: &str) -> Result<String, String> {
+    let remote = database_remote(config, name);
+    if config.has_remote(&remote) || remote.contains(['/', ':', '\\']) {
+        Ok(remote)
+    } else {
+        Err(remote)
     }
 }
 
@@ -945,7 +998,7 @@ pub(crate) fn shared_databases(git: &dyn Git) -> Result<Vec<String>, TransportEr
 }
 
 /// The folder of the clone's stores, each in a folder of its own.
-fn stores_folder(git: &dyn Git) -> Result<PathBuf, TransportError> {
+pub(crate) fn stores_folder(git: &dyn Git) -> Result<PathBuf, TransportError> {
     let git_dir = text(&checked(
         git,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -1137,7 +1190,7 @@ fn from_hex(hex: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod scripted;
+pub(crate) mod scripted;
 #[cfg(test)]
 mod transport_tests;
 

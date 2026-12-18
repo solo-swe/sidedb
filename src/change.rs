@@ -84,24 +84,46 @@ impl FieldOp {
     }
 }
 
+impl Default for Change {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Change {
     /// A change that creates an item of `kind`, with a new ID.
     #[must_use]
     pub fn create(kind: impl Into<Kind>) -> Self {
-        Self::new(ChangeTarget::Create(kind.into()))
+        Self::with_target(ChangeTarget::Create(kind.into()))
     }
 
     /// A change to the item `id`, which must exist.
     #[must_use]
     pub fn update(id: ItemId) -> Self {
-        Self::new(ChangeTarget::Update(id))
+        Self::with_target(ChangeTarget::Update(id))
     }
 
-    fn new(target: ChangeTarget) -> Self {
+    /// A change whose item [`Items::create`](crate::api::Items::create) or [`Items::update`](crate::api::Items::update)
+    /// gives.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_target(ChangeTarget::Create(Kind::new("")))
+    }
+
+    fn with_target(target: ChangeTarget) -> Self {
         Self {
             target,
             ops: Vec::new(),
             message: None,
+        }
+    }
+
+    /// The change's operations and message, for `target`.
+    pub(crate) fn targeting(&self, target: ChangeTarget) -> Self {
+        Self {
+            target,
+            ops: self.ops.clone(),
+            message: self.message.clone(),
         }
     }
 

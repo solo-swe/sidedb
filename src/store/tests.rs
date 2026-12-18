@@ -1579,10 +1579,19 @@ fn a_schema_change_is_refused_for_what_it_cannot_be() {
         SchemaChange::from_json(r#"{"kinds":{"task":{"fields":{"title":"scalar"}}}}"#).unwrap();
     let first = empty.set_schema(&kinds).unwrap();
     assert_eq!(chain(&empty).heads(), std::slice::from_ref(&first));
+    // The same first schema adds nothing; another is refused
+    assert_eq!(empty.set_schema(&kinds).unwrap(), first);
+    let other =
+        SchemaChange::from_json(r#"{"kinds":{"task":{"fields":{"name":"scalar"}}}}"#).unwrap();
     assert!(matches!(
-        empty.set_schema(&kinds),
+        empty.set_schema(&other),
         Err(Error::SchemaChangeRefused(_))
     ));
+    // As does a lens from a parent once applied
+    let due = SchemaChange::new(lens()).parent(first.clone());
+    let second = empty.set_schema(&due).unwrap();
+    assert_eq!(empty.set_schema(&due).unwrap(), second);
+    assert_eq!(chain(&empty).heads(), std::slice::from_ref(&second));
     // A parent the database lacks, a lens that doesn't apply, kinds it doesn't lead to
     let unknown: VersionId = "0123456789abcdef0123456789abcdef".parse().unwrap();
     assert!(matches!(
@@ -1598,7 +1607,9 @@ fn a_schema_change_is_refused_for_what_it_cannot_be() {
     let expected = SchemaChange::from_json(
         r#"{"lens":[{"op":"add_field","kind":"task","field":"due","type":"scalar"}],"kinds":{"task":{"fields":{"title":"scalar"}}}}"#,
     )
-    .unwrap();
+    .unwrap()
+    .parent(first.clone());
+    // Checked against what it leads to though the version is there
     assert!(matches!(
         empty.set_schema(&expected),
         Err(Error::SchemaMismatch(_))
@@ -1606,8 +1617,9 @@ fn a_schema_change_is_refused_for_what_it_cannot_be() {
     let matching = SchemaChange::from_json(
         r#"{"lens":[{"op":"add_field","kind":"task","field":"due","type":"scalar"}],"kinds":{"task":{"fields":{"due":"scalar","title":"scalar"}}}}"#,
     )
-    .unwrap();
-    assert!(empty.set_schema(&matching).is_ok());
+    .unwrap()
+    .parent(first.clone());
+    assert_eq!(empty.set_schema(&matching).unwrap(), second);
     // Never in a store that may not write
     let dir = tempdir();
     drop(Store::open(dir.join("db"), first_version()).unwrap());

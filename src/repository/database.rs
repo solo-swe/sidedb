@@ -1,0 +1,330 @@
+//! [`LoroSqliteDatabase`]: a database's copy in one repository, Loro documents indexed in SQLite, and the handles on
+//! its items, schema and events.
+
+use std::cell::{Cell, RefCell};
+use std::time::Duration;
+
+use super::{Database, DatabaseStatus, EventCount, Events, Items, Schema, SyncOptions};
+use crate::change::ChangeTarget;
+use crate::changes::SyncPolicy;
+use crate::store::Store;
+use crate::sync::git::{GitConfig, GitHandle, database_transport, synced_remote};
+use crate::sync::{MemoryTransport, RemoteHandle, Transport};
+use crate::{
+    Author, Change, Direction, Edge, Error, Event, EventQuery, History, Item, ItemId, Kind, Query,
+    Result, SchemaChange, SyncReport, SyncSchedule, VersionId,
+};
+
+/// A database's copy in one repository: its items as Loro documents, indexed in SQLite with full-text search (design
+/// §2.4). Both repositories hand it out; only where it is kept and how it syncs differ.
+///
+/// Every method takes `&self`, and syncs first when a sync is due by the database's schedule; one with writes no sync
+/// pushed yet pushes them when the database is dropped. Several processes may open the same database: a write is one
+/// transaction, and waits up to 5 seconds for another process's.
+#[derive(Debug)]
+pub struct LoroSqliteDatabase {
+    name: String,
+    store: RefCell<Store>,
+    origin: Origin,
+    /// Whether it found nothing to sync with (a clone without the remote): a due sync doesn't ask again while the
+    /// handle lives, so a call costs no git.
+    no_remote: Cell<bool>,
+}
+
+/// Where a database syncs from: what its repository makes a transport of.
+#[derive(Debug, Clone)]
+pub(crate) enum Origin {
+    /// A git clone's remote, as the clone's configuration names it.
+    Git(GitHandle),
+    /// The memory its repository's replicas share.
+    Memory(RemoteHandle),
+}
+
+impl Origin {
+    /// The transport the database `name` syncs through, its commits by `author` with `message`; or the name of the
+    /// remote the clone lacks.
+    pub(crate) fn transport(
+        &self,
+        name: &str,
+        author: Option<&Author>,
+        message: Option<&str>,
+    ) -> Result<std::result::Result<Box<dyn Transport + Send>, String>> {
+        match self {
+            Self::Git(git) => {
+                let config = GitConfig::read(&**git)?;
+                Ok(
+                    match database_transport(Box::new(git.clone()), &config, name)? {
+                        Ok(mut transport) => {
+                            if let Some(author) = author {
+                                transport = transport.authored_by(author.clone());
+                            }
+                            if let Some(message) = message {
+                                transport = transport.with_message(message);
+                            }
+                            Ok(Box::new(transport))
+                        }
+                        Err(remote) => Err(remote),
+                    },
+                )
+            }
+            Self::Memory(remote) => Ok(Ok(Box::new(MemoryTransport::new(remote.clone(), name)))),
+        }
+    }
+
+    /// Whether the database `name` has something to sync with.
+    fn has_remote(&self, name: &str) -> Result<bool> {
+        Ok(match self {
+            Self::Git(git) => synced_remote(&GitConfig::read(&**git)?, name).is_ok(),
+            Self::Memory(_) => true,
+        })
+    }
+}
+
+impl LoroSqliteDatabase {
+    pub(crate) fn new(name: &str, store: Store, origin: Origin) -> Self {
+        Self {
+            name: name.to_owned(),
+            store: RefCell::new(store),
+            origin,
+            no_remote: Cell::new(false),
+        }
+    }
+
+    /// Its name in its repository.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// What [`Repository::databases`](super::Repository::databases) lists of it.
+    pub(crate) fn store_summary(&self) -> Result<Option<crate::DatabaseSummary>> {
+        self.store.borrow().summary()
+    }
+
+    /// The sync its schedule says is due, made first by every method; `immediate` for a write no sync pushed yet.
+    fn sync_due(&self, immediate: bool) -> Result<Option<SyncReport>> {
+        self.sync_due_with(immediate, None)
+    }
+
+    /// [`LoroSqliteDatabase::sync_due`], what it pushes with `message`.
+    fn sync_due_with(&self, immediate: bool, message: Option<&str>) -> Result<Option<SyncReport>> {
+        let mut store = self.store.borrow_mut();
+        // Brought in line with its record whatever it syncs with
+        store.sync_due_through(&SyncPolicy::default(), immediate, |store| {
+            if self.no_remote.get() {
+                return Ok(None);
+            }
+            let transport = self.origin.transport(&self.name, store.author(), message)?;
+            self.no_remote.set(transport.is_err());
+            Ok(transport.ok())
+        })
+    }
+
+    /// The store, after the sync that is due.
+    fn store(&self) -> Result<std::cell::RefMut<'_, Store>> {
+        self.sync_due(false)?;
+        Ok(self.store.borrow_mut())
+    }
+
+    /// The item `id`, which must be there.
+    fn item(&self, id: ItemId) -> Result<Item> {
+        self.store.borrow().get(id)?.ok_or(Error::ItemNotFound(id))
+    }
+
+    /// Writes one change to each of `ids`, `change` made for each, in one transaction.
+    fn write_each(&self, ids: &[ItemId], change: impl Fn(ItemId) -> Change) -> Result<()> {
+        self.store()?.put_all(ids.iter().map(|id| change(*id)))?;
+        Ok(())
+    }
+}
+
+/// Pushes what no sync pushed yet, when its schedule allows; a failure is recorded in the schedule, never raised.
+impl Drop for LoroSqliteDatabase {
+    fn drop(&mut self) {
+        let _ = self.sync_due(true);
+    }
+}
+
+impl Database for LoroSqliteDatabase {
+    fn delete(&self) -> Result<usize> {
+        self.store()?.delete_database(&self.name)
+    }
+
+    fn restore(&self) -> Result<usize> {
+        self.store()?.restore_database(&self.name)
+    }
+
+    fn with_author(self, author: Author) -> Self {
+        self.store.borrow_mut().set_author(author);
+        self
+    }
+
+    fn sync(&self, options: &SyncOptions) -> Result<SyncReport> {
+        if options.if_due {
+            return Ok(self
+                .sync_due_with(true, options.message.as_deref())?
+                .unwrap_or_default());
+        }
+        let mut store = self.store.borrow_mut();
+        let transport =
+            self.origin
+                .transport(&self.name, store.author(), options.message.as_deref())?;
+        self.no_remote.set(transport.is_err());
+        let mut transport = transport.map_err(|remote| Error::NoRemote {
+            database: self.name.clone(),
+            remote,
+        })?;
+        store.sync(&mut *transport)
+    }
+
+    fn status(&self) -> Result<DatabaseStatus> {
+        let synced = self.origin.has_remote(&self.name)?;
+        let policy = SyncPolicy::default();
+        let store = self.store.borrow();
+        Ok(DatabaseStatus {
+            name: self.name.clone(),
+            schedule: if synced {
+                SyncSchedule::WhenDue
+            } else {
+                SyncSchedule::Never
+            },
+            status: store.sync_status_under(synced.then_some(&policy))?,
+        })
+    }
+
+    fn items(&self) -> impl Items + '_ {
+        DatabaseItems(self)
+    }
+
+    fn schema(&self) -> impl Schema + '_ {
+        DatabaseSchema(self)
+    }
+
+    fn events(&self) -> impl Events + '_ {
+        DatabaseEvents(self)
+    }
+}
+
+/// [`Database::items`].
+struct DatabaseItems<'a>(&'a LoroSqliteDatabase);
+
+impl Items for DatabaseItems<'_> {
+    fn list(&self, query: &Query) -> Result<impl Iterator<Item = Result<Item>>> {
+        let ids = self.0.store()?.query(query)?;
+        let db = self.0;
+        // An ID the index gives has its document: a missing one was set aside since
+        Ok(ids
+            .into_iter()
+            .filter_map(move |id| db.store.borrow().get(id).transpose()))
+    }
+
+    fn search(&self, text: &str) -> Result<impl Iterator<Item = Result<Item>>> {
+        let ids = self.0.store()?.search(text)?;
+        let db = self.0;
+        Ok(ids
+            .into_iter()
+            .filter_map(move |id| db.store.borrow().get(id).transpose()))
+    }
+
+    fn show(&self, ids: &[ItemId]) -> Result<impl Iterator<Item = Result<Item>>> {
+        self.0.sync_due(false)?;
+        let db = self.0;
+        Ok(ids.iter().map(move |id| db.item(*id)))
+    }
+
+    fn links(&self, id: ItemId, rel: Option<&str>, direction: Direction) -> Result<Vec<Edge>> {
+        self.0.store()?.links_of(id, rel, direction)
+    }
+
+    fn history(&self, id: ItemId) -> Result<History> {
+        self.0.store()?.history(id)?.ok_or(Error::ItemNotFound(id))
+    }
+
+    fn create(&self, kind: &Kind, change: &Change) -> Result<ItemId> {
+        self.0
+            .store()?
+            .put(change.targeting(ChangeTarget::Create(kind.clone())))
+    }
+
+    fn update(&self, id: ItemId, change: &Change) -> Result<()> {
+        self.0
+            .store()?
+            .put(change.targeting(ChangeTarget::Update(id)))?;
+        Ok(())
+    }
+
+    fn delete(&self, ids: &[ItemId], message: Option<&str>) -> Result<()> {
+        self.0
+            .write_each(ids, |id| with_message(Change::update(id).delete(), message))
+    }
+
+    fn restore(&self, ids: &[ItemId], message: Option<&str>) -> Result<()> {
+        self.0.write_each(ids, |id| {
+            with_message(Change::update(id).restore(), message)
+        })
+    }
+
+    fn trim(&self, id: ItemId) -> Result<()> {
+        let mut store = self.0.store()?;
+        store.get(id)?.ok_or(Error::ItemNotFound(id))?;
+        store.trim(id);
+        Ok(())
+    }
+}
+
+fn with_message(change: Change, message: Option<&str>) -> Change {
+    match message {
+        Some(message) => change.message(message),
+        None => change,
+    }
+}
+
+/// [`Database::schema`].
+struct DatabaseSchema<'a>(&'a LoroSqliteDatabase);
+
+impl Schema for DatabaseSchema<'_> {
+    fn update(&self, change: &SchemaChange) -> Result<VersionId> {
+        self.0.store()?.set_schema(change)
+    }
+}
+
+/// [`Database::events`].
+struct DatabaseEvents<'a>(&'a LoroSqliteDatabase);
+
+impl Events for DatabaseEvents<'_> {
+    fn list(&self, query: &EventQuery) -> Result<impl Iterator<Item = Result<(ItemId, Event)>>> {
+        Ok(self.0.store()?.events(query)?.into_iter().map(Ok))
+    }
+
+    fn count(&self, query: &EventQuery, width: Duration) -> Result<Vec<EventCount>> {
+        let width = std::num::NonZeroU64::new(u64::try_from(width.as_millis()).unwrap_or(u64::MAX))
+            .ok_or_else(|| {
+                Error::InvalidArgument("a bucket's width is a millisecond or more".into())
+            })?;
+        let store = self.0.store()?;
+        Ok(if query.by_group {
+            store
+                .event_counts_by_group(query, width)?
+                .into_iter()
+                .map(|(group, bucket, count)| EventCount {
+                    bucket,
+                    group,
+                    count,
+                })
+                .collect()
+        } else {
+            store
+                .event_counts(query, width)?
+                .into_iter()
+                .map(|(bucket, count)| EventCount {
+                    bucket,
+                    group: String::new(),
+                    count,
+                })
+                .collect()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

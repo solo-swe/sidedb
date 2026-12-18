@@ -1,0 +1,268 @@
+use crate::api::{Database, Events, InMemoryRepository, Items, Repository, Schema, SyncOptions};
+use crate::{
+    Author, Change, Direction, Error, EventQuery, EventRule, FieldType, Item, ItemId, Kind,
+    KindSchema, Query, Scalar, SchemaChange, SyncSchedule, Value,
+};
+
+fn schema() -> SchemaChange {
+    SchemaChange::first().kind(
+        "task",
+        KindSchema::new()
+            .field("title", FieldType::Scalar)
+            .field("status", FieldType::Scalar)
+            .field("sprint", FieldType::Scalar)
+            .index("status")
+            .search("title")
+            .link("depends_on", ["task"])
+            .event(
+                "finished",
+                EventRule::new(
+                    "has(item.fields.status) && item.fields.status == 'done'",
+                    "1000",
+                )
+                .group("has(item.fields.sprint) ? item.fields.sprint : null"),
+            ),
+    )
+}
+
+fn task() -> Kind {
+    Kind::new("task")
+}
+
+fn titled(title: &str) -> Change {
+    Change::new().set("title", title)
+}
+
+fn title(item: &Item) -> Option<String> {
+    match item.field("title") {
+        Some(Value::Scalar(Scalar::String(title))) => Some(title.clone()),
+        _ => None,
+    }
+}
+
+fn titles(items: impl Iterator<Item = crate::Result<Item>>) -> Vec<String> {
+    items.map(|item| title(&item.unwrap()).unwrap()).collect()
+}
+
+#[test]
+fn items_are_written_read_listed_searched_and_linked() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let items = db.items();
+    let page = items.create(&task(), &titled("Sign-in page")).unwrap();
+    let form = items
+        .create(
+            &task(),
+            &titled("Sign-in form")
+                .set("status", "open")
+                .link("depends_on", page),
+        )
+        .unwrap();
+    items
+        .update(
+            page,
+            &Change::new().set("status", "done").message("finish it"),
+        )
+        .unwrap();
+
+    assert_eq!(
+        titles(items.show(&[form, page]).unwrap()),
+        ["Sign-in form", "Sign-in page"]
+    );
+    assert_eq!(
+        titles(items.list(&Query::all().eq("status", "done")).unwrap()),
+        ["Sign-in page"]
+    );
+    assert_eq!(items.list(&Query::all()).unwrap().count(), 2);
+    assert_eq!(items.search("form").unwrap().count(), 1);
+    let edges = items
+        .links(page, Some("depends_on"), Direction::Incoming)
+        .unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].from, form);
+
+    let history = items.history(page).unwrap();
+    assert_eq!(history.commits.len(), 2);
+    assert_eq!(history.commits[1].message.as_deref(), Some("finish it"));
+    items.trim(page).unwrap();
+    // A change of nothing creates an item with no fields
+    let empty = items.create(&task(), &Change::default()).unwrap();
+    assert_eq!(
+        title(&items.show(&[empty]).unwrap().next().unwrap().unwrap()),
+        None
+    );
+}
+
+#[test]
+fn an_item_the_database_lacks_is_refused_where_it_is_named() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let items = db.items();
+    let missing = ItemId::generate();
+    let shown: Vec<_> = items.show(&[missing]).unwrap().collect();
+    assert!(matches!(&shown[..], [Err(Error::ItemNotFound(id))] if *id == missing));
+    assert!(matches!(
+        items.history(missing),
+        Err(Error::ItemNotFound(_))
+    ));
+    assert!(matches!(items.trim(missing), Err(Error::ItemNotFound(_))));
+    assert!(matches!(
+        items.update(missing, &titled("T")),
+        Err(Error::ItemNotFound(_))
+    ));
+    assert!(matches!(
+        items.delete(&[missing], None),
+        Err(Error::ItemNotFound(_))
+    ));
+    assert!(matches!(
+        items.create(&Kind::new("bug"), &titled("T")),
+        Err(Error::UnknownKind(_))
+    ));
+}
+
+#[test]
+fn items_are_deleted_and_restored_together_with_a_message() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let items = db.items();
+    let a = items.create(&task(), &titled("A")).unwrap();
+    let b = items.create(&task(), &titled("B")).unwrap();
+
+    items.delete(&[a, b], Some("not needed")).unwrap();
+    let shown: Vec<Item> = items.show(&[a, b]).unwrap().map(Result::unwrap).collect();
+    assert!(shown.iter().all(Item::is_deleted));
+    assert_eq!(
+        items.history(a).unwrap().commits[1].message.as_deref(),
+        Some("not needed")
+    );
+
+    items.restore(&[a], None).unwrap();
+    assert!(
+        !items
+            .show(&[a])
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .is_deleted()
+    );
+    assert_eq!(items.history(a).unwrap().commits[2].message, None);
+}
+
+#[test]
+fn events_are_listed_and_counted_in_buckets_whole_or_by_group() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    for (title, sprint) in [("A", Some("s1")), ("B", Some("s1")), ("C", None)] {
+        let change = titled(title).set("status", "done");
+        let change = match sprint {
+            Some(sprint) => change.set("sprint", sprint),
+            None => change,
+        };
+        db.items().create(&task(), &change).unwrap();
+    }
+    let events = db.events();
+    assert_eq!(events.list(&EventQuery::new()).unwrap().count(), 3);
+
+    let whole = events
+        .count(&EventQuery::new(), std::time::Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(whole.len(), 1);
+    assert_eq!(
+        (whole[0].bucket, whole[0].group.as_str(), whole[0].count),
+        (1000, "", 3)
+    );
+
+    let by_group = events
+        .count(
+            &EventQuery::new().by_group(),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+    assert_eq!(by_group.len(), 1);
+    assert_eq!((by_group[0].group.as_str(), by_group[0].count), ("s1", 2));
+
+    assert!(matches!(
+        events.count(&EventQuery::new(), std::time::Duration::from_micros(10)),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn a_schema_version_the_database_keeps_adds_nothing() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", None).unwrap();
+    let first = db.schema().update(&schema()).unwrap();
+    assert_eq!(db.schema().update(&schema()).unwrap(), first);
+}
+
+#[test]
+fn a_sync_runs_now_or_only_when_due_and_a_dropped_database_pushes_its_writes() {
+    let ours = InMemoryRepository::new();
+    let db = ours.create("tasks", Some(&schema())).unwrap();
+    // Its first method synced: nothing is due until a write
+    let report = db.sync(&SyncOptions::new().if_due()).unwrap();
+    assert!(report.pulled.is_empty() && report.pushed.is_empty());
+
+    let id = db.items().create(&task(), &titled("A")).unwrap();
+    let status = db.status().unwrap();
+    assert_eq!(status.name, "tasks");
+    assert_eq!(status.schedule, SyncSchedule::WhenDue);
+    assert!(status.status.pending_writes);
+    // A write no sync pushed is due at once
+    let report = db.sync(&SyncOptions::new().if_due()).unwrap();
+    assert_eq!(report.pushed, [id]);
+    assert!(!db.status().unwrap().status.pending_writes);
+
+    // Now: whatever the schedule
+    let report = db.sync(&SyncOptions::new().message("by hand")).unwrap();
+    assert_eq!(report.pushed, []);
+
+    let other = db.items().create(&task(), &titled("B")).unwrap();
+    drop(db);
+    let theirs = ours.replica();
+    let db = theirs.database(Some("tasks")).unwrap();
+    assert_eq!(db.items().show(&[other]).unwrap().count(), 1);
+}
+
+#[test]
+fn a_clones_database_syncs_through_its_ref_on_the_remote_its_configuration_names() {
+    use crate::sync::git::scripted::{ScriptedGit, prints};
+    let git = ScriptedGit::default();
+    let origin = super::Origin::Git(std::sync::Arc::new(git.clone()));
+    let config = ["config", "--list", "-z"];
+    // A remote: its transport, by the author and with the message given
+    git.expect(&config, prints("remote.origin.url\n/srv/x.git\0"));
+    git.expect(&["check-ref-format", "refs/sidedb/db/tasks"], prints(""));
+    git.expect(
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        prints("/srv/clone/.git\n"),
+    );
+    let transport = origin
+        .transport("tasks", Some(&Author::new("Ada")), Some("by hand"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(transport.last_commit(), None);
+    // None: the name of the one it lacks
+    git.expect(&config, prints(""));
+    assert!(matches!(
+        origin.transport("tasks", None, None).unwrap(),
+        Err(remote) if remote == "origin"
+    ));
+    git.assert_done();
+}
+
+#[test]
+fn a_database_writes_as_its_author() {
+    let repo = InMemoryRepository::new();
+    let db = repo
+        .create("tasks", Some(&schema()))
+        .unwrap()
+        .with_author(Author::new("Ada").email("ada@example.com"));
+    let id = db.items().create(&task(), &titled("A")).unwrap();
+    let item = db.items().show(&[id]).unwrap().next().unwrap().unwrap();
+    assert_eq!(
+        item.created_by().and_then(|a| a.email.as_deref()),
+        Some("ada@example.com")
+    );
+}

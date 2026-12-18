@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use super::{Git, GitOutput, fnv1a};
 
 /// An expected argument that matches any.
-pub(super) const ANY: &str = "*";
+pub(crate) const ANY: &str = "*";
 
 /// What git answers one command.
 #[derive(Clone)]
-pub(super) enum Answer {
+pub(crate) enum Answer {
     /// Succeeds, printing this.
     Prints(Vec<u8>),
     /// Fails, printing this on stderr.
@@ -27,29 +27,29 @@ pub(super) enum Answer {
 
 /// A file of a commit in a fast-import stream: where its bytes come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum FileSource {
+pub(crate) enum FileSource {
     Mark(usize),
     Inline(Vec<u8>),
 }
 
 /// What a `git fast-import` stream says, read as git reads it: every piece of data by its length.
 #[derive(Debug, Default)]
-pub(super) struct ImportedStream {
+pub(crate) struct ImportedStream {
     /// Each blob's mark and bytes, in order.
-    pub(super) blobs: Vec<(usize, Vec<u8>)>,
+    pub(crate) blobs: Vec<(usize, Vec<u8>)>,
     /// The commit's lines before its message (`commit <ref>`, `mark`, `author`, `committer`) and after it (`from`).
-    pub(super) commit: Vec<String>,
-    pub(super) message: Vec<u8>,
+    pub(crate) commit: Vec<String>,
+    pub(crate) message: Vec<u8>,
     /// Its `M` lines' paths, each with its mode and bytes.
-    pub(super) files: Vec<(String, String, FileSource)>,
+    pub(crate) files: Vec<(String, String, FileSource)>,
     /// The marks asked for, in order.
-    pub(super) get_marks: Vec<usize>,
-    pub(super) done: bool,
+    pub(crate) get_marks: Vec<usize>,
+    pub(crate) done: bool,
 }
 
 impl ImportedStream {
     /// Reads a stream; a command this scripted git doesn't know fails the test.
-    pub(super) fn read(stream: &[u8]) -> Self {
+    pub(crate) fn read(stream: &[u8]) -> Self {
         /// `data <n>`, its bytes and the newline after them
         fn data(header: &str, rest: &mut &[u8]) -> Vec<u8> {
             let size: usize = header.strip_prefix("data ").unwrap().parse().unwrap();
@@ -121,7 +121,7 @@ impl ImportedStream {
     }
 
     /// The file at `path`: its mode and bytes, a marked blob's looked up.
-    pub(super) fn file(&self, path: &str) -> (String, Vec<u8>) {
+    pub(crate) fn file(&self, path: &str) -> (String, Vec<u8>) {
         let (_, mode, source) = self
             .files
             .iter()
@@ -141,12 +141,12 @@ impl ImportedStream {
     }
 }
 
-pub(super) fn prints(text: &str) -> Answer {
+pub(crate) fn prints(text: &str) -> Answer {
     Answer::Prints(text.as_bytes().to_vec())
 }
 
 /// `git ls-tree -r -z`'s listing of these paths and objects.
-pub(super) fn tree(entries: &[(&str, &str)]) -> Answer {
+pub(crate) fn tree(entries: &[(&str, &str)]) -> Answer {
     let mut out = Vec::new();
     for (path, id) in entries {
         out.extend(format!("100644 blob {id}\t{path}\0").bytes());
@@ -156,9 +156,9 @@ pub(super) fn tree(entries: &[(&str, &str)]) -> Answer {
 
 /// A command as the code under test ran it.
 #[derive(Debug, Clone)]
-pub(super) struct Call {
-    pub(super) args: Vec<String>,
-    pub(super) input: Option<Vec<u8>>,
+pub(crate) struct Call {
+    pub(crate) args: Vec<String>,
+    pub(crate) input: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -169,7 +169,7 @@ struct Script {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct ScriptedGit(Arc<Mutex<Script>>);
+pub(crate) struct ScriptedGit(Arc<Mutex<Script>>);
 
 impl std::fmt::Debug for ScriptedGit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -178,18 +178,18 @@ impl std::fmt::Debug for ScriptedGit {
 }
 
 /// A made-up object ID for `bytes`: 40 hex digits, the same for the same bytes.
-pub(super) fn oid(bytes: &[u8]) -> String {
+pub(crate) fn oid(bytes: &[u8]) -> String {
     format!("{:016x}{:024x}", fnv1a(bytes), bytes.len())
 }
 
 impl ScriptedGit {
-    pub(super) fn expect(&self, args: &[&str], answer: Answer) {
+    pub(crate) fn expect(&self, args: &[&str], answer: Answer) {
         let args = args.iter().map(|a| (*a).to_owned()).collect();
         self.0.lock().unwrap().expected.push_back((args, answer));
     }
 
     /// Adds an object git has; its ID.
-    pub(super) fn object(&self, bytes: &[u8]) -> String {
+    pub(crate) fn object(&self, bytes: &[u8]) -> String {
         let id = oid(bytes);
         self.0
             .lock()
@@ -199,12 +199,12 @@ impl ScriptedGit {
         id
     }
 
-    pub(super) fn calls(&self) -> Vec<Call> {
+    pub(crate) fn calls(&self) -> Vec<Call> {
         self.0.lock().unwrap().calls.clone()
     }
 
     /// The last call that ran `git <first>`.
-    pub(super) fn last(&self, first: &str) -> Call {
+    pub(crate) fn last(&self, first: &str) -> Call {
         self.calls()
             .into_iter()
             .rev()
@@ -212,7 +212,7 @@ impl ScriptedGit {
             .unwrap_or_else(|| panic!("no git {first}"))
     }
 
-    pub(super) fn assert_done(&self) {
+    pub(crate) fn assert_done(&self) {
         let script = self.0.lock().unwrap();
         let left: Vec<_> = script.expected.iter().map(|(args, _)| args).collect();
         assert!(left.is_empty(), "never ran: {left:?}");
