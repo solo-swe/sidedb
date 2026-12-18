@@ -72,7 +72,7 @@ them, and a table of MySQL and DynamoDB concepts beside sidedb's.
 
 ```toml
 [dependencies]
-sidedb = "0.2"
+sidedb = "0.3"
 ```
 
 ```rust
