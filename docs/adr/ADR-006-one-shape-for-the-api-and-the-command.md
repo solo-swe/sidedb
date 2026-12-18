@@ -128,10 +128,22 @@ read-only as today, and a write fails with `Error::NewerSchema` or `Error::Newer
   syncs with it, as a second clone would: tests of an application, sidedb's own included, sync replicas without git.
   It replaces `Store::in_memory`, `FolderTransport` and the folder-store tests.
 - **`LoroSqliteDatabase`:** today's `Store`, renamed for what it is, a database's copy in one repository: Loro
-  documents indexed in SQLite. Both repositories hand it out (`type Database = LoroSqliteDatabase`), on disk or in memory, syncing
-  through git or the in-memory copy. `Items`, `Schema` and `Events` are implemented once, on its handles.
+  documents indexed in SQLite. Both repositories hand it out (`type Database = LoroSqliteDatabase`). `Items`,
+  `Schema` and `Events` are implemented once, on its handles.
 
-`Transport` becomes crate-internal: a repository owns its sync. AGENTS.md's "no abstraction only for a test" gets a
+There is no `InMemoryDatabase`. What differs between the two repositories is where a database is kept and how it
+syncs, not the database:
+
+| | `GitRepository` | `InMemoryRepository` |
+|---|---|---|
+| the database | `LoroSqliteDatabase`, a SQLite file in the clone | `LoroSqliteDatabase`, SQLite in memory |
+| its sync | git, through the clone's `origin` | an in-memory shared copy its replicas push to and pull from |
+
+So a test against `InMemoryRepository` runs the real merge, index, expressions and sync logic, and only git and the
+disk are left out. A second database implementation would repeat all of that and could behave differently from the
+one applications ship with.
+
+`Transport` becomes crate-internal: a repository owns its sync, git's or the in-memory one. AGENTS.md's "no abstraction only for a test" gets a
 line: `InMemoryRepository` is a repository applications test against, not a fake of sidedb's.
 
 ### 3. The command tree, and what each calls
