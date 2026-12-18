@@ -424,8 +424,12 @@ pub struct DatabaseInfo {
     pub summary: DatabaseSummary,
     /// The replica this copy writes as.
     pub replica: ReplicaId,
-    /// The schema version it reads and writes at; `None` before it has a schema.
+    /// The schema version it reads and writes at; `None` before it has a schema, or when it has none this sidedb can
+    /// read.
     pub schema_version: Option<VersionId>,
+    /// How many of its schema versions this sidedb can't read: with any, it's read and never written
+    /// ([`Error::NewerSchema`](crate::Error::NewerSchema)).
+    pub unreadable_schema_versions: usize,
     /// Its settings ([`Database::update`]): this replica's own, never synced.
     pub sync: SyncMode,
     pub policy: SyncPolicy,

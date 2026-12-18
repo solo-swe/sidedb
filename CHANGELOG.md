@@ -42,6 +42,9 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
   at the first open.
 
 ### Added
+- **`db show` says why writes are refused:** `DatabaseInfo::unreadable_schema_versions` counts the schema versions this
+  sidedb can't read, and `db show` prints `writes: refused, …` when there are any. `Error::NewerSchema` says such
+  versions may come from a later sidedb or from before a format change, not only a later one.
 - **An event's group:** `EventRule::group` (an expression), indexed. `EventQuery::group` narrows any event query to
   one group, and `EventQuery::by_group` makes `Events::count` count every group's events in time buckets at once.
 - **A clash names its commits:** `ConcurrentWrite::our_commit` and `their_commit`, so the same clash found on two

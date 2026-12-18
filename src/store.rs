@@ -125,7 +125,7 @@ impl<'a> Committer<'a> {
 enum ReadOnlyCause {
     /// A later Loro version wrote the store (design §4.3).
     NewerLoro(String),
-    /// The database keeps this many schema versions a later sidedb wrote (ADR-004).
+    /// The database keeps this many schema versions this sidedb can't read (ADR-004).
     NewerSchema(usize),
     /// [`Store::open_read_only`].
     Opened,
@@ -384,6 +384,14 @@ impl Store {
         self.read_only.is_some()
     }
 
+    /// How many of the database's schema versions this sidedb can't read (ADR-004): any makes it refuse writes.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`] when the database's record can't be read.
+    pub(crate) fn unreadable_schema_versions(&self) -> Result<usize> {
+        Ok(versions::stored(&self.conn)?.unreadable)
+    }
+
     /// Every item it holds, each with its document, in ID order, as the database's past state at `commit`: what
     /// [`Store::revert_to`] sets another store back to.
     pub(crate) fn past_state(
@@ -508,8 +516,8 @@ impl Store {
     /// - [`Error::UnknownRelation`] or [`Error::LinkTargetKind`] for a link the kind doesn't allow; a target this
     ///   replica doesn't have yet is allowed, since a sync may bring it;
     /// - [`Error::UnknownLink`] for removing a link the item doesn't have;
-    /// - [`Error::NewerLoro`] or [`Error::NewerSchema`] for a store a later Loro or sidedb wrote: it's read, never
-    ///   written.
+    /// - [`Error::NewerLoro`] or [`Error::NewerSchema`] for a store a later Loro wrote, or whose schema has
+    ///   versions this sidedb can't read: it's read, never written.
     pub fn put(&mut self, change: Change) -> Result<ItemId> {
         let mut ids = self.put_all([change])?;
         Ok(ids.remove(0))

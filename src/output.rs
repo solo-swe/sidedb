@@ -91,7 +91,17 @@ impl Display for DatabaseInfo {
         writeln!(f, "replica: {}", self.replica)?;
         match &self.schema_version {
             Some(version) => writeln!(f, "schema version: {version}")?,
-            None => writeln!(f, "schema version: none")?,
+            None if self.unreadable_schema_versions > 0 => {
+                writeln!(f, "schema version: none this sidedb can read")?;
+            }
+            None => writeln!(f, "schema version: none yet")?,
+        }
+        if self.unreadable_schema_versions > 0 {
+            writeln!(
+                f,
+                "writes: refused, {} schema version(s) this sidedb can't read (a later sidedb's, or from before a format change)",
+                self.unreadable_schema_versions
+            )?;
         }
         match self.sync {
             SyncMode::Scheduled => writeln!(
@@ -103,10 +113,11 @@ impl Display for DatabaseInfo {
             )?,
             SyncMode::Manual => writeln!(f, "sync: manual, only when asked (sidedb sync)")?,
         }
-        match self.author_mode {
-            AuthorMode::Full => writeln!(f, "author: name and email")?,
-            AuthorMode::NameOnly => writeln!(f, "author: name only")?,
-        }
+        let recorded = match self.author_mode {
+            AuthorMode::Full => "name and email",
+            AuthorMode::NameOnly => "name only",
+        };
+        writeln!(f, "author mode: writes record the author's {recorded}")?;
         f.write_str("status: ")?;
         sync_state(f, self.status.schedule, &self.status.status)
     }
@@ -204,7 +215,7 @@ impl Item {
         }
         match self.schema_version() {
             Some(version) => write!(f, "\nschema version: {version}")?,
-            None => f.write_str("\nschema version: none")?,
+            None => f.write_str("\nschema version: none recorded")?,
         }
         for (what, at, by) in [
             ("created", self.created_at(), self.created_by()),

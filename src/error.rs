@@ -70,10 +70,11 @@ pub enum Error {
     /// A schema change whose lens doesn't lead to the kinds it says it does.
     #[error("the lens leads to other kinds than the change gives: {0}")]
     SchemaMismatch(String),
-    /// The database keeps schema versions this sidedb can't read, a later one's: it reads the database at the versions
-    /// it knows, and never writes it (ADR-004).
+    /// The database keeps schema versions this sidedb can't read: it reads the database at the versions it knows, and
+    /// never writes it (ADR-004). A later sidedb may have written them, or one from before a format change this sidedb
+    /// doesn't read (before 1.0, §4.3), or someone who forged them.
     #[error(
-        "the database's schema has {0} version(s) a later sidedb wrote: it's read, never written; upgrade sidedb to write to it"
+        "the database's schema has {0} version(s) this sidedb can't read: it's read, never written. A later sidedb may have written them (upgrade sidedb), or one from before a format change (before 1.0: create the database again)"
     )]
     NewerSchema(usize),
     #[error("text field {field} is {len} characters long: {position} is past its end")]

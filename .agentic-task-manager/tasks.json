@@ -3172,7 +3172,7 @@
       "description": "A new command, `sidedb status [--db <name>]`, that shows how syncing goes for each database the clone holds, from the `SyncStatus` sidedb already keeps in the database's file (it runs no sync itself).\n\n## Why\nA failed sync (a credential git lacks, a remote that's down, a push refused) is recorded in `SyncStatus.last_failure`, but the command only warns about a sync that ran during that command. After the first warning, the wait before the next try doubles with each failure in a row, and later commands say nothing until then, while the user reads a copy that may be out of date. There is no command that shows the stored failure.\n\n## What it shows, a line per database\n- when the last sync succeeded (UTC), or that none has\n- the last failure, if it is later than the last success: when, and its message (escaped, as `log` escapes a remote's text: a message holds git's stderr)\n- failures in a row\n- when the next sync is due\n- whether there are local writes no sync has pushed\n\nThe user model holds: no remotes, refs or storage paths in the output (see the design's user model).\n\n## Tests\n- Unit tests for the line format: never synced, synced, failing after a success, failing with no success, pending writes; a message with control characters is escaped.\n- An integration test in `crates/sidedb-cli/tests/command.rs`: a clone whose remote is missing shows the failure and its message after a sync attempt.\n\n## Docs\nThe CLI README's command list and its description, and the design's section on the command.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [],
       "files": [
         "crates/sidedb-cli/src/main.rs",
@@ -3182,7 +3182,7 @@
         "docs/design.md"
       ],
       "created_at": "2026-12-17T08:41:38Z",
-      "updated_at": "2026-12-17T20:57:20Z",
+      "updated_at": "2026-12-18T06:27:32Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 40,
@@ -3207,15 +3207,39 @@
         }
       ],
       "review_requested_at": "2026-12-17T20:57:20Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-17T20:57:20Z",
           "kind": "review",
           "text": "CR-34: sidedb status: the sync state of each database, read without syncing",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-18T06:27:14Z",
+          "kind": "note",
+          "text": "Approved: in CR-34 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-18T06:27:32Z",
+          "kind": "outcome",
+          "text": "Approved in CR-34: sidedb status shows each database sync state, read without syncing.",
+          "by": "claude:dfa9ff76"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-17T20:57:20Z",
+          "to": "2026-12-18T06:27:14Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-18T06:27:32Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a2832f-c54e-7306-97fb-49e2d9a25dfb",
@@ -3225,14 +3249,14 @@
       "description": "The release workflow (`.github/workflows/release.yml`) runs all of `ci.yml` again (its `ci` job, through `workflow_call`) before publishing. That isn't needed: the `version` job already requires the tagged commit to be on `main`, and every push to `main` runs CI, so the commit already has a CI result. The rerun only adds time, minutes of jobs plus any wait for a macOS runner.\n\n## Change\n- Replace the `ci` job with one that asks GitHub's API whether `ci.yml` succeeded on the tag's commit (`head_sha`), and fails the release when it didn't, has no run, or hasn't finished. It takes seconds.\n- That job gets the least permission it needs: `actions: read` (and `contents: read`); the publish job's permissions don't change.\n- The `version` job and the publish job stay as they are; publish still needs both jobs.\n- `RELEASING.md` says the release requires CI to have passed on the commit on `main` before the tag is pushed.\n\n## Tests\nCI workflows have no unit tests here: check it on the next release, and say in the review what was checked (a tag on a commit whose CI passed publishes; the check's failure paths read from its script).",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [],
       "files": [
         ".github/workflows/release.yml",
         "RELEASING.md"
       ],
       "created_at": "2026-12-17T08:47:55Z",
-      "updated_at": "2026-12-17T21:36:25Z",
+      "updated_at": "2026-12-18T06:27:59Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 41,
@@ -3257,15 +3281,39 @@
         }
       ],
       "review_requested_at": "2026-12-17T21:36:25Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-17T21:36:25Z",
           "kind": "review",
           "text": "CR-38: Release: ask for the tagged commit CI result, not run CI again",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-18T06:27:45Z",
+          "kind": "note",
+          "text": "Approved: in CR-38 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-18T06:27:59Z",
+          "kind": "outcome",
+          "text": "Approved in CR-38: the release checks the tagged commit CI result instead of running CI again. To check on the next release.",
+          "by": "claude:dfa9ff76"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-17T21:36:25Z",
+          "to": "2026-12-18T06:27:45Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-18T06:27:59Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a28592-6a23-7671-9cd8-30a1739dd96c",
@@ -3278,7 +3326,7 @@
       "description": "From SDB-IN-1 (atm's ATM-1108 spike): a first push of 10,000 items takes 57 s on Windows (1.1 s on Linux), because each document goes to a temporary file and `git hash-object -w --stdin-paths` stores it as a loose object (about 2 ms each), and `pack-objects` then reads them all back. The same blobs through one `git fast-import` took 0.17 s.\n\n## Change\n- Write a push's blobs (and trees) through one `git fast-import` process, fed from memory: one pack, no loose objects, no temporary files.\n- Trace a new clone's first pull of 10,000 items (7.5 s on Windows, 1.7 s on Linux), which may have a similar cause; fix it here if it does, or record what it is.\n\n## Tests\n- Unit: the transport's scripted git expects the fast-import stream (every case: one blob, many, none, git failing mid-stream).\n- Integration (`tests/git_*.rs`): a push and a pull round-trip byte for byte.\n- Measure before and after with `cargo bench --bench sync`, and on the Windows VM (`ci/windows/vm.sh`).",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [],
       "files": [
         "src/sync/git.rs",
@@ -3286,7 +3334,7 @@
         "benches/sync.rs"
       ],
       "created_at": "2026-12-17T19:54:54Z",
-      "updated_at": "2026-12-17T21:12:38Z",
+      "updated_at": "2026-12-18T06:28:27Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 42,
@@ -3314,15 +3362,39 @@
         }
       ],
       "review_requested_at": "2026-12-17T21:12:38Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-17T21:12:38Z",
           "kind": "review",
           "text": "CR-35: A push written by one git fast-import from memory",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-18T06:28:09Z",
+          "kind": "note",
+          "text": "Approved: in CR-35 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-18T06:28:27Z",
+          "kind": "outcome",
+          "text": "Approved in CR-35: a push writes its blobs and trees through one git fast-import from memory.",
+          "by": "claude:dfa9ff76"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-17T21:12:38Z",
+          "to": "2026-12-18T06:28:09Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-18T06:28:27Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a28592-6a23-7671-9cd8-30a27eba34c6",
@@ -3335,7 +3407,7 @@
       "description": "From SDB-IN-4 (atm's ATM-1108 spike): a write re-derives the changed item's one-hop neighbors, each loaded with all of its own neighbors, even when the neighbor's kind derives nothing. A task linked to a sprint of 2,000 takes 132 ms a status change; unlinked, 0.14 ms. atm keeps big many-to-one relations as indexed fields until this is fixed.\n\n## Change\n- Skip a neighbor whose kind derives nothing: no `derived`/`derived_as` field, no `event`, and no hook derive for that kind.\n- A `Hook` says which kinds its `derive` covers, so sidedb knows (a hook that says nothing keeps today's behavior).\n- Load a neighbor's own neighbors only when an expression of its kind reads `neighbors`.\n\n## Tests\n- Unit, every case: a neighbor deriving nothing is not loaded; one with a derived field, an event, or a hook covering its kind is; `neighbors` loaded only when read; results unchanged from today where something derives.\n- A bench case in `benches/index.rs`: a status change of a task linked to a sprint of 2,000 that derives nothing.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [],
       "files": [
         "src/store/derive.rs",
@@ -3345,7 +3417,7 @@
         "benches/index.rs"
       ],
       "created_at": "2026-12-17T19:54:54Z",
-      "updated_at": "2026-12-17T20:44:20Z",
+      "updated_at": "2026-12-18T06:28:37Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 43,
@@ -3373,15 +3445,39 @@
         }
       ],
       "review_requested_at": "2026-12-17T20:44:20Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-17T20:44:20Z",
           "kind": "review",
           "text": "CR-32: Derive again only what can change: no second hop, skip kinds that derive nothing",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-18T06:28:20Z",
+          "kind": "note",
+          "text": "Approved: in CR-32 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-18T06:28:37Z",
+          "kind": "outcome",
+          "text": "Approved in CR-32: a write derives again only neighbors whose kind can derive something, with no second hop.",
+          "by": "claude:dfa9ff76"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-17T20:44:20Z",
+          "to": "2026-12-18T06:28:20Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-18T06:28:37Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a28592-6a23-7671-9cd8-30a3c325bb51",
@@ -3508,7 +3604,7 @@
       "description": "From SDB-IN-2 (atm's ATM-1108 spike, 10,000 items): a push of one change takes 0.8 s on Windows (0.07 s on Linux), and the sync right after a first push 2.7 s. A push starts about 30 git processes, about 20 ms each to start on Windows, and `ls-tree -r` and `read-tree` read the whole tree, which grows with the database.\n\n## Change\n- **Read git config once per sync:** one `git config --list -z` gives every value the sync needs (remote, sync mode, author), in place of one `git config --get` per value. Never cached across syncs, so a changed setting is always seen.\n- **Don't read back what a push just wrote:** remember the documents a push wrote (their blob ids), so the next sync doesn't fetch and import them again (1.8 s of the 2.7 s is `cat-file --batch` reading them back). What is skipped must be exactly what this replica wrote: update the design's §5 in the same change.\n- **Build the new tree from the changed folders only** (`mktree`), rather than reading the whole tree into an index (`read-tree`, `update-index`, `write-tree`).\n- Count the git processes per push before and after, and drop any other that isn't needed.\n\n## Tests\n- Unit: the transport's scripted git expects the new commands, every case (one change, many, a first push, a sync with nothing new, git failing at each step).\n- Integration: push and pull round-trip as before; a sync right after a push imports nothing.\n- Measure with `cargo bench --bench sync`, and on the Windows VM.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [],
       "files": [
         "src/sync/git.rs",
@@ -3517,7 +3613,7 @@
         "benches/sync.rs"
       ],
       "created_at": "2026-12-17T19:59:34Z",
-      "updated_at": "2026-12-17T21:25:50Z",
+      "updated_at": "2026-12-18T06:29:19Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 46,
@@ -3545,15 +3641,39 @@
         }
       ],
       "review_requested_at": "2026-12-17T21:25:50Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-17T21:25:50Z",
           "kind": "review",
           "text": "CR-36: A small sync: one config read, one cat-file, no read-back of a push",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-18T06:28:32Z",
+          "kind": "note",
+          "text": "Approved: in CR-36 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-18T06:29:19Z",
+          "kind": "outcome",
+          "text": "Approved in CR-36: a small sync reads git config once, runs one cat-file, and never reads back what it pushed.",
+          "by": "claude:dfa9ff76"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-17T21:25:50Z",
+          "to": "2026-12-18T06:28:32Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-18T06:29:19Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a285a0-d362-711a-9c7d-38166dd90dcd",
@@ -3566,7 +3686,7 @@
       "description": "From SDB-IN-6 (atm's ATM-1108 spike): atm counts events per sprint, and today puts the sprint's name in `what`, then reads every event of a kind and groups them itself (4 ms for a sprint's counts, growing with the project, not the sprint). `what` was meant as the text a timeline shows (the item's title), so it does two jobs and its name fits neither.\n\n## Change\n- **`group`, a new event field:** one string, indexed, set by an event rule's CEL expression (`EventRule::group(\"item.fields.sprint\")`) or a hook's `Event::group(...)`. The name follows analytics tools (Segment, Amplitude: group; Activity Streams and xAPI call it context).\n- **`EventQuery::group(\"Sprint 4\")`**: only that group's events, from the index; every event query takes it, `event_counts` too, so a sprint's counts and burndown are one indexed query each.\n- **`Store::event_counts_by_group(&EventQuery, width) -> Result<Vec<(String, i64, u64)>>`**: (group, bucket, count), for every group at once.\n- **`what` renamed `subject`** everywhere: `Event`, `EventRule`, the schema's JSON (`\"subject\"`), the index, the JSON export (`export_items_derived`, the `sidedb` command), the docs and guides.\n- **No alias and no lens for `what`:** a breaking change, allowed before 1.0 (the maintainer's decision, SDB-IN-6 triage). Update the encoding policy to say so: AGENTS.md (*Commits and releases*) and the design's §4.3 say that data written before 1.0 may not be readable by a later release; from 1.0 on, it stays readable. The release notes name the break.\n\n## Tests\n- Unit, every case: a group set and not set; the filter alone and with kind, item, actor and time; counts by group, empty, one, many, across buckets; a schema rule with `group` and `subject`, and one with a malformed expression for each; the export's new keys.\n- A bench case for a sprint's counts by group (`benches/index.rs`).",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [],
       "files": [
         "src/derive.rs",
@@ -3583,7 +3703,7 @@
         "benches/index.rs"
       ],
       "created_at": "2026-12-17T20:10:39Z",
-      "updated_at": "2026-12-17T21:34:56Z",
+      "updated_at": "2026-12-18T06:29:30Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 47,
@@ -3611,15 +3731,39 @@
         }
       ],
       "review_requested_at": "2026-12-17T21:34:56Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-17T21:34:56Z",
           "kind": "review",
           "text": "CR-37: Events: a group to filter and count by, and what renamed subject",
           "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-18T06:28:41Z",
+          "kind": "note",
+          "text": "Approved: in CR-37 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-18T06:29:30Z",
+          "kind": "outcome",
+          "text": "Approved in CR-37: an event has a group to filter and count by, and what is renamed subject.",
+          "by": "claude:dfa9ff76"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-17T21:34:56Z",
+          "to": "2026-12-18T06:28:41Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-18T06:29:30Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a285a1-a608-751a-bdd8-f36a1685c957",
@@ -3883,7 +4027,7 @@
       "description": "The library's API and the `sidedb` command mirror each other: a command group is a handle, a subcommand a method of the same name, a flag a field of the request the method takes, and the command does nothing but parse (clap derive), call and print (`Display`, or `Serialize` for `--json`).\n\n## First: the ADR, reviewed with the user\nWrite `docs/adr/ADR-006-one-shape-for-the-api-and-the-command.md`: the command table (CLI, current API, new API), the traits (`Repository` with `GitRepository` and `InMemoryRepository`, `Database`, `Items`, `Schema`, `Events`), what goes (`Store` as a public type, the `*_in_repository` functions, `FolderTransport`, `Store::in_memory`, `Hook`, the in-code `Schema`, the public `Transport`), and the decisions it asks for. Open it as a review held with the user and build nothing until it is approved.\n\n## Then: build it, in this task\nAs the approved ADR says, in one change: the API, the command, the tests, the examples, the docs (README, the CLI's README, the design's §6, the guides, CHANGELOG) and `AGENTS.md` where it changes. A breaking change before 1.0, made in place, with no aliases.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [],
       "files": [
         "docs/adr/ADR-006-one-shape-for-the-api-and-the-command.md",
@@ -3897,7 +4041,7 @@
         "AGENTS.md"
       ],
       "created_at": "2026-12-18T00:40:09Z",
-      "updated_at": "2026-12-18T03:29:13Z",
+      "updated_at": "2026-12-18T06:24:42Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "sprint_history": [
@@ -3915,11 +4059,15 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "commit": "eb45e4adbd6cd297f1acf623b94095d45b7fc88b",
+      "commit": "79698880b851b65989055d51b09e80e7cc2425d6",
       "code_reviews": [
         {
           "id": "01a28698-b9f0-7250-9f6e-af5aed71b321",
           "ref": "CR-39"
+        },
+        {
+          "id": "01a28756-210c-70a4-b8c8-06288106ae86",
+          "ref": "CR-40"
         }
       ],
       "notes": [
@@ -3934,6 +4082,24 @@
           "kind": "note",
           "text": "Approved: in CR-39 (round 10)",
           "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-18T04:08:18Z",
+          "kind": "review",
+          "text": "CR-40: One shape for the API and the command (ADR-006)",
+          "by": "claude:dfa9ff76"
+        },
+        {
+          "at": "2026-12-18T06:24:14Z",
+          "kind": "note",
+          "text": "Approved: in CR-40 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-18T06:24:42Z",
+          "kind": "outcome",
+          "text": "Approved in CR-40: ADR-006 built. The new API is at the crate root, the sidedb command is one tree, and the old Store API, export, folder transport and watch are removed, docs updated.",
+          "by": "claude:dfa9ff76"
         }
       ],
       "reviews": [
@@ -3941,8 +4107,20 @@
           "from": "2026-12-18T00:41:25Z",
           "to": "2026-12-18T01:12:28Z",
           "outcome": "approved"
+        },
+        {
+          "from": "2026-12-18T04:08:18Z",
+          "to": "2026-12-18T06:24:14Z",
+          "outcome": "approved"
         }
-      ]
+      ],
+      "review_requested_at": "2026-12-18T04:08:18Z",
+      "completed_at": "2026-12-18T06:24:42Z",
+      "completed_by": "claude:dfa9ff76",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     }
   ]
 }

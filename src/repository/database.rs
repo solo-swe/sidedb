@@ -359,6 +359,7 @@ impl Database for LoroSqliteDatabase {
                 .unwrap_or_else(|| crate::DatabaseSummary::shared(self.name.clone())),
             replica: store.replica(),
             schema_version: store.schema_version().cloned(),
+            unreadable_schema_versions: store.unreadable_schema_versions()?,
             sync: settings.sync,
             policy: settings.policy,
             author_mode: settings.author_mode,

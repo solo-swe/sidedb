@@ -271,7 +271,7 @@ translates items between its versions when it reads them, never rewriting them.
 #### What a remote can send
 
 The chain comes from the remote with the record (§5). A version is left out and counted as unreadable when it doesn't
-parse (an operation a later sidedb added, say), when its name isn't its JSON's hash, or when its kinds can't be
+parse (an operation a later sidedb added, or a form a format change before 1.0 dropped), when its name isn't its JSON's hash, or when its kinds can't be
 reached: its parent missing, or a lens on its path that doesn't apply. A database whose chain has any reads and never
 writes (`Error::NewerSchema`), and every version it keeps has its kinds, so neither the open nor a read can fail on
 the chain.

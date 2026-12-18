@@ -410,7 +410,7 @@ impl SchemaChain {
 }
 
 /// The versions a database keeps, by name, each with its kinds. A version is left out and counted when it doesn't read
-/// (a later sidedb's operation), when its name isn't its hash, or when its kinds can't be reached: a parent the chain
+/// (a later sidedb's operation, or a form from before a format change), when its name isn't its hash, or when its kinds can't be reached: a parent the chain
 /// lacks, or a lens that doesn't apply, its own or an ancestor's (a forged version). So every version kept, a head
 /// included, has its kinds.
 #[derive(Debug, Clone, Default)]

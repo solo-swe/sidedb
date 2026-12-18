@@ -1330,6 +1330,9 @@ fn a_database_with_a_version_this_sidedb_cant_read_is_read_and_never_written() {
     };
     let mut store = Store::open(&path, first_version()).unwrap();
     assert_eq!(field(&store, id, "title"), scalar("T"));
+    // What `db show` says: the version it can't read, beside the one it reads at
+    assert_eq!(store.unreadable_schema_versions().unwrap(), 1);
+    assert!(store.schema_version().is_some());
     assert!(matches!(
         store.put(Change::update(id).set("title", "U")),
         Err(Error::NewerSchema(1))

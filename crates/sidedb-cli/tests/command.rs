@@ -745,7 +745,10 @@ fn each_clone_writes_as_its_git_user_and_history_shows_who_changed_what() {
             "name-only",
         ],
     );
-    assert!(shown.contains("\nauthor: name only\n"), "{shown}");
+    assert!(
+        shown.contains("\nauthor mode: writes record the author's name only\n"),
+        "{shown}"
+    );
     ok(
         &b,
         &[

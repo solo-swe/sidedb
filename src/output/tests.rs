@@ -141,6 +141,7 @@ fn info(sync: SyncMode, author_mode: AuthorMode) -> DatabaseInfo {
         summary: summary("tasks"),
         replica: "01a28713-b2d2-73c1-a74b-5921b95c5d67".parse().unwrap(),
         schema_version: Some(VersionId::of(b"schema")),
+        unreadable_schema_versions: 0,
         sync,
         policy: SyncPolicy::default(),
         author_mode,
@@ -156,7 +157,7 @@ fn a_database_shown_in_full_is_a_line_for_each_of_what_it_is_and_how_it_syncs() 
     assert_eq!(
         format!("{scheduled:#}"),
         format!(
-            "name: tasks\nitems: 2\nreplica: 01a28713-b2d2-73c1-a74b-5921b95c5d67\nschema version: {version}\nsync: scheduled, every 1m, 5s after a write, backing off up to 15m\nauthor: name and email\nstatus: never synced\tsyncs when due"
+            "name: tasks\nitems: 2\nreplica: 01a28713-b2d2-73c1-a74b-5921b95c5d67\nschema version: {version}\nsync: scheduled, every 1m, 5s after a write, backing off up to 15m\nauthor mode: writes record the author's name and email\nstatus: never synced\tsyncs when due"
         )
     );
     let manual = DatabaseInfo {
@@ -171,10 +172,33 @@ fn a_database_shown_in_full_is_a_line_for_each_of_what_it_is_and_how_it_syncs() 
     };
     assert_eq!(
         format!("{manual:#}"),
-        "name: tasks\ndeleted: 3 items to restore\nreplica: 01a28713-b2d2-73c1-a74b-5921b95c5d67\nschema version: none\nsync: manual, only when asked (sidedb sync)\nauthor: name only\nstatus: never synced\tsyncs when due"
+        "name: tasks\ndeleted: 3 items to restore\nreplica: 01a28713-b2d2-73c1-a74b-5921b95c5d67\nschema version: none yet\nsync: manual, only when asked (sidedb sync)\nauthor mode: writes record the author's name only\nstatus: never synced\tsyncs when due"
+    );
+    // Versions this sidedb can't read: none it can, or one it can and others it can't; either way writes are refused
+    let refused = "writes: refused, 2 schema version(s) this sidedb can't read (a later sidedb's, or from before a format change)";
+    let unreadable = DatabaseInfo {
+        schema_version: None,
+        unreadable_schema_versions: 2,
+        ..info(SyncMode::Scheduled, AuthorMode::Full)
+    };
+    let shown = format!("{unreadable:#}");
+    assert!(
+        shown.contains(&format!(
+            "\nschema version: none this sidedb can read\n{refused}\n"
+        )),
+        "{shown}"
+    );
+    let partly = DatabaseInfo {
+        unreadable_schema_versions: 2,
+        ..info(SyncMode::Scheduled, AuthorMode::Full)
+    };
+    let shown = format!("{partly:#}");
+    assert!(
+        shown.contains(&format!("\nschema version: {version}\n{refused}\n")),
+        "{shown}"
     );
     let json = json(&manual);
-    assert!(json.starts_with(r#"{"name":"tasks","items":0,"deleted":true,"restorable":3,"kept":true,"replica":"01a28713-b2d2-73c1-a74b-5921b95c5d67","schema_version":null,"sync":"manual","policy":{"every_ms":60000,"after_write_ms":5000,"backoff_cap_ms":900000},"author_mode":"name_only","status":{"name":"tasks","schedule":"when_due","#), "{json}");
+    assert!(json.starts_with(r#"{"name":"tasks","items":0,"deleted":true,"restorable":3,"kept":true,"replica":"01a28713-b2d2-73c1-a74b-5921b95c5d67","schema_version":null,"unreadable_schema_versions":0,"sync":"manual","policy":{"every_ms":60000,"after_write_ms":5000,"backoff_cap_ms":900000},"author_mode":"name_only","status":{"name":"tasks","schedule":"when_due","#), "{json}");
 }
 
 #[test]
@@ -327,7 +351,7 @@ fn a_bare_item_shows_who_wrote_it_and_that_it_is_deleted() {
     );
     assert!(!full.contains("fields:") && !full.contains("links:") && !full.contains("derived:"));
     let unversioned = Item::read(id, &loro_item(id)).unwrap();
-    assert!(format!("{unversioned:#}").contains("schema version: none"));
+    assert!(format!("{unversioned:#}").contains("schema version: none recorded"));
 }
 
 /// A document holding only the item's ID and kind: no schema version, no stamps.
