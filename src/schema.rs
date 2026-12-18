@@ -14,7 +14,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub(crate) use chain::{KindDecl, SchemaChain, VersionEntry};
-pub use chain::{MalformedVersionId, SchemaChange, VersionId};
+pub use chain::{MalformedVersionId, SchemaChange, SchemaDescription, SchemaVersion, VersionId};
 pub use lens::{Lens, Mapping};
 
 use crate::expression::{self, Expression, KindRules};

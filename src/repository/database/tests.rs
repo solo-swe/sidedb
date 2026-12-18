@@ -3,7 +3,7 @@ use crate::{
     Author, Change, Direction, Error, EventQuery, EventRule, FieldType, Item, ItemId, Kind,
     KindSchema, Query, Scalar, SchemaChange, SyncSchedule, Value, Width,
 };
-use crate::{AuthorMode, Settings, SyncMode, SyncPolicy};
+use crate::{AuthorMode, Lens, SchemaVersion, Settings, SyncMode, SyncPolicy, VersionId};
 use std::time::Duration;
 
 fn schema() -> SchemaChange {
@@ -203,6 +203,68 @@ fn a_schema_version_the_database_keeps_adds_nothing() {
     let db = repo.create("tasks", None).unwrap();
     let first = db.schema().update(&schema()).unwrap();
     assert_eq!(db.schema().update(&schema()).unwrap(), first);
+}
+
+#[test]
+fn a_schemas_versions_are_listed_each_after_its_parent_and_each_shown_in_full() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", None).unwrap();
+    // No schema yet: no versions, no kinds
+    assert_eq!(db.schema().list().unwrap().count(), 0);
+    let none = db.schema().show(None).unwrap();
+    assert_eq!((none.version.as_ref(), none.kinds().count()), (None, 0));
+
+    let first = db.schema().update(&schema()).unwrap();
+    let lens = Lens::new().add_field("task", "due", FieldType::Scalar, None);
+    let second = db
+        .schema()
+        .update(&SchemaChange::new(lens.clone()).parent(first.clone()))
+        .unwrap();
+    let versions: Vec<SchemaVersion> = db.schema().list().unwrap().map(Result::unwrap).collect();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(
+        (
+            &versions[0].id,
+            &versions[0].parent,
+            &versions[0].lens,
+            versions[0].head
+        ),
+        (&first, &None, &None, false)
+    );
+    assert_eq!(
+        (
+            &versions[1].id,
+            versions[1].parent.as_ref(),
+            versions[1].lens.as_ref(),
+            versions[1].head
+        ),
+        (&second, Some(&first), Some(&lens), true)
+    );
+
+    // At the version it reads at, or at another it keeps
+    let head = db.schema().show(None).unwrap();
+    assert_eq!(head.version.as_ref(), Some(&second));
+    assert_eq!(head.kinds().collect::<Vec<_>>(), ["task"]);
+    let at_first = db.schema().show(Some(&first)).unwrap();
+    assert_eq!(at_first.first_schema(), schema());
+    let json = serde_json::to_string(&head.first_schema()).unwrap();
+    assert!(json.contains("\"due\":\"scalar\""), "{json}");
+    assert!(
+        !serde_json::to_string(&at_first)
+            .unwrap()
+            .contains("\"due\"")
+    );
+    // A new database made with it starts where the version is
+    let copy = repo.create("copy", Some(&head.first_schema())).unwrap();
+    assert_eq!(
+        copy.schema().show(None).unwrap().first_schema(),
+        head.first_schema()
+    );
+    let unknown: VersionId = "0123456789abcdef0123456789abcdef".parse().unwrap();
+    assert!(matches!(
+        db.schema().show(Some(&unknown)),
+        Err(Error::UnknownSchemaVersion(found)) if found == unknown
+    ));
 }
 
 #[test]

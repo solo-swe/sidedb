@@ -13,7 +13,8 @@ use crate::sync::git::{GitConfig, GitHandle, database_transport, synced_remote};
 use crate::sync::{MemoryTransport, RemoteHandle, Transport};
 use crate::{
     Author, Change, Direction, Edge, Error, Event, EventQuery, History, Item, ItemId, Kind, Query,
-    Result, SchemaChange, Settings, SyncMode, SyncReport, SyncSchedule, VersionId, Width,
+    Result, SchemaChange, SchemaDescription, SchemaVersion, Settings, SyncMode, SyncReport,
+    SyncSchedule, VersionId, Width,
 };
 
 /// A database's copy in one repository: its items as Loro documents, indexed in SQLite with full-text search (design
@@ -348,6 +349,14 @@ fn with_message(change: Change, message: Option<&str>) -> Change {
 struct DatabaseSchema<'a>(&'a LoroSqliteDatabase);
 
 impl Schema for DatabaseSchema<'_> {
+    fn list(&self) -> Result<impl Iterator<Item = Result<SchemaVersion>>> {
+        Ok(self.0.store()?.schema_versions()?.into_iter().map(Ok))
+    }
+
+    fn show(&self, version: Option<&VersionId>) -> Result<SchemaDescription> {
+        self.0.store()?.schema_description(version)
+    }
+
     fn update(&self, change: &SchemaChange) -> Result<VersionId> {
         self.0.store()?.set_schema(change)
     }

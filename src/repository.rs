@@ -18,8 +18,8 @@ pub use memory::InMemoryRepository;
 
 use crate::{
     Author, AuthorMode, Change, DatabaseSummary, Direction, Edge, Event, EventQuery, History, Item,
-    ItemId, Kind, Query, ReplicaId, Result, SchemaChange, Settings, SyncMode, SyncPolicy,
-    SyncReport, SyncSchedule, SyncStatus, VersionId, Width,
+    ItemId, Kind, Query, ReplicaId, Result, SchemaChange, SchemaDescription, SchemaVersion,
+    Settings, SyncMode, SyncPolicy, SyncReport, SyncSchedule, SyncStatus, VersionId, Width,
 };
 
 /// A place databases are kept, each by its name, and synced from.
@@ -224,6 +224,19 @@ pub trait Items {
 
 /// A database's schema (ADR-004): every version it keeps, which sync to every replica.
 pub trait Schema {
+    /// Every version the database keeps, each after its parent, with what it changed.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`](crate::Error::Sqlite) when the database's record can't be read.
+    fn list(&self) -> Result<impl Iterator<Item = Result<SchemaVersion>>>;
+
+    /// The kinds in full at `version`, or at the version the database reads and writes at: no kinds for a database
+    /// with no schema yet.
+    ///
+    /// # Errors
+    /// [`Error::UnknownSchemaVersion`](crate::Error::UnknownSchemaVersion) for a version the database doesn't keep.
+    fn show(&self, version: Option<&VersionId>) -> Result<SchemaDescription>;
+
     /// Adds the version `change` makes, and returns it; a version the database keeps already adds nothing, so an
     /// application ensures its schema at each start: its first schema, then each lens with its parent
     /// ([`SchemaChange::parent`], the version the one before returned). A lens without one applies to the head as it

@@ -234,7 +234,7 @@ pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
 pub use query::{Direction, Edge, Order, Query};
 pub use schema::{
     EventRule, FieldType, Kind, KindSchema, Lens, MalformedVersionId, Mapping, Schema,
-    SchemaChange, VersionId,
+    SchemaChange, SchemaDescription, SchemaVersion, VersionId,
 };
 pub use settings::{AuthorMode, Settings, SyncMode};
 pub use store::{

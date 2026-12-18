@@ -324,6 +324,92 @@ impl SchemaChange {
     }
 }
 
+/// One version a database keeps ([`Schema::list`](crate::api::Schema::list)): its parent and what it changed.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct SchemaVersion {
+    pub id: VersionId,
+    /// `None` for the first version, which declares the kinds.
+    pub parent: Option<VersionId>,
+    /// What it changed of its parent; `None` for the first version.
+    pub lens: Option<Lens>,
+    /// No other version names it as its parent.
+    pub head: bool,
+}
+
+/// A version's kinds in full ([`Schema::show`](crate::api::Schema::show)): each kind's fields, links, indexed and
+/// searched fields, derived fields, events and the rules that settle a concurrent write. In JSON, its `kinds` are a
+/// first schema's, as [`SchemaChange::from_json`] reads them.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct SchemaDescription {
+    /// `None` for a database with no schema yet, which has no kinds.
+    pub version: Option<VersionId>,
+    kinds: BTreeMap<String, KindDecl>,
+}
+
+impl SchemaDescription {
+    /// The version `id`'s kinds, as `chain` resolves them.
+    pub(crate) fn of(chain: &SchemaChain, id: Option<&VersionId>) -> Result<Self> {
+        let Some(id) = id else {
+            return Ok(Self {
+                version: None,
+                kinds: BTreeMap::new(),
+            });
+        };
+        let kinds = chain
+            .kinds_at(id)
+            .ok_or_else(|| Error::UnknownSchemaVersion(id.clone()))?;
+        Ok(Self {
+            version: Some(id.clone()),
+            kinds: kinds
+                .kinds
+                .iter()
+                .map(|(name, schema)| (name.as_str().to_owned(), KindDecl::of(schema)))
+                .collect(),
+        })
+    }
+
+    /// Its kinds' names, in order.
+    pub fn kinds(&self) -> impl Iterator<Item = &str> {
+        self.kinds.keys().map(String::as_str)
+    }
+
+    /// Its kinds as a first schema: what a new database would be made with to start where this version is.
+    #[must_use]
+    pub fn first_schema(&self) -> SchemaChange {
+        SchemaChange {
+            parent: None,
+            kinds: Some(self.kinds.clone()),
+            lens: None,
+        }
+    }
+}
+
+impl SchemaChain {
+    /// Every version it keeps, each after its parent: by how many versions come before it, then by name.
+    pub(crate) fn versions(&self) -> Vec<SchemaVersion> {
+        let heads = self.heads();
+        let mut versions: Vec<(usize, SchemaVersion)> = self
+            .entries
+            .iter()
+            .map(|(id, entry)| {
+                (
+                    self.lineage(id).len(),
+                    SchemaVersion {
+                        id: id.clone(),
+                        parent: entry.parent.clone(),
+                        lens: entry.lens.clone(),
+                        head: heads.contains(id),
+                    },
+                )
+            })
+            .collect();
+        versions.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| x.id.cmp(&y.id)));
+        versions.into_iter().map(|(_, version)| version).collect()
+    }
+}
+
 /// The versions a database keeps, by name, each with its kinds. A version is left out and counted when it doesn't read
 /// (a later sidedb's operation), when its name isn't its hash, or when its kinds can't be reached: a parent the chain
 /// lacks, or a lens that doesn't apply, its own or an ancestor's (a forged version). So every version kept, a head

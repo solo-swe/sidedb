@@ -34,6 +34,25 @@ pub(crate) fn stored(conn: &Connection) -> Result<SchemaChain> {
     Ok(SchemaChain::of(versions))
 }
 
+impl super::Store {
+    /// Every schema version the database keeps, each after its parent.
+    pub(crate) fn schema_versions(&self) -> Result<Vec<crate::SchemaVersion>> {
+        Ok(stored(&self.conn)?.versions())
+    }
+
+    /// The kinds at `version`, or at the version the store reads and writes at.
+    ///
+    /// # Errors
+    /// [`Error::UnknownSchemaVersion`] for a version the database doesn't keep.
+    pub(crate) fn schema_description(
+        &self,
+        version: Option<&VersionId>,
+    ) -> Result<crate::SchemaDescription> {
+        let chain = stored(&self.conn)?;
+        crate::SchemaDescription::of(&chain, version.or(self.schema_version()))
+    }
+}
+
 /// Writes versions to the record, as one commit of `committer`'s.
 pub(crate) fn publish(
     tx: &Transaction<'_>,
