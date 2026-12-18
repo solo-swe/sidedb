@@ -95,8 +95,8 @@ fn items_are_written_read_listed_searched_and_linked() {
     assert_eq!(edges[0].from, form);
 
     let history = items.history(page).unwrap();
-    assert_eq!(history.commits.len(), 2);
-    assert_eq!(history.commits[1].message.as_deref(), Some("finish it"));
+    assert_eq!(history.revisions.len(), 2);
+    assert_eq!(history.revisions[1].message.as_deref(), Some("finish it"));
     items.trim(page).unwrap();
     // A change of nothing creates an item with no fields
     let empty = items.create(&task(), &Change::default()).unwrap();
@@ -199,7 +199,7 @@ fn items_are_deleted_and_restored_together_with_a_message() {
     let shown: Vec<Item> = items.show(&[a, b]).unwrap().map(Result::unwrap).collect();
     assert!(shown.iter().all(Item::is_deleted));
     assert_eq!(
-        items.history(a).unwrap().commits[1].message.as_deref(),
+        items.history(a).unwrap().revisions[1].message.as_deref(),
         Some("not needed")
     );
 
@@ -213,7 +213,7 @@ fn items_are_deleted_and_restored_together_with_a_message() {
             .unwrap()
             .is_deleted()
     );
-    assert_eq!(items.history(a).unwrap().commits[2].message, None);
+    assert_eq!(items.history(a).unwrap().revisions[2].message, None);
 }
 
 #[test]
@@ -324,7 +324,7 @@ fn the_log_lists_each_sync_newest_first_with_who_why_and_which_items() {
     let form = db.items().create(&task(), &titled("Form")).unwrap();
     db.sync(&SyncOptions::new()).unwrap();
 
-    let log: Vec<crate::DataCommit> = db.log(None).unwrap().map(Result::unwrap).collect();
+    let log: Vec<crate::DatabaseRevision> = db.log(None).unwrap().map(Result::unwrap).collect();
     assert_eq!(log.len(), 2);
     assert_eq!(
         (log[0].message.as_str(), log[1].message.as_str()),
@@ -363,7 +363,7 @@ fn the_past_is_read_as_a_sync_left_it_and_never_written() {
     let past = db.at(&first).unwrap();
     assert_eq!(titles(past.items().list(&Query::all()).unwrap()), ["Page"]);
     assert_eq!(titles(past.items().search("page").unwrap()), ["Page"]);
-    assert_eq!(past.items().history(page).unwrap().commits.len(), 1);
+    assert_eq!(past.items().history(page).unwrap().revisions.len(), 1);
     assert_eq!(
         past.schema().show(None).unwrap().version,
         db.schema().show(None).unwrap().version
@@ -387,7 +387,7 @@ fn the_past_is_read_as_a_sync_left_it_and_never_written() {
     // The database itself is as it is
     assert_eq!(db.items().list(&Query::all()).unwrap().count(), 2);
 
-    // What names no sync, or an item's commit
+    // What names no sync, or an item's revision
     for rev in ["0123abcd", "zz"] {
         assert!(
             matches!(
@@ -426,13 +426,13 @@ fn a_revert_sets_every_item_or_some_back_to_a_sync_or_an_items_commit() {
     assert_eq!(titles(items.show(&[page]).unwrap()), ["Page, again"]);
     assert_eq!(items.list(&Query::all()).unwrap().count(), 1);
     // One item, to its own commit
-    let created = items.history(page).unwrap().commits[0].id;
+    let created = items.history(page).unwrap().revisions[0].id;
     let report = items
         .revert(&[page], &crate::Revision::Item(created))
         .unwrap();
     assert_eq!(report.changed, [page]);
     assert_eq!(titles(items.show(&[page]).unwrap()), ["Page"]);
-    // An item's commit with other than one item; an item's commit to a database
+    // An item's revision with other than one item; an item's revision to a database
     for ids in [vec![], vec![page, form]] {
         assert!(matches!(
             items.revert(&ids, &crate::Revision::Item(created)),
@@ -507,7 +507,7 @@ fn a_revision_is_read_from_text() {
     let item: Revision = "12:3".parse().unwrap();
     assert_eq!(
         item,
-        Revision::Item(crate::CommitId {
+        Revision::Item(crate::ItemRevisionId {
             peer: 12,
             counter: 3
         })
@@ -638,7 +638,7 @@ fn a_clones_database_syncs_through_its_ref_on_the_remote_its_configuration_names
         .transport("tasks", Some(&Author::new("Ada")), Some("by hand"))
         .unwrap()
         .unwrap();
-    assert_eq!(transport.last_commit(), None);
+    assert_eq!(transport.last_revision(), None);
     // None: the name of the one it lacks
     git.expect(&config, prints(""));
     assert!(matches!(

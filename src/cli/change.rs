@@ -85,7 +85,7 @@ const FLAGS: [(Operation, &str, &str, &str); 9] = [
 pub struct ChangeArgs {
     /// Each operation's flag and its text, in the order they were given.
     pub operations: Vec<(Operation, String)>,
-    /// The message the change's commit records.
+    /// The message the change's revision records.
     pub message: Option<String>,
 }
 
@@ -139,7 +139,7 @@ impl clap::Args for ChangeArgs {
                 Arg::new("message")
                     .long("message")
                     .value_name("TEXT")
-                    .help("The message the change's commit records"),
+                    .help("The message the change's revision records"),
             )
     }
 

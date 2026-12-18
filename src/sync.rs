@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use loro::{LoroDoc, VersionVector};
 
-use crate::{CommitId, Item, ItemId, ReplicaId, Scalar};
+use crate::{Item, ItemId, ItemRevisionId, ReplicaId, Scalar};
 
-pub use git::DataCommit;
+pub use git::DatabaseRevision;
 pub(crate) use git::PastState;
 pub(crate) use memory::{CommitSnapshot, MemoryRemote, MemoryTransport, RemoteHandle};
 /// The document `bytes` hold, read on its own, and its item: every document from a transport is checked so before it's
@@ -108,9 +108,9 @@ pub trait Transport {
         Ok(Vec::new())
     }
 
-    /// The remote's commit after the last sync, for a transport that has commits: what
-    /// [`SyncStatus::last_commit`](crate::SyncStatus::last_commit) shows. `None` by default.
-    fn last_commit(&self) -> Option<String> {
+    /// The database's revision after the last sync, for a transport that keeps revisions: what
+    /// [`SyncStatus::last_revision`](crate::SyncStatus::last_revision) shows. `None` by default.
+    fn last_revision(&self) -> Option<String> {
         None
     }
 
@@ -154,8 +154,8 @@ impl<T: Transport + ?Sized> Transport for &mut T {
         (**self).finish(record)
     }
 
-    fn last_commit(&self) -> Option<String> {
-        (**self).last_commit()
+    fn last_revision(&self) -> Option<String> {
+        (**self).last_revision()
     }
 
     fn trim_floor(
@@ -219,16 +219,16 @@ pub enum TransportError {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RevisionRefusal {
-    /// Neither hex digits, as a commit ID is, nor a name git accepts under `refs/tags/`: it never reaches git.
-    #[error("neither a commit ID nor a valid tag name")]
+    /// Neither hex digits, as a sync's ID is, nor a name git accepts under `refs/tags/`: it never reaches git.
+    #[error("neither a sync's ID nor a valid tag name")]
     Malformed,
-    /// No commit has that ID, or the source has no tag of that name.
-    #[error("no such commit or tag")]
+    /// No sync has that ID, or the source has no tag of that name.
+    #[error("no such sync or tag")]
     Unknown,
-    /// A commit outside the database's history: another ref's data, read only through a tag naming it.
-    #[error("the commit isn't in {data_ref}'s history")]
+    /// A revision outside the database's history: another database's, read only through a tag naming it.
+    #[error("the revision isn't in {data_ref}'s history")]
     OutsideHistory { data_ref: String },
-    /// A commit whose tree has no `store.json` at its root, so isn't a database.
+    /// A revision that holds no sidedb store (`store.json` at its root), so isn't a database's.
     #[error("its tree holds no sidedb store (store.json)")]
     NoStore,
 }
@@ -278,9 +278,9 @@ pub struct SyncReport {
     pub dropped_replicas: Vec<ReplicaId>,
 }
 
-/// A field both replicas wrote concurrently that no rule settled (ADR-006), with each side's value, the commit that
-/// wrote it, and the value the merge kept; `None` is a field unset. The item, the field and the two commits name the
-/// clash on every replica: two replicas that each find it report the same ones, the sides swapped.
+/// A field both replicas wrote concurrently that no rule settled (ADR-006), with each side's value, the item's revision
+/// that wrote it, and the value the merge kept; `None` is a field unset. The item, the field and the two revisions name
+/// the clash on every replica: two replicas that each find it report the same ones, the sides swapped.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ConcurrentWrite {
     pub item: ItemId,
@@ -288,10 +288,10 @@ pub struct ConcurrentWrite {
     pub ours: Option<Scalar>,
     pub theirs: Option<Scalar>,
     pub kept: Option<Scalar>,
-    /// The commit that wrote `ours`; `None` in a clash an older sidedb logged.
-    pub our_commit: Option<CommitId>,
-    /// The commit that wrote `theirs`; `None` in a clash an older sidedb logged.
-    pub their_commit: Option<CommitId>,
+    /// The revision that wrote `ours`; `None` in a clash an older sidedb logged.
+    pub our_revision: Option<ItemRevisionId>,
+    /// The revision that wrote `theirs`; `None` in a clash an older sidedb logged.
+    pub their_revision: Option<ItemRevisionId>,
 }
 
 /// An item a sync didn't import.

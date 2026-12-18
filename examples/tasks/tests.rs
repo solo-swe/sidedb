@@ -335,12 +335,12 @@ fn an_update_writes_what_it_names_and_leaves_the_rest() {
     .unwrap();
     let task = model::get(&store, id).unwrap();
     assert_eq!((task.project, task.due), (None, None));
-    // Loro folds a peer's consecutive commits of one message: the two updates may be one commit
+    // Loro folds a peer's consecutive changes of one message: the two updates may be one revision
     let messages: Vec<Option<String>> = store
         .items()
         .history(id)
         .unwrap()
-        .commits
+        .revisions
         .into_iter()
         .map(|c| c.message)
         .collect();
@@ -711,11 +711,11 @@ fn a_value_in_a_report_reads_as_written() {
 }
 
 #[test]
-fn a_commit_line_shows_when_who_why_and_how_much() {
+fn a_revision_line_shows_when_who_why_and_how_much() {
     assert_eq!(
-        commit_line(
+        revision_line(
             Some(1_765_843_261_000),
-            CommitId {
+            ItemRevisionId {
                 peer: 4660,
                 counter: 7
             },
@@ -726,9 +726,9 @@ fn a_commit_line_shows_when_who_why_and_how_much() {
         "2025-12-16 00:01:01  4660:7  Ada  add  (3 ops)"
     );
     assert_eq!(
-        commit_line(
+        revision_line(
             None,
-            CommitId {
+            ItemRevisionId {
                 peer: 1,
                 counter: 0
             },
@@ -741,20 +741,20 @@ fn a_commit_line_shows_when_who_why_and_how_much() {
 }
 
 #[test]
-fn undo_goes_back_one_commit_or_to_the_one_named() {
+fn undo_goes_back_one_revision_or_to_the_one_named() {
     let (_repo, store) = store();
     let added = lines(&store, &["add", "First title"]);
     let short = added[0].strip_prefix("added ").unwrap().to_owned();
     assert_eq!(
         fails(&store, &["undo", &short]),
-        format!("nothing to undo: {short} has one commit")
+        format!("nothing to undo: {short} has one revision")
     );
     let first = lines(&store, &["history", &short])[0]
         .split("  ")
         .nth(1)
         .unwrap()
         .to_owned();
-    // Commands with other messages: two of one message in one second are one commit (Loro folds them)
+    // Commands with other messages: two of one message in one millisecond are one revision (Loro folds them)
     lines(&store, &["update", &short, "--title", "Second"]);
     lines(&store, &["complete", &short]);
 
@@ -769,7 +769,7 @@ fn undo_goes_back_one_commit_or_to_the_one_named() {
         [format!("{short} is back as it was after {first}")]
     );
     assert!(lines(&store, &["show", &short])[0].starts_with("First title"));
-    assert!(fails(&store, &["undo", &short, "--to", "1:999999"]).contains("has no commit"));
+    assert!(fails(&store, &["undo", &short, "--to", "1:999999"]).contains("has no revision"));
 }
 
 #[test]

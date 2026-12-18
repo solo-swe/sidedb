@@ -326,7 +326,7 @@ impl Store {
     }
 
     /// The store, writing as `author` (SDB-39): each change it writes records it, with its time, as who wrote it
-    /// ([`Item::created_by`], [`Item::last_updated_by`], [`crate::Commit::author`]). Without one, changes record their
+    /// ([`Item::created_by`], [`Item::last_updated_by`], [`crate::ItemRevision::author`]). Without one, changes record their
     /// time alone.
     #[cfg(any(test, fuzzing))]
     #[must_use]
@@ -484,9 +484,9 @@ impl Store {
             .transpose()
     }
 
-    /// The item's history: its commits, oldest first, as far back as its document keeps them, each with who wrote it
-    /// and the fields it changed ([`crate::Commit::changed`]), named at the store's schema version. `None` when this
-    /// replica has no such item. What `sidedb history` prints.
+    /// The item's history: its revisions, oldest first, as far back as its document keeps them, each with who wrote it
+    /// and the fields it changed ([`crate::ItemRevision::changed`]), named at the store's schema version. `None` when
+    /// this replica has no such item. What `sidedb item history` prints.
     ///
     /// # Errors
     /// [`Error::MalformedDocument`] when its document doesn't hold an item; [`Error::Sqlite`] or [`Error::Loro`] when
@@ -497,15 +497,15 @@ impl Store {
         };
         let kind = Item::read(id, &doc)?.kind().clone();
         let mut history = crate::History::of(&doc);
-        for commit in &mut history.commits {
-            commit.changed = crate::history::changed_in(&doc, commit.id, |key| {
+        for revision in &mut history.revisions {
+            revision.changed = crate::history::changed_in(&doc, revision.id, |key| {
                 self.schema.field_of_key(&kind, key)
             });
         }
         Ok(Some(history))
     }
 
-    /// Writes `change` as one commit to its item, creating the item for [`Change::create`], and returns its ID.
+    /// Writes `change` as one revision of its item, creating the item for [`Change::create`], and returns its ID.
     ///
     /// Nothing is written when any of its operations is refused.
     ///
@@ -547,7 +547,7 @@ impl Store {
     }
 
     /// Sets items back to what they were in `past` (design §4.5): each item in `ids`, or every item when `None`, gets
-    /// one commit, `revert to <commit>`, that makes it what it was, merging with other replicas' changes like any edit.
+    /// one revision, `revert to <revision>`, that makes it what it was, merging with other replicas' changes like any edit.
     /// An item created since `past` gets the tombstone; one this store lacks is imported as it was. A past item is
     /// compared at the store's schema version, whatever version wrote it (ADR-004). All of it is one transaction.
     ///
@@ -570,21 +570,25 @@ impl Store {
         Ok(report)
     }
 
-    /// Sets the item back to what it was right after `commit`, one of its [history](Store::history)'s commits, as
-    /// [`Store::revert_to`] does for a past state: one commit, `revert to <peer>:<counter>`. It undoes every later
-    /// commit, a concurrent one another replica made included. It needs no transport.
+    /// Sets the item back to what it was at `revision`, one of its [history](Store::history)'s, as
+    /// [`Store::revert_to`] does for a past state: one revision, `revert to <peer>:<counter>`. It undoes every later
+    /// revision, a concurrent one another replica made included. It needs no transport.
     ///
     /// # Errors
     /// - [`Error::ItemNotFound`] for an item this replica doesn't have;
-    /// - [`Error::UnknownCommit`] for a commit its document doesn't hold, never there or dropped by a trim;
+    /// - [`Error::UnknownRevision`] for a revision its document doesn't hold, never there or dropped by a trim;
     /// - as [`Store::revert_to`] otherwise.
-    pub fn revert_item(&mut self, id: ItemId, commit: crate::CommitId) -> Result<RevertReport> {
+    pub fn revert_item(
+        &mut self,
+        id: ItemId,
+        revision: crate::ItemRevisionId,
+    ) -> Result<RevertReport> {
         self.writable()?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let doc = db::load(&tx, id)?.ok_or(Error::ItemNotFound(id))?;
-        let past = revert::past_of(&doc, id, commit)?;
+        let past = revert::past_of(&doc, id, revision)?;
         self.publish_versions(&tx)?;
-        let message = format!("revert to {commit}");
+        let message = format!("revert to {revision}");
         let report = revert::revert(
             &tx,
             &self.schema,

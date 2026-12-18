@@ -20,8 +20,8 @@ use super::index;
 use crate::changes::{ChangeSource, Schedule};
 use crate::encoding::{LORO_VERSION, is_newer_loro};
 use crate::{
-    CommitId, ConcurrentWrite, Error, Item, ItemId, Kind, KindSchema, Refusal, ReplicaId, Result,
-    Scalar,
+    ConcurrentWrite, Error, Item, ItemId, ItemRevisionId, Kind, KindSchema, Refusal, ReplicaId,
+    Result, Scalar,
 };
 
 /// The file's format, in SQLite's `user_version`; a later sidedb that changes it migrates from every earlier one.
@@ -249,11 +249,9 @@ pub(crate) fn load(conn: &Connection, id: ItemId) -> Result<Option<LoroDoc>> {
     else {
         return Ok(None);
     };
+    // Loro folds a peer's consecutive changes with one message into one, here and on import alike (ADR-007): every
+    // write's message starts with its stamp, so only writes by one author with one message in one millisecond fold
     let doc = LoroDoc::new();
-    // A write isn't folded into the commit before it (Loro folds a peer's commits with one message within 1,000 s by
-    // default), so an item can be set back past it (design §4.5). Loro's import still folds those with one message
-    // written in one second
-    doc.set_change_merge_interval(-1);
     doc.import(&snapshot)?;
     let mut stmt = conn.prepare_cached("SELECT bytes FROM updates WHERE item = ?1 ORDER BY seq")?;
     let updates = stmt.query_map([&key], |row| row.get::<_, Vec<u8>>(0))?;
@@ -311,7 +309,6 @@ pub(crate) fn load_set_aside(conn: &Connection, id: ItemId) -> Result<Option<Lor
         return Ok(None);
     };
     let doc = LoroDoc::new();
-    doc.set_change_merge_interval(-1);
     doc.import(&snapshot)?;
     Ok(Some(doc))
 }
@@ -506,7 +503,7 @@ pub(crate) fn log_conflicts(
         |r| r.get(0),
     )?;
     let encode = |value: &Option<Scalar>| value.as_ref().map(Scalar::encode);
-    let commit = |commit: &Option<CommitId>| commit.map(|c| c.to_string());
+    let commit = |commit: &Option<ItemRevisionId>| commit.map(|c| c.to_string());
     for write in writes {
         tx.execute(
             "INSERT INTO change_conflicts (seq, field, ours, theirs, kept, our_commit, their_commit)
@@ -517,8 +514,8 @@ pub(crate) fn log_conflicts(
                 encode(&write.ours),
                 encode(&write.theirs),
                 encode(&write.kept),
-                commit(&write.our_commit),
-                commit(&write.their_commit)
+                commit(&write.our_revision),
+                commit(&write.their_revision)
             ],
         )?;
     }
@@ -646,8 +643,8 @@ pub(crate) fn conflicts_after(
                     ours: decode(ours),
                     theirs: decode(theirs),
                     kept: decode(kept),
-                    our_commit: commit(our_commit),
-                    their_commit: commit(their_commit),
+                    our_revision: commit(our_commit),
+                    their_revision: commit(their_commit),
                 },
             ));
         }

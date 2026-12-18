@@ -222,7 +222,7 @@ impl Store {
                 } else {
                     None
                 };
-                let commit = transport.last_commit();
+                let commit = transport.last_revision();
                 db::record_success(&self.conn, now, pushed_through, commit.as_deref())?;
             }
             Err(Error::Transport(e)) => db::record_failure(&self.conn, now, &e.to_string())?,
@@ -307,7 +307,7 @@ impl Store {
 
     /// How syncing goes, as the file records it: the next sync due by `policy`, `None` without one.
     pub(crate) fn sync_status_under(&self, policy: Option<&SyncPolicy>) -> Result<SyncStatus> {
-        let (last_success, failure, failures, last_commit) = db::sync_record(&self.conn)?;
+        let (last_success, failure, failures, last_revision) = db::sync_record(&self.conn)?;
         let schedule = db::schedule(&self.conn)?;
         let now = self.clock.now_millis();
         Ok(SyncStatus {
@@ -317,7 +317,7 @@ impl Store {
             next_due: policy
                 .map(|policy| changes::next_due(policy, &schedule, self.replica, false).max(now)),
             pending_writes: schedule.pending_since.is_some(),
-            last_commit,
+            last_revision,
         })
     }
 }

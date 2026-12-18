@@ -4,10 +4,10 @@ use std::time::Duration;
 use super::{civil_from_days, duration, escaped, utc};
 use crate::changes::{ChangeSource, Cursor, SyncFailure};
 use crate::{
-    Author, AuthorMode, Change, Commit, CommitId, ConcurrentWrite, DataCommit, DatabaseSummary,
-    Edge, Event, FieldType, History, Item, ItemId, Kind, KindSchema, LinkId, Refusal, RefusedItem,
-    ReplicaId, RevertReport, Scalar, SchemaChange, SchemaVersion, SyncMode, SyncPolicy, SyncReport,
-    SyncSchedule, SyncStatus, Value, VersionId,
+    Author, AuthorMode, Change, ConcurrentWrite, DatabaseRevision, DatabaseSummary, Edge, Event,
+    FieldType, History, Item, ItemId, ItemRevision, ItemRevisionId, Kind, KindSchema, LinkId,
+    Refusal, RefusedItem, ReplicaId, RevertReport, Scalar, SchemaChange, SchemaVersion, SyncMode,
+    SyncPolicy, SyncReport, SyncSchedule, SyncStatus, Value, VersionId,
 };
 use crate::{
     Database, DatabaseInfo, DatabaseStatus, EventCount, InMemoryRepository, Items, Repository,
@@ -91,7 +91,7 @@ fn a_status_says_when_it_synced_what_failed_since_and_when_it_syncs_next() {
                     failures: 2,
                     next_due: Some(NOON + 60_000),
                     pending_writes: true,
-                    last_commit: None,
+                    last_revision: None,
                 },
             ),
             "tasks\tsynced 2026-12-18 12:00:00 UTC\tfailed 2026-12-18 12:00:01 UTC (2 in a row): offline\\u{1b}[2J\tnext sync 2026-12-18 12:01:00 UTC\twrites not shared yet",
@@ -132,7 +132,7 @@ fn a_status_says_when_it_synced_what_failed_since_and_when_it_syncs_next() {
     );
     assert_eq!(
         json(&pending),
-        r#"{"name":"tasks","schedule":"when_due","last_success":null,"last_failure":null,"failures":0,"next_due":null,"pending_writes":true,"last_commit":null}"#
+        r#"{"name":"tasks","schedule":"when_due","last_success":null,"last_failure":null,"failures":0,"next_due":null,"pending_writes":true,"last_revision":null}"#
     );
 }
 
@@ -210,8 +210,8 @@ fn a_sync_report_counts_what_it_took_in_pushed_out_found_left_and_refused() {
         ours: None,
         theirs: None,
         kept: None,
-        our_commit: None,
-        their_commit: None,
+        our_revision: None,
+        their_revision: None,
     };
     let quiet = SyncReport::default();
     assert_eq!(quiet.to_string(), "0 items in, 0 items out");
@@ -409,9 +409,13 @@ fn an_edge_is_its_link_relation_and_both_ends() {
     );
 }
 
-fn commit(changed: Option<Vec<String>>, message: Option<&str>, author: Option<Author>) -> Commit {
-    Commit {
-        id: CommitId {
+fn revision(
+    changed: Option<Vec<String>>,
+    message: Option<&str>,
+    author: Option<Author>,
+) -> ItemRevision {
+    ItemRevision {
+        id: ItemRevisionId {
             peer: 7,
             counter: 3,
         },
@@ -426,37 +430,37 @@ fn commit(changed: Option<Vec<String>>, message: Option<&str>, author: Option<Au
 }
 
 #[test]
-fn a_history_is_its_count_or_in_full_a_line_per_commit() {
+fn a_history_is_its_count_or_in_full_a_line_per_revision() {
     let ada = Some(Author::new("Ada"));
     let cases = [
         (
-            commit(
+            revision(
                 Some(vec!["title".into(), "status".into()]),
                 Some("finish\nit"),
                 ada.clone(),
             ),
             "7:3\t2026-12-18 12:00:00 UTC\tAda\ttitle, status\tfinish",
         ),
-        (commit(Some(vec![]), None, None), "7:3\t-\t-\t-\t"),
+        (revision(Some(vec![]), None, None), "7:3\t-\t-\t-\t"),
         (
-            commit(None, Some("\u{1b}x"), None),
+            revision(None, Some("\u{1b}x"), None),
             "7:3\t-\t-\t?\t\\u{1b}x",
         ),
     ];
-    for (commit, want) in &cases {
-        assert_eq!(commit.to_string(), *want);
+    for (revision, want) in &cases {
+        assert_eq!(revision.to_string(), *want);
     }
     let one = History {
-        commits: vec![cases[0].0.clone()],
+        revisions: vec![cases[0].0.clone()],
         trimmed: false,
     };
-    assert_eq!(one.to_string(), "1 commit");
+    assert_eq!(one.to_string(), "1 revision");
     assert_eq!(format!("{one:#}"), cases[0].1);
     let trimmed = History {
-        commits: cases.iter().map(|(commit, _)| commit.clone()).collect(),
+        revisions: cases.iter().map(|(revision, _)| revision.clone()).collect(),
         trimmed: true,
     };
-    assert_eq!(trimmed.to_string(), "3 commits, trimmed");
+    assert_eq!(trimmed.to_string(), "3 revisions, trimmed");
     assert_eq!(
         format!("{trimmed:#}"),
         format!(
@@ -465,11 +469,11 @@ fn a_history_is_its_count_or_in_full_a_line_per_commit() {
         )
     );
     let empty = History {
-        commits: vec![],
+        revisions: vec![],
         trimmed: false,
     };
     assert_eq!(format!("{empty:#}"), "");
-    assert!(json(&one).starts_with(r#"{"commits":[{"id":"7:3","peer":7,"#));
+    assert!(json(&one).starts_with(r#"{"revisions":[{"id":"7:3","peer":7,"#));
 }
 
 #[test]
@@ -542,7 +546,7 @@ fn events_and_their_counts_are_a_line_each() {
 #[test]
 fn a_sync_in_the_log_is_its_id_time_author_items_and_message() {
     let id = ItemId::generate();
-    let synced = DataCommit {
+    let synced = DatabaseRevision {
         id: "abc123".to_owned(),
         time: NOON,
         author: Some(Author::new("Ada").email("ada@example.com")),
@@ -553,7 +557,7 @@ fn a_sync_in_the_log_is_its_id_time_author_items_and_message() {
         synced.to_string(),
         "abc123\t2026-12-18 12:00:00 UTC\tAda <ada@example.com>\t1 item\tsync"
     );
-    let anonymous = DataCommit {
+    let anonymous = DatabaseRevision {
         author: None,
         message: "\u{1b}]0;title".to_owned(),
         items: vec![],
@@ -580,18 +584,18 @@ fn each_update_is_its_cursor_what_it_is_and_what_it_says() {
         ours: Some(Scalar::from("a")),
         theirs: None,
         kept: Some(Scalar::from("a")),
-        our_commit: Some(CommitId {
+        our_revision: Some(ItemRevisionId {
             peer: 1,
             counter: 2,
         }),
-        their_commit: Some(CommitId {
+        their_revision: Some(ItemRevisionId {
             peer: 3,
             counter: 4,
         }),
     };
     let unknown = ConcurrentWrite {
-        our_commit: None,
-        their_commit: None,
+        our_revision: None,
+        their_revision: None,
         ..clash.clone()
     };
     assert_eq!(
@@ -652,7 +656,7 @@ fn each_update_is_its_cursor_what_it_is_and_what_it_says() {
         json(&Update::Removed { cursor, id }),
         format!(r#"{{"update":"removed","cursor":"{cursor}","id":"{id}"}}"#)
     );
-    assert!(json(&Update::Clash { cursor, clash }).contains(r#""our_commit":"1:2""#));
+    assert!(json(&Update::Clash { cursor, clash }).contains(r#""our_revision":"1:2""#));
 }
 
 #[test]

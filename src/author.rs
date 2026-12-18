@@ -1,8 +1,8 @@
 //! Who wrote an item, and when (SDB-39): each write records its author and its time twice.
 //! - In its commit's message, as a first line of sidedb's own, `sidedb:by {"at":…,"name":…,"email":…}`, followed by
-//!   the application's message: each commit of an item's history says who made it ([`crate::Commit::author`]).
+//!   the application's message: each revision of an item's history says who made it ([`crate::ItemRevision::author`]).
 //! - In the item's document, the `item` map's `created` (written once, by the write that creates it) and `updated`
-//!   (written by every write), each `{at, name, email}`: they survive a trim, which drops commits, and merge as any
+//!   (written by every write), each `{at, name, email}`: they survive a trim, which drops revisions, and merge as any
 //!   value does, so every replica reads the same.
 //!
 //! Both come from a remote (design §5): an author is what its writer claimed, never checked. A record that doesn't

@@ -10,14 +10,14 @@ use rusqlite::{Transaction, TransactionBehavior};
 use super::deletion::{self, DeletionRecord};
 use super::{Committer, Store, db, derive, put_in_all};
 use crate::changes::ChangeSource;
-use crate::history::commit_of;
+use crate::history::revision_of;
 use crate::item::FIELDS;
 use crate::schema::Schema;
 use crate::sync::{
     ConcurrentWrite, Refusal, RefusedItem, ReplicaRecord, SyncLimits, SyncReport, Transport,
     TransportError, Version,
 };
-use crate::{Change, CommitId, FieldType, Item, ItemId, KindSchema, Result, Scalar, Value};
+use crate::{Change, FieldType, Item, ItemId, ItemRevisionId, KindSchema, Result, Scalar, Value};
 
 /// How many times a sync pulls and pushes again when another replica's push beats its own.
 const PUSH_ATTEMPTS: u32 = 3;
@@ -452,8 +452,8 @@ fn concurrent_writes(
                     ours: ours.value,
                     theirs: theirs.value,
                     kept,
-                    our_commit: ours.commit,
-                    their_commit: theirs.commit,
+                    our_revision: ours.commit,
+                    their_revision: theirs.commit,
                 },
             })
         })
@@ -465,7 +465,7 @@ fn concurrent_writes(
 struct FieldWrite {
     /// `None`: unset.
     value: Option<Scalar>,
-    commit: Option<CommitId>,
+    commit: Option<ItemRevisionId>,
     /// Whether it settled an earlier clash ([`RESOLUTION`]).
     resolution: bool,
 }
@@ -490,7 +490,7 @@ fn field_writes(
                     JsonMapOp::Insert { key, value } => (key, Scalar::from_loro(&value)),
                     JsonMapOp::Delete { key } => (key, None),
                 };
-                let commit = commit_of(doc, ID::new(peer, op.counter));
+                let commit = revision_of(doc, ID::new(peer, op.counter));
                 writes.insert(
                     key,
                     FieldWrite {

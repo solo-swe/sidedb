@@ -648,11 +648,11 @@ fn a_kind_without_a_rule_leaves_concurrent_writes_unsettled() {
     a.put(Change::update(id).set("status", "done")).unwrap();
     b.put(Change::update(id).set("status", "blocked")).unwrap();
     a.sync(&mut transport.clone()).unwrap();
-    let before = b.history(id).unwrap().unwrap().commits.len();
+    let before = b.history(id).unwrap().unwrap().revisions.len();
     let report = b.sync(&mut transport.clone()).unwrap();
     assert_eq!(report.concurrent_writes.len(), 1);
     // Nothing written of its own: the history holds the two replicas' writes only
-    assert_eq!(b.history(id).unwrap().unwrap().commits.len(), before + 1);
+    assert_eq!(b.history(id).unwrap().unwrap().revisions.len(), before + 1);
 }
 
 #[test]

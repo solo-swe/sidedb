@@ -12,9 +12,9 @@ use std::time::Duration;
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 
 use crate::{
-    AuthorMode, Commit, ConcurrentWrite, DataCommit, DatabaseSummary, Edge, Event, History, Item,
-    ItemId, LinkId, RevertReport, Scalar, SchemaDescription, SchemaVersion, SyncMode, SyncReport,
-    SyncSchedule, SyncStatus, Value,
+    AuthorMode, ConcurrentWrite, DatabaseRevision, DatabaseSummary, Edge, Event, History, Item,
+    ItemId, ItemRevision, LinkId, RevertReport, Scalar, SchemaDescription, SchemaVersion, SyncMode,
+    SyncReport, SyncSchedule, SyncStatus, Value,
 };
 use crate::{DatabaseInfo, DatabaseStatus, EventCount, Update};
 
@@ -270,11 +270,11 @@ impl Display for Edge {
 }
 
 impl Display for History {
-    /// How many commits, and whether a trim dropped older ones; in full (`{:#}`), a line per commit, oldest first.
+    /// How many revisions, and whether a trim dropped older ones; in full (`{:#}`), a line per revision, oldest first.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         if !f.alternate() {
-            let count = self.commits.len();
-            write!(f, "{count} commit{}", plural(count))?;
+            let count = self.revisions.len();
+            write!(f, "{count} revision{}", plural(count))?;
             return if self.trimmed {
                 f.write_str(", trimmed")
             } else {
@@ -286,18 +286,18 @@ impl Display for History {
             f.write_str("(trimmed: the changes before these are merged into its state)")?;
             first = false;
         }
-        for commit in &self.commits {
+        for revision in &self.revisions {
             if !first {
                 f.write_str("\n")?;
             }
             first = false;
-            commit.fmt(f)?;
+            revision.fmt(f)?;
         }
         Ok(())
     }
 }
 
-impl Display for Commit {
+impl Display for ItemRevision {
     /// Its ID (what `item revert --to` takes), its time, who wrote it, the fields it changed and its message's first
     /// line; `-` for what it doesn't record, `?` for fields a trim left unknown.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -382,7 +382,7 @@ impl Display for EventCount {
     }
 }
 
-impl Display for DataCommit {
+impl Display for DatabaseRevision {
     /// Its ID, its time, who synced it (`unknown` for a clone with no git user), how many items it changed and its
     /// message's first line.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -402,7 +402,7 @@ impl Display for DataCommit {
 }
 
 impl Display for ConcurrentWrite {
-    /// The item and the field; the value kept; each side's value, with the commit that wrote it when known.
+    /// The item and the field; the value kept; each side's value, with the revision that wrote it when known.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let value =
             |value: &Option<Scalar>| value.as_ref().map_or_else(|| "unset".to_owned(), json);
@@ -414,12 +414,12 @@ impl Display for ConcurrentWrite {
             value(&self.kept),
             value(&self.ours)
         )?;
-        if let Some(commit) = self.our_commit {
-            write!(f, " ({commit})")?;
+        if let Some(revision) = self.our_revision {
+            write!(f, " ({revision})")?;
         }
         write!(f, "\ttheirs {}", value(&self.theirs))?;
-        if let Some(commit) = self.their_commit {
-            write!(f, " ({commit})")?;
+        if let Some(revision) = self.their_revision {
+            write!(f, " ({revision})")?;
         }
         Ok(())
     }

@@ -14,11 +14,11 @@ sidedb item list --eq status=open --order created:desc
 sidedb item search sign-in --json
 sidedb item show 0190f0e0-…                         # an item in full: fields, links, derived fields
 sidedb item update 0190f0e0-… --set status=done --message 'shipped'
-sidedb item history 0190f0e0-…                      # its changes: commit, time, who, fields, message
+sidedb item history 0190f0e0-…                      # its revisions: ID, time, who, fields, message
 sidedb schema update rename.json                    # a new schema version, from a lens
 sidedb event count --width 7d --by-group            # what the schema's events count, a week each
-sidedb log                                          # each sync's commit: ID, time, author, items, message
-sidedb item list --at v1.2 --json                   # the items as they were at a tag, or a commit `log` lists
+sidedb log                                          # each sync: ID, time, author, items, message
+sidedb item list --at v1.2 --json                   # the items as they were at a tag, or a sync `log` lists
 sidedb sync                                         # synced tasks: 2 items in, 1 item out
 sidedb status                                       # tasks	synced …	next sync …
 sidedb changes                                      # every item, then each change as it comes
@@ -37,21 +37,21 @@ fails, saying so: it never guesses. `--author 'Name <email>'` writes as someone 
 | `db create <name> [--schema FILE]` | a new database, with its first schema from a JSON file |
 | `db update [--sync manual\|scheduled] [--sync-every D] [--sync-after-write D] [--backoff-cap D] [--author-mode full\|name-only]` | this clone's settings for the database |
 | `db delete`, `db restore` | deletes a database, or undoes its latest deletion |
-| `db revert --to <commit or tag>` | sets every item back to how it was then, as a change of its own |
+| `db revert --to <sync or tag>` | sets every item back to how it was then, as a change of its own |
 | `db set-default <name>`, `db show-default`, `db clear-default` | the database commands use without `--db` |
 | `item list`, `item search <text>` | the items a query or a search finds |
 | `item show <ID>...`, `item links <ID>` | items in full; the links to and from one |
 | `item create <kind>`, `item update <ID>` | writes, with `--set`, `--unset`, `--set-text`, `--insert-text`, `--delete-text`, `--push`, `--increment`, `--link`, `--unlink`, `--message`, applied in order |
 | `item delete <ID>...`, `item restore <ID>...` | deletes items, or brings them back |
 | `item import <file or ->` | changes as JSON lines, all in one transaction |
-| `item history <ID>`, `item revert <ID> --to <commit>`, `item trim <ID>` | an item's changes; sets it back; drops its history |
+| `item history <ID>`, `item revert <ID> --to <revision>`, `item trim <ID>` | an item's revisions; sets it back to one; drops its history |
 | `schema list`, `schema show [--version V]`, `schema update <file>` | the schema's versions; one in full; a new one |
 | `event list`, `event count --width D [--by-group]` | the events the schema derives |
 | `sync [--if-due] [--message M]`, `status` | syncs now, or only when a sync is due; how syncing goes |
-| `log [--limit N]` | the commits the database's syncs shared, newest first |
+| `log [--limit N]` | the database's syncs, newest first |
 | `changes [--since CURSOR]` | the items, then each change, until stopped |
 
-Reads take `--at <commit or tag>` to read the past, and `--schema-version <V>` to read at an older schema. A value
+Reads take `--at <sync or tag>` to read the past, and `--schema-version <V>` to read at an older schema. A value
 starting with `-` is written `--at=<value>`. `sidedb <command> --help` lists every flag.
 
 ## Sync

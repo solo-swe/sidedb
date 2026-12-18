@@ -478,7 +478,7 @@ fn a_sync_by_hand_counts_as_one_and_the_status_names_the_remotes_commit() {
     let status = store.changes(Since::Now, STAYS).unwrap().sync;
     assert_eq!(lists(&remote), 1, "not due again");
     assert!(!status.pending_writes);
-    assert_eq!(status.last_commit.as_deref(), Some("abc123"));
+    assert_eq!(status.last_revision.as_deref(), Some("abc123"));
     // A sync by hand that fails is recorded too, and still fails
     remote.with(|t| t.failing = true);
     assert!(store.sync(&mut remote.clone()).is_err());

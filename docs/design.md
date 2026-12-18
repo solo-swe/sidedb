@@ -72,9 +72,9 @@ UTC milliseconds, twice:
   values, so a merge keeps one of two concurrent writes' `updated`, the same on every replica, and a trim (§4.2) keeps
   both, being state. `Item::created_by`, `created_at`, `last_updated_by` and `last_updated_at` read them; an item
   written before SDB-39 reads none until its next write;
-- in the commit: its message starts with a line `sidedb:by {"at":…,"email":…,"name":…}`, the application's message
-  after it. `Items::history` reads each commit's author and time from it, and what it changed, by diffing the
-  commit's document against its parents' (`Commit::changed`: the fields, named at the database's schema version,
+- in the revision: its message starts with a line `sidedb:by {"at":…,"email":…,"name":…}`, the application's
+  message after it. `Items::history` reads each revision's author and time from it, and what it changed, by diffing
+  the revision's document against its parents' (`ItemRevision::changed`: the fields, named at the database's schema version,
   `links` and `deleted`; none once a trim dropped the state before it). `sidedb item history <ID>` prints them.
 
 Writes of one millisecond with one message may fold into one commit, as Loro folds them (before, it was one second).
@@ -301,7 +301,7 @@ the chain.
   again at both schemas; the import targets' schema has a lens, so every fuzzed item is read through it.
 - **Kept from SDB-28 to SDB-37:** a field both sides set to the same value isn't a concurrent write (§3.3). An item
   that recorded an integer version before ADR-004 (the fixture `versioned.loro`) reads as recording none, and a
-  commit message's `sidedb:v<n>` line, which those builds wrote, is left out of `Commit::message`.
+  revision message's `sidedb:v<n>` line, which those builds wrote, is left out of `ItemRevision::message`.
 
 #### Formats
 
@@ -503,7 +503,7 @@ for update in db.changes(&ChangesQuery::new().follow())? { // waits for each nex
   pull, a resolve), each once, latest first, so a page can mark what came from elsewhere.
 - **`Update::Removed { id }`:** an item the database no longer holds, set aside by its deletion (§3.6).
 - **`Update::Clash { clash }`:** a `ConcurrentWrite` no rule settled (§3.3), kept by the database from the sync that
-  found it, whichever sync and whichever process that was. It names its item, its field and the commits that wrote
+  found it, whichever sync and whichever process that was. It names its item, its field and the revisions that wrote
   each value, so two replicas reporting one clash give the same key.
 - **`Update::Refused { refused }`:** a document a sync didn't take from the remote, and why (§5).
 - **`Update::SyncFailed { failure }`:** syncing fails: said when it starts failing, and again when it fails otherwise;
@@ -513,7 +513,7 @@ for update in db.changes(&ChangesQuery::new().follow())? { // waits for each nex
   resolve, in its file. It is never a git commit ID: a local write has no commit until the next push, and one sync is
   many steps (a pull, merges, a push). It reads and writes as text (`Display`, `FromStr`), for a command that keeps it
   between runs (`sidedb changes --since CURSOR`).
-- `SyncStatus::last_commit` is in the status, not the cursor: a page can show it, and link it to `sidedb log` or
+- `SyncStatus::last_revision` is in the status, not the cursor: a page can show it, and link it to `sidedb log` or
   `Database::at` (§4.5).
 
 **The change log.** Two tables in the store file, written in the same transaction as the change they record:
@@ -751,11 +751,11 @@ application's checks read against its schema.
 **As built (S11, ADR-006):**
 - A database's handle opens its store on first use, read-only for a read and writable at the first write, so no
   caller chooses. A database read as it was (`Database::at`) refuses writes and syncs with `Error::ReadOnly`.
-- `Items::history(id)` lists the item's commits from Loro's change metadata: peer, Lamport time, time, message,
-  operation count, and whether the document was trimmed.
+- `Items::history(id)` lists the item's revisions (`ItemRevision`) from Loro's change metadata: peer, Lamport time,
+  time, message, operation count, and whether the document was trimmed.
   - A write records its time from 0.1, to the second. Documents written before that have none.
-  - Loro may fold a peer's consecutive commits without a message into one.
-  - From SDB-39 each commit also has its author and its time to the millisecond, from the stamp line its message
+  - Loro folds a peer's consecutive changes with one message into one revision (ADR-007).
+  - From SDB-39 each revision also has its author and its time to the millisecond, from the stamp line its message
     starts with, and the fields it changed (§2.1). The message `history` gives is the application's alone.
 - An item's JSON has `created_by` and `last_updated_by` (`{"name", "email"}`, the email `null` when the author gave
   none or the database records names only; `null` when the item records none) and `created_at` and `last_updated_at`
@@ -767,10 +767,9 @@ store's path. It is the API's tree: a group is a handle, a subcommand its method
 parsed by the library's `cli` module. It prints what the method returns: a line each, one value in full for `show`, and
 JSON with `--json`, a line per item or entry. A user works with a database and its sync, never with remotes or refs.
 - **Its commands:** `sidedb db list|show|create|update|delete|restore|revert|set-default|show-default|clear-default`;
-  `sidedb item list|search|show|links|create|update|delete|restore|import|history|revert|trim` (and
-  `revert-commit`, proposed in ADR-007);
+  `sidedb item list|search|show|links|create|update|delete|restore|import|history|revert|trim`;
   `sidedb schema list|show|update`; `sidedb event list|count`; and `sidedb sync`, `status`, `log` and `changes`. Reads
-  take `--at <commit or tag>` (`Database::at`) and `--schema-version <V>` (`Database::at_schema`).
+  take `--at <sync or tag>` (`Database::at`) and `--schema-version <V>` (`Database::at_schema`).
 - **A database by name:** a command about one database takes `--db <name>`, or uses the clone's default
   (`sidedb db set-default`, kept by sidedb in the clone and never synced). Without either it fails, saying to name
   one or set a default (`Error::NoDefaultDatabase`): nothing is guessed, not even when the clone has one database.
@@ -795,8 +794,8 @@ JSON with `--json`, a line per item or entry. A user works with a database and i
 - `sidedb item list --json` prints a database's items, writes not yet synced included; `sidedb item show <ID>...`
   prints the items named, and an ID the database doesn't hold fails, naming it (`Error::ItemNotFound`). Each item's
   `"derived"` is what the schema derives for it (§2.5).
-- `sidedb item history <ID>` (SDB-39) prints an item's commits from the clone's copy, oldest first, a line each: its
-  commit, the time in UTC, the author (`Name <email>`, or `-`), the fields it changed (`-` for none, `?` when a trim
+- `sidedb item history <ID>` (SDB-39) prints an item's revisions from the clone's copy, oldest first, a line each: its
+  ID, the time in UTC, the author (`Name <email>`, or `-`), the fields it changed (`-` for none, `?` when a trim
   left them unknown) and the message's first line, its control characters escaped as `log`'s are. A trimmed document
   says so first. An ID the database doesn't hold fails.
 - `--at` and `sidedb log` read the database's shared history as far as the clone's last sync brought it in: its
@@ -816,13 +815,13 @@ the old commits keep their old blobs: git's history is a backup Loro's trimming 
 names a point and keeps it alive (a forced rewrite of the remote ref would otherwise leave it to the server's gc).
 - *Granularity:* a push, not a write. Unpushed edits aren't in git. Within one item, Loro's own history has every
   write back to the last trim (`Items::history`), and one item can be set back to any of them (*One item, to one of
-  its commits*, below). Loro folds a peer's consecutive writes with one message made in one second into one commit
-  (as built, SDB-33).
+  its revisions*, below). Loro folds a peer's consecutive writes with one message into one revision; every write's
+  message starts with its stamp, to the millisecond (ADR-007).
 
 #### Reading a past state
 
-- `Database::log(limit)`: the ref's commits, newest first, as far as the clone's last sync brought them in (`DataCommit`:
-  the commit ID, its time, its author, its message, never item text, and the IDs of the items it changed). One
+- `Database::log(limit)`: the database's revisions, one per sync, newest first, as far as the clone's last sync brought
+  them in (`DatabaseRevision`; in a `GitRepository`, the ref's commits: the commit ID, its time, its author, its message, never item text, and the IDs of the items it changed). One
   `git log --format=… -z --raw --no-renames <commit> -- items` call; `limit` caps it (100 by default in the command).
 - `Database::at(&revision)`: the same database at a commit ID or a tag name, read-only: every read works on it (items,
   search, links, history, the schema, events), and a write or a sync fails with `Error::ReadOnly`.
@@ -831,11 +830,11 @@ names a point and keeps it alive (a forced rewrite of the remote ref would other
   - A commit ID must be in the database's history (`git merge-base --is-ancestor`), so `--at` can't read another
     ref's data by mistake. A tag may point anywhere, since naming one is choosing it, but its tree must hold
     `store.json`, like any database.
-- The command: `sidedb log [--db <name>] [--limit N]`, and `--at <commit or tag>` on every read
+- The command: `sidedb log [--db <name>] [--limit N]`, and `--at <sync or tag>` on every read
   (`sidedb item list --at v1.2 --json`), on the clone's last sync (§4.4). Both write nothing.
 
 *As built (SDB-32):*
-- **`DataCommit`** has `id`, `time` (milliseconds, from the commit time), `author`, `message` and `items`. `author`
+- **`DatabaseRevision`** has `id`, `time` (milliseconds, from the commit time), `author`, `message` and `items`. `author`
   is an `Option<Author>`: `None` for a commit authored by sidedb's own identity (a clone with no git user, §3.2) or
   by an empty name; an empty email is none. `sidedb log` prints `unknown` for `None`.
 - **`log`'s `git log`** passes `--root`, `--no-renames`, `--no-relative`, `--no-follow` and `--no-show-signature`, so
@@ -885,54 +884,40 @@ both sides wrote is a concurrent write, reported (§3.3).
 `RevertReport`: the items changed, those deleted (created since), those unchanged, and those whose unknown fields were
 kept.
 
-#### One item, to one of its commits
+#### One item, to one of its revisions
 
-The ref's history goes back by push; an item's own history goes back by write, the undo a person expects ("put this
-task back as it was before my last two edits"), and works without git, in memory too.
+The database's history goes back by sync; an item's own history goes back by write ("put this task back as it was
+before my last two edits"), and works without git, in memory too.
 
 ```rust
-let to: Revision = "1234:56".parse()?;   // one of the item's commits, as `sidedb item history` lists them
+let to: Revision = "1234:56".parse()?;   // one of the item's revisions, as `sidedb item history` lists them
 db.items().revert(&[id], &to)?;          // `sidedb item revert <ID> --to 1234:56`
 ```
 
-- **`Commit::id`** (a `CommitId`: its peer and its last operation's counter) names a commit in `Items::history`, so
-  an application lists an item's commits and reverts to one (`Revision::Item`, for one item only).
-- **The past item** is `LoroDoc::fork_at` the commit's frontier: the document with that commit and everything it
+- **`ItemRevision::id`** (an `ItemRevisionId`: its writer's peer and its last operation's counter) names a revision
+  in `Items::history`, so an application lists an item's revisions and reverts to one (`Revision::Item`, for one item
+  only).
+- **The past item** is `LoroDoc::fork_at` the revision's frontier: the document with that revision and everything it
   depended on, and nothing after. Read from that fork, it's compared with the current item exactly as above: the same
-  rules for every value type, the tombstone, the version, and unknown fields. One commit,
+  rules for every value type, the tombstone, the version, and unknown fields. One revision,
   `revert to <peer>:<counter>`.
-- **A commit a trim dropped** isn't in the history (§4.2), so it can't be named; a `CommitId` the document doesn't hold
-  is `Error::UnknownCommit`.
-- **Concurrent commits:** the frontier of a commit is that commit and its causal past. An edit another replica made
-  concurrently with it isn't in that state, so the revert undoes it too; the application shows the commits in order
-  (by Lamport time) so a person sees what they go back past.
+- **A revision a trim dropped** isn't in the history (§4.2), so it can't be named; one the document doesn't hold is
+  `Error::UnknownRevision`.
+- **Concurrent revisions:** the frontier of a revision is that revision and its causal past. An edit another replica
+  made concurrently with it isn't in that state, so the revert undoes it too; the application shows the revisions in
+  order (by Lamport time) so a person sees what they go back past.
 
-#### Reverting one commit (ADR-007, proposed)
+#### Not undoing one change (ADR-007)
 
-A revert to a commit goes back to a state, undoing every later commit; reverting a commit takes back that commit
-alone and keeps the rest, another replica's concurrent one included, as `git revert` does. It is no undo step: an
-application's undo and redo, in its own units, are the application's.
+sidedb goes back to revisions; it doesn't take back one change and keep the later ones. An application's undo and
+redo, in its own units (a field, a burst of typing, an action over several items), are the application's to build
+from `Items::history`, the item as it is, and its own writes. Two designs for it were drafted and set aside in CR-43:
+undoing a commit field by field over the later changes, and reverting a commit as `git revert` does. "Commit" names
+storage, git's or Loro's, and the API now speaks of revisions only. A diff algebra (`apply(r.diff(parent).revert())`)
+was set aside too: a revision's parent is a set, and applying a diff over later edits is the hard part, which no
+public Loro API does.
 
-```rust
-let commit: CommitId = "1234:56".parse()?;            // one of the item's commits, from `Items::history`
-let report = db.items().revert_commit(id, commit)?;    // `sidedb item revert-commit <ID> 1234:56`
-```
-
-- **Before and after:** `B` is the item at the commit's dependencies (`LoroDoc::get_change(..).deps`, forked), `A` the
-  item right after it; both read at the store's version. The commits after it are those not in its causal past: on
-  top of it or concurrent with it.
-- **What is taken back:** a scalar, a link and the tombstone are set back to `B`'s unless a later commit changed them
-  (left, `RevertCommitReport::kept_later`); a counter is incremented by `B − A`; a text or list by element: what the
-  commit inserted and is still there is deleted, what it deleted is inserted back by its old neighbors (Loro cursors
-  at `B`, resolved now). A commit that created the item gives it the tombstone. Stamps and the schema version aren't
-  reverted.
-- **One commit,** `revert <peer>:<counter>`, by the database's author, synced like any write and revertible in turn.
-  With nothing left to take back, nothing is written.
-- **Loro folds a peer's commits again** (with one message, within 1,000 s): a commit may hold several writes, and
-  every replica's history reads the same. A write that must stay a commit of its own gets its own message.
-- Loro's `UndoManager` isn't used: it undoes only this process's own operations since it was created.
-
-**In the command too:** `sidedb db revert --to <commit or tag>` and `sidedb item revert <ID>... --to <rev>`, since the
+**In the command too:** `sidedb db revert --to <sync or tag>` and `sidedb item revert <ID>... --to <rev>`, since the
 schema lives in the database and every program derives (§2.5). The task manager example offers `undo` and `revert`.
 
 **Before a schema change you may want to undo** (§2.6), tag the data ref: the tag is a readable backup. A schema
@@ -948,7 +933,7 @@ they claim to be. A `rev` from the user reaches git after `--end-of-options`, re
   lacked them), `unknown_kind`, `unknown_kept` (a field or link relation the schema doesn't
   know differed, and was left; also in `changed` or `unchanged`) and `refused`.
 - **The past item is compared at today's version:** read from its document at the store's schema version (§2.6), and
-  diffed against the current item, so the commit holds only the difference. (Before ADR-004, migration steps ran on a
+  diffed against the current item, so the revert holds only the difference. (Before ADR-004, migration steps ran on a
   fork of it.)
 - **A text, list or counter the past item didn't have** reads empty after the revert (`""`, `[]`, 0), not absent: a
   Loro container can't be removed.
@@ -956,14 +941,14 @@ they claim to be. A `rev` from the user reaches git after `--end-of-options`, re
   cells (the two middles' lengths multiplied), the middle is deleted and inserted whole: still the past list, with
   fewer entries kept for a concurrent insert to sit beside. `Change` gained `ListInsert` and `ListDelete`, internal.
 - **A link** the past had under the same ID with other content is written again under that ID.
-- **`CommitId`** is `<peer>:<counter>` as text (`Display`, `FromStr`, `MalformedCommitId`). A counter inside a commit
-  Loro folded works too: `fork_at` goes by operation.
-- **Commits fold less:** Loro folds a peer's consecutive commits with one message, locally within 1,000 s by default.
-  sidedb turns that off on every document it loads, so a later write is a commit of its own and can be gone back past.
-  Loro's import still folds those with one message written in the same second; an application that wants each write
-  apart gives each its own message. (ADR-007 proposes turning Loro's folding back on.)
+- **`ItemRevisionId`** is `<peer>:<counter>` as text (`Display`, `FromStr`, `MalformedItemRevisionId`). A counter
+  inside a revision Loro folded works too: `fork_at` goes by operation.
+- **Folding:** Loro folds a peer's consecutive changes with one message into one. Every write's message starts with
+  its stamp, its time to the millisecond and its author (SDB-39), so only writes by one author with one message in
+  one millisecond fold, on the replica that wrote them as on every other. Until ADR-007, sidedb turned Loro's local
+  folding off; since it loads the document for each write, the import folded the same writes anyway.
 - **`refused` past items** are left alone, never deleted as if created since.
-- **The task manager example:** `undo` and `revert`, and `history` prints each commit's ID.
+- **The task manager example:** `undo` and `revert`, and `history` prints each revision's ID.
 
 **Tests** (SDB-32, SDB-33): unit tests with the scripted git for `Database::log` and `Database::at` (a commit in the
 history, one outside it, a tag, a tag without `store.json`, a malformed `rev`); `Database::revert` for each value type,
@@ -1141,8 +1126,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `at_schema(&VersionId)`, `log`, `changes(&ChangesQuery)`, `with_author`, `sync(&SyncOptions)`, `status`, and its
     handles `items()`, `schema()` and `events()`); `Items` (`list(&Query)`, `search`, `show(&[ItemId])`, `links`,
     `history`, `create(&Kind, &Change)`, `update(id, &Change)`, `delete`, `restore`, `import`,
-    `revert(ids, &Revision)`, `trim`; proposed in ADR-007: `revert_commit(id, CommitId)`); `Schema`,
-    the schema handle (`list`, `show(Option<&VersionId>)`,
+    `revert(ids, &Revision)`, `trim`); `Schema`, the schema handle (`list`, `show(Option<&VersionId>)`,
     `update(&SchemaChange)`); `Events` (`list(&EventQuery)`, `count(&EventQuery, Width)`). A list returns an iterator,
     each entry loading as it's reached.
   - **The implementations:** `GitRepository::open(&RepositoryOptions::new(path))`, a git clone (§4.1, ADR-002), and
@@ -1154,14 +1138,14 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `SchemaVersion`, `SchemaDescription` (§2.3, §2.5, §2.6).
   - **Writes and reads:** `Change::new().set(..).set_text(..)` and the other operations, given to `Items::create` or
     `Items::update`; `Query`, `Order`, `Direction`, `Edge`; `Item`, `ItemId`, `Kind`, `Link`, `LinkId`, `Scalar`,
-    `Value`, `Author`; `History`, `Commit`, `CommitId` and `Revision` (§2.1, §2.4, §4.5).
+    `Value`, `Author`; `History`, `ItemRevision`, `ItemRevisionId` and `Revision` (§2.1, §2.4, §4.5).
   - **The changes feed:** `Database::changes(&ChangesQuery)` yields `Update`s (`Reset`, `Item`, `Removed`, `Clash`,
     `Refused`, `SyncFailed`), each with a `Cursor`; `ChangesQuery::new().since(cursor).kind(k).follow().timeout(d)`
     (§3.5).
   - **Settings and sync:** `Settings` (the sync mode, `SyncMode`, manual or scheduled; the `SyncPolicy` schedule;
     `AuthorMode`, full or name-only), changed with `Database::update`, each replica's own and never synced; `SyncOptions`,
     `SyncReport`, `SyncStatus`, `SyncFailure`, `SyncSchedule`, `DatabaseStatus`, `DatabaseInfo`, `DatabaseSummary`,
-    `ConcurrentWrite`, `RefusedItem`, `Refusal`, `DataCommit`, `RevertReport` and `EventCount` (§3.5, §3.6, §4.5).
+    `ConcurrentWrite`, `RefusedItem`, `Refusal`, `DatabaseRevision`, `RevertReport` and `EventCount` (§3.5, §3.6, §4.5).
   - **The command's arguments:** the `cli` module, one argument type per subcommand converted into the domain types
     the methods take.
   - **Errors:** `Error` and `TransportError`, among them `DatabaseNotFound`, `NoDefaultDatabase`, `DatabaseExists`,
@@ -1250,6 +1234,10 @@ flowchart LR
    its method); `GitRepository` and `InMemoryRepository`; a database's settings kept in it; one changes feed; the
    rules settling concurrent writes in the schema (`KindSchema::resolve`). Replaces §6's API and narrows ADR-001's
    "kinds, rules and hooks are the application's" to nothing: every rule is the schema's.
+10. **Revisions, not commits; undoing one change is the application's** (§4.5, §6; Hakan, in CR-43 on 2026-12-18,
+    proposed; [ADR-007](adr/ADR-007-revisions-not-commits.md)): sidedb goes back to a database's or an item's
+    revision and takes back no single change; the API names revisions (`ItemRevision`, `ItemRevisionId`,
+    `DatabaseRevision`), never commits; Loro folds a peer's changes as it does by default.
 
 What sidedb's first ADR ([ADR-001](adr/ADR-001-the-model-sync-and-storage.md)) records:
 - sidedb's model (§2) and its sync (§3), with Loro as the merge.

@@ -68,7 +68,7 @@ fn a_revert_to_a_tag_merges_with_concurrent_edits_and_can_be_undone() {
     assert_eq!(item(&a, task), item(&b, task));
 
     // Undone: B goes back to the commit before A's revert reached the item
-    let commits = b.items().history(task).unwrap().commits;
+    let commits = b.items().history(task).unwrap().revisions;
     let revert = commits
         .iter()
         .position(|c| {

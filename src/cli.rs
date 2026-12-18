@@ -139,9 +139,9 @@ pub enum ItemCommand {
     Restore(ItemIdsArgs),
     /// Write changes from a file of JSON lines, all in one transaction; prints each change's item
     Import(ItemImportArgs),
-    /// Show an item's history, oldest first: a line per commit
+    /// Show an item's history, oldest first: a line per revision
     History(ItemHistoryArgs),
-    /// Set items back to what they were at a sync or tag, or one item to one of its history's commits
+    /// Set items back to what they were at a sync or tag, or one item to one of its revisions
     Revert(ItemRevertArgs),
     /// Ask the next sync to trim an item's history, as far as every replica holds
     Trim(ItemTrimArgs),
@@ -582,7 +582,7 @@ pub struct ItemIdsArgs {
     /// The items, by ID
     #[arg(value_name = "ID", required = true)]
     pub ids: Vec<String>,
-    /// The message each item's commit records
+    /// The message each item's revision records
     #[arg(long, value_name = "TEXT")]
     pub message: Option<String>,
 }
@@ -648,7 +648,7 @@ pub struct ItemRevertArgs {
     /// The items, by ID
     #[arg(value_name = "ID", required = true)]
     pub ids: Vec<String>,
-    /// A sync (log lists them) or tag; or, for one item, one of its history's commits, PEER:COUNTER
+    /// A sync (log lists them) or tag; or, for one item, one of its revisions (history lists them), PEER:COUNTER
     #[arg(long, value_name = "REVISION")]
     pub to: String,
 }

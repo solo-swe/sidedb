@@ -268,11 +268,19 @@ fn a_concurrent_write_names_the_commits_that_wrote_each_value() {
         .unwrap();
     let history = a.history(id).unwrap().unwrap();
     // The last commit of each: a's first created the item
-    let ours = history.commits.iter().rfind(|c| c.peer == a.peer).unwrap();
-    let theirs = history.commits.iter().rfind(|c| c.peer == b.peer).unwrap();
+    let ours = history
+        .revisions
+        .iter()
+        .rfind(|c| c.peer == a.peer)
+        .unwrap();
+    let theirs = history
+        .revisions
+        .iter()
+        .rfind(|c| c.peer == b.peer)
+        .unwrap();
     // Each the commit its history lists: what a revert names
-    assert_eq!(write.our_commit, Some(ours.id));
-    assert_eq!(write.their_commit, Some(theirs.id));
+    assert_eq!(write.our_revision, Some(ours.id));
+    assert_eq!(write.their_revision, Some(theirs.id));
 
     // The other replica takes the merge, which holds its own write: no clash there
     let report = b.sync(&mut transport).unwrap();
@@ -344,7 +352,7 @@ fn a_rule_settles_a_concurrent_write_with_one_of_its_values_or_declines() {
         let (writes, store, id) = clash(rule, plain);
         assert_eq!(writes.len(), usize::from(reported), "{rule}: {writes:?}");
         assert_eq!(scalar(&store, id, "status"), Some(status.into()), "{rule}");
-        let last = store.history(id).unwrap().unwrap().commits.pop().unwrap();
+        let last = store.history(id).unwrap().unwrap().revisions.pop().unwrap();
         let wrote = last.message.as_deref() == Some(super::RESOLUTION);
         assert_eq!(wrote, status == "one", "{rule}: {last:?}");
         if wrote {

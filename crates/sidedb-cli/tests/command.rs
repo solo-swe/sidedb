@@ -456,24 +456,24 @@ fn at_refuses_what_isnt_the_databases_past() {
     );
     git(&writer, &["tag", "no-store", &not_a_database]);
     let cases = [
-        ("v9", "v9: no such commit or tag".to_owned()),
-        ("abcdef12", "abcdef12: no such commit or tag".to_owned()),
+        ("v9", "v9: no such sync or tag".to_owned()),
+        ("abcdef12", "abcdef12: no such sync or tag".to_owned()),
         (
             "no-store",
             "no-store: its tree holds no sidedb store (store.json)".to_owned(),
         ),
         (
             not_a_database.as_str(),
-            format!("{not_a_database}: the commit isn't in {DATA_REF}'s history"),
+            format!("{not_a_database}: the revision isn't in {DATA_REF}'s history"),
         ),
         (
             "v1^{tree}",
-            "v1^{tree}: neither a commit ID nor a valid tag name".to_owned(),
+            "v1^{tree}: neither a sync's ID nor a valid tag name".to_owned(),
         ),
         // A valid tag name to git, which only ever sees it as `refs/tags/--upload-pack=x`, never as an option
         (
             "--upload-pack=x",
-            "--upload-pack=x: no such commit or tag".to_owned(),
+            "--upload-pack=x: no such sync or tag".to_owned(),
         ),
     ];
     for (rev, why) in cases {

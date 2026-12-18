@@ -114,7 +114,7 @@ fn sync_through(mut transport: impl Transport, id: ItemId, bytes: &[u8], version
     transport.store(id, bytes, version, None).unwrap();
     transport.finish(&record()).unwrap();
     assert_eq!(transport.fetch(id).unwrap(), bytes);
-    assert_eq!(transport.last_commit(), None);
+    assert_eq!(transport.last_revision(), None);
     // It keeps no history: nothing is trimmed
     assert_eq!(transport.trim_floor(id, 0).unwrap(), None);
 }

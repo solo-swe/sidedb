@@ -296,7 +296,7 @@ fn reverted_while_others_edit(
     }
     exchange(&mut stores, id);
 
-    let commits = stores[0].history(id).unwrap().unwrap().commits;
+    let commits = stores[0].history(id).unwrap().unwrap().revisions;
     let commit = at.get(&commits).id;
     let doc = loro::LoroDoc::new();
     doc.import(&stores[0].snapshot(id)).unwrap();

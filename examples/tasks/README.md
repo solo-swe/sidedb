@@ -9,7 +9,7 @@ They show what an application brings to sidedb and what sidedb does with it:
 | **Links** | a subtask links to its parent with `subtask_of`; a task names its project by ID |
 | **Derived data** | the schema derives each task's open subtasks and a `completed` event, by CEL expressions sidedb evaluates ([Derived data](#derived-data)); both live in the index, so every replica derives the same, with no code of the application's |
 | **Search** | `find` runs a full-text query (SQLite FTS5) over titles and descriptions |
-| **History** | every change is a commit: `history` lists a task's, `undo` and `revert` go back |
+| **History** | every change is a revision: `history` lists a task's, `undo` and `revert` go back |
 | **Sync** | sidedb merges the clones through a ref of their remote on its own schedule, and `sync` merges now and reports what both sides changed |
 | **Schema versions** | the schema lives in the database, and the app opens it at its own version ([Changing the schema](#changing-the-schema)); labels an older build wrote are read in lower case |
 
@@ -103,7 +103,7 @@ project   Home
 priority  p1
 due       2026-12-18
 labels    @errand
-history   2 commits
+history   2 revisions
 
 $ t history 6c2da252
 2026-12-16 17:02:34  2953416376933742882:8  Ada  add  (9 ops)
@@ -119,7 +119,7 @@ $ t undo 6c2da252
 6c2da252 is back as it was after 2953416376933742882:8
 ```
 
-`list --due today` includes what is overdue. A commit in `history` is named by the writer that made it (each run of
+`list --due today` includes what is overdue. A revision in `history` is named by the writer that made it (each run of
 a command is its own) and a counter, then by who made it: the clone's git `user.name`, which sidedb records with
 every write. `log` lists the `completed` events the schema derived.
 
@@ -191,7 +191,7 @@ project   Inbox
 priority  p4
 due       2026-12-25
 labels    @travel
-history   3 commits
+history   3 revisions
 ```
 
 Bob's command merged Alice's change before it pushed its own; `sync` brings the merge to Alice now, without waiting

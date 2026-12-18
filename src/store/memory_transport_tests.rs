@@ -27,7 +27,7 @@ pub(crate) struct MemoryTransport {
     pub floors: BTreeMap<ItemId, Version>,
     /// A store fails as a disk or a network can
     pub store_fails: bool,
-    /// What `last_commit` answers
+    /// What `last_revision` answers
     pub commit: Option<String>,
 }
 
@@ -83,7 +83,7 @@ impl Transport for MemoryTransport {
         answer
     }
 
-    fn last_commit(&self) -> Option<String> {
+    fn last_revision(&self) -> Option<String> {
         self.commit.clone()
     }
 
@@ -140,7 +140,7 @@ impl Transport for SharedTransport {
         self.with(|t| t.finish(record))
     }
 
-    fn last_commit(&self) -> Option<String> {
-        self.with(|t| t.last_commit())
+    fn last_revision(&self) -> Option<String> {
+        self.with(|t| t.last_revision())
     }
 }

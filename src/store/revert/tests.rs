@@ -9,8 +9,8 @@ use crate::schema::Schema;
 use crate::store::Store;
 use crate::sync::PastState;
 use crate::{
-    Change, CommitId, Error, FieldType, Item, ItemId, Kind, KindSchema, Lens, Refusal, RefusedItem,
-    RevertReport, Scalar, Value,
+    Change, Error, FieldType, Item, ItemId, ItemRevisionId, Kind, KindSchema, Lens, Refusal,
+    RefusedItem, RevertReport, Scalar, Value,
 };
 
 /// A task kind with a field of each type and a link relation
@@ -43,23 +43,23 @@ fn get(store: &Store, id: ItemId) -> Item {
     store.get(id).unwrap().unwrap().without_stamps()
 }
 
-fn last_commit(store: &Store, id: ItemId) -> CommitId {
+fn last_revision(store: &Store, id: ItemId) -> ItemRevisionId {
     store
         .history(id)
         .unwrap()
         .unwrap()
-        .commits
+        .revisions
         .last()
         .unwrap()
         .id
 }
 
-fn commit_ids(store: &Store, id: ItemId) -> Vec<CommitId> {
+fn commit_ids(store: &Store, id: ItemId) -> Vec<ItemRevisionId> {
     store
         .history(id)
         .unwrap()
         .unwrap()
-        .commits
+        .revisions
         .iter()
         .map(|c| c.id)
         .collect()
@@ -130,7 +130,7 @@ fn last_message(store: &Store, id: ItemId) -> Option<String> {
         .history(id)
         .unwrap()
         .unwrap()
-        .commits
+        .revisions
         .last()
         .unwrap()
         .message
@@ -157,7 +157,7 @@ fn every_value_type_is_set_back_to_a_commit() {
         )
         .unwrap();
     let then = get(&store, id);
-    let at = last_commit(&store, id);
+    let at = last_revision(&store, id);
     // One link removed, one kept, one added
     let first_link = then.links().next().unwrap().0;
     store
@@ -192,11 +192,11 @@ fn every_value_type_is_set_back_to_a_commit() {
 }
 
 #[test]
-fn a_revert_to_the_last_commit_changes_nothing() {
+fn a_revert_to_the_last_revision_changes_nothing() {
     let mut store = store();
     let id = create(&mut store, "a");
     let commits = commit_ids(&store, id);
-    let got = store.revert_item(id, last_commit(&store, id)).unwrap();
+    let got = store.revert_item(id, last_revision(&store, id)).unwrap();
     assert_eq!(
         got,
         RevertReport {
@@ -211,7 +211,7 @@ fn a_revert_to_the_last_commit_changes_nothing() {
 fn every_commit_of_an_items_history_can_be_gone_back_to() {
     let mut store = store();
     let id = create(&mut store, "v0");
-    let mut states = vec![(last_commit(&store, id), get(&store, id))];
+    let mut states = vec![(last_revision(&store, id), get(&store, id))];
     for n in 1..4 {
         store
             .put(
@@ -220,7 +220,7 @@ fn every_commit_of_an_items_history_can_be_gone_back_to() {
                     .push("notes", format!("n{n}")),
             )
             .unwrap();
-        states.push((last_commit(&store, id), get(&store, id)));
+        states.push((last_revision(&store, id), get(&store, id)));
     }
     for (commit, state) in states.iter().rev() {
         store.revert_item(id, *commit).unwrap();
@@ -235,12 +235,12 @@ fn every_commit_of_an_items_history_can_be_gone_back_to() {
 fn a_revert_is_undone_by_going_back_to_the_commit_before_it() {
     let mut store = store();
     let id = create(&mut store, "first");
-    let first = last_commit(&store, id);
+    let first = last_revision(&store, id);
     store
         .put(Change::update(id).set("title", "second").push("notes", "x"))
         .unwrap();
     let before = get(&store, id);
-    let before_revert = last_commit(&store, id);
+    let before_revert = last_revision(&store, id);
     store.revert_item(id, first).unwrap();
     assert_ne!(get(&store, id), before);
     store.revert_item(id, before_revert).unwrap();
@@ -251,17 +251,17 @@ fn a_revert_is_undone_by_going_back_to_the_commit_before_it() {
 fn an_unknown_commit_or_item_is_refused_and_nothing_is_written() {
     let mut store = store();
     let id = create(&mut store, "a");
-    let real = last_commit(&store, id);
+    let real = last_revision(&store, id);
     let unknown = [
-        CommitId {
+        ItemRevisionId {
             peer: real.peer,
             counter: real.counter + 1,
         },
-        CommitId {
+        ItemRevisionId {
             peer: real.peer,
             counter: -1,
         },
-        CommitId {
+        ItemRevisionId {
             peer: real.peer.wrapping_add(1),
             counter: 0,
         },
@@ -269,7 +269,7 @@ fn an_unknown_commit_or_item_is_refused_and_nothing_is_written() {
     for commit in unknown {
         let err = store.revert_item(id, commit).unwrap_err();
         assert!(
-            matches!(err, Error::UnknownCommit { item, commit: c } if item == id && c == commit),
+            matches!(err, Error::UnknownRevision { item, revision: c } if item == id && c == commit),
             "{err}"
         );
     }
@@ -285,7 +285,7 @@ fn an_unknown_commit_or_item_is_refused_and_nothing_is_written() {
 fn a_commit_a_trim_dropped_is_unknown() {
     let mut store = store();
     let id = create(&mut store, "before");
-    let dropped = last_commit(&store, id);
+    let dropped = last_revision(&store, id);
     store.put(Change::update(id).set("title", "at")).unwrap();
     let full = document(&store, id);
     let trimmed = LoroDoc::new();
@@ -297,7 +297,7 @@ fn a_commit_a_trim_dropped_is_unknown() {
         )
         .unwrap();
     let err = past_of(&trimmed, id, dropped).unwrap_err();
-    assert!(matches!(err, Error::UnknownCommit { .. }), "{err}");
+    assert!(matches!(err, Error::UnknownRevision { .. }), "{err}");
     assert!(past_of(&full, id, dropped).is_ok());
 }
 
@@ -307,7 +307,7 @@ fn a_concurrent_commit_after_the_one_gone_back_to_is_undone_too() {
     let id = create(&mut a, "shared");
     b.merge(id, &a.snapshot(id)).unwrap().unwrap();
     a.put(Change::update(id).set("title", "a's")).unwrap();
-    let at = last_commit(&a, id);
+    let at = last_revision(&a, id);
     let then = get(&a, id);
     b.put(Change::update(id).set_text("description", "b's"))
         .unwrap();
@@ -481,7 +481,7 @@ fn an_item_of_an_unknown_kind_is_left_alone() {
         .kind("note", KindSchema::new().field("title", FieldType::Scalar));
     let mut other = Store::in_memory(other_schema).unwrap();
     let note = other.put(Change::create("note").set("title", "n")).unwrap();
-    let at = last_commit(&other, note);
+    let at = last_revision(&other, note);
     let mut store = store();
     store.merge(note, &other.snapshot(note)).unwrap().unwrap();
     assert_eq!(
@@ -510,7 +510,7 @@ fn what_the_schema_doesnt_know_is_kept() {
                 .link("follows", target),
         )
         .unwrap();
-    let at = last_commit(&newer, id);
+    let at = last_revision(&newer, id);
     let link = get(&newer, id).links().next().unwrap().0;
     newer
         .put(
@@ -552,7 +552,7 @@ fn a_past_item_an_older_version_wrote_is_compared_at_the_stores_version() {
         let id = old
             .put(Change::create("task").set("title", "t").set("owner", "ada"))
             .unwrap();
-        let at = last_commit(&old, id);
+        let at = last_revision(&old, id);
         old.put(Change::update(id).set("owner", "bob")).unwrap();
         (id, at)
     };
@@ -585,7 +585,7 @@ fn a_store_opened_to_read_is_never_reverted() {
     let (id, at) = {
         let mut store = Store::open(&path, schema()).unwrap();
         let id = create(&mut store, "t");
-        (id, last_commit(&store, id))
+        (id, last_revision(&store, id))
     };
     let mut store = Store::open_read_only(&path).unwrap();
     assert!(matches!(store.revert_item(id, at), Err(Error::ReadOnly)));

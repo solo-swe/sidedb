@@ -63,11 +63,11 @@ pub(crate) struct GitOutput {
 mod command_line;
 mod repository;
 
-pub use repository::DataCommit;
+pub use repository::DatabaseRevision;
 pub(crate) use repository::{GitRepository, PastState};
 
 /// sidedb's own identity (design §3.2): every data commit's committer, the same on every machine, so a sync needs no
-/// git user; and its author when the clone has no git user, which [`DataCommit::author`] reads back as none.
+/// git user; and its author when the clone has no git user, which [`DatabaseRevision::author`] reads back as none.
 pub(crate) const DATA_COMMIT_IDENTITY: (&str, &str) = ("sidedb", "sidedb@sidedb.invalid");
 
 /// One ref of a remote, through a clone.
@@ -468,7 +468,7 @@ impl Transport for GitTransport {
         }
     }
 
-    fn last_commit(&self) -> Option<String> {
+    fn last_revision(&self) -> Option<String> {
         self.remote_commit.clone()
     }
 

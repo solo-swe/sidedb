@@ -510,7 +510,7 @@ fn a_commit_outside_the_history_or_unknown_is_refused() {
     let result = repository(&git).database_at(&database, C2);
     assert_eq!(
         result.as_ref().unwrap_err().to_string(),
-        format!("{C2}: the commit isn't in refs/app/data's history")
+        format!("{C2}: the revision isn't in refs/app/data's history")
     );
     assert_eq!(
         refusal(result),
@@ -524,7 +524,7 @@ fn a_commit_outside_the_history_or_unknown_is_refused() {
         let result = repository(&git).database_at(&database, "abcd");
         assert_eq!(
             result.as_ref().unwrap_err().to_string(),
-            "abcd: no such commit or tag"
+            "abcd: no such sync or tag"
         );
         assert_eq!(refusal(result), RevisionRefusal::Unknown);
     }
@@ -601,7 +601,7 @@ fn a_revision_that_is_neither_an_id_nor_a_tag_name_is_refused() {
         let result = repository(&git).database_at(&database, rev);
         assert_eq!(
             result.as_ref().unwrap_err().to_string(),
-            format!("{rev}: neither a commit ID nor a valid tag name")
+            format!("{rev}: neither a sync's ID nor a valid tag name")
         );
         assert_eq!(refusal(result), RevisionRefusal::Malformed);
     }

@@ -11,8 +11,8 @@ use crate::change::{ChangeTarget, FieldOp};
 use crate::schema::Schema;
 use crate::sync::PastState;
 use crate::{
-    Change, CommitId, Error, FieldType, Item, ItemId, KindSchema, RefusedItem, Result, Scalar,
-    Value,
+    Change, Error, FieldType, Item, ItemId, ItemRevisionId, KindSchema, RefusedItem, Result,
+    Scalar, Value,
 };
 
 /// The largest product of two lists' lengths, after their common start and end, that a revert diffs entry by entry;
@@ -89,19 +89,19 @@ pub(super) fn targets<'a>(
     Ok(targets)
 }
 
-/// The item `id` right after `commit`: its document forked at that commit's frontier.
-pub(super) fn past_of(doc: &LoroDoc, id: ItemId, commit: CommitId) -> Result<LoroDoc> {
-    let unknown = || Error::UnknownCommit { item: id, commit };
-    let end = doc.oplog_vv().get(&commit.peer).copied().unwrap_or(0);
+/// The item `id` at `revision`: its document forked at that revision's frontier.
+pub(super) fn past_of(doc: &LoroDoc, id: ItemId, revision: ItemRevisionId) -> Result<LoroDoc> {
+    let unknown = || Error::UnknownRevision { item: id, revision };
+    let end = doc.oplog_vv().get(&revision.peer).copied().unwrap_or(0);
     let start = doc
         .shallow_since_vv()
-        .get(&commit.peer)
+        .get(&revision.peer)
         .copied()
         .unwrap_or(0);
-    if commit.counter < start || commit.counter >= end {
+    if revision.counter < start || revision.counter >= end {
         return Err(unknown());
     }
-    doc.fork_at(&Frontiers::from(commit.id()))
+    doc.fork_at(&Frontiers::from(revision.id()))
         .map_err(|_| unknown())
 }
 

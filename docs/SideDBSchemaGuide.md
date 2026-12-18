@@ -353,7 +353,7 @@ field an expression reads, `underive` and `derive` the field again in the same l
 ## Settling concurrent writes
 
 Two replicas that write the same scalar field before they sync clash: the merge keeps one of the values, the same on
-every replica, and the changes feed reports the clash (`Update::Clash`, a `ConcurrentWrite` with the commits that
+every replica, and the changes feed reports the clash (`Update::Clash`, a `ConcurrentWrite` with the revisions that
 wrote each value). A rule in
 the schema can settle it instead, by the application's own logic, wherever the database is opened:
 

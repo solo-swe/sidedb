@@ -149,8 +149,9 @@ pub struct SyncStatus {
     pub next_due: Option<i64>,
     /// This file has writes no sync has pushed.
     pub pending_writes: bool,
-    /// The remote's commit after the last sync, with a transport that has commits.
-    pub last_commit: Option<String>,
+    /// The database's revision after the last sync (a sync's ID, as [`Database::log`](crate::Database::log) lists
+    /// them), with a remote that keeps revisions.
+    pub last_revision: Option<String>,
 }
 
 /// A sync that failed: when, and what the transport said (offline, a rejected push, a remote refusing).

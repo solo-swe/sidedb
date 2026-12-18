@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::{FieldType, ItemId, Kind, LinkId, Scalar};
 
-/// A change to one item, written as one Loro commit: either every operation in it or none.
+/// A change to one item, written as one revision of it: either every operation in it or none.
 ///
 /// ```
 /// use sidedb::{Change, Scalar};
@@ -220,7 +220,7 @@ impl Change {
         self.op(FieldOp::Restore)
     }
 
-    /// The commit message, kept in the item's history.
+    /// The revision's message, kept in the item's history.
     #[must_use]
     pub fn message(mut self, message: impl Into<String>) -> Self {
         self.message = Some(message.into());

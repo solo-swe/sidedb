@@ -98,7 +98,7 @@ fn a_store_with_an_author_records_it_and_the_time_with_every_write() {
 
     let history = store.history(id).unwrap().unwrap();
     let commits: Vec<_> = history
-        .commits
+        .revisions
         .iter()
         .map(|c| (c.author.clone(), c.time, c.message.clone()))
         .collect();
@@ -119,7 +119,7 @@ fn without_an_author_a_write_records_its_time_alone() {
     assert_eq!(read.created_by(), None);
     assert_eq!(read.last_updated_by(), None);
     assert_eq!(read.created_at(), Some(T));
-    let commit = &store.history(id).unwrap().unwrap().commits[0];
+    let commit = &store.history(id).unwrap().unwrap().revisions[0];
     assert_eq!((commit.author.clone(), commit.time), (None, Some(T)));
 }
 
@@ -151,7 +151,7 @@ fn two_authors_writing_at_once_read_the_same_latest_change_on_both_replicas() {
         .history(id)
         .unwrap()
         .unwrap()
-        .commits
+        .revisions
         .iter()
         .map(|c| c.author.clone().unwrap().name)
         .collect();
@@ -178,7 +178,7 @@ fn an_item_written_before_sidedb_recorded_who_reads_none_until_its_next_write() 
         ),
         (None, None, None, None)
     );
-    let commit = &store.history(id).unwrap().unwrap().commits[0];
+    let commit = &store.history(id).unwrap().unwrap().revisions[0];
     assert_eq!(
         (
             commit.author.clone(),
@@ -268,7 +268,11 @@ fn a_trimmed_document_keeps_who_created_it() {
     let history = other.history(id).unwrap().unwrap();
     assert!(history.trimmed);
     // What came before the trim isn't there to compare with; what came after is
-    let changed: Vec<_> = history.commits.iter().map(|c| c.changed.clone()).collect();
+    let changed: Vec<_> = history
+        .revisions
+        .iter()
+        .map(|c| c.changed.clone())
+        .collect();
     assert_eq!(changed.first(), Some(&None));
     assert_eq!(changed.last(), Some(&Some(vec!["done".to_owned()])));
 }
@@ -297,7 +301,7 @@ fn each_commit_names_what_it_changed() {
         .history(id)
         .unwrap()
         .unwrap()
-        .commits
+        .revisions
         .into_iter()
         .map(|c| c.changed.unwrap())
         .collect();
@@ -318,7 +322,7 @@ fn each_commit_names_what_it_changed() {
         .merge(id, &doc.export(ExportMode::snapshot()).unwrap())
         .unwrap()
         .unwrap();
-    let last = store.history(id).unwrap().unwrap().commits.pop().unwrap();
+    let last = store.history(id).unwrap().unwrap().revisions.pop().unwrap();
     assert_eq!(last.changed, Some(vec!["extra".to_owned()]));
 }
 
@@ -336,7 +340,7 @@ fn only_the_items_own_containers_name_what_a_commit_changed() {
         .insert("title", "t")
         .unwrap();
     doc.commit();
-    let commit = crate::History::of(&doc).commits[0].id;
+    let commit = crate::History::of(&doc).revisions[0].id;
     assert_eq!(
         crate::history::changed_in(&doc, commit, str::to_owned),
         Some(vec!["title".to_owned()])
@@ -346,7 +350,7 @@ fn only_the_items_own_containers_name_what_a_commit_changed() {
 #[test]
 fn a_commit_the_document_doesnt_hold_changed_nothing_known() {
     let doc = LoroDoc::new();
-    let missing = crate::CommitId {
+    let missing = crate::ItemRevisionId {
         peer: 9,
         counter: 3,
     };
@@ -372,7 +376,7 @@ fn a_field_converted_since_is_named_by_its_name_at_the_stores_version() {
     old.put(Change::update(id).set("title", "b")).unwrap();
     new.merge(id, &old.snapshot(id)).unwrap().unwrap();
     // The old version wrote its own key: the new version names it as its field
-    let last = new.history(id).unwrap().unwrap().commits.pop().unwrap();
+    let last = new.history(id).unwrap().unwrap().revisions.pop().unwrap();
     assert_eq!(last.changed, Some(vec!["title".to_owned()]));
     // A kind the store doesn't know: keys as they are
     assert_eq!(
@@ -532,5 +536,5 @@ fn the_databases_record_is_written_by_its_author_too() {
         .unwrap()
         .unwrap();
     let history = crate::History::of(&doc);
-    assert!(history.commits.iter().all(|c| c.author == Some(ada())));
+    assert!(history.revisions.iter().all(|c| c.author == Some(ada())));
 }

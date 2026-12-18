@@ -13,8 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use model::{Date, Due, Edit, NewTask, Project, Task, TaskFilter, TaskUpdate};
-use sidedb::{CommitId, ItemId, RevertReport, Revision, SyncReport};
 use sidedb::{Database, Items as _, LoroSqliteDatabase, SyncOptions};
+use sidedb::{ItemId, ItemRevisionId, RevertReport, Revision, SyncReport};
 
 #[derive(Debug, Parser)]
 #[command(name = "tasks", about = "A task manager on sidedb")]
@@ -56,16 +56,16 @@ enum Command {
     },
     /// List the labels on open tasks
     Labels,
-    /// A task's history: every commit, from every replica, each with its ID for undo --to
+    /// A task's history: every revision, from every replica, each with its ID for undo --to
     History { id: String },
-    /// Put a task back as it was before its last commit, or right after the commit --to names
+    /// Put a task back as it was before its last revision, or at the revision --to names
     Undo {
         id: String,
-        /// A commit's ID, as history prints it
-        #[arg(long, value_name = "COMMIT")]
-        to: Option<CommitId>,
+        /// A revision's ID, as history prints it
+        #[arg(long, value_name = "REVISION")]
+        to: Option<ItemRevisionId>,
     },
-    /// Set every task back to what it was at a commit or tag of the git ref: a new change, which the next sync pushes
+    /// Set every task back to what it was at a sync or tag: a new change, which the next sync pushes
     Revert(RevertArgs),
     /// The tasks completed, newest first
     Log,
@@ -135,8 +135,8 @@ struct UpdateArgs {
 
 #[derive(Debug, Args)]
 struct RevertArgs {
-    /// A commit the tasks' sync shared (`sidedb log` lists them), or a tag
-    #[arg(long, value_name = "COMMIT_OR_TAG")]
+    /// A sync of the tasks (`sidedb log` lists them), or a tag
+    #[arg(long, value_name = "SYNC_OR_TAG")]
     to: String,
 }
 
@@ -289,8 +289,8 @@ fn show(
     let task = model::get(db, id)?;
     let subtasks = model::subtasks(db, id)?;
     let open = model::open_subtasks(db, id)?;
-    let commits = db.items().history(id)?.commits.len();
-    Ok(details(&task, names, &subtasks, open, commits))
+    let revisions = db.items().history(id)?.revisions.len();
+    Ok(details(&task, names, &subtasks, open, revisions))
 }
 
 fn project_lines(db: &LoroSqliteDatabase) -> anyhow::Result<Vec<String>> {
@@ -318,15 +318,15 @@ fn history_lines(db: &LoroSqliteDatabase, id: &str) -> anyhow::Result<Vec<String
     let id = model::resolve(db, id)?;
     let history = history(db, id)?;
     let mut lines: Vec<String> = history
-        .commits
+        .revisions
         .iter()
-        .map(|c| {
-            commit_line(
-                c.time,
-                c.id,
-                c.author.as_ref().map(|a| a.name.as_str()),
-                c.message.as_deref(),
-                c.operations,
+        .map(|r| {
+            revision_line(
+                r.time,
+                r.id,
+                r.author.as_ref().map(|a| a.name.as_str()),
+                r.message.as_deref(),
+                r.operations,
             )
         })
         .collect();
@@ -336,12 +336,12 @@ fn history_lines(db: &LoroSqliteDatabase, id: &str) -> anyhow::Result<Vec<String
     Ok(lines)
 }
 
-/// The task's commit before its last, in history order: what `undo` goes back to.
-fn before_last(db: &LoroSqliteDatabase, id: ItemId) -> anyhow::Result<CommitId> {
-    let commits = history(db, id)?.commits;
-    match commits.len() {
-        0 | 1 => anyhow::bail!("nothing to undo: {} has one commit", model::short_id(id)),
-        n => Ok(commits[n - 2].id),
+/// The task's revision before its last, in history order: what `undo` goes back to.
+fn before_last(db: &LoroSqliteDatabase, id: ItemId) -> anyhow::Result<ItemRevisionId> {
+    let revisions = history(db, id)?.revisions;
+    match revisions.len() {
+        0 | 1 => anyhow::bail!("nothing to undo: {} has one revision", model::short_id(id)),
+        n => Ok(revisions[n - 2].id),
     }
 }
 
@@ -458,7 +458,7 @@ fn details(
     projects: &BTreeMap<ItemId, String>,
     subtasks: &[Task],
     open: i64,
-    commits: usize,
+    revisions: usize,
 ) -> Vec<String> {
     let mut lines = vec![
         format!("{}  {}", task.title, if task.done { "(done)" } else { "" })
@@ -496,8 +496,8 @@ fn details(
         lines.push("removed   yes (restore brings it back)".to_owned());
     }
     lines.push(format!(
-        "history   {commits} commit{}",
-        if commits == 1 { "" } else { "s" }
+        "history   {revisions} revision{}",
+        if revisions == 1 { "" } else { "s" }
     ));
     if !task.description.is_empty() {
         lines.push(String::new());
@@ -511,11 +511,11 @@ fn details(
     lines
 }
 
-/// One commit of `history`: when, which writer, who (its author's name, sidedb's record of the clone's git user), why
-/// and how much.
-fn commit_line(
+/// One revision of `history`: when, which writer, who (its author's name, sidedb's record of the clone's git user),
+/// why and how much.
+fn revision_line(
     time: Option<i64>,
-    id: CommitId,
+    id: ItemRevisionId,
     who: Option<&str>,
     message: Option<&str>,
     operations: u32,

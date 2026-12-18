@@ -27,11 +27,11 @@ pub enum Error {
     UnknownLink { item: ItemId, link: LinkId },
     #[error("no item {0}")]
     ItemNotFound(ItemId),
-    /// A [`CommitId`](crate::CommitId) the item's document doesn't hold: never there, or dropped by a trim (design §4.2).
-    #[error("item {item} has no commit {commit} (a trim may have dropped it)")]
-    UnknownCommit {
+    /// A revision of the item it doesn't hold: never there, or dropped by a trim (design §4.2).
+    #[error("item {item} has no revision {revision} (a trim may have dropped it)")]
+    UnknownRevision {
         item: ItemId,
-        commit: crate::CommitId,
+        revision: crate::ItemRevisionId,
     },
     /// A lens (ADR-004) whose operation number `op`, from 0, doesn't apply to the version before it, as `reason` says.
     #[error("schema version {version}: the lens's operation {op} is refused: {reason}")]

@@ -59,7 +59,8 @@
 //!   applications at different versions share a database and all go on writing it. [`Schema::update`] adds a version.
 //!   [The schema guide](https://github.com/solo-swe/sidedb/blob/main/docs/SideDBSchemaGuide.md) has every operation,
 //!   what each reader sees, recommendations and examples.
-//! - **A [`Change`]** is one commit: its fields, links and an optional message, kept in the item's [`History`].
+//! - **A [`Change`]** is one revision of its item: its fields, links and an optional message, kept in the item's
+//!   [`History`].
 //! - **Derived data** (ADR-005): fields and [`Event`]s computed from an item and its linked neighbors, after every
 //!   write and merge, by CEL expressions the schema holds ([`KindSchema::derived`], [`KindSchema::event`]), which
 //!   sidedb evaluates wherever the database is opened. They're stored in the index, never in the document, so every
@@ -114,7 +115,7 @@
 //!
 //! There's no archive: an item's history is trimmed instead (design §4.2).
 //!
-//! - The git remote records, for each replica, the last commit it merged whole.
+//! - The remote records, for each replica, the last revision of the database it merged whole.
 //! - At a push, a document larger than 1 MiB, or one [`Items::trim`] asked for, is trimmed to a shallow snapshot. The
 //!   snapshot is only at a version every replica recorded in the last 90 days holds. Its state and every change after
 //!   the trim are kept.
@@ -140,9 +141,10 @@
 //!
 //! # The past
 //!
-//! [`Database::at`] reads the database as it was at a commit or tag of its shared history, every document checked as
-//! a sync checks what it pulls; [`Database::log`] lists the syncs. [`Database::revert`] and [`Items::revert`] set items
-//! back, as forward changes that merge with everyone else's.
+//! [`Database::at`] reads the database as it was at a [`Revision`] of its shared history (a sync, or a tag), every
+//! document checked as a sync checks what it pulls; [`Database::log`] lists the syncs, and [`Items::history`] an item's
+//! revisions. [`Database::revert`] and [`Items::revert`] set items back to a revision, as forward changes that merge
+//! with everyone else's. An undo of one change is the application's to build, from these (ADR-007).
 //!
 //! # Items as JSON
 //!
@@ -188,7 +190,7 @@ pub use changes::{ChangeSource, Cursor, MalformedCursor, SyncFailure, SyncPolicy
 pub(crate) use derive::{DerivedData, Neighbor};
 pub use derive::{Event, EventQuery, Width};
 pub use error::{Error, Result};
-pub use history::{Commit, CommitId, History, MalformedCommitId, Revision};
+pub use history::{History, ItemRevision, ItemRevisionId, MalformedItemRevisionId, Revision};
 pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
 pub use query::{Direction, Edge, Order, Query};
 pub use repository::{
@@ -203,7 +205,8 @@ pub use schema::{
 pub use settings::{AuthorMode, Settings, SyncMode};
 pub use store::{DatabaseSummary, RevertReport, SyncSchedule};
 pub use sync::{
-    ConcurrentWrite, DataCommit, Refusal, RefusedItem, RevisionRefusal, SyncReport, TransportError,
+    ConcurrentWrite, DatabaseRevision, Refusal, RefusedItem, RevisionRefusal, SyncReport,
+    TransportError,
 };
 pub use value::{Scalar, Value};
 

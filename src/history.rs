@@ -1,4 +1,4 @@
-//! An item's history as its document keeps it: one commit per write or merge a replica made, read from Loro's change
+//! An item's history as its document keeps it: one revision per write a replica made, read from Loro's change
 //! metadata. What a trim (design §4.2) dropped isn't there.
 
 use std::fmt;
@@ -13,24 +13,25 @@ use crate::Author;
 use crate::author::Stamp;
 use crate::item::{COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, TEXT_PREFIX};
 
-/// The commits of an item's document, oldest first: by Lamport time, then peer.
+/// The revisions of an item, oldest first: by Lamport time, then peer.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct History {
-    pub commits: Vec<Commit>,
-    /// Whether the document was trimmed: the commits before the trim are gone, their result kept as its state.
+    pub revisions: Vec<ItemRevision>,
+    /// Whether the item was trimmed: the revisions before the trim are gone, their result kept as its state.
     pub trimmed: bool,
 }
 
-/// One commit: a write a replica made to an item ([`Items::create`](crate::Items::create), [`Items::update`](
+/// One revision of an item: a write a replica made to it ([`Items::create`](crate::Items::create), [`Items::update`](
 /// crate::Items::update) and the like).
 ///
-/// Loro may fold a peer's consecutive commits without a message into one, so a commit can hold several writes.
+/// Writes by one author with one message in one millisecond are one revision: each write's message starts with its
+/// stamp, and Loro folds a peer's consecutive changes with one message into one.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
-pub struct Commit {
+pub struct ItemRevision {
     /// Names it for [`Items::revert`](crate::Items::revert) ([`Revision::Item`]).
-    pub id: CommitId,
+    pub id: ItemRevisionId,
     /// The Loro peer that wrote it: a store draws a new one each time it opens (design §3.4).
     pub peer: u64,
     pub lamport: u32,
@@ -48,50 +49,50 @@ pub struct Commit {
     pub operations: u32,
     /// The fields it changed, by name at the store's schema version (a field the version doesn't know, by the key the
     /// document holds it under), in order; `links` when it changed a link, `deleted` when it set or took away the
-    /// tombstone. Only [`Items::history`](crate::Items::history) reads them: `None` elsewhere, and for a commit whose
+    /// tombstone. Only [`Items::history`](crate::Items::history) reads them: `None` elsewhere, and for a revision whose
     /// state before it a trim dropped.
     pub changed: Option<Vec<String>>,
 }
 
-/// A commit of an item's history (design §4.5): its peer and its last operation's counter, which together name it in
-/// every replica's copy of the document. Written and read as `<peer>:<counter>`.
+/// Names a revision of an item's history (design §4.5) in every replica: its writer's peer and its last operation's
+/// counter. Written and read as `<peer>:<counter>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CommitId {
+pub struct ItemRevisionId {
     pub peer: u64,
     pub counter: i32,
 }
 
-impl CommitId {
+impl ItemRevisionId {
     pub(crate) fn id(self) -> ID {
         ID::new(self.peer, self.counter)
     }
 }
 
-impl fmt::Display for CommitId {
+impl fmt::Display for ItemRevisionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.peer, self.counter)
     }
 }
 
 /// As its text, `<peer>:<counter>`.
-impl serde::Serialize for CommitId {
+impl serde::Serialize for ItemRevisionId {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(self)
     }
 }
 
-impl FromStr for CommitId {
-    type Err = MalformedCommitId;
+impl FromStr for ItemRevisionId {
+    type Err = MalformedItemRevisionId;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (peer, counter) = s.split_once(':').ok_or(MalformedCommitId)?;
+        let (peer, counter) = s.split_once(':').ok_or(MalformedItemRevisionId)?;
         let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
         if !digits(peer) || !digits(counter) {
-            return Err(MalformedCommitId);
+            return Err(MalformedItemRevisionId);
         }
         Ok(Self {
-            peer: peer.parse().map_err(|_| MalformedCommitId)?,
-            counter: counter.parse().map_err(|_| MalformedCommitId)?,
+            peer: peer.parse().map_err(|_| MalformedItemRevisionId)?,
+            counter: counter.parse().map_err(|_| MalformedItemRevisionId)?,
         })
     }
 }
@@ -104,16 +105,16 @@ pub enum Revision {
     /// One of the database's syncs, as [`Database::log`](crate::Database::log) lists them, by its ID (hex digits,
     /// abbreviated or not), or a tag's name: every item as that sync left them.
     Database(String),
-    /// One of an item's history commits ([`Items::history`](crate::Items::history)), `<peer>:<counter>`: that item
-    /// right after it. A tag's name never holds a `:`.
-    Item(CommitId),
+    /// One of an item's revisions ([`Items::history`](crate::Items::history)), `<peer>:<counter>`: that item as the
+    /// revision left it. A tag's name never holds a `:`.
+    Item(ItemRevisionId),
 }
 
 impl fmt::Display for Revision {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Database(rev) => f.write_str(rev),
-            Self::Item(commit) => commit.fmt(f),
+            Self::Item(revision) => revision.fmt(f),
         }
     }
 }
@@ -123,7 +124,7 @@ impl FromStr for Revision {
 
     /// # Errors
     /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for empty text, or text with a `:` that isn't an item's
-    /// commit.
+    /// revision.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if s.is_empty() {
             return Err(crate::Error::InvalidArgument(
@@ -134,22 +135,24 @@ impl FromStr for Revision {
             return s
                 .parse()
                 .map(Self::Item)
-                .map_err(|e: MalformedCommitId| crate::Error::InvalidArgument(e.to_string()));
+                .map_err(|e: MalformedItemRevisionId| {
+                    crate::Error::InvalidArgument(e.to_string())
+                });
         }
         Ok(Self::Database(s.to_owned()))
     }
 }
 
-/// A [`CommitId`]'s text that isn't `<peer>:<counter>`, both decimal, in range.
+/// An [`ItemRevisionId`]'s text that isn't `<peer>:<counter>`, both decimal, in range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("not a commit ID: expected <peer>:<counter>")]
-pub struct MalformedCommitId;
+#[error("not an item's revision: expected <peer>:<counter>")]
+pub struct MalformedItemRevisionId;
 
 impl History {
     pub(crate) fn of(doc: &LoroDoc) -> Self {
         let trimmed = doc.is_shallow();
         let since = doc.shallow_since_vv();
-        let mut commits = Vec::new();
+        let mut revisions = Vec::new();
         for (peer, end) in doc.oplog_vv().iter() {
             let mut counter = since.get(peer).copied().unwrap_or(0);
             while counter < *end {
@@ -164,8 +167,8 @@ impl History {
                 let len = i32::try_from(change.len).unwrap_or(i32::MAX);
                 let loro_time =
                     (change.timestamp != 0).then(|| change.timestamp.saturating_mul(1000));
-                commits.push(Commit {
-                    id: CommitId {
+                revisions.push(ItemRevision {
+                    id: ItemRevisionId {
                         peer: *peer,
                         counter: change.id.counter.saturating_add(len.saturating_sub(1)),
                     },
@@ -187,22 +190,22 @@ impl History {
                 counter = next;
             }
         }
-        commits.sort_by_key(|commit| (commit.lamport, commit.peer));
-        Self { commits, trimmed }
+        revisions.sort_by_key(|revision| (revision.lamport, revision.peer));
+        Self { revisions, trimmed }
     }
 }
 
-/// What `commit` of `doc` changed (design §2.1's layout): the fields, by `name_of` their key; `links`; and `deleted`
+/// What `revision` of `doc` changed (design §2.1's layout): the fields, by `name_of` their key; `links`; and `deleted`
 /// for the tombstone. Sorted, each once. `None` when the document no longer holds the state before it (a trim dropped
-/// it) or holds no such commit.
+/// it) or holds no such revision.
 pub(crate) fn changed_in(
     doc: &LoroDoc,
-    commit: CommitId,
+    revision: ItemRevisionId,
     name_of: impl Fn(&str) -> String,
 ) -> Option<Vec<String>> {
-    let change = doc.get_change(commit.id())?;
+    let change = doc.get_change(revision.id())?;
     let before = change.deps.clone();
-    let after = Frontiers::from_id(commit.id());
+    let after = Frontiers::from_id(revision.id());
     let diff = doc.diff(&before, &after).ok()?;
     let mut changed = BTreeSet::new();
     for (container, diff) in diff.iter() {
@@ -236,12 +239,12 @@ pub(crate) fn changed_in(
     Some(changed.into_iter().collect())
 }
 
-/// The commit that holds the operation `op` of `doc`, and its message as the application wrote it; `None` when the
+/// The revision that holds the operation `op` of `doc`, and its message as the application wrote it; `None` when the
 /// document lacks it.
-pub(crate) fn commit_of(doc: &LoroDoc, op: ID) -> Option<(CommitId, Option<String>)> {
+pub(crate) fn revision_of(doc: &LoroDoc, op: ID) -> Option<(ItemRevisionId, Option<String>)> {
     let change = doc.get_change(op)?;
     let len = i32::try_from(change.len).unwrap_or(i32::MAX);
-    let id = CommitId {
+    let id = ItemRevisionId {
         peer: op.peer,
         counter: change.id.counter.saturating_add(len.saturating_sub(1)),
     };
@@ -288,24 +291,24 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_document_has_no_commits() {
+    fn an_empty_document_has_no_revisions() {
         assert_eq!(
             History::of(&LoroDoc::new()),
             History {
-                commits: vec![],
+                revisions: vec![],
                 trimmed: false
             }
         );
     }
 
     #[test]
-    fn a_commit_written_without_its_time_has_none() {
+    fn a_revision_written_without_its_time_has_none() {
         let doc = LoroDoc::new();
         commit(&doc, "a", Some("untimed"));
         let history = History::of(&doc);
-        assert_eq!(history.commits.len(), 1);
-        assert_eq!(history.commits[0].time, None);
-        assert_eq!(history.commits[0].message.as_deref(), Some("untimed"));
+        assert_eq!(history.revisions.len(), 1);
+        assert_eq!(history.revisions[0].time, None);
+        assert_eq!(history.revisions[0].message.as_deref(), Some("untimed"));
     }
 
     #[test]
@@ -316,10 +319,10 @@ mod tests {
         commit(&doc, "b", None);
         commit(&doc, "c", Some("kept apart"));
         let history = History::of(&doc);
-        let operations: u32 = history.commits.iter().map(|c| c.operations).sum();
+        let operations: u32 = history.revisions.iter().map(|c| c.operations).sum();
         assert_eq!(operations, 3);
         assert_eq!(
-            history.commits.last().unwrap().message.as_deref(),
+            history.revisions.last().unwrap().message.as_deref(),
             Some("kept apart")
         );
     }
@@ -349,13 +352,13 @@ mod tests {
     }
 
     #[test]
-    fn a_commits_message_is_read_without_that_line() {
+    fn a_revisions_message_is_read_without_that_line() {
         let doc = LoroDoc::new();
         commit(&doc, "a", Some("sidedb:v2\nby sidedb"));
         commit(&doc, "b", Some("by hand"));
         let history = History::of(&doc);
         let read: Vec<Option<&str>> = history
-            .commits
+            .revisions
             .iter()
             .map(|c| c.message.as_deref())
             .collect();
@@ -363,25 +366,25 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_id_reads_back_from_its_text_and_nothing_else_does() {
+    fn a_revision_id_reads_back_from_its_text_and_nothing_else_does() {
         for id in [
-            CommitId {
+            ItemRevisionId {
                 peer: 0,
                 counter: 0,
             },
-            CommitId {
+            ItemRevisionId {
                 peer: u64::MAX,
                 counter: i32::MAX,
             },
-            CommitId {
+            ItemRevisionId {
                 peer: 7,
                 counter: 12,
             },
         ] {
-            assert_eq!(id.to_string().parse::<CommitId>(), Ok(id));
+            assert_eq!(id.to_string().parse::<ItemRevisionId>(), Ok(id));
         }
         assert_eq!(
-            CommitId {
+            ItemRevisionId {
                 peer: 7,
                 counter: 12
             }
@@ -404,16 +407,20 @@ mod tests {
             "18446744073709551616:0",
             "0:2147483648",
         ] {
-            assert_eq!(text.parse::<CommitId>(), Err(MalformedCommitId), "{text:?}");
+            assert_eq!(
+                text.parse::<ItemRevisionId>(),
+                Err(MalformedItemRevisionId),
+                "{text:?}"
+            );
         }
         assert_eq!(
-            MalformedCommitId.to_string(),
-            "not a commit ID: expected <peer>:<counter>"
+            MalformedItemRevisionId.to_string(),
+            "not an item's revision: expected <peer>:<counter>"
         );
     }
 
     #[test]
-    fn a_commit_is_named_by_its_peer_and_its_last_operations_counter() {
+    fn a_revision_is_named_by_its_peer_and_its_last_operations_counter() {
         let doc = LoroDoc::new();
         doc.set_peer_id(5).unwrap();
         commit(&doc, "a", Some("one op"));
@@ -421,15 +428,15 @@ mod tests {
         doc.get_map("m").insert("c", 1).unwrap();
         doc.set_next_commit_message("two ops");
         doc.commit();
-        let ids: Vec<CommitId> = History::of(&doc).commits.iter().map(|c| c.id).collect();
+        let ids: Vec<ItemRevisionId> = History::of(&doc).revisions.iter().map(|c| c.id).collect();
         assert_eq!(
             ids,
             [
-                CommitId {
+                ItemRevisionId {
                     peer: 5,
                     counter: 0
                 },
-                CommitId {
+                ItemRevisionId {
                     peer: 5,
                     counter: 2
                 }
@@ -439,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn a_trimmed_document_keeps_only_the_commits_since_its_trim() {
+    fn a_trimmed_document_keeps_only_the_revisions_since_its_trim() {
         let doc = LoroDoc::new();
         commit(&doc, "a", Some("before"));
         commit(&doc, "b", Some("at the trim"));
@@ -452,7 +459,7 @@ mod tests {
         let history = History::of(&trimmed);
         assert!(history.trimmed);
         let messages: Vec<_> = history
-            .commits
+            .revisions
             .iter()
             .map(|c| c.message.as_deref())
             .collect();

@@ -32,8 +32,15 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
     has no history summary, and adds `"derived"`, what the schema derives for it (a boolean as 1 or 0).
   - The command is the same tree as the API: `sidedb db`, `item`, `schema` and `event` groups, and `sync`, `status`,
     `log` and `changes`. `listdbs`, `deletedb`, `restoredb`, `setschema` and `export` are gone; reads take
-    `--at <commit or tag>` and `--schema-version <V>`.
-- **The store's file is in format 7**, which records the commits that wrote each value of a clash. A file in an
+    `--at <sync or tag>` and `--schema-version <V>`.
+- **Revisions, not commits** ([ADR-007](docs/adr/ADR-007-revisions-not-commits.md)): the API never says "commit".
+  `Commit` is `ItemRevision`, `CommitId` is `ItemRevisionId`, `History::commits` is `History::revisions`,
+  `MalformedCommitId` is `MalformedItemRevisionId`, `Error::UnknownCommit { item, commit }` is
+  `Error::UnknownRevision { item, revision }`, `DataCommit` is `DatabaseRevision`, `ConcurrentWrite::our_commit` and
+  `their_commit` are `our_revision` and `their_revision`, and `SyncStatus::last_commit` is `last_revision`. The JSON
+  the command prints renames the same keys, and `item history` says "revisions". There are no aliases. The stored
+  data doesn't change.
+- **The store's file is in format 7**, which records the revisions that wrote each value of a clash. A file in an
   earlier format is upgraded when the database is first opened; an earlier sidedb refuses it
   (`Error::NewerStoreFormat`).
 - **An event's `what` is now `subject`**: `Event::subject`, `EventRule::subject`, `"subject"` in a schema's JSON.
@@ -48,7 +55,7 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
   sidedb can't read, and `db show` prints `writes: refused, …` when there are any.
 - **An event's group:** `EventRule::group` (an expression), indexed. `EventQuery::group` narrows any event query to
   one group, and `EventQuery::by_group` makes `Events::count` count every group's events in time buckets at once.
-- **A clash names its commits:** `ConcurrentWrite::our_commit` and `their_commit`, so the same clash found on two
+- **A clash names its revisions:** `ConcurrentWrite::our_revision` and `their_revision`, so the same clash found on two
   replicas reads as the same.
 
 ### Changed

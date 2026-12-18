@@ -792,7 +792,7 @@ fn a_finish_commits_the_stores_on_the_listed_commit_and_pushes_without_force() {
     let (t, git) = listed(&dir, &[], Some(&line));
     let mut t = t.with_message("atm sync");
     // The remote's commit, as listed, then as pushed
-    assert_eq!(t.last_commit().as_deref(), Some(C1));
+    assert_eq!(t.last_revision().as_deref(), Some(C1));
     let id = ItemId::generate();
     let doc = document(1, 2);
     t.store(id, &doc, &version_of_blob(&doc), None).unwrap();
@@ -801,7 +801,7 @@ fn a_finish_commits_the_stores_on_the_listed_commit_and_pushes_without_force() {
     git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
     assert_eq!(t.finish(&record(replica, true)).unwrap(), NO_REPLICA);
     git.assert_done();
-    assert_eq!(t.last_commit().as_deref(), Some(C2));
+    assert_eq!(t.last_revision().as_deref(), Some(C2));
 
     // One stream: the document as a blob, then the commit on the listed one, on a ref of its own, dropped once it's
     // written; committed by sidedb and, with no git user, authored by sidedb too; dated by git
@@ -1216,7 +1216,7 @@ fn a_version_cache_that_cant_be_written_after_a_push_leaves_the_push_standing() 
         NO_REPLICA
     );
     git.assert_done();
-    assert_eq!(t.last_commit().as_deref(), Some(C2));
+    assert_eq!(t.last_revision().as_deref(), Some(C2));
     // Known in memory all the same
     assert_eq!(t.versions[&oid(&doc)], version_of_blob(&doc));
 }
@@ -1238,7 +1238,7 @@ fn a_push_ref_that_cant_be_dropped_doesnt_stop_the_push() {
     git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
     t.finish(&record(ReplicaId::generate(), true)).unwrap();
     git.assert_done();
-    assert_eq!(t.last_commit().as_deref(), Some(C2));
+    assert_eq!(t.last_revision().as_deref(), Some(C2));
 }
 
 #[test]

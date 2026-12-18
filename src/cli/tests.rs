@@ -518,7 +518,7 @@ fn each_item_subcommands_arguments_convert_into_what_its_method_takes() {
         (ids, to),
         (
             vec![id],
-            Revision::Item(crate::CommitId {
+            Revision::Item(crate::ItemRevisionId {
                 peer: 7,
                 counter: 3
             })
@@ -528,7 +528,7 @@ fn each_item_subcommands_arguments_convert_into_what_its_method_takes() {
     else {
         panic!()
     };
-    refused(<(Vec<ItemId>, Revision)>::try_from(&bad), "commit ID");
+    refused(<(Vec<ItemId>, Revision)>::try_from(&bad), "revision");
 }
 
 #[test]

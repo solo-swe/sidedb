@@ -22,9 +22,9 @@ use crate::sync::{
     CommitSnapshot, MemoryRemote, MemoryTransport, PastState, RemoteHandle, SyncLimits, Transport,
 };
 use crate::{
-    Author, Change, DataCommit, Direction, Edge, Error, Event, EventQuery, History, Item, ItemId,
-    Kind, Query, Result, RevertReport, Revision, SchemaChange, SchemaDescription, SchemaVersion,
-    Settings, SyncMode, SyncReport, SyncSchedule, VersionId, Width,
+    Author, Change, DatabaseRevision, Direction, Edge, Error, Event, EventQuery, History, Item,
+    ItemId, Kind, Query, Result, RevertReport, Revision, SchemaChange, SchemaDescription,
+    SchemaVersion, Settings, SyncMode, SyncReport, SyncSchedule, VersionId, Width,
 };
 
 /// A database's copy in one repository: its items as Loro documents, indexed in SQLite with full-text search (design
@@ -95,7 +95,7 @@ impl Origin {
     }
 
     /// The database `name`'s syncs, newest first, at most `limit` of them: none before its first.
-    fn log(&self, name: &str, limit: usize) -> Result<Vec<DataCommit>> {
+    fn log(&self, name: &str, limit: usize) -> Result<Vec<DatabaseRevision>> {
         match self {
             Self::Git(git) => {
                 let reader = GitReader::last_sync_of_with_git(Box::new(git.clone()), name)?;
@@ -207,7 +207,7 @@ impl LoroSqliteDatabase {
     fn past_at(&self, revision: &Revision) -> Result<(Self, Vec<crate::RefusedItem>, String)> {
         let Revision::Database(rev) = revision else {
             return Err(Error::InvalidArgument(format!(
-                "{revision} is an item's commit: a database goes back to a sync's ID or a tag"
+                "{revision} is an item's revision: a database goes back to a sync's ID or a tag"
             )));
         };
         let snapshot = self.origin.documents_at(&self.name, rev)?;
@@ -419,7 +419,7 @@ impl Database for LoroSqliteDatabase {
         Ok(super::feed::ChangeFeed::new(self, query))
     }
 
-    fn log(&self, limit: Option<usize>) -> Result<impl Iterator<Item = Result<DataCommit>>> {
+    fn log(&self, limit: Option<usize>) -> Result<impl Iterator<Item = Result<DatabaseRevision>>> {
         // As many as git counts
         let limit = limit.unwrap_or(i32::MAX as usize);
         Ok(self.origin.log(&self.name, limit)?.into_iter().map(Ok))
@@ -562,13 +562,13 @@ impl<'a> Items for DatabaseItems<'a> {
 
     fn revert(&self, ids: &[ItemId], to: &Revision) -> Result<RevertReport> {
         match to {
-            Revision::Item(commit) => {
+            Revision::Item(revision) => {
                 let [id] = ids else {
                     return Err(Error::InvalidArgument(format!(
-                        "{commit} is one item's commit: revert that item alone"
+                        "{revision} is one item's revision: revert that item alone"
                     )));
                 };
-                self.0.store()?.revert_item(*id, *commit)
+                self.0.store()?.revert_item(*id, *revision)
             }
             Revision::Database(_) => {
                 let past = self.0.past_state(to)?;

@@ -31,7 +31,7 @@ impl GitDatabase {
 /// acted on.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
-pub struct DataCommit {
+pub struct DatabaseRevision {
     pub id: String,
     /// When it was committed, in milliseconds since the Unix epoch, to the second.
     pub time: i64,
@@ -178,7 +178,7 @@ impl GitRepository {
         &self,
         database: &GitDatabase,
         limit: usize,
-    ) -> Result<Vec<DataCommit>, TransportError> {
+    ) -> Result<Vec<DatabaseRevision>, TransportError> {
         let max_count = format!("--max-count={limit}");
         let listed = self.git(&[
             "log",
@@ -304,7 +304,7 @@ impl GitRepository {
 /// `git log`'s output for [`GitRepository::log`]: per commit, its ID, commit time, author's name and email and message,
 /// each ended by a NUL; then, after a newline, a raw entry per file it changed, `:<modes, blobs, status>` and the path,
 /// each ended by a NUL. Every field is cut at its NUL, so no byte of a message can be read as a field of its own.
-fn parse_log(stdout: &[u8]) -> Result<Vec<DataCommit>, TransportError> {
+fn parse_log(stdout: &[u8]) -> Result<Vec<DatabaseRevision>, TransportError> {
     let mut rest = stdout;
     let mut commits = Vec::new();
     while !rest.is_empty() {
@@ -332,7 +332,7 @@ fn parse_log(stdout: &[u8]) -> Result<Vec<DataCommit>, TransportError> {
                 items.insert(item);
             }
         }
-        commits.push(DataCommit {
+        commits.push(DatabaseRevision {
             id,
             time: time.saturating_mul(1000),
             author,

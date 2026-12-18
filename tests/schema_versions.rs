@@ -110,7 +110,7 @@ fn a_database_version_1_wrote_is_read_at_version_2_and_never_rewritten() {
     };
     let histories = |db: &LoroSqliteDatabase| -> Vec<usize> {
         ids.iter()
-            .map(|id| db.items().history(*id).unwrap().commits.len())
+            .map(|id| db.items().history(*id).unwrap().revisions.len())
             .collect()
     };
 

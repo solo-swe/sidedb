@@ -739,7 +739,7 @@ fn the_message_is_kept_in_the_history() {
     let raw = change.message.as_deref().unwrap();
     assert!(raw.starts_with("sidedb:by {\"at\":"), "{raw}");
     assert!(raw.ends_with("}\ncreate the task"), "{raw}");
-    let commit = &store.history(id).unwrap().unwrap().commits[0];
+    let commit = &store.history(id).unwrap().unwrap().revisions[0];
     assert_eq!(commit.message.as_deref(), Some("create the task"));
 }
 
@@ -869,10 +869,9 @@ fn links_added_on_both_sides_are_both_kept() {
 }
 
 #[test]
-fn writes_with_one_message_stay_commits_of_their_own_unless_in_one_second() {
-    // Loro folds a peer's consecutive commits with one message: on import, those of one second; sidedb lets it fold
-    // nothing more, so a later write can always be gone back past (design §4.5). Each message starts with the write's
-    // stamp, to the millisecond (SDB-39): only writes of one millisecond, by one author, fold
+fn writes_with_one_message_are_revisions_of_their_own_unless_in_one_millisecond() {
+    // Loro folds a peer's consecutive changes with one message into one (ADR-007). Each message starts with the
+    // write's stamp, to the millisecond (SDB-39): only writes of one millisecond, by one author, fold
     let clock = Arc::new(FakeClock::at_millis(1_700_000_000_000));
     let mut store = memory(schema()).with_clock(clock.clone());
     let id = store
@@ -890,7 +889,7 @@ fn writes_with_one_message_stay_commits_of_their_own_unless_in_one_second() {
             .unwrap();
     }
     let history = store.history(id).unwrap().unwrap();
-    let operations: Vec<u32> = history.commits.iter().map(|c| c.operations).collect();
+    let operations: Vec<u32> = history.revisions.iter().map(|c| c.operations).collect();
     // b: its title and its stamp; c, d and e, of one millisecond, folded: their titles, and the stamp once (a map
     // value set again to what it holds writes nothing)
     assert_eq!(&operations[1..], [2, 4], "{operations:?}");
@@ -919,21 +918,21 @@ fn the_history_holds_each_write_with_its_message_and_time() {
     let history = store.history(id).unwrap().unwrap();
     assert!(!history.trimmed);
     let messages: Vec<_> = history
-        .commits
+        .revisions
         .iter()
         .map(|c| c.message.as_deref())
         .collect();
     assert_eq!(messages, [Some("create"), Some("start"), Some("finish")]);
-    let operations: Vec<_> = history.commits.iter().map(|c| c.operations).collect();
+    let operations: Vec<_> = history.revisions.iter().map(|c| c.operations).collect();
     // id, kind, title, the writer's schema version and the stamps of its creation and latest change; status and the
     // stamp; status, the note and the stamp (the version, the same, isn't written again)
     assert_eq!(operations, [6, 2, 3]);
-    for commit in &history.commits {
+    for commit in &history.revisions {
         assert_eq!(commit.peer, store.peer);
         assert_eq!(commit.author, None);
     }
     // The store's clock, to the millisecond, from each commit's stamp
-    let times: Vec<_> = history.commits.iter().map(|c| c.time).collect();
+    let times: Vec<_> = history.revisions.iter().map(|c| c.time).collect();
     assert_eq!(
         times,
         [
@@ -943,7 +942,7 @@ fn the_history_holds_each_write_with_its_message_and_time() {
         ]
     );
     let changed: Vec<_> = history
-        .commits
+        .revisions
         .iter()
         .map(|c| c.changed.clone().unwrap())
         .collect();
@@ -953,7 +952,7 @@ fn the_history_holds_each_write_with_its_message_and_time() {
     );
     assert!(
         history
-            .commits
+            .revisions
             .windows(2)
             .all(|w| w[0].lamport < w[1].lamport)
     );
@@ -984,13 +983,13 @@ fn a_merged_history_holds_both_replicas_commits() {
     let history = a.history(id).unwrap().unwrap();
     assert_eq!(history, b.history(id).unwrap().unwrap());
     let mut messages: Vec<_> = history
-        .commits
+        .revisions
         .iter()
         .filter_map(|c| c.message.clone())
         .collect();
     messages.sort();
     assert_eq!(messages, ["a creates", "a edits", "b edits"]);
-    let peers: BTreeSet<u64> = history.commits.iter().map(|c| c.peer).collect();
+    let peers: BTreeSet<u64> = history.revisions.iter().map(|c| c.peer).collect();
     assert_eq!(peers, BTreeSet::from([a.peer, b.peer]));
 }
 
@@ -1007,7 +1006,7 @@ fn a_store_opened_read_only_reads_and_changes_nothing() {
     let mut store = Store::open_read_only(&path).unwrap();
     assert_eq!(field(&store, id, "description"), text("Readable."));
     assert_eq!(store.query(&Query::kind("task")).unwrap(), [id]);
-    assert_eq!(store.history(id).unwrap().unwrap().commits.len(), 1);
+    assert_eq!(store.history(id).unwrap().unwrap().revisions.len(), 1);
     assert!(matches!(
         store.put(Change::update(id).set("title", "No")),
         Err(Error::ReadOnly)
@@ -1110,7 +1109,7 @@ fn every_write_records_the_writers_version_in_the_item() {
     assert_eq!(field(&new, id, "state"), scalar("done"));
     assert_eq!(field(&new, id, "status"), None);
     // The commit holds the application's message alone
-    let commits = new.history(id).unwrap().unwrap().commits;
+    let commits = new.history(id).unwrap().unwrap().revisions;
     assert!(commits.iter().all(|c| c.message.is_none()), "{commits:?}");
 }
 
@@ -1642,7 +1641,7 @@ fn a_converted_field_reads_the_latest_write_at_either_version() {
         .history(id)
         .unwrap()
         .unwrap()
-        .commits
+        .revisions
         .iter()
         .max_by_key(|c| c.lamport)
         .unwrap()

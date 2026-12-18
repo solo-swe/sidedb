@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use super::{RemoteItem, ReplicaRecord, RevisionRefusal, Transport, TransportError, Version};
 use crate::clock::{Clock, SystemClock};
-use crate::{Author, DataCommit, ItemId, ReplicaId};
+use crate::{Author, DatabaseRevision, ItemId, ReplicaId};
 
 /// The documents of one database, by item.
 type Documents = BTreeMap<ItemId, (Vec<u8>, Version)>;
@@ -32,7 +32,7 @@ pub(crate) struct CommitSnapshot {
 /// One push: what [`MemoryRemote::log`] lists of it, and every document as it left them.
 #[derive(Debug)]
 struct MemoryCommit {
-    commit: DataCommit,
+    commit: DatabaseRevision,
     documents: Documents,
 }
 
@@ -61,7 +61,7 @@ impl MemoryRemote {
     }
 
     /// The database `name`'s pushes, newest first, at most `limit` of them.
-    pub(crate) fn log(&self, name: &str, limit: usize) -> Vec<DataCommit> {
+    pub(crate) fn log(&self, name: &str, limit: usize) -> Vec<DatabaseRevision> {
         self.commits
             .get(name)
             .into_iter()
@@ -233,7 +233,7 @@ impl Transport for MemoryTransport {
         }
         let documents = items.clone();
         remote.pushes += 1;
-        let commit = DataCommit {
+        let commit = DatabaseRevision {
             id: push_id(remote.pushes),
             // To the second, as a git commit's time is
             time: SystemClock.now_millis() / 1000 * 1000,

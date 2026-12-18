@@ -45,9 +45,10 @@ An application that keeps its data next to a repository (tasks, reviews, notes) 
 - **Sync goes through a git ref** outside `refs/heads/`, so a repository's data travels with it and no branch rule or
   CI run applies. Sync is sidedb's: it syncs on its own schedule, and the application never does.
 - **Every push is a commit holding the whole database,** so the ref's history is the database's: `sidedb log` lists
-  it, `--at <commit or tag>` reads any point (`Database::at`), and `Database::revert` sets the data back to one with a
+  it, `--at <sync or tag>` reads any point (`Database::at`), and `Database::revert` sets the data back to one with a
   forward change that syncs like any edit (moving the ref back wouldn't: every replica would merge its newer changes
-  over it). One item goes back to any of its own commits, write by write, with `Items::revert`.
+  over it). One item goes back to any of its own revisions, write by write, with `Items::revert`. Undoing one change
+  while keeping the later ones is the application's to build (ADR-007).
 
 ## Use
 
