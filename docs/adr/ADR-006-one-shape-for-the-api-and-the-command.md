@@ -36,16 +36,13 @@ whole-tool workflows as top-level verbs (`git status`, `dolt log`). The verbs th
 |---|---|
 | a group (`sidedb item`) | a handle (`db.items()`), its trait (`Items`) |
 | a subcommand (`item list`) | the handle's method of the same name (`Items::list`) |
-| a subcommand's arguments and flags | the method's arguments; a request type's fields, kebab-case (`--created-by` is `Query::created_by`) |
+| a subcommand's arguments and flags | the method's arguments, from the library's argument type for it (`cli::ItemListArgs` → `Query`), one flag per field, kebab-case (`--created-by` is `Query::created_by`) |
 | the output | the returned value: `Display` as text, `Serialize` with `--json` |
 | a failure | the library's `Error`, its message as is |
 
 The command does three things and nothing else:
-1. **Parse:** clap's derive only. Each request type the API takes (`Query`, `Change`, `EventQuery`, `Settings`,
-   `SyncOptions`, `ChangesQuery`, `RepositoryOptions`) derives `clap::Args` in the library, behind a `cli` feature;
-   each value type (`ItemId`, `Kind`, `Revision`, `Assignment` for `f=v`, `Author`, `Duration` like `5m`, a time) is
-   `FromStr`, which clap uses as is. A subcommand's variant holds the method's arguments, so the command passes them
-   on with no conversion.
+1. **Parse:** clap's derive, into the library's argument types, then the library's conversion into the domain
+   type the method takes. The command calls both; it writes neither.
 2. **Call:** one method per subcommand. What the command does around the call today moves into the library: the
    sync that is due runs inside the database's methods ("sync is all internal to sidedb").
 3. **Print:** `Display` for one line (a list's entries), the alternate form `{:#}` for one value in full (`show`),
@@ -54,10 +51,24 @@ The command does three things and nothing else:
 **Lists return iterators:** `Result<impl Iterator<Item = Result<T>>>`. The query runs first (an error there is the
 outer one); each entry loads as it is reached. The command prints each as it comes.
 
-**Writing `clap` into the library:** an optional dependency of the `sidedb` crate, on only with the `cli` feature,
-which the command turns on. It is already in the workspace (the command's), so `cargo deny` sees nothing new. The
-alternative, request types copied into the command and converted, is the repeated code this decision exists to
-remove.
+**Argument types and domain types are apart.** The domain types the API takes and returns (`Item`, `Query`,
+`Change`, `EventQuery`, `Settings`, `SyncOptions`, `ChangesQuery`, `RepositoryOptions`) stay clean, intentional types:
+typed fields (`Kind`, `Scalar`, `ItemId`, `Revision`, a time as a timestamp, `Order` and `Direction` as enums), no
+clap attributes, no text left to interpret, and `Change` keeps its ordered list of operations. The command-line
+form of each lives beside them in the library's `cli` module:
+- one argument type per subcommand (`cli::ItemListArgs`, `cli::ItemUpdateArgs`, `cli::EventCountArgs`, …),
+  deriving `clap::Args`, its fields the flags as given (`--eq status=open`, `--created-between A..B`,
+  `--sync-every 5m`);
+- one conversion per argument type into the domain types its method takes, `TryFrom`, which is where text becomes
+  typed values and where a malformed flag fails with the library's `Error`;
+- the subcommand tree itself (`cli::Command`), so the command's `main` parses it, calls the method with the
+  converted arguments, and prints.
+
+So each conversion is written once, in the library, and tested there with unit tests; an application taking the
+same input from a person (a web form's `f=v`, a duration) can use it too.
+
+**`clap` is a plain dependency of the `sidedb` crate** (decided in review): one build to test, no `cfg_attr` on every
+field. It is already in the workspace, as the command's, so `cargo deny` vets nothing new.
 
 ### 2. Traits, with two repositories
 
@@ -255,8 +266,8 @@ break is made in place). `export --json` is `item list --json`: one item per lin
   `KindSchema` builders or read from JSON (the command's form). It ensures them with `schema.update`, a no-op for a
   version already stored, and opens at its own with `db.at_schema(&version)` (`--schema-version`), so an older build
   reads and writes at its version through the lenses, as today.
-- **What stays the library's alone:** the builders (`Change::set`, `Query::kind`, `Lens::add_field`, …), which fill
-  the same request types the command's flags do; the value types (`Item`, `Scalar`, `Value`); and
+- **What stays the library's alone:** the builders (`Change::set`, `Query::kind`, `Lens::add_field`, …), which build
+  the same domain types the command's arguments convert into; the value types (`Item`, `Scalar`, `Value`); and
   `InMemoryRepository`, a test's repository. The planned credential provider (SDB-53, SDB-54) will be the one
   exception: an application hands sidedb a token at run time, and the command's counterpart is git's own credential
   helper.
@@ -277,7 +288,8 @@ break is made in place). `export --json` is `item list --json`: one item per lin
   A new method without a command, or a command doing more than parse, call and print, is a review finding.
 - Tests: sidedb's own unit and integration tests open `InMemoryRepository` instead of `Store::in_memory` and
   `FolderTransport`; the command's tests stay integration tests through real git.
-- `clap` is compiled into the library only with `cli`; an application without it builds as before.
+- Every application builds `clap` with the library, whether or not it uses `cli`: a few seconds of a clean build
+  and more crates in its tree, for one build to test and argument parsing it can reuse.
 - SDB-49 (undo one change, read an item at a commit) and SDB-51 (aggregates) are built in this shape: a method and
   its command together.
 
@@ -289,4 +301,5 @@ break is made in place). `export --json` is `item list --json`: one item per lin
 2. ~~`Lens::resolve`~~: decided in review, built in this change with the kept clashes (§5).
 3. ~~`item show` and `list` text~~: decided in review, one line per item for a list (`Display`: its ID, kind and
    scalar fields), the full item for `show` (`{:#}`); no title field in the schema.
-4. **The `cli` feature,** or `clap` as a plain dependency of the library.
+4. ~~The `cli` feature, or `clap` as a plain dependency~~: decided in review, a plain dependency, with the
+   argument types in `cli` and converted into clean domain types (§1).
