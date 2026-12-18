@@ -152,7 +152,7 @@ function of the data and must never conflict. There are three levels:
    indexes (by time, item, actor, kind, group) (atm: throughput, cycle times, burndown, the project and agent
    timelines). `Events::count` counts the events a query matches in time buckets; with `EventQuery::by_group` it
    counts every group's at once, so a sprint's counts and its burndown are one indexed query each. A count or a sum
-   over the items linking to an item, kept as a field of it, is an aggregate (proposed in
+   over the items linking to an item, kept as a field of it, is an aggregate (decided in
    [ADR-008](adr/ADR-008-aggregates-over-linking-items.md)). Measured on Linux
    (`cargo bench --bench index`, "events"), 10,000 tasks in ten sprints, 5,000 of them done: one sprint's done a day,
    84 µs; every sprint's at once, 1.1 ms; one sprint's read whole and grouped by the caller, as before, 1.7 ms.
@@ -1240,7 +1240,7 @@ flowchart LR
     [ADR-007](adr/ADR-007-revisions-not-commits.md)): sidedb goes back to a database's or an item's
     revision and takes back no single change; the API names revisions (`ItemRevision`, `ItemRevisionId`,
     `DatabaseRevision`), never commits; Loro folds a peer's changes as it does by default.
-11. **Aggregates over the items linking to an item** (§2.5, §6; SDB-50, proposed;
+11. **Aggregates over the items linking to an item** (§2.5, §6; Hakan, in CR-46 on 2026-12-18;
     [ADR-008](adr/ADR-008-aggregates-over-linking-items.md)): a count or a sum on the linked kind, over one kind's
     items linking by one relation, each one's part read from it alone and kept in the index, the total summed from
     the parts and read and queried as a derived field; never synced.

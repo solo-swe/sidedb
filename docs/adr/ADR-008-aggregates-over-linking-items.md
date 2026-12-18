@@ -1,6 +1,7 @@
 # ADR-008: Aggregates over the items linking to an item, kept from each one's part
 
-- **Status:** proposed, 2026-12-18 (SDB-50, from SDB-IN-5: atm's ATM-1108 spike). Extends
+- **Status:** accepted, 2026-12-18 (SDB-50, from SDB-IN-5: atm's ATM-1108 spike; decided by Hakan in CR-46); built in
+  SDB-51. Extends
   [ADR-005](ADR-005-derived-fields-as-expressions-in-the-schema.md)
 - **Design:** §2.5, §5, §6, §8 decision 11
 
@@ -191,5 +192,5 @@ no use case needs it yet, and the fixed list covers the ones known.
 - §5: aggregates' expressions are checked where the schema is set, with ADR-005's limits, and evaluated with its
   iteration budget; the parts table holds at most one row per link the index already holds. No new source of data,
   and no check loosened.
-- The derived data guide gains a section on aggregates, with a recipe for a sprint's counts; the consistency guide's
-  *Counting* points to it instead of to SDB-50.
+- The derived data guide gains a section on aggregates, with a recipe for a sprint's counts, when SDB-51 builds them;
+  until then it and the consistency guide's *Counting* point to this ADR.

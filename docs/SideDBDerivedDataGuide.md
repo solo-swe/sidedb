@@ -435,7 +435,11 @@ is set:
 
 Some things have no function at all:
 - **No sum, minimum or maximum over a list,** and no sort: `neighbors` can be counted, filtered and tested, not added
-  up. A total over linked items (a project's remaining estimate) is a counter field the application keeps.
+  up. A count over linked items is `size(neighbors.filter(...))`, which reads every neighbor when it's derived again.
+  A sum, or a count kept without reading the neighbors, is an aggregate, decided in
+  [ADR-008](adr/ADR-008-aggregates-over-linking-items.md) and not built yet. Not a counter the application moves in
+  its writes: two replicas changing one item apart both move it, and it counts the change twice (the
+  [consistency guide](SideDBConsistencyGuide.md#counting)).
 - **No reading past one link.** A neighbor's neighbors aren't there. To use them, derive a field on the neighbor; but
   an expression reads its neighbors' fields, not their derived fields.
 

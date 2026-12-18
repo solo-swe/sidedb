@@ -106,8 +106,9 @@ Counts of state should be **derived from the merged items**, which every device 
   `size(neighbors.filter(n, n.edge.rel == 'in_sprint' && n.edge.to == item.id && !n.item.deleted && n.item.fields.status == 'done'))`.
   sidedb computes it again on every device after every write and merge. See the [derived data guide](SideDBDerivedDataGuide.md).
 - **An event** on each item (`KindSchema::event`) and `Events::count`, for counts over time: tasks completed per week.
-- Aggregates kept by sidedb as items link and unlink, for counts over many items without recomputing them, are being
-  designed (SDB-50).
+- **An aggregate,** for counts and sums over many linking items without reading them at each write: each item's part
+  is kept in the index and the total summed from the parts, on every device from its merged items. Decided in
+  [ADR-008](adr/ADR-008-aggregates-over-linking-items.md), and not built yet.
 
 ## Reads are local and eventually consistent
 
