@@ -1,0 +1,31 @@
+# The spike's shared homes, on this machine: a git server (git daemon, pushes allowed, no authentication) and RustFS
+# (an S3-compatible store). Both listen on 127.0.0.1 only; the Android emulator reaches them at 10.0.2.2. 1 CPU each:
+# the machine is shared, and the emulator takes the rest of the 4.
+name: sidedb-spike
+
+services:
+  git:
+    image: alpine:3
+    container_name: sidedb-spike-git
+    init: true
+    cpus: 1
+    command:
+      - /bin/sh
+      - -c
+      - |
+        apk add --no-cache git git-daemon > /dev/null
+        [ -d /srv/data.git ] || git init --bare --quiet /srv/data.git
+        exec git daemon --reuseaddr --base-path=/srv --export-all --enable=receive-pack --informative-errors /srv
+    ports:
+      - "127.0.0.1:9418:9418"
+  # RustFS 1.1.0: MinIO publishes no images any more (Docker Hub and quay.io refuse the pull since 2025)
+  s3:
+    image: rustfs/rustfs@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
+    container_name: sidedb-spike-s3
+    cpus: 1
+    environment:
+      # A local store's keys, for the spike only
+      RUSTFS_ACCESS_KEY: sidedb
+      RUSTFS_SECRET_KEY: sidedb-spike
+    ports:
+      - "127.0.0.1:9000:9000"

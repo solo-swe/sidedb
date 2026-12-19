@@ -212,13 +212,14 @@ pub use value::{Scalar, Value};
 
 /// The engine under a database, for the fuzzer alone (design §5, S9): cargo-fuzz builds with `--cfg fuzzing`, and no
 /// other build has this module. A store, a schema given in code, and the transport a sync reads from, so a fuzz target
-/// hands the import whatever bytes it makes. No API: it changes with the engine.
+/// hands the import whatever bytes it makes. No API: it changes with the engine. The mobile spike
+/// (`spikes/mobile/`) plugs its own transports in through it too.
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzzing {
     pub use crate::schema::Schema;
     pub use crate::store::Store;
-    pub use crate::sync::{RemoteItem, SyncLimits, Transport, Version};
+    pub use crate::sync::{RemoteItem, ReplicaRecord, SyncLimits, Transport, Version};
 }
 
 #[cfg(test)]

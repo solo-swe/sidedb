@@ -1,0 +1,14 @@
+# sidedb's engine (`sidedb::fuzzing`: Store, Transport) is public only under `--cfg fuzzing`; the spike plugs its
+# own transports into it that way, without changing sidedb. Set per target too: a target's rustflags (a user's own
+# config may set the host's) replace `build.rustflags`, while the same key in two config files is joined
+[build]
+rustflags = ["--cfg", "fuzzing"]
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["--cfg", "fuzzing"]
+
+[target.x86_64-linux-android]
+rustflags = ["--cfg", "fuzzing"]
+
+[target.aarch64-linux-android]
+rustflags = ["--cfg", "fuzzing"]
