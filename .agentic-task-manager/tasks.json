@@ -5,7 +5,7 @@
     "description": "A local-first item store synced with Loro CRDTs over git refs",
     "key": "SDB",
     "format": 2,
-    "next_number": 62,
+    "next_number": 63,
     "id": "820732ab",
     "repository": "https://github.com/solo-swe/sidedb",
     "sprints": [
@@ -4296,14 +4296,14 @@
       "description": "Measure whether the general-purpose model works on a phone before the ADR is accepted. Throwaway code under `spikes/mobile/`, outside the crate's build; a report in `docs/spikes/mobile.md`.\n\n## Build\n- sidedb's core for Android (an emulator) and, if a Mac is at hand, iOS (a simulator), through UniFFI, with SQLite and FTS5 bundled: does it build, how big is it.\n- A spike transport through `gix` (no `git` program) to a private GitHub repository, and one to an S3-compatible store (MinIO in Docker, within the machine's 4 CPUs) with conditional writes.\n- A token from a credential provider the app gives (a fine-grained token for the spike).\n\n## Measure, on each\n- First sync of 1,000 and 10,000 items; a push of one change and of 100; a sync with nothing new; a pull of one change.\n- A new device's first download: full history against a shallow fetch, after 10,000 and 100,000 edits; how much git's delta compression saves on Loro documents.\n- Requests per sync (for S3's cost per request), and two replicas pushing at once (a rejected push and its retry; a failed conditional write and its retry).\n- The app's size, memory, and a sync from a background task.\n\nThe report answers the general-purpose ADR's open questions with figures. No timing assertion in any test (the project's rule); figures go in the report.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [],
       "files": [
         "spikes/mobile/",
         "docs/spikes/mobile.md"
       ],
       "created_at": "2026-12-17T20:33:40Z",
-      "updated_at": "2026-12-19T21:09:35Z",
+      "updated_at": "2026-12-19T21:38:08Z",
       "created_by": "claude:dfa9ff76",
       "updated_by": "claude:dfa9ff76",
       "number": 54,
@@ -4313,7 +4313,13 @@
           "from": "2026-12-19T21:09:35Z"
         }
       ],
-      "sprint": "anywhere"
+      "sprint": "anywhere",
+      "started_at": "2026-12-19T21:38:08Z",
+      "started_by": "claude:dfa9ff76",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a285b5-e578-71f0-b283-8a149ad4182a",
@@ -4936,6 +4942,37 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       }
+    },
+    {
+      "id": "01a2906a-f360-76cc-b75d-4602413ed25c",
+      "name": "Branding assets for sidedb",
+      "type": "polish",
+      "priority": "P2",
+      "labels": [
+        "branding"
+      ],
+      "description": "sidedb's branding, done with the maintainer. The initial work is in the design canvas [Sidedb logo](https://claude.ai/artifact/WEiHZkp65DAjDGKknXjPCY#page-dcb81aee8d83): a primary lockup, alternate directions, dark mode with an app icon and small sizes, six explorations on \"repo + side db\", and variations of direction 1.\n\n## Decide\n- Which direction, and its final mark and wordmark, with the maintainer.\n\n## Deliver, under `docs/brand/`\n- The mark and the wordmark (the lockup) as SVG, for light and dark backgrounds.\n- A favicon and app-icon PNGs at the usual sizes.\n- A 1280×640 social preview image for the GitHub repository.\n- A README header; `README.md` uses it.\n\nA short `docs/brand/README.md` says which file is for what, and the colors and type used.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "docs/brand/",
+        "README.md"
+      ],
+      "created_at": "2026-12-19T22:27:37Z",
+      "updated_at": "2026-12-19T22:27:37Z",
+      "created_by": "claude:dfa9ff76",
+      "updated_by": "claude:dfa9ff76",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-19T22:27:37Z"
+        }
+      ],
+      "sprint": "anywhere",
+      "with": "user",
+      "number": 62
     }
   ]
 }
