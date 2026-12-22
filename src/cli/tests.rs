@@ -352,25 +352,24 @@ fn item_ids_and_item_count_take_item_lists_filters() {
 }
 
 #[test]
-fn an_item_page_is_item_lists_query_fifty_items_unless_told() {
+fn an_item_list_goes_on_from_a_position_with_no_limit_unless_told() {
     let position = "created.5.01a29fad-95a6-762b-9f6d-9bec3ecf1b9b";
     let query = |flags: &[&str]| {
-        let Command::Item(ItemCommand::Page(args)) = command(&[&["item", "page"], flags].concat())
+        let Command::Item(ItemCommand::List(args)) = command(&[&["item", "list"], flags].concat())
         else {
-            panic!("not item page");
+            panic!("not item list");
         };
         Query::try_from(&args)
     };
     for (flags, want) in [
-        (&[][..], Query::all().limit(50)),
+        (&[][..], Query::all()),
         (&["--limit", "2"], Query::all().limit(2)),
-        // Refused by the page, not made another one here
+        // Refused by the list, not made another one here
         (&["--limit", "0"], Query::all().limit(0)),
         (
             &["--kind", "task", "--order", "created", "--after", position],
             Query::kind("task")
                 .order(crate::Order::Creation)
-                .limit(50)
                 .after(position.parse().unwrap()),
         ),
     ] {
@@ -766,25 +765,24 @@ fn an_event_query_reads_from_its_flags() {
 }
 
 #[test]
-fn an_event_page_is_event_lists_query_fifty_events_unless_told() {
+fn an_event_list_goes_on_from_a_position_with_no_limit_unless_told() {
     let position = "event:desc.5.01a29fad-95a6-762b-9f6d-9bec3ecf1b9b.2";
     let query = |flags: &[&str]| {
-        let Command::Event(EventCommand::Page(args)) =
-            command(&[&["event", "page"], flags].concat())
+        let Command::Event(EventCommand::List(args)) =
+            command(&[&["event", "list"], flags].concat())
         else {
-            panic!("not event page");
+            panic!("not event list");
         };
         EventQuery::try_from(&args)
     };
     for (flags, want) in [
-        (&[][..], EventQuery::new().limit(50)),
+        (&[][..], EventQuery::new()),
         (&["--limit", "2"], EventQuery::new().limit(2)),
         (
             &["--kind", "done", "--newest-first", "--after", position],
             EventQuery::new()
                 .kind("done")
                 .newest_first()
-                .limit(50)
                 .after(position.parse().unwrap()),
         ),
     ] {

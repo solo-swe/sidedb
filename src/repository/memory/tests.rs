@@ -101,12 +101,7 @@ fn a_replica_lists_what_the_other_shared_and_takes_it_in_at_first_use() {
     let theirs = ours.replica();
     assert_eq!(names(&theirs, false), [("tasks".to_owned(), false)]);
     let db = theirs.database(Some("tasks")).unwrap();
-    let items: Vec<_> = db
-        .items()
-        .list(&Query::all())
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
+    let items: Vec<_> = db.items().list(&Query::all()).unwrap().entries;
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].id(), id);
     assert_eq!(title(&items[0]).as_deref(), Some("Sign-in page"));
@@ -136,7 +131,7 @@ fn a_repositorys_sync_takes_every_database_it_keeps_or_its_remote_shares() {
     assert_eq!(synced[1].0, "tasks");
     assert_eq!(names(&ours, false).len(), 2);
     let notes = ours.database(Some("notes")).unwrap();
-    assert_eq!(notes.items().list(&Query::all()).unwrap().count(), 1);
+    assert_eq!(notes.items().count(&Query::all()).unwrap(), 1);
     drop(notes);
 
     let statuses: Vec<DatabaseStatus> = ours.status().unwrap().map(Result::unwrap).collect();
@@ -154,13 +149,13 @@ fn a_deleted_database_is_listed_only_when_asked_for_until_restored() {
         .unwrap();
     assert_eq!(db.delete().unwrap(), 1);
     assert!(matches!(db.delete(), Err(Error::DatabaseDeleted(_))));
-    assert_eq!(db.items().list(&Query::all()).unwrap().count(), 0);
+    assert_eq!(db.items().count(&Query::all()).unwrap(), 0);
     assert_eq!(names(&repo, false), []);
     assert_eq!(names(&repo, true), [("tasks".to_owned(), true)]);
 
     assert_eq!(db.restore().unwrap(), 1);
     assert!(matches!(db.restore(), Err(Error::DatabaseNotDeleted(_))));
-    assert_eq!(db.items().list(&Query::all()).unwrap().count(), 1);
+    assert_eq!(db.items().count(&Query::all()).unwrap(), 1);
     assert_eq!(names(&repo, false), [("tasks".to_owned(), true)]);
 }
 

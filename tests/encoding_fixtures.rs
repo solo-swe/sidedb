@@ -181,7 +181,9 @@ fn dump_database(db: &LoroSqliteDatabase) -> String {
     db.items()
         .list(&Query::all().with_deleted())
         .unwrap()
-        .map(|item| dump(&item.unwrap()))
+        .entries
+        .iter()
+        .map(dump)
         .collect()
 }
 

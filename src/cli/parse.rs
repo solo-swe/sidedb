@@ -188,10 +188,10 @@ pub(crate) fn order(text: &str) -> Result<Order> {
     })
 }
 
-/// Where a page ended, as `item page` and `event page` print it after `next`.
+/// Where a list's limit ended it, as the command prints it after `next`.
 pub(crate) fn position(text: &str) -> Result<Position> {
     text.parse()
-        .map_err(|_| invalid("expected a position, as a page's next gives it", text))
+        .map_err(|_| invalid("expected a position, as a list's next gives it", text))
 }
 
 /// `out` (links the item holds), `in` (links to it) or `both`.

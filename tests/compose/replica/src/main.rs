@@ -141,7 +141,7 @@ fn main() -> anyhow::Result<()> {
     if matches!(cli.command, Action::Dump) {
         let mut out = String::new();
         for item in db.items().list(&Query::all().with_deleted())? {
-            out.push_str(&serde_json::to_string(&item?)?);
+            out.push_str(&serde_json::to_string(&item)?);
             out.push('\n');
         }
         print!("{out}");

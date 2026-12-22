@@ -126,9 +126,9 @@ older. It holds:
   `Query::created_by`, `last_updated_by`, `created_between` and `last_updated_between`, and to order by either time
   (`Query::order`; items that record no time come last).
 
-**A long list is read a page at a time** ([ADR-009](adr/ADR-009-pagination.md), SDB-64): `Items::page` gives a query's
-first items, as many as its limit, and the `Position` the next page starts after (`Query::after`), which is the last
-item's time and ID. Each order seeks to it in an index of its kind's items (index format 9), so a page costs the same
+**A long list is read a page at a time** ([ADR-009](adr/ADR-009-pagination.md), SDB-64): `Items::list` returns a `Page`,
+the query's first items, as many as its limit, and the `Position` the rest starts after (`Query::after`), which is the
+last item's time and ID. Each order seeks to it in an index of its kind's items (index format 9), so a page costs the same
 wherever it starts. A list by time is two statements, the items with a time and then those without, as SQLite can't read
 one order of both from an index.
 
@@ -170,7 +170,7 @@ status's time and actor, a list of notes), and the schema's event rules turn tha
 same events on every replica.
 
 sidedb gives the event table, derivation after every change, and a query over time windows and buckets
-(`Events::list`, `Events::count`). A long timeline is read a page at a time (`Events::page`,
+(`Events::list`, `Events::count`). A long timeline is read a page at a time (`EventQuery::limit` and `after`,
 [ADR-009](adr/ADR-009-pagination.md)), oldest or newest first (`EventQuery::newest_first`): a page of 50 from the middle
 of 5,000 events of a kind takes 47 µs, and all of them 1.9 ms. An event's position is its time, its item and which of
 the item's events at that time it is, never its row's number, which changes when the item is derived again.
@@ -800,10 +800,11 @@ application's checks read against its schema.
 own crate (`crates/sidedb-cli`, clap and anyhow), runs in a clone (`--repo <path>` names another) and never takes a
 store's path. It is the API's tree: a group is a handle, a subcommand its method, and its flags the method's arguments,
 parsed by the library's `cli` module. It prints what the method returns: a line each, one value in full for `show`, and
-JSON with `--json`, a line per item or entry. A user works with a database and its sync, never with remotes or refs.
+JSON with `--json`, a line per item or entry. A list whose `--limit` leaves some out ends with one line more, `next`
+and the position `--after` takes (ADR-009). A user works with a database and its sync, never with remotes or refs.
 - **Its commands:** `sidedb db list|show|create|update|delete|restore|revert|set-default|show-default|clear-default`;
-  `sidedb item list|page|ids|count|search|show|links|create|update|delete|restore|import|history|revert|trim`;
-  `sidedb schema list|show|update`; `sidedb event list|page|count`; and `sidedb sync`, `status`, `log` and `changes`. Reads
+  `sidedb item list|ids|count|search|show|links|create|update|delete|restore|import|history|revert|trim`;
+  `sidedb schema list|show|update`; `sidedb event list|count`; and `sidedb sync`, `status`, `log` and `changes`. Reads
   take `--at <sync or tag>` (`Database::at`) and `--schema-version <V>` (`Database::at_schema`).
 - **A database by name:** a command about one database takes `--db <name>`, or uses the clone's default
   (`sidedb db set-default`, kept by sidedb in the clone and never synced). Without either it fails, saying to name
@@ -1171,12 +1172,12 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `show_default`, `clear_default`, `create(name, Option<&SchemaChange>)`, `sync(&SyncOptions)`, `status`);
     `Database` (`show`, `update(&Settings)`, `delete`, `restore`, `revert(&Revision)`, `at(&Revision)`,
     `at_schema(&VersionId)`, `log`, `changes(&ChangesQuery)`, `with_author`, `sync(&SyncOptions)`, `status`, and its
-    handles `items()`, `schema()` and `events()`); `Items` (`list(&Query)`; `page(&Query)`, a part of that list as a
-    `Page` (ADR-009); `ids(&Query)` and `count(&Query)`, answered from the index without loading an item; `search`, `show(&[ItemId])`, `links`,
-    `history`, `create(&Kind, &Change)`, `update(id, &Change)`, `delete`, `restore`, `import`,
+    handles `items()`, `schema()` and `events()`); `Items` (`list(&Query)`; `ids(&Query)` and
+    `count(&Query)`, answered from the index without loading an item; `search`, `show(&[ItemId])`, `links`, `history`,
+    `create(&Kind, &Change)`, `update(id, &Change)`, `delete`, `restore`, `import`,
     `revert(ids, &Revision)`, `trim`); `Schema`, the schema handle (`list`, `show(Option<&VersionId>)`,
-    `update(&SchemaChange)`); `Events` (`list(&EventQuery)`, `page(&EventQuery)`, `count(&EventQuery, Width)`). A list returns an iterator,
-    each entry loading as it's reached.
+    `update(&SchemaChange)`); `Events` (`list(&EventQuery)`, `count(&EventQuery, Width)`). A list of
+    items, IDs or events returns a `Page` (ADR-009); the others an iterator, each entry loading as it's reached.
   - **The implementations:** `GitRepository::open(&RepositoryOptions::new(path))`, a git clone (§4.1, ADR-002), and
     `InMemoryRepository::new()`, for unit tests (`.replica()` gives another replica syncing in memory), both handing
     out `LoroSqliteDatabase`.

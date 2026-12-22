@@ -92,38 +92,38 @@ fn queries(c: &mut Criterion) {
         )
         .eq("sprint", "S3");
     c.bench_function("query: a status in two, one sprint, of 10,000", |b| {
-        b.iter(|| black_box(items.list(&open).unwrap().count()));
+        b.iter(|| black_box(items.list(&open).unwrap().entries.len()));
     });
     // A filter's count and a set of IDs, without loading the items (SDB-60): the items in four statuses, half of them
     let done = Query::kind("task").eq("status", "done");
     c.bench_function("query: 5,000 of 10,000, listed and counted", |b| {
-        b.iter(|| black_box(items.list(&done).unwrap().count()));
+        b.iter(|| black_box(items.list(&done).unwrap().entries.len()));
     });
     c.bench_function("query: 5,000 of 10,000, their IDs", |b| {
-        b.iter(|| black_box(items.ids(&done).unwrap().len()));
+        b.iter(|| black_box(items.ids(&done).unwrap().entries.len()));
     });
     c.bench_function("query: 5,000 of 10,000, counted", |b| {
         b.iter(|| black_box(items.count(&done).unwrap()));
     });
     let latest = Query::kind("task").order(Order::LastUpdateNewestFirst);
     c.bench_function("query: 10,000 by latest change, their IDs", |b| {
-        b.iter(|| black_box(items.ids(&latest).unwrap().len()));
+        b.iter(|| black_box(items.ids(&latest).unwrap().entries.len()));
     });
     let latest = latest.limit(50);
     c.bench_function("query: the 50 changed latest of 10,000, their IDs", |b| {
-        b.iter(|| black_box(items.ids(&latest).unwrap().len()));
+        b.iter(|| black_box(items.ids(&latest).unwrap().entries.len()));
     });
     // A page from the middle (ADR-009): its cost is its items', wherever it starts
     let half = Query::kind("task")
         .order(Order::LastUpdateNewestFirst)
         .limit(5_000);
-    let middle = items.page(&half).unwrap().next.unwrap();
+    let middle = items.ids(&half).unwrap().next.unwrap();
     let page = latest.after(middle);
     c.bench_function("page: 50 of 10,000 from the middle, their IDs", |b| {
-        b.iter(|| black_box(items.ids(&page).unwrap().len()));
+        b.iter(|| black_box(items.ids(&page).unwrap().entries.len()));
     });
     c.bench_function("page: 50 of 10,000 from the middle, the items", |b| {
-        b.iter(|| black_box(items.page(&page).unwrap().entries.len()));
+        b.iter(|| black_box(items.list(&page).unwrap().entries.len()));
     });
     c.bench_function("links to one item, 9,999 of them", |b| {
         b.iter(|| {
@@ -306,14 +306,14 @@ fn events(c: &mut Criterion) {
     });
     c.bench_function("events: every done one, of 5,000", |b| {
         let query = EventQuery::new().kind("done");
-        b.iter(|| black_box(events.list(&query).unwrap().count()));
+        b.iter(|| black_box(events.list(&query).unwrap().entries.len()));
     });
     c.bench_function("events: a page of 50 done ones from the middle", |b| {
         let half = u32::try_from(ITEMS / 4).unwrap();
         let query = EventQuery::new().kind("done").newest_first();
-        let middle = events.page(&query.clone().limit(half)).unwrap().next;
+        let middle = events.list(&query.clone().limit(half)).unwrap().next;
         let query = query.limit(50).after(middle.unwrap());
-        b.iter(|| black_box(events.page(&query).unwrap().entries.len()));
+        b.iter(|| black_box(events.list(&query).unwrap().entries.len()));
     });
     // What an application did without a group: every event of the kind, grouped by itself
     c.bench_function(
@@ -322,8 +322,7 @@ fn events(c: &mut Criterion) {
             let query = EventQuery::new().kind("done");
             b.iter(|| {
                 let mut days = std::collections::BTreeMap::<i64, u64>::new();
-                for event in events.list(&query).unwrap() {
-                    let (_, event) = event.unwrap();
+                for (_, event) in events.list(&query).unwrap() {
                     if event.group.as_deref() == Some("S3") {
                         *days
                             .entry(event.time - event.time.rem_euclid(DAY))

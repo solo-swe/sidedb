@@ -183,7 +183,7 @@ fn first_syncs(c: &mut Criterion) {
                 let start = Instant::now();
                 sync(&b);
                 took += start.elapsed();
-                assert_eq!(b.items().list(&Query::kind("task")).unwrap().count(), FIRST);
+                assert_eq!(b.items().count(&Query::kind("task")).unwrap(), FIRST);
                 drop((a, b));
                 let _ = std::fs::remove_dir_all(dir);
             }

@@ -1,7 +1,9 @@
 # ADR-009: A long list read a page at a time, from a position
 
-- **Status:** accepted, 2026-12-22 (SDB-63, CR-55). Items (SDB-64) and events (SDB-66) are built; search (SDB-67), and
-  an item's history and the log (SDB-68) are to be. Extends [ADR-006](ADR-006-one-shape-for-the-api-and-the-command.md)
+- **Status:** accepted, 2026-12-22 (SDB-63, CR-55), and changed the same day, before a release: a page is what a list
+  returns, not a method or a command of its own (Hakan, during CR-58). Items (SDB-64) and events (SDB-66) are built;
+  search (SDB-67), and an item's history and the log (SDB-68) are to be. Changes
+  [ADR-006](ADR-006-one-shape-for-the-api-and-the-command.md)'s "Lists return iterators" for the lists it names
 - **Design:** §2.4, §2.5, §6
 
 ## Context
@@ -38,26 +40,26 @@ events having no limit, is what this ADR is for.
 
 ## Decision
 
-1. **`page` is `list`, a page at a time: it returns the entries and where the next page starts.** It takes the same
-   query as `list`, whose `limit` is the page's size (`Query::all().limit(50)` pages through every item). `Items` and
-   `Events` each gain it, beside `list`, which stays a lazy iterator over the whole list:
+1. **A list returns a `Page`: the entries, and where the rest starts.** The query's `limit` is the page's size
+   (`Query::all().limit(50)` pages through every item). There is no other way to read a list, and so no method or
+   command named for a page:
 
    ```rust
-   /// Part of a list, and where the rest of it starts.
+   /// What a list returns: as many entries as the query's limit, all of them without one, and where the rest starts.
    #[non_exhaustive]
-   pub struct Page<T> {
+   pub struct Page<T> {            // and IntoIterator, over its entries
        pub entries: Vec<T>,
-       /// Where the next page starts; `None` when nothing follows.
+       /// Where the list goes on after them; `None` when nothing follows.
        pub next: Option<Position>,
    }
 
    /// A place in an ordered list: opaque, read and written as text (`Display`, `FromStr`, `Serialize`).
    pub struct Position { /* private */ }
 
-   trait Items  { fn page(&self, query: &Query) -> Result<Page<Item>>;
-                  fn search(&self, query: &SearchQuery) -> Result<impl Iterator<Item = Result<Item>>>;
-                  fn search_page(&self, query: &SearchQuery) -> Result<Page<Item>>; }
-   trait Events { fn page(&self, query: &EventQuery) -> Result<Page<(ItemId, Event)>>; }
+   trait Items  { fn list(&self, query: &Query) -> Result<Page<Item>>;
+                  fn ids(&self, query: &Query) -> Result<Page<ItemId>>;
+                  fn search(&self, query: &SearchQuery) -> Result<Page<Item>>; }
+   trait Events { fn list(&self, query: &EventQuery) -> Result<Page<(ItemId, Event)>>; }
 
    impl Query      { pub fn after(self, position: Position) -> Self; }
    impl EventQuery { pub fn limit(self, limit: u32) -> Self;
@@ -73,22 +75,23 @@ events having no limit, is what this ADR is for.
 
    ```rust
    let query = Query::kind("task").order(Order::LastUpdateNewestFirst).limit(50);
-   let mut page = db.items().page(&query)?;
+   let mut page = db.items().list(&query)?;
    loop {
        show(&page.entries);
        let Some(next) = page.next else { break };
-       page = db.items().page(&query.clone().after(next))?;
+       page = db.items().list(&query.clone().after(next))?;
    }
    ```
 
    - **The limit can differ from one page to the next:** a position doesn't hold it. Without one the page is the whole
      list, and `next` is `None`. A limit of 0 is refused (`Error::InvalidArgument`): it could never move on.
+   - **A list is loaded before it's returned,** no longer an item at a time as an iterator reaches it, so one without a
+     limit holds every item in memory. A long list is given a limit. An item that can't be read fails the list.
    - **`next` tells the end, not a short page.** One entry more than the limit is looked for in the index, so a full
      last page has no `next`. A page can be short and still have one: an item set aside since the query ran is left
-     out, as `list` leaves it out.
+     out.
    - **`next` comes from the index's rows, not from the items loaded.** An item another process changes between the
      query and its load can't move the position.
-   - **`list` and `ids` honor `after` too,** as they do the limit.
 
 2. **A position is the last entry's sort key and ID, not an offset.** Every `Order` breaks ties by ID, so the two mark
    one place. An offset counts entries: when a sync adds or removes one before it, the next page repeats or skips
@@ -118,8 +121,8 @@ events having no limit, is what this ADR is for.
    | An item not yet read is deleted | Left out | Left out | Left out |
 
    An item can arrive before the position in any order: a sync brings items created earlier elsewhere. A caller that
-   needs one fixed set uses `ids` and `show`; one that needs every change follows `Database::changes`. Documented on
-   `page`.
+   needs one fixed set uses `ids` without a limit, and `show`; one that needs every change follows
+   `Database::changes`. Documented on `list`.
 
 5. **`count` counts what `list` would list,** as it does today with the limit: with `after`, from the position on. The
    whole match is the query without either. `Events::count` refuses a limit or a position (`Error::InvalidArgument`):
@@ -172,16 +175,16 @@ events having no limit, is what this ADR is for.
    - **All of the item's events at that time count,** those the query's filters leave out too. So the position is the
      same event when the filters change (decision 3), which a count of the events read wouldn't be.
    - No index is added. If those events change between two pages, one of them can be repeated or missed.
-   - **`EventQuery::newest_first()` reverses the whole order** (added in SDB-66), for `list` and `page`: a timeline is
+   - **`EventQuery::newest_first()` reverses the whole order** (added in SDB-66): a timeline is
      usually read from its latest event, and pages oldest first would reach it last. Its positions are its own, as each
      `Order`'s are.
 
 8. **Search is paged the same way: a query with `limit` and `after`, and a `Page` back** (Hakan, in CR-55). Its text
-   moves into a `SearchQuery`, which `search` and `search_page` take, as `list` and `page` take a `Query`:
+   moves into a `SearchQuery`, which `search` takes, as `list` takes a `Query`:
 
    ```rust
    let query = SearchQuery::new("loro AND page").limit(20);
-   let page = db.items().search_page(&query)?;             // the best 20
+   let page = db.items().search(&query)?;                  // the best 20
    let rest = page.next.map(|next| query.after(next));     // the query for the 20 after them
    ```
 
@@ -211,41 +214,46 @@ events having no limit, is what this ADR is for.
 
    ```rust
    let query = HistoryQuery::new().newest_first().limit(20);
-   let page = db.items().history_page(id, &query)?;    // HistoryPage { revisions: Page<ItemRevision>, trimmed }
+   let history = db.items().history(id, &query)?;      // History { revisions: Page<ItemRevision>, trimmed }
 
    let query = LogQuery::new().limit(20);
-   let page = db.log_page(&query)?;                     // Page<DatabaseRevision>, newest first
+   let page = db.log(&query)?;                          // Page<DatabaseRevision>, newest first
    ```
 
    - **A history page keeps the result short; it saves little time.** The item's document is loaded whole for each page,
      and that is most of the cost: 2.8 ms of the 3.3 ms a history of 3,000 revisions takes. (Measuring for this ADR
      found that history taking 1.7 s. SDB-65 fixed it, for whole histories and pages alike.)
-   - **Oldest first, as `history` is, or `newest_first()`,** which a long history is usually read by.
+   - **Oldest first, or `newest_first()`,** which a long history is usually read by.
    - **A history's position is the revision's place in its order** (its Lamport time and its peer) and the item's ID;
      another item's is refused. A revision a sync brings can sort before the position and be missed, as in decision 4.
      Revisions trimmed between two pages are left out.
    - **A log's position is the ID of the last sync read.** The next page starts at the sync before it. New syncs come
      first in the log, so pages never repeat or miss one. A position that isn't in the database's history is refused,
      as `Database::at` refuses it.
-   - **`log` takes the `LogQuery` too,** in place of its `Option<usize>`. `history` stays as it is, the whole of it.
+   - **`log` takes the `LogQuery` in place of its `Option<usize>`,** and `history` gains the `HistoryQuery`. Each reads
+     the whole without a limit.
 
    **Not paged:** an item's links, taken to be a reasonable number (Hakan, in CR-55), though the links *to* an item
    have no limit: one for each item that links to it, 9,999 in the benchmark. They're read from the index, with no
    document loaded. The lists of databases and of schema versions are short. Each can gain a page later without
    changing this design.
 
-10. **The command mirrors the API** (ADR-006): `item page`, `item search-page` and `event page` take `--limit N` (50
-    without it) and `--after POSITION`, with the filters or the text of `item list`, `item search` and `event list`,
-    which gain the two flags as well where they lack them. `event list` and `event page` take `--newest-first`. Text output is the entries' lines, then
-    `next<TAB>POSITION` when there's more; `--json` prints one object, `{"entries": […], "next": "…"}`, with `null` at
-    the end. `item ids` and `item count` gain `--after` too. `item history-page ID` (with `--newest-first`) and
-    `log-page` do the same for a history and a log, and `log` gains `--after`.
+10. **The command mirrors the API** (ADR-006), with no command for a page: `item list`, `item ids`, `item search`,
+    `event list`, `item history` and `log` take `--limit N` (everything without it; 1,000 matches for a search) and
+    `--after POSITION`, and `event list` and `item history` take `--newest-first`. `item count` takes both too.
+    - **A list prints a line per entry, and one more when the limit left some out:** `next<TAB>POSITION`, or
+      `{"next": "…"}` with `--json`.
+    - **`--json` stays a line per entry,** not one object holding them all, so what reads `item list --json` a line at
+      a time goes on working. Only a list with a `--limit` can end with the `next` line.
 
 11. **The past and other schema versions page the same way.** `Database::at` and `at_schema` read through the same
     index, and no order reads a field of the schema. A position from one view is good in another.
 
 ### Set aside
 
+- **A `page` method beside each list, and `item page` beside `item list`,** as this ADR first decided: two ways to read
+  one list, a second one again for each of search, history and log, and a name for how a result is returned rather than
+  for what is asked.
 - **Documenting `ids` and `show` as the way to page, and adding nothing:** right for a caller that keeps the IDs, and
   still documented for it. It leaves the web request, the command and events without an answer.
 - **`Query::offset(n)`:** the simplest to add, and it jumps to page 7. It repeats and skips entries under sync, and its
@@ -261,11 +269,14 @@ events having no limit, is what this ADR is for.
 
 ## Consequences
 
-- **The API grows, and two calls break:** `Page`, `Position`, `MalformedPosition`, `SearchQuery`, `HistoryQuery`,
-  `HistoryPage` and `LogQuery` are new, with `Items::page`, `Items::search_page`, `Items::history_page`,
-  `Events::page` and `Database::log_page`. `Items::search(text)` becomes `search(&SearchQuery::new(text))`, and
-  `Database::log(Some(20))` becomes `log(&LogQuery::new().limit(20))`. An application's own implementation of these
-  traits, if it has one, must add the methods. A minor release, as before 1.0 one may break the API.
+- **No method is added, and the lists break:** `Page`, `Position`, `MalformedPosition`, `SearchQuery`, `HistoryQuery` and
+  `LogQuery` are new.
+  - `Items::list`, `Items::ids` and `Events::list` return a `Page`. A `for` loop over a list gets each item, not a
+    `Result`; the IDs are in `ids(..)?.entries`. A limit of 0 is refused, where it gave an empty list.
+  - `Items::search(text)` becomes `search(&SearchQuery::new(text))`, `Items::history(id)` becomes
+    `history(id, &HistoryQuery::new())`, and `Database::log(Some(20))` becomes `log(&LogQuery::new().limit(20))`.
+  - An application's own implementation of these traits, if it has one, changes with them. A minor release, as before
+    1.0 one may break the API.
 - **The index gains two indexes,** and its format goes to 9: every index is rebuilt once. Documents and stored data
   don't change. Each index takes about 5.7 MiB for 100,000 items, and each write of an item updates both. Measured in
   SDB-64 (`cargo bench --bench index`), that adds too little to a write to tell from noise: at 10,000 items, 113 µs from
@@ -275,18 +286,19 @@ events having no limit, is what this ADR is for.
 - **Tests (SDB-64):**
   - Every order: no items, one, many; a page's size under, at and over the total; equal times; items with no time, and
     a page that crosses from those with a time to those without, or starts among them.
-  - Reading all pages gives the same entries in the same order as `list`, for every order and size.
+  - Reading all pages gives the same entries in the same order as the list without a limit, for every order and size.
   - Each row of decision 4's table, with an item written, deleted, set aside or synced in between.
   - Refusals: a limit of 0, another order's position, an event's position for items and the reverse, malformed text,
     a limit or a position given to `Events::count`.
   - Positions as text: written and read back, for each order, with negative times.
   - Events: several of one item at one time, split across pages; an item derived again between pages.
-  - Search: all pages give the matches `search` gives, in its order, past 1,000 too; equal ranks; another text's
+  - Search: all pages give every match, in the search's order, past 1,000 too; equal ranks; another text's
     position refused; a match deleted between pages.
-  - A history, both ways: all pages give what `history` gives; revisions made apart and merged between pages; a trim
+  - A history, both ways: all pages give the whole history; revisions made apart and merged between pages; a trim
     between pages; another item's position refused.
-  - A log: all pages give what `log` gives; a sync between pages; a position outside the history refused. Through a
+  - A log: all pages give the whole log; a sync between pages; a position outside the history refused. Through a
     `GitRepository` and an `InMemoryRepository`.
   - Query plans: each order's statement seeks in its index, and sorts nothing for a kind alone.
-  - The command's pages, as text and as JSON; a page at a past revision and at an older schema version.
-- The design's §2.4, §2.5 and §6, and the README, describe pages once SDB-64 builds them.
+  - The command's lists with a limit, as text and as JSON; a list going on at a past revision and at an older schema
+    version.
+- The design's §2.4, §2.5, §4.4 and §6, and the README, describe pages.

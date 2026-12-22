@@ -49,7 +49,8 @@ The command does three things and nothing else:
    `Serialize` for `--json`. Today's status and log formatting moves into those impls.
 
 **Lists return iterators:** `Result<impl Iterator<Item = Result<T>>>`. The query runs first (an error there is the
-outer one); each entry loads as it is reached. The command prints each as it comes.
+outer one); each entry loads as it is reached. The command prints each as it comes. ([ADR-009](ADR-009-pagination.md)
+changed this for the lists that can be long: `items.list`, `items.ids` and `events.list` return a `Page`.)
 
 **Argument types and domain types are apart.** The domain types the API takes and returns (`Item`, `Query`,
 `Change`, `EventQuery`, `Settings`, `SyncOptions`, `ChangesQuery`, `RepositoryOptions`) stay clean, intentional types:

@@ -40,7 +40,6 @@ fails, saying so: it never guesses. `--author 'Name <email>'` writes as someone 
 | `db revert --to <sync or tag>` | sets every item back to how it was then, as a change of its own |
 | `db set-default <name>`, `db show-default`, `db clear-default` | the database commands use without `--db` |
 | `item list`, `item search <text>` | the items a query or a search finds |
-| `item page [--limit N] [--after POSITION]` | a page of what `item list` lists, 50 items by default, then `next` and the position after a tab when there's more; `--json` prints one object, `{"entries": […], "next": "…"}` |
 | `item ids`, `item count` | what `item list` lists, as IDs or a number, without reading the items |
 | `item show <ID>...`, `item links <ID>` | items in full; the links to and from one |
 | `item create <kind>`, `item update <ID>` | writes, with `--set`, `--unset`, `--set-text`, `--insert-text`, `--delete-text`, `--push`, `--increment`, `--link`, `--unlink`, `--message`, applied in order |
@@ -49,13 +48,15 @@ fails, saying so: it never guesses. `--author 'Name <email>'` writes as someone 
 | `item history <ID>`, `item revert <ID> --to <revision>`, `item trim <ID>` | an item's revisions; sets it back to one; drops its history |
 | `schema list`, `schema show [--version V]`, `schema update <file>` | the schema's versions; one in full; a new one |
 | `event list`, `event count --width D [--by-group]` | the events the schema derives, oldest first (`--newest-first` for `event list`) |
-| `event page [--limit N] [--after POSITION]` | a page of what `event list` lists, 50 events by default, printed as `item page` prints one |
 | `sync [--if-due] [--message M]`, `status` | syncs now, or only when a sync is due; how syncing goes |
 | `log [--limit N]` | the database's syncs, newest first |
 | `changes [--since CURSOR]` | the items, then each change, until stopped |
 
 Reads take `--at <sync or tag>` to read the past, and `--schema-version <V>` to read at an older schema. A value
 starting with `-` is written `--at=<value>`. `sidedb <command> --help` lists every flag.
+
+`item list`, `item ids` and `event list` take `--limit N`. When that leaves some out, a last line says where the rest
+starts: `next`, a tab and a position, or `{"next": "…"}` with `--json`. `--after <position>` goes on from there.
 
 ## Sync
 

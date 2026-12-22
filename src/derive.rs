@@ -67,8 +67,8 @@ impl Event {
     }
 }
 
-/// Which events [`Events::list`](crate::Events::list), [`Events::page`](crate::Events::page) and
-/// [`Events::count`](crate::Events::count) read: all of them by default, oldest first, narrowed by each condition given.
+/// Which events [`Events::list`](crate::Events::list) and [`Events::count`](crate::Events::count) read: all of them by
+/// default, oldest first, narrowed by each condition given.
 #[derive(Debug, Clone, Default)]
 pub struct EventQuery {
     pub(crate) from: Option<i64>,
@@ -145,7 +145,8 @@ impl EventQuery {
         self
     }
 
-    /// At most `limit` events: a page's size. A count refuses it.
+    /// At most `limit` events; the [`Page`](crate::Page) they come in says where the rest starts. A list refuses 0, and
+    /// a count any limit.
     #[must_use]
     pub fn limit(mut self, limit: u32) -> Self {
         self.limit = Some(limit);

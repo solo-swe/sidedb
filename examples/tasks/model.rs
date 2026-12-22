@@ -452,7 +452,7 @@ pub fn tasks(db: &LoroSqliteDatabase, filter: &TaskFilter) -> anyhow::Result<Vec
     let today = Date::today();
     let mut found = Vec::new();
     for item in db.items().list(&query)? {
-        let Some(task) = Task::from_item(&item?) else {
+        let Some(task) = Task::from_item(&item) else {
             continue;
         };
         if keeps(filter, &task, today) {
@@ -477,7 +477,7 @@ pub fn recent(
     if let Some(position) = after {
         query = query.after(position);
     }
-    let page = db.items().page(&query)?;
+    let page = db.items().list(&query)?;
     let tasks = page.entries.iter().filter_map(Task::from_item).collect();
     Ok((tasks, page.next))
 }
@@ -632,7 +632,6 @@ pub fn restore(db: &LoroSqliteDatabase, id: ItemId) -> anyhow::Result<()> {
 pub fn projects(db: &LoroSqliteDatabase) -> anyhow::Result<Vec<Project>> {
     let mut found = Vec::new();
     for item in db.items().list(&Query::kind(PROJECT))? {
-        let item = item?;
         found.push(Project {
             id: item.id(),
             name: text(&item, "name"),
@@ -712,7 +711,7 @@ pub fn completions(
     if let Some(position) = after {
         query = query.after(position);
     }
-    let page = db.events().page(&query)?;
+    let page = db.events().list(&query)?;
     let done = page
         .entries
         .into_iter()
@@ -753,5 +752,5 @@ pub fn resolve_among(ids: &[ItemId], text: &str) -> anyhow::Result<ItemId> {
 /// The task `text` names: its whole ID or its short ID; removed tasks too, so they can be restored.
 pub fn resolve(db: &LoroSqliteDatabase, text: &str) -> anyhow::Result<ItemId> {
     let ids = db.items().ids(&Query::kind(TASK).with_deleted())?;
-    resolve_among(&ids, text)
+    resolve_among(&ids.entries, text)
 }

@@ -201,17 +201,9 @@ pub trait Database: Sized {
 
 /// A database's items.
 pub trait Items {
-    /// The items the query matches, in ID order unless [`Query::order`] says another. The query runs first; each item
-    /// loads as the iterator reaches it. [`Items::page`] reads a long list a part at a time.
-    ///
-    /// # Errors
-    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a position made in another order
-    /// ([`Query::after`]); [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read; each entry, when its
-    /// item can't be.
-    fn list(&self, query: &Query) -> Result<impl Iterator<Item = Result<Item>> + use<Self>>;
-
-    /// [`Items::list`], a page at a time: the query's first items, as many as its limit, and where the next page starts
-    /// ([`Page::next`], passed to [`Query::after`]). Without a limit it's the whole list.
+    /// The items the query matches, in ID order unless [`Query::order`] says another: as many as its limit, and where
+    /// the rest starts ([`Page::next`], passed to [`Query::after`]). Without a limit it's all of them, each loaded, so
+    /// give a long list one.
     ///
     /// ```
     /// # use sidedb::{Change, Database, FieldType, InMemoryRepository, Items, Kind, KindSchema, Repository, SchemaChange};
@@ -221,14 +213,14 @@ pub trait Items {
     /// # for n in 0..5 { db.items().create(&Kind::new("task"), &Change::new().set("title", n))?; }
     /// # let mut pages = 0;
     /// let query = Query::kind("task").order(Order::LastUpdateNewestFirst).limit(2);
-    /// let mut page = db.items().page(&query)?;
+    /// let mut page = db.items().list(&query)?;
     /// loop {
     ///     for task in &page.entries {
     ///         println!("{task}");
     ///     }
     /// #   pages += 1;
     ///     let Some(next) = page.next else { break };
-    ///     page = db.items().page(&query.clone().after(next))?;
+    ///     page = db.items().list(&query.clone().after(next))?;
     /// }
     /// # assert_eq!(pages, 3);
     /// # Ok::<(), sidedb::Error>(())
@@ -244,29 +236,30 @@ pub trait Items {
     ///   end;
     /// - an item that arrives before the position is missed, in any order: a sync brings items created earlier elsewhere.
     ///
-    /// For one fixed set, keep [`Items::ids`] and [`show`](Items::show) a part of it at a time; to miss no change, follow
+    /// For one fixed set, keep every ID ([`Items::ids`] without a limit) and [`show`](Items::show) a part of it at a time; to miss no change, follow
     /// [`Database::changes`].
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0, or a position made in another order;
-    /// [`Error::Sqlite`](crate::Error::Sqlite) when the index or an item can't be read.
-    fn page(&self, query: &Query) -> Result<Page<Item>>;
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0, or a position made in another order
+    /// or in a list of events; [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read; what the first item
+    /// that can't be read fails with.
+    fn list(&self, query: &Query) -> Result<Page<Item>>;
 
     /// The IDs of the items the query matches, as [`Items::list`] matches them (the kind, the conditions, deleted items,
     /// the order, the position and the limit), answered from the index without loading any item: a set to read a few of,
     /// or to look things up in.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a position made in another order;
-    /// [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
-    fn ids(&self, query: &Query) -> Result<Vec<ItemId>>;
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0, or a position made in another order
+    /// or in a list of events; [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
+    fn ids(&self, query: &Query) -> Result<Page<ItemId>>;
 
     /// How many items the query matches, as [`Items::list`] matches them, its position and limit too, counted by the
     /// index without loading any item: a filter's count. How many there are over all pages is the query's count without
     /// either.
     ///
     /// # Errors
-    /// As [`Items::ids`].
+    /// As [`Items::ids`]; a limit of 0 counts 0.
     fn count(&self, query: &Query) -> Result<usize>;
 
     /// The items whose searched fields match `text`, best match first, at most 1,000; deleted items are left out.
@@ -382,26 +375,17 @@ pub trait Schema {
 /// The events a database's schema derives (ADR-005).
 pub trait Events {
     /// The events the query matches, by time, then item, oldest first unless it asks for the
-    /// [newest](EventQuery::newest_first). [`Events::page`] reads a long list a part at a time.
-    ///
-    /// # Errors
-    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a position made in the other order, or in a list
-    /// of items ([`EventQuery::after`]); [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
-    fn list(
-        &self,
-        query: &EventQuery,
-    ) -> Result<impl Iterator<Item = Result<(ItemId, Event)>> + use<Self>>;
-
-    /// [`Events::list`], a page at a time, as [`Items::page`] is of items: the query's first events, as many as its
-    /// limit, and where the next page starts ([`Page::next`], passed to [`EventQuery::after`]). Without a limit it's the
-    /// whole list.
+    /// [newest](EventQuery::newest_first): as many as its limit, and where the rest starts, as [`Items::list`] gives
+    /// items.
     ///
     /// Each page is the list as it is when it's read: an event that comes to be before the position is missed. When an
     /// item's events at the position's own time change between two pages, one of them can be repeated or missed.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0; as [`Events::list`] otherwise.
-    fn page(&self, query: &EventQuery) -> Result<Page<(ItemId, Event)>>;
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0, or a position made in the other
+    /// order or in a list of items ([`EventQuery::after`]); [`Error::Sqlite`](crate::Error::Sqlite) when the index can't
+    /// be read.
+    fn list(&self, query: &EventQuery) -> Result<Page<(ItemId, Event)>>;
 
     /// How many events the query matches in each bucket of `width`, each starting at a multiple of it; only buckets
     /// with events, by group (with [`EventQuery::by_group`]) then time.

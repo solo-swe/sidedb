@@ -46,6 +46,13 @@ fn titles(items: impl Iterator<Item = crate::Result<Item>>) -> Vec<String> {
     items.map(|item| title(&item.unwrap()).unwrap()).collect()
 }
 
+fn listed_titles(page: &crate::Page<Item>) -> Vec<String> {
+    page.entries
+        .iter()
+        .map(|item| title(item).unwrap())
+        .collect()
+}
+
 #[test]
 fn items_are_written_read_listed_searched_and_linked() {
     let repo = InMemoryRepository::new();
@@ -72,22 +79,19 @@ fn items_are_written_read_listed_searched_and_linked() {
         ["Sign-in form", "Sign-in page"]
     );
     assert_eq!(
-        titles(items.list(&Query::all().eq("status", "done")).unwrap()),
+        listed_titles(&items.list(&Query::all().eq("status", "done")).unwrap()),
         ["Sign-in page"]
     );
-    assert_eq!(items.list(&Query::all()).unwrap().count(), 2);
+    assert_eq!(items.list(&Query::all()).unwrap().entries.len(), 2);
     assert_eq!(items.search("form").unwrap().count(), 1);
     // An iterator outlives what it was asked with
-    let listed = items.list(&Query::all()).unwrap();
     let found = items.search(&String::from("form")).unwrap();
     let ids = vec![page];
     let shown = items.show(&ids).unwrap();
     drop(ids);
+    assert_eq!((found.count(), shown.count()), (1, 1));
     let events = db.events().list(&EventQuery::new()).unwrap();
-    assert_eq!(
-        (listed.count(), found.count(), shown.count(), events.count()),
-        (2, 1, 1, 1)
-    );
+    assert_eq!(events.entries.len(), 1);
     let edges = items
         .links(page, Some("depends_on"), Direction::Incoming)
         .unwrap();
@@ -115,7 +119,8 @@ fn ids_and_a_count_are_of_what_the_list_lists_answered_from_the_index() {
         items
             .list(query)
             .unwrap()
-            .map(|item| item.unwrap().id())
+            .into_iter()
+            .map(|item| item.id())
             .collect()
     };
     let (none, one) = (
@@ -132,7 +137,7 @@ fn ids_and_a_count_are_of_what_the_list_lists_answered_from_the_index() {
     ];
     // Empty, then with items: one done, one deleted, three open
     for query in &queries {
-        assert_eq!(items.ids(query).unwrap(), Vec::<ItemId>::new());
+        assert_eq!(items.ids(query).unwrap().entries, []);
         assert_eq!(items.count(query).unwrap(), 0);
     }
     let created: Vec<ItemId> = ["a", "b", "c", "d", "e"]
@@ -149,10 +154,12 @@ fn ids_and_a_count_are_of_what_the_list_lists_answered_from_the_index() {
     items.delete(&[created[4]], None).unwrap();
     for query in &queries {
         let expected = listed(query);
-        assert_eq!(items.ids(query).unwrap(), expected, "{query:?}");
+        let ids = items.ids(query).unwrap();
+        assert_eq!(ids.entries, expected, "{query:?}");
+        assert_eq!(ids.next, items.list(query).unwrap().next, "{query:?}");
         assert_eq!(items.count(query).unwrap(), expected.len(), "{query:?}");
     }
-    assert_eq!(items.ids(&one).unwrap(), [created[0]]);
+    assert_eq!(items.ids(&one).unwrap().entries, [created[0]]);
     assert_eq!(items.count(&none).unwrap(), 0);
     assert_eq!(items.count(&Query::all()).unwrap(), 4);
     assert_eq!(items.count(&Query::all().with_deleted()).unwrap(), 5);
@@ -160,11 +167,11 @@ fn ids_and_a_count_are_of_what_the_list_lists_answered_from_the_index() {
     let other = repo.database(Some("tasks")).unwrap();
     other.items().create(&task(), &titled("f")).unwrap();
     assert_eq!(items.count(&Query::all()).unwrap(), 5);
-    assert_eq!(items.ids(&Query::all()).unwrap().len(), 5);
+    assert_eq!(items.ids(&Query::all()).unwrap().entries.len(), 5);
 }
 
 #[test]
-fn a_page_is_of_the_items_the_list_lists_now_in_the_past_and_at_an_older_version() {
+fn a_list_goes_on_from_a_position_now_in_the_past_and_at_an_older_version() {
     let repo = InMemoryRepository::new();
     let db = repo.create("tasks", Some(&schema())).unwrap();
     let first = db.schema().show(None).unwrap().version.unwrap();
@@ -181,7 +188,7 @@ fn a_page_is_of_the_items_the_list_lists_now_in_the_past_and_at_an_older_version
         .unwrap();
 
     let query = Query::kind("task").limit(2);
-    let page = db.items().page(&query).unwrap();
+    let page = db.items().list(&query).unwrap();
     let names: Vec<_> = page
         .entries
         .iter()
@@ -194,14 +201,14 @@ fn a_page_is_of_the_items_the_list_lists_now_in_the_past_and_at_an_older_version
     let rest = query.after(page.next.unwrap());
     db.items().create(&task(), &Change::new()).unwrap();
     let old = db.at_schema(&first).unwrap();
-    let page = old.items().page(&rest).unwrap();
+    let page = old.items().list(&rest).unwrap();
     assert_eq!(page.entries.len(), 2);
     assert_eq!(title(&page.entries[0]), Some("C".to_owned()));
-    let page = db.at(&synced).unwrap().items().page(&rest).unwrap();
+    let page = db.at(&synced).unwrap().items().list(&rest).unwrap();
     assert_eq!((page.entries.len(), page.next), (1, None));
 
     assert!(matches!(
-        db.items().page(&Query::all().limit(0)),
+        db.items().list(&Query::all().limit(0)),
         Err(Error::InvalidArgument(_))
     ));
 }
@@ -234,7 +241,8 @@ fn every_read_gives_an_item_its_derived_fields_from_the_index() {
         items
             .list(&Query::all())
             .unwrap()
-            .map(loud)
+            .into_iter()
+            .map(|item| loud(Ok(item)))
             .collect::<Vec<_>>(),
         [want.clone(), None]
     );
@@ -329,7 +337,8 @@ fn events_are_listed_and_counted_in_buckets_whole_or_by_group() {
         db.items().create(&task(), &change).unwrap();
     }
     let events = db.events();
-    assert_eq!(events.list(&EventQuery::new()).unwrap().count(), 3);
+    let all = events.list(&EventQuery::new()).unwrap();
+    assert_eq!((all.entries.len(), all.next), (3, None));
 
     let second = Width::try_from(std::time::Duration::from_secs(1)).unwrap();
     assert_eq!(second.as_millis().get(), 1000);
@@ -344,11 +353,11 @@ fn events_are_listed_and_counted_in_buckets_whole_or_by_group() {
     assert_eq!(by_group.len(), 1);
     assert_eq!((by_group[0].group.as_str(), by_group[0].count), ("s1", 2));
 
-    // A page of them; a count is of the whole list, never of a part
+    // Some, then the rest; a count is of the whole list, never of a part
     let few = EventQuery::new().limit(2);
-    let page = events.page(&few).unwrap();
+    let page = events.list(&few).unwrap();
     let rest = EventQuery::new().after(page.next.unwrap());
-    let last = events.page(&rest).unwrap();
+    let last = events.list(&rest).unwrap();
     assert_eq!((page.entries.len(), last.entries.len()), (2, 1));
     assert_eq!(last.next, None);
     for part in [few, rest] {
@@ -397,12 +406,12 @@ fn an_import_writes_every_line_in_one_transaction_or_none() {
         ids[0]
     );
     assert_eq!(
-        titles(items.list(&Query::all().eq("status", "done")).unwrap()),
+        listed_titles(&items.list(&Query::all().eq("status", "done")).unwrap()),
         ["Sign-in page"]
     );
 
     // A line that isn't a change, or one the schema refuses: nothing is written
-    let before = items.list(&Query::all()).unwrap().count();
+    let before = items.list(&Query::all()).unwrap().entries.len();
     let malformed = "{\"create\": \"task\"}\n\n{\"create\": \"task\", \"update\": \"x\"}\n";
     assert!(matches!(
         items.import(&mut malformed.as_bytes()),
@@ -410,7 +419,7 @@ fn an_import_writes_every_line_in_one_transaction_or_none() {
     ));
     let refused = "{\"create\": \"task\"}\n{\"create\": \"bug\"}\n";
     assert!(items.import(&mut refused.as_bytes()).is_err());
-    assert_eq!(items.list(&Query::all()).unwrap().count(), before);
+    assert_eq!(items.list(&Query::all()).unwrap().entries.len(), before);
     // What can't be read
     assert!(matches!(items.import(&mut Unreadable), Err(Error::Io(_))));
     // Nothing to write
@@ -475,14 +484,18 @@ fn the_past_is_read_as_a_sync_left_it_and_never_written() {
     db.sync(&SyncOptions::new()).unwrap();
 
     let past = db.at(&first).unwrap();
-    assert_eq!(titles(past.items().list(&Query::all()).unwrap()), ["Page"]);
+    assert_eq!(
+        listed_titles(&past.items().list(&Query::all()).unwrap()),
+        ["Page"]
+    );
     assert_eq!(titles(past.items().search("page").unwrap()), ["Page"]);
     assert_eq!(past.items().history(page).unwrap().revisions.len(), 1);
     assert_eq!(
         past.schema().show(None).unwrap().version,
         db.schema().show(None).unwrap().version
     );
-    assert_eq!(past.events().list(&EventQuery::new()).unwrap().count(), 1);
+    let events = past.events().list(&EventQuery::new()).unwrap();
+    assert_eq!(events.entries.len(), 1);
     // Read-only: a write, a sync, a settings change
     assert!(matches!(
         past.items().create(&task(), &titled("New")),
@@ -499,7 +512,7 @@ fn the_past_is_read_as_a_sync_left_it_and_never_written() {
     assert_eq!(past.show().unwrap().sync, SyncMode::Manual);
     drop(past);
     // The database itself is as it is
-    assert_eq!(db.items().list(&Query::all()).unwrap().count(), 2);
+    assert_eq!(db.items().count(&Query::all()).unwrap(), 2);
 
     // What names no sync, or an item's revision
     for rev in ["0123abcd", "zz"] {
@@ -533,12 +546,12 @@ fn a_revert_sets_every_item_or_some_back_to_a_sync_or_an_items_commit() {
     // Every item: the one created since gets the tombstone
     let report = db.revert(&first).unwrap();
     assert_eq!((report.changed, report.deleted), (vec![page], vec![form]));
-    assert_eq!(titles(items.list(&Query::all()).unwrap()), ["Page"]);
+    assert_eq!(listed_titles(&items.list(&Query::all()).unwrap()), ["Page"]);
     // Some items
     let report = items.revert(&[page], &second).unwrap();
     assert_eq!((report.changed, report.deleted), (vec![page], vec![]));
     assert_eq!(titles(items.show(&[page]).unwrap()), ["Page, again"]);
-    assert_eq!(items.list(&Query::all()).unwrap().count(), 1);
+    assert_eq!(items.list(&Query::all()).unwrap().entries.len(), 1);
     // One item, to its own commit
     let created = items.history(page).unwrap().revisions[0].id;
     let report = items

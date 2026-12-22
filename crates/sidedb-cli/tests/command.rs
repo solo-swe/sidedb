@@ -185,7 +185,8 @@ fn titles_in(db: &LoroSqliteDatabase) -> Vec<String> {
         .items()
         .list(&Query::kind("task"))
         .unwrap()
-        .filter_map(|item| match item.unwrap().field("title") {
+        .into_iter()
+        .filter_map(|item| match item.field("title") {
             Some(Value::Scalar(Scalar::String(title))) => Some(title.clone()),
             _ => None,
         })
@@ -680,32 +681,26 @@ fn derived_fields_and_events_the_command_adds_are_derived_by_every_clone() {
         "1970-01-05 00:00:00 UTC\t1\n"
     );
 
-    // A page of them, the newest first, and the one after it
-    let page = |flags: &[&str]| {
-        let page = ["event", "page", "--db", NAME, "--newest-first"];
-        ok(&b, &[&page[..], &["--limit", "1"], flags].concat())
+    // One of them, the newest first, and the one after it
+    let list = |flags: &[&str]| {
+        let list = ["event", "list", "--db", NAME, "--newest-first"];
+        ok(&b, &[&list[..], &["--limit", "1"], flags].concat())
     };
-    let first = page(&[]);
+    let first = list(&[]);
     let (event, next) = first.trim_end().split_once("\nnext\t").unwrap();
     assert_eq!(
         event,
         format!("{}\t1970-01-06 00:00:00 UTC\tnamed\t-\t-\tthree", ids[1])
     );
     assert_eq!(
-        page(&["--after", next]),
+        list(&["--after", next]),
         format!("{}\t1970-01-04 00:00:00 UTC\tnamed\t-\t-\tone\n", ids[0])
     );
-    let json = json_lines(&page(&["--json"]));
-    assert_eq!(json.len(), 1);
-    assert_eq!(json[0]["entries"][0]["item"], ids[1].to_string());
-    assert_eq!(json[0]["entries"][0]["event"]["subject"], "three");
-    assert_eq!(json[0]["next"], next);
-    let listed = json_lines(&ok(
-        &b,
-        &["event", "list", "--db", NAME, "--limit", "1", "--json"],
-    ));
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0]["item"], ids[0].to_string());
+    let json = json_lines(&list(&["--json"]));
+    assert_eq!(json.len(), 2);
+    assert_eq!(json[0]["item"], ids[1].to_string());
+    assert_eq!(json[0]["event"]["subject"], "three");
+    assert_eq!(json[1], serde_json::json!({ "next": next }));
 }
 
 #[test]
@@ -1006,23 +1001,24 @@ fn item_ids_and_item_count_are_of_what_item_list_lists_a_line_each_or_json() {
 }
 
 #[test]
-fn item_page_prints_a_page_and_where_the_next_starts() {
-    let scratch = Scratch::new("page");
+fn a_limited_item_list_prints_where_the_rest_starts() {
+    let scratch = Scratch::new("limited");
     let solo = items_repository(&scratch);
-    assert_eq!(ok(&solo, &["item", "page"]), "");
-    assert_eq!(
-        ok(&solo, &["item", "page", "--json"]),
-        "{\"entries\":[],\"next\":null}\n"
-    );
+    for json in [&[][..], &["--json"]] {
+        let list = [&["item", "list", "--limit", "2"], json].concat();
+        assert_eq!(ok(&solo, &list), "");
+    }
+    let refused = fails(&solo, &["item", "list", "--limit", "0"]);
+    assert!(refused.contains("limit is at least 1"), "{refused}");
     let ids: Vec<String> = (0..3).map(|_| create(&solo, &[])).collect();
 
-    let first = ok(&solo, &["item", "page", "--limit", "2"]);
+    let first = ok(&solo, &["item", "list", "--limit", "2"]);
     let lines: Vec<&str> = first.lines().collect();
     assert_eq!(lines.len(), 3, "{first}");
     assert!(lines[0].starts_with(&ids[0]) && lines[1].starts_with(&ids[1]));
     let next = lines[2].strip_prefix("next\t").unwrap();
 
-    let last = ok(&solo, &["item", "page", "--limit", "2", "--after", next]);
+    let last = ok(&solo, &["item", "list", "--limit", "2", "--after", next]);
     assert!(last.starts_with(&ids[2]), "{last}");
     assert_eq!(last.lines().count(), 1, "{last}");
     assert_eq!(
@@ -1031,10 +1027,15 @@ fn item_page_prints_a_page_and_where_the_next_starts() {
     );
     assert_eq!(ok(&solo, &["item", "count", "--after", next]), "1\n");
 
-    let json = json_lines(&ok(&solo, &["item", "page", "--limit", "2", "--json"]));
-    assert_eq!(json.len(), 1);
-    assert_eq!(json[0]["entries"][1]["id"], ids[1].as_str());
-    assert_eq!(json[0]["next"], next);
+    // As JSON, a line each, the position's the last; the IDs' list goes on the same way
+    let json = json_lines(&ok(&solo, &["item", "list", "--limit", "2", "--json"]));
+    assert_eq!(json.len(), 3);
+    assert_eq!(json[1]["id"], ids[1].as_str());
+    assert_eq!(json[2], serde_json::json!({ "next": next }));
+    assert_eq!(
+        ok(&solo, &["item", "ids", "--limit", "2"]),
+        format!("{}\n{}\nnext\t{next}\n", ids[0], ids[1])
+    );
 }
 
 #[test]
@@ -1107,23 +1108,23 @@ fn item_commands_write_link_query_and_delete_through_their_methods() {
         )),
         [form.parse::<ItemId>().unwrap()]
     );
-    assert_eq!(
-        ids(&ok(
-            &solo,
-            &[
-                "item",
-                "list",
-                "--json",
-                "--is-in",
-                "status=open,done",
-                "--order",
-                "created:desc",
-                "--limit",
-                "1"
-            ]
-        )),
-        [form.parse::<ItemId>().unwrap()]
-    );
+    let latest = json_lines(&ok(
+        &solo,
+        &[
+            "item",
+            "list",
+            "--json",
+            "--is-in",
+            "status=open,done",
+            "--order",
+            "created:desc",
+            "--limit",
+            "1",
+        ],
+    ));
+    assert_eq!(latest.len(), 2);
+    assert_eq!(latest[0]["id"], form.as_str());
+    assert!(latest[1]["next"].is_string(), "{}", latest[1]);
     assert_eq!(
         titles(&ok(&solo, &["item", "search", "--json", "page"])),
         ["Sign-in page"]

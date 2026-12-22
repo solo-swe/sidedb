@@ -16,7 +16,8 @@ use sidedb::{Database, GitRepository, Items, Repository, RepositoryOptions, Sync
 
 /// The tasks the database holds.
 fn count(db: &sidedb::LoroSqliteDatabase) -> usize {
-    db.items().list(&Query::kind("task")).unwrap().count()
+    let page = db.items().list(&Query::kind("task")).unwrap();
+    page.entries.len()
 }
 
 #[test]
@@ -775,7 +776,8 @@ fn files_in_the_ref_that_arent_items_are_left_alone() {
         b.items()
             .list(&Query::all())
             .unwrap()
-            .map(|item| item.unwrap().id())
+            .into_iter()
+            .map(|item| item.id())
             .collect::<Vec<ItemId>>(),
         [id]
     );

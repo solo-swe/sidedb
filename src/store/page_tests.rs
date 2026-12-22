@@ -19,14 +19,14 @@ const ORDERS: [Order; 5] = [
 /// Every page of `query`, `size` items each, from its start.
 fn pages(store: &Store, query: &Query, size: u32) -> Vec<Vec<ItemId>> {
     let query = query.clone().limit(size);
-    let mut page = store.page(&query).unwrap();
+    let mut page = store.list(&query).unwrap();
     let mut pages = Vec::new();
     loop {
         pages.push(page.entries);
         let Some(next) = page.next else {
             return pages;
         };
-        page = store.page(&query.clone().after(next)).unwrap();
+        page = store.list(&query.clone().after(next)).unwrap();
     }
 }
 
@@ -122,7 +122,7 @@ fn a_list_its_ids_and_its_count_go_on_from_a_position() {
         for read in 1..listed.len() {
             let limit = u32::try_from(read).unwrap();
             let next = store
-                .page(&query.clone().limit(limit))
+                .list(&query.clone().limit(limit))
                 .unwrap()
                 .next
                 .unwrap();
@@ -130,9 +130,10 @@ fn a_list_its_ids_and_its_count_go_on_from_a_position() {
             assert_eq!(store.query(&rest).unwrap(), listed[read..], "{order:?}");
             assert_eq!(store.count(&rest).unwrap(), listed.len() - read);
             // Without a limit the page is the rest of the list
-            let page = store.page(&rest).unwrap();
+            let page = store.list(&rest).unwrap();
             assert_eq!((&page.entries[..], page.next), (&listed[read..], None));
-            for limit in [0, 1, 4, 99] {
+            assert_eq!(store.count(&rest.clone().limit(0)).unwrap(), 0);
+            for limit in [1, 4, 99] {
                 let few = rest.clone().limit(limit);
                 let want = &listed[read..listed.len().min(read + limit as usize)];
                 assert_eq!(store.query(&few).unwrap(), want);
@@ -151,7 +152,7 @@ fn half_read(order: Order) -> (Store, Vec<ItemId>, Query) {
     }
     let query = Query::kind("task").order(order).limit(2);
     let listed = store.query(&query.clone().limit(4)).unwrap();
-    let page = store.page(&query).unwrap();
+    let page = store.list(&query).unwrap();
     assert_eq!(page.entries, listed[..2]);
     (store, listed, query.after(page.next.unwrap()))
 }
@@ -213,7 +214,7 @@ fn an_item_deleted_between_two_pages_is_left_out_and_its_position_still_marks_it
         for n in [1, 2] {
             store.put(Change::update(listed[n]).delete()).unwrap();
         }
-        let page = store.page(&rest).unwrap();
+        let page = store.list(&rest).unwrap();
         assert_eq!((page.entries, page.next), (vec![listed[3]], None));
     }
 }
@@ -223,7 +224,7 @@ fn a_position_goes_on_with_other_filters_and_not_in_another_order() {
     for order in ORDERS {
         let (store, listed, _) = half_read(order);
         let query = Query::kind("task").order(order).limit(2);
-        let next = store.page(&query).unwrap().next.unwrap();
+        let next = store.list(&query).unwrap().next.unwrap();
         let others = Query::all().order(order).created_by("Ada");
         assert_eq!(
             store.query(&others.after(next.clone())).unwrap(),
@@ -233,7 +234,7 @@ fn a_position_goes_on_with_other_filters_and_not_in_another_order() {
             let query = Query::kind("task").order(other).after(next.clone());
             let refused = [
                 store.query(&query).map(drop),
-                store.page(&query).map(drop),
+                store.list(&query).map(drop),
                 store.count(&query).map(drop),
                 // What nothing can match too
                 store.query(&query.clone().is_in("done", [])).map(drop),
@@ -252,16 +253,16 @@ fn a_position_goes_on_with_other_filters_and_not_in_another_order() {
 fn a_page_of_no_items_is_refused_and_one_nothing_matches_is_the_last() {
     let store = store_of_many();
     assert!(matches!(
-        store.page(&Query::all().limit(0)),
-        Err(Error::InvalidArgument(why)) if why.contains("a limit of 0")
+        store.list(&Query::all().limit(0)),
+        Err(Error::InvalidArgument(why)) if why.contains("limit is at least 1")
     ));
     for order in ORDERS {
         let nothing = Query::kind("task").is_in("done", []).order(order).limit(5);
-        let page = store.page(&nothing).unwrap();
+        let page = store.list(&nothing).unwrap();
         assert_eq!((page.entries, page.next), (vec![], None));
         assert_eq!(store.count(&nothing).unwrap(), 0);
     }
-    let whole = store.page(&Query::all().limit(u32::MAX)).unwrap();
+    let whole = store.list(&Query::all().limit(u32::MAX)).unwrap();
     assert_eq!(whole.entries, store.query(&Query::all()).unwrap());
     assert_eq!(whole.next, None);
 }

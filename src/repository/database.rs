@@ -316,7 +316,7 @@ impl LoroSqliteDatabase {
         let store = self.store.borrow();
         let cursor = store.cursor()?;
         let mut items = Vec::new();
-        for id in store.query(&Query::all())? {
+        for id in store.list(&Query::all())? {
             items.extend(read_item(&store, id)?);
         }
         Ok((cursor, items))
@@ -488,17 +488,9 @@ impl Database for LoroSqliteDatabase {
 struct DatabaseItems<'a>(&'a LoroSqliteDatabase);
 
 impl<'a> Items for DatabaseItems<'a> {
-    fn list(&self, query: &Query) -> Result<impl Iterator<Item = Result<Item>> + use<'a>> {
-        let ids = self.0.store()?.query(query)?;
-        let db = self.0;
+    fn list(&self, query: &Query) -> Result<Page<Item>> {
+        let Page { entries, next } = self.0.store()?.list(query)?;
         // An ID the index gives has its document: a missing one was set aside since
-        Ok(ids
-            .into_iter()
-            .filter_map(move |id| db.item_now(id).transpose()))
-    }
-
-    fn page(&self, query: &Query) -> Result<Page<Item>> {
-        let Page { entries, next } = self.0.store()?.page(query)?;
         let entries = entries
             .into_iter()
             .filter_map(|id| self.0.item_now(id).transpose())
@@ -506,8 +498,8 @@ impl<'a> Items for DatabaseItems<'a> {
         Ok(Page { entries, next })
     }
 
-    fn ids(&self, query: &Query) -> Result<Vec<ItemId>> {
-        self.0.store()?.query(query)
+    fn ids(&self, query: &Query) -> Result<Page<ItemId>> {
+        self.0.store()?.list(query)
     }
 
     fn count(&self, query: &Query) -> Result<usize> {
@@ -632,16 +624,9 @@ impl Schema for DatabaseSchema<'_> {
 /// [`Database::events`].
 struct DatabaseEvents<'a>(&'a LoroSqliteDatabase);
 
-impl<'a> Events for DatabaseEvents<'a> {
-    fn list(
-        &self,
-        query: &EventQuery,
-    ) -> Result<impl Iterator<Item = Result<(ItemId, Event)>> + use<'a>> {
-        Ok(self.0.store()?.events(query)?.into_iter().map(Ok))
-    }
-
-    fn page(&self, query: &EventQuery) -> Result<Page<(ItemId, Event)>> {
-        self.0.store()?.events_page(query)
+impl Events for DatabaseEvents<'_> {
+    fn list(&self, query: &EventQuery) -> Result<Page<(ItemId, Event)>> {
+        self.0.store()?.list_events(query)
     }
 
     fn count(&self, query: &EventQuery, width: Width) -> Result<Vec<EventCount>> {

@@ -6,13 +6,24 @@ use std::str::FromStr;
 
 use crate::{Error, ItemId, Order, Result};
 
-/// Part of a list, and where the rest of it starts.
+/// What a list returns: as many entries as the query's limit, all of them without one, and where the rest starts.
+///
+/// Iterated, it gives its entries.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct Page<T> {
     pub entries: Vec<T>,
-    /// Where the next page starts; `None` when nothing follows.
+    /// Where the list goes on after them, for the query's `after`; `None` when nothing follows.
     pub next: Option<Position>,
+}
+
+impl<T> IntoIterator for Page<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
 }
 
 /// A place in an ordered list: where a page ended, for the next one to start after. It's good in any copy of the

@@ -80,27 +80,21 @@ impl Printer<'_> {
         Ok(())
     }
 
-    /// A page: its entries' lines, then `next` and the position after a tab when there's more; or one JSON object.
+    /// A page: a line for each entry and, when the list goes on, a last one with where: `next`, a tab and the position,
+    /// or `{"next": "…"}`.
     fn page<T: Display + Serialize>(
         &mut self,
-        entries: &[T],
+        entries: impl IntoIterator<Item = T>,
         next: Option<&Position>,
     ) -> anyhow::Result<()> {
-        #[derive(Serialize)]
-        struct PageObject<'a, T> {
-            entries: &'a [T],
-            next: Option<&'a Position>,
+        self.lines(entries.into_iter().map(Ok))?;
+        match next {
+            Some(next) => self.either(
+                format_args!("next\t{next}"),
+                &serde_json::json!({ "next": next }),
+            ),
+            None => Ok(()),
         }
-        if self.json {
-            return self.json(&PageObject { entries, next });
-        }
-        for entry in entries {
-            self.line(entry)?;
-        }
-        if let Some(next) = next {
-            writeln!(self.out, "next\t{next}").context("writing to stdout")?;
-        }
-        Ok(())
     }
 
     /// Text for a person, or the JSON value for a program.
@@ -240,18 +234,14 @@ fn item(
         ItemCommand::List(args) => {
             let query = Query::try_from(args)?;
             let db = DatabaseView::try_from(&args.read)?.open(repo)?;
-            print.lines(db.items().list(&query)?)?;
-        }
-        ItemCommand::Page(args) => {
-            let query = Query::try_from(args)?;
-            let db = DatabaseView::try_from(&args.list.read)?.open(repo)?;
-            let page = db.items().page(&query)?;
-            print.page(&page.entries, page.next.as_ref())?;
+            let page = db.items().list(&query)?;
+            print.page(page.entries, page.next.as_ref())?;
         }
         ItemCommand::Ids(args) => {
             let query = Query::try_from(args)?;
             let db = DatabaseView::try_from(&args.read)?.open(repo)?;
-            print.lines(db.items().ids(&query)?.into_iter().map(Ok))?;
+            let page = db.items().ids(&query)?;
+            print.page(page.entries, page.next.as_ref())?;
         }
         ItemCommand::Count(args) => {
             let query = Query::try_from(args)?;
@@ -372,18 +362,9 @@ fn event(
         EventCommand::List(args) => {
             let query = EventQuery::try_from(args)?;
             let db = DatabaseView::try_from(&args.read)?.open(repo)?;
-            print.lines(
-                db.events()
-                    .list(&query)?
-                    .map(|entry| entry.map(ItemEvent::from)),
-            )?;
-        }
-        EventCommand::Page(args) => {
-            let query = EventQuery::try_from(args)?;
-            let db = DatabaseView::try_from(&args.list.read)?.open(repo)?;
-            let page = db.events().page(&query)?;
-            let entries: Vec<ItemEvent> = page.entries.into_iter().map(ItemEvent::from).collect();
-            print.page(&entries, page.next.as_ref())?;
+            let page = db.events().list(&query)?;
+            let entries = page.entries.into_iter().map(ItemEvent::from);
+            print.page(entries, page.next.as_ref())?;
         }
         EventCommand::Count(args) => {
             let (query, width) = <(EventQuery, sidedb::Width)>::try_from(args)?;

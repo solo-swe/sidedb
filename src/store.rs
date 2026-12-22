@@ -641,22 +641,19 @@ impl Store {
         }
     }
 
-    /// The events the query matches, by time, then item, then the order the kind's rules give them in; or all of that
-    /// reversed.
-    ///
-    /// # Errors
-    /// [`Error::InvalidArgument`] for a position made in another order or kind of list; [`Error::Sqlite`] when the
-    /// store can't be read.
-    pub fn events(&self, query: &crate::EventQuery) -> Result<Vec<(ItemId, crate::Event)>> {
-        let rows = index::events(&self.read()?, query, query.limit.map(u64::from))?;
-        Ok(rows.into_iter().map(|row| (row.item, row.event)).collect())
+    /// [`Store::list_events`]'s entries.
+    #[cfg(test)]
+    pub(crate) fn events(&self, query: &crate::EventQuery) -> Result<Vec<(ItemId, crate::Event)>> {
+        Ok(self.list_events(query)?.entries)
     }
 
-    /// The events the query matches, up to its limit, and where the next ones start (ADR-009).
+    /// The events the query matches, by time, then item, then the order the kind's rules give them in, or all of that
+    /// reversed: up to its limit, and where the next ones start (ADR-009).
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] for a limit of 0; as [`Store::events`] otherwise.
-    pub(crate) fn events_page(
+    /// [`Error::InvalidArgument`] for a limit of 0, or a position made in another order or kind of list;
+    /// [`Error::Sqlite`] when the store can't be read.
+    pub(crate) fn list_events(
         &self,
         query: &crate::EventQuery,
     ) -> Result<Page<(ItemId, crate::Event)>> {
@@ -702,22 +699,19 @@ impl Store {
         index::event_counts_by_group(&self.conn, query, width)
     }
 
-    /// The items the query matches, in its order.
-    ///
-    /// # Errors
-    /// [`Error::InvalidArgument`] for a position made in another order; [`Error::Sqlite`] when the store can't be
-    /// read.
-    pub fn query(&self, query: &Query) -> Result<Vec<ItemId>> {
-        let items = index::query(&self.read()?, query, query.limit.map(u64::from))?;
-        Ok(items.into_iter().map(|(id, _)| id).collect())
+    /// [`Store::list`]'s entries.
+    #[cfg(test)]
+    pub(crate) fn query(&self, query: &Query) -> Result<Vec<ItemId>> {
+        Ok(self.list(query)?.entries)
     }
 
-    /// The items the query matches, up to its limit, and where the next ones start (ADR-009). That comes from the
-    /// index's rows, which look one item past the limit: an item changed since can't move it.
+    /// The items the query matches, in its order, up to its limit, and where the next ones start (ADR-009). That comes
+    /// from the index's rows, which look one item past the limit: an item changed since can't move it.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] for a limit of 0, which could never move on; as [`Store::query`] otherwise.
-    pub(crate) fn page(&self, query: &Query) -> Result<Page<ItemId>> {
+    /// [`Error::InvalidArgument`] for a limit of 0, or a position made in another order or kind of list;
+    /// [`Error::Sqlite`] when the store can't be read.
+    pub(crate) fn list(&self, query: &Query) -> Result<Page<ItemId>> {
         let tx = self.read()?;
         let (items, more) = page_of(query.limit, |limit| index::query(&tx, query, limit))?;
         let next = items
@@ -730,7 +724,7 @@ impl Store {
         })
     }
 
-    /// How many items the query matches: [`Store::query`]'s, counted by the index.
+    /// How many items the query matches: [`Store::list`]'s, counted by the index.
     pub(crate) fn count(&self, query: &Query) -> Result<usize> {
         index::count(&self.read()?, query)
     }
@@ -799,7 +793,7 @@ fn page_of<R>(
 ) -> Result<(Vec<R>, bool)> {
     if limit == Some(0) {
         return Err(Error::InvalidArgument(
-            "a page holds at least one entry: a limit of 0 could never move on".into(),
+            "a list's limit is at least 1: with 0 it could never move on".into(),
         ));
     }
     let limit = limit.map(u64::from);

@@ -169,7 +169,7 @@ let sprints = db.events().count(&EventQuery::new().kind("completed").by_group(),
 - `Item::derived_field(name)` and `Item::derived_fields()` give the item's derived fields, as the index holds them: a
   boolean as `0` or `1`. A field the expression gave no value for isn't there.
 - A `Query` filters on a derived field as on an indexed one.
-- `Events::list` gives `(item, Event)` pairs; an `EventQuery` narrows them by kind, item, actor, group and time.
+- `Events::list` gives a `Page` of `(item, Event)` pairs; an `EventQuery` narrows them by kind, item, actor, group and time.
 - `Events::count` counts them in fixed-width time buckets, each an `EventCount`; with `EventQuery::by_group` it counts
   every group's at once, by group, then time, and leaves out events with no group. A group is indexed, so a sprint's
   counts are one query, whatever the project's size.

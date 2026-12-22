@@ -5247,7 +5247,7 @@
       "description": "Read events a page at a time, as [ADR-009](docs/adr/ADR-009-pagination.md) decides (decisions 5, 7 and 10).\n\n## Change\n- `Events::page(&EventQuery)`, `EventQuery::limit` and `EventQuery::after`; `Events::list` honors both, and `Events::count` refuses them (`Error::InvalidArgument`).\n- An event's position is its time, its item, and how many of that item's events at that time were read.\n- The command: `event page`, and `--limit` and `--after` on `event list`. The design, README and changelog.\n\n## Tests\nThe ADR's list, for events: every page size, several events of one item at one time split across pages, an item derived again between pages, the refusals, the query plans, the command.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [
         "01a29f5c-af66-74d1-8bf2-19de41661050"
       ],
@@ -5260,7 +5260,7 @@
         "crates/sidedb-cli/src/main.rs"
       ],
       "created_at": "2026-12-22T22:55:58Z",
-      "updated_at": "2026-12-22T23:27:37Z",
+      "updated_at": "2026-12-22T23:34:24Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5277,6 +5277,12 @@
           "kind": "note",
           "text": "Update the example too (asked in CR-57): the log command in examples/tasks reads the completed events a page at a time, with its test and README.",
           "by": "claude:b9df1f9d"
+        },
+        {
+          "at": "2026-12-22T23:34:24Z",
+          "kind": "review",
+          "text": "CR-58: Pages of events, oldest or newest first",
+          "by": "claude:b9df1f9d"
         }
       ],
       "started_at": "2026-12-22T23:27:37Z",
@@ -5284,7 +5290,16 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "bac6f0fea89beaed590e7c04546fcd6666fb7a84",
+      "code_reviews": [
+        {
+          "id": "01a2a01b-2aa5-73de-b3cd-3aee97f066d8",
+          "ref": "CR-58"
+        }
+      ],
+      "review_requested_at": "2026-12-22T23:34:24Z",
+      "review_state": "waiting"
     },
     {
       "id": "01a29ff7-fab9-7626-b2f5-d73be1ff7537",

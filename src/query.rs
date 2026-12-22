@@ -171,7 +171,7 @@ impl Query {
         self
     }
 
-    /// At most `limit` items: the size of a page ([`Items::page`](crate::Items::page)).
+    /// At most `limit` items; the [`Page`](crate::Page) they come in says where the rest starts. A list refuses 0.
     #[must_use]
     pub fn limit(mut self, limit: u32) -> Self {
         self.limit = Some(limit);

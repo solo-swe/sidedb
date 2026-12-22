@@ -88,7 +88,7 @@ fn scalar(text: &str) -> Value {
 }
 
 fn count(db: &LoroSqliteDatabase, query: &Query) -> usize {
-    db.items().list(query).unwrap().count()
+    db.items().list(query).unwrap().entries.len()
 }
 
 #[test]
@@ -209,7 +209,8 @@ fn two_processes_at_two_versions_share_one_file() {
         .items()
         .list(&Query::kind("task").eq("assignee", "cy"))
         .unwrap()
-        .map(|item| item.unwrap().id())
+        .into_iter()
+        .map(|item| item.id())
         .collect();
     assert_eq!(found, [id]);
     drop(db);

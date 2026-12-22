@@ -335,8 +335,8 @@ fn a_bare_item_shows_who_wrote_it_and_that_it_is_deleted() {
     let items = db.items();
     let id = items.create(&Kind::new("task"), &Change::new()).unwrap();
     items.delete(&[id], None).unwrap();
-    let mut shown = items.list(&crate::Query::all().with_deleted()).unwrap();
-    let item = shown.next().unwrap().unwrap();
+    let shown = items.list(&crate::Query::all().with_deleted()).unwrap();
+    let item = &shown.entries[0];
     assert_eq!(item.to_string(), format!("{id}\ttask (deleted)\t"));
     let full = format!("{item:#}");
     assert!(

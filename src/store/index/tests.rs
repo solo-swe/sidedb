@@ -289,7 +289,6 @@ fn a_limit_keeps_the_first_items() {
         store.query(&Query::kind("task").limit(2)).unwrap(),
         ids[..2]
     );
-    assert_eq!(store.query(&Query::kind("task").limit(0)).unwrap(), []);
     assert_eq!(store.query(&Query::kind("task").limit(9)).unwrap(), ids);
 }
 
@@ -319,7 +318,6 @@ fn a_count_is_of_what_the_query_lists_in_each_form() {
         Query::kind("task").with_deleted(),
         Query::kind("task").eq("status", "todo").with_deleted(),
         Query::kind("task").limit(2),
-        Query::kind("task").limit(0),
         Query::kind("task").limit(9),
         Query::kind("task")
             .order(crate::Order::LastUpdateNewestFirst)
