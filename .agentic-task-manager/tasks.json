@@ -5,7 +5,7 @@
     "description": "A local-first item store synced with Loro CRDTs over git refs",
     "key": "SDB",
     "format": 2,
-    "next_number": 65,
+    "next_number": 66,
     "id": "820732ab",
     "repository": "https://github.com/solo-swe/sidedb",
     "sprints": [
@@ -5009,7 +5009,7 @@
         "docs/adr/ADR-009-pagination.md"
       ],
       "created_at": "2026-12-22T20:06:21Z",
-      "updated_at": "2026-12-22T21:57:51Z",
+      "updated_at": "2026-12-22T21:59:53Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "review": "blocker",
@@ -5027,7 +5027,7 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "commit": "8c9b261c9e589a3ced949dc85cb12f5d483d47af",
+      "commit": "0eec4b841f0e7d93ea117226045c7a0a8bd69b65",
       "code_reviews": [
         {
           "id": "01a29fad-95a6-762b-9f6d-9bec3ecf1b9b",
@@ -5083,6 +5083,46 @@
         }
       ],
       "sprint": "anywhere"
+    },
+    {
+      "id": "01a29fd8-9db8-74d7-ac00-20e6874d7992",
+      "name": "An item's history costs in proportion to its length",
+      "type": "bugfix",
+      "priority": "P1",
+      "labels": [
+        "perf"
+      ],
+      "description": "`Items::history` slows down much faster than the history grows. Found while designing pagination (SDB-63). Measured in memory, one item with one field, the median of 5 runs:\n\n| Revisions | 100 | 1,000 | 3,000 |\n|---|---|---|---|\n| `history` | 2.6 ms | 171 ms | 1,672 ms |\n| The item alone | 0.1 ms | 0.8 ms | 2.8 ms |\n\n## Cause to confirm\n`Store::history` (`src/store.rs`) calls `changed_in` (`src/history.rs`) for each revision, and each call compares two states of the document with `LoroDoc::diff`, whose cost grows with the history.\n\n## Change\nFind what each revision changed at a cost that doesn't grow with the revisions before it, so that a whole history costs in proportion to its length. What `history` returns stays the same: the same fields, `links` and `deleted`, and `None` where a trim dropped the state before.\n\n## Tests\n- `changed` for every kind of operation (scalar, text, list, counter, link, tombstone), for several in one revision, for merged replicas, and after a trim: the same as before the change.\n- No test asserts on time. A history benchmark in `benches/index.rs` gives the numbers.\n- `cargo make check` passes.\n",
+      "requirements": [],
+      "use_cases": [],
+      "status": "in_progress",
+      "dependencies": [],
+      "files": [
+        "src/history.rs",
+        "src/store.rs",
+        "benches/index.rs"
+      ],
+      "created_at": "2026-12-22T22:21:43Z",
+      "updated_at": "2026-12-22T22:21:52Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-22T22:21:43Z"
+        }
+      ],
+      "sprint": "anywhere",
+      "related": [
+        "01a29f5c-af66-74d1-8bf2-19dd040474fe"
+      ],
+      "number": 65,
+      "started_at": "2026-12-22T22:21:52Z",
+      "started_by": "claude:b9df1f9d",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     }
   ]
 }

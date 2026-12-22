@@ -3,6 +3,15 @@
 What each release of sidedb and sidedb-cli changed. Before 1.0, a release may break the API and the data an earlier one
 wrote (the design's §4.3); each break is named here under **Breaking**.
 
+## Unreleased
+
+### Fixed
+- **An item's history costs in proportion to its length.** `Items::history`, and `sidedb item history`, compared the
+  item's states before and after each revision, which replays its document for each one: a history of 1,000 revisions
+  took 171 ms and one of 3,000 took 1.7 s (Linux, in memory). They now take 1.1 ms and 3.3 ms, as what a revision
+  changed is read from its own operations. `ItemRevision::changed` is the same, except that a field a revision wrote and
+  set back to what it was is now among them.
+
 ## 0.3.0 (2026-12-18)
 
 ### Breaking

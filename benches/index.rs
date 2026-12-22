@@ -354,5 +354,35 @@ fn calls(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, queries, writes, events, calls);
+/// An item's history of 100 to 3,000 revisions: its cost grows with its length, no faster (SDB-65)
+fn histories(c: &mut Criterion) {
+    for revisions in [100, 1_000, 3_000] {
+        let db = database(
+            &SchemaChange::first()
+                .kind("task", KindSchema::new().field("title", FieldType::Scalar)),
+        );
+        let items = db.items();
+        let id = items
+            .create(&Kind::new("task"), &Change::new().set("title", "0"))
+            .unwrap();
+        // Each with its own message, so no two are one revision
+        import(
+            &db,
+            (1..revisions).map(|n| {
+                json!({"update": id.to_string(), "message": format!("write {n}"), "ops": [
+                    {"op": "set", "field": "title", "value": format!("title {n}")},
+                ]})
+            }),
+        );
+        assert_eq!(items.history(id).unwrap().revisions.len(), revisions);
+        c.bench_function(
+            &format!("the history of an item, {revisions} revisions"),
+            |b| {
+                b.iter(|| black_box(items.history(id).unwrap().revisions.len()));
+            },
+        );
+    }
+}
+
+criterion_group!(benches, queries, writes, events, calls, histories);
 criterion_main!(benches);

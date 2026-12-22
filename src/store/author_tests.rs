@@ -347,6 +347,138 @@ fn only_the_items_own_containers_name_what_a_commit_changed() {
     );
 }
 
+/// What a commit changed by comparing the states around it, as sidedb read it before SDB-65: right, and slow
+fn changed_by_diff(doc: &LoroDoc, commit: crate::ItemRevisionId) -> Option<Vec<String>> {
+    let deps = doc.get_change(commit.id())?.deps.clone();
+    let diff = doc
+        .diff(&deps, &loro::Frontiers::from_id(commit.id()))
+        .ok()?;
+    let mut changed = std::collections::BTreeSet::new();
+    for (container, diff) in diff.iter() {
+        let loro::ContainerID::Root { name, .. } = container else {
+            continue;
+        };
+        let keys: Vec<String> = match diff {
+            loro::event::Diff::Map(delta) => {
+                delta.updated.keys().map(ToString::to_string).collect()
+            }
+            _ => vec![],
+        };
+        match name.as_str() {
+            crate::item::FIELDS => changed.extend(keys),
+            crate::item::LINKS => changed.extend(["links".to_owned()]),
+            crate::item::ITEM => changed.extend(keys.into_iter().filter(|key| key == "deleted")),
+            other => changed.extend(
+                [
+                    crate::item::TEXT_PREFIX,
+                    crate::item::LIST_PREFIX,
+                    crate::item::COUNTER_PREFIX,
+                ]
+                .iter()
+                .find_map(|prefix| other.strip_prefix(prefix))
+                .map(str::to_owned),
+            ),
+        }
+    }
+    Some(changed.into_iter().collect())
+}
+
+/// Each commit's changes, as the history reads them, are those of the states around it
+fn assert_changes_as_by_diff(doc: &LoroDoc) -> Vec<Option<Vec<String>>> {
+    crate::History::of(doc)
+        .revisions
+        .iter()
+        .map(|commit| {
+            let changed = crate::history::changed_in(doc, commit.id, str::to_owned);
+            assert_eq!(changed, changed_by_diff(doc, commit.id), "{commit:?}");
+            changed
+        })
+        .collect()
+}
+
+#[test]
+fn a_commits_changes_are_those_of_the_states_around_it_merged_and_trimmed() {
+    let (mut a, clock_a) = store_by(Some(ada()));
+    let (mut b, clock_b) = store_by(Some(bob()));
+    let other = create(&mut a, "other");
+    let id = create(&mut a, "a");
+    b.merge(id, &a.snapshot(id)).unwrap().unwrap();
+    // Every kind of operation, on two replicas apart, merged now and then
+    let write = |n: usize| {
+        let change = Change::update(id);
+        match n % 9 {
+            0 => change.set("title", format!("v{n}")),
+            1 => change.set_text("description", format!("the text, {n} times")),
+            2 => change
+                .push("notes", format!("note {n}"))
+                .set("done", n.is_multiple_of(2)),
+            3 => change.increment("votes", 1.0),
+            4 => change.link("depends_on", other),
+            5 => change.delete(),
+            6 => change.restore().set("title", format!("back {n}")),
+            7 => change.set("done", crate::Scalar::Null),
+            _ => change
+                .set_text("description", "short")
+                .increment("votes", -1.0)
+                .set("title", format!("many {n}")),
+        }
+    };
+    let mut trim_points = Vec::new();
+    for n in 0..27 {
+        clock_a.advance(Duration::from_millis(1));
+        clock_b.advance(Duration::from_millis(1));
+        a.put(write(n)).unwrap();
+        b.put(write(n + 4)).unwrap();
+        if n % 5 == 4 {
+            a.merge(id, &b.snapshot(id)).unwrap().unwrap();
+            // One write both build on: Loro trims at a version with one head, or further back than asked
+            clock_a.advance(Duration::from_millis(1));
+            a.put(Change::update(id).set("title", format!("merged {n}")))
+                .unwrap();
+            b.merge(id, &a.snapshot(id)).unwrap().unwrap();
+            let doc = LoroDoc::new();
+            doc.import(&a.snapshot(id)).unwrap();
+            trim_points.push(doc.oplog_frontiers());
+        }
+    }
+    a.merge(id, &b.snapshot(id)).unwrap().unwrap();
+    let doc = LoroDoc::new();
+    doc.import(&a.snapshot(id)).unwrap();
+    let whole = assert_changes_as_by_diff(&doc);
+    assert!(whole.iter().all(Option::is_some));
+
+    assert_eq!(trim_points.len(), 5);
+    for at in trim_points {
+        let trimmed = LoroDoc::new();
+        trimmed
+            .import(&doc.export(ExportMode::shallow_snapshot(&at)).unwrap())
+            .unwrap();
+        assert!(trimmed.is_shallow());
+        let kept = assert_changes_as_by_diff(&trimmed);
+        assert!(kept.len() < whole.len());
+        assert!(kept.iter().any(Option::is_none), "{kept:?}");
+        assert!(kept.iter().any(Option::is_some), "{kept:?}");
+    }
+}
+
+#[test]
+fn a_field_a_commit_wrote_and_set_back_is_among_its_changes() {
+    let doc = LoroDoc::new();
+    let fields = doc.get_map(crate::item::FIELDS);
+    fields.insert("title", "a").unwrap();
+    doc.set_next_commit_message("first");
+    doc.commit();
+    fields.insert("title", "b").unwrap();
+    fields.insert("title", "a").unwrap();
+    doc.set_next_commit_message("there and back");
+    doc.commit();
+    let last = crate::History::of(&doc).revisions[1].id;
+    assert_eq!(
+        crate::history::changed_in(&doc, last, str::to_owned),
+        Some(vec!["title".to_owned()])
+    );
+}
+
 #[test]
 fn a_commit_the_document_doesnt_hold_changed_nothing_known() {
     let doc = LoroDoc::new();

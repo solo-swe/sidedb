@@ -6,8 +6,7 @@ use std::str::FromStr;
 
 use std::collections::BTreeSet;
 
-use loro::event::Diff;
-use loro::{ContainerID, Frontiers, ID, LoroDoc};
+use loro::{ContainerID, Frontiers, ID, IdSpan, JsonMapOp, JsonOpContent, LoroDoc};
 
 use crate::Author;
 use crate::author::Stamp;
@@ -48,7 +47,7 @@ pub struct ItemRevision {
     /// How many operations it holds.
     pub operations: u32,
     /// The fields it changed, by name at the store's schema version (a field the version doesn't know, by the key the
-    /// document holds it under), in order; `links` when it changed a link, `deleted` when it set or took away the
+    /// document holds it under), in order, one it wrote and set back too; `links` when it changed a link, `deleted` when it set or took away the
     /// tombstone. Only [`Items::history`](crate::Items::history) reads them: `None` elsewhere, and for a revision whose
     /// state before it a trim dropped.
     pub changed: Option<Vec<String>>,
@@ -198,32 +197,45 @@ impl History {
 /// What `revision` of `doc` changed (design §2.1's layout): the fields, by `name_of` their key; `links`; and `deleted`
 /// for the tombstone. Sorted, each once. `None` when the document no longer holds the state before it (a trim dropped
 /// it) or holds no such revision.
+///
+/// Read from the revision's own operations, never by comparing two states, which replays the document for each
+/// revision (SDB-65). So a field the revision wrote and set back is among them.
 pub(crate) fn changed_in(
     doc: &LoroDoc,
     revision: ItemRevisionId,
     name_of: impl Fn(&str) -> String,
 ) -> Option<Vec<String>> {
     let change = doc.get_change(revision.id())?;
-    let before = change.deps.clone();
-    let after = Frontiers::from_id(revision.id());
-    let diff = doc.diff(&before, &after).ok()?;
+    if is_trimmed_away(doc, &change.deps) {
+        return None;
+    }
+    let len = i32::try_from(change.len).unwrap_or(i32::MAX);
+    let span = IdSpan::new(
+        change.id.peer,
+        change.id.counter,
+        change.id.counter.saturating_add(len),
+    );
     let mut changed = BTreeSet::new();
-    for (container, diff) in diff.iter() {
-        let ContainerID::Root { name, .. } = container else {
+    for op in doc
+        .export_json_in_id_span(span)
+        .into_iter()
+        .flat_map(|change| change.ops)
+    {
+        let ContainerID::Root { name, .. } = &op.container else {
             continue;
         };
-        let keys = || -> Vec<String> {
-            match diff {
-                Diff::Map(delta) => delta.updated.keys().map(ToString::to_string).collect(),
-                _ => Vec::new(),
+        let map_key = match &op.content {
+            JsonOpContent::Map(JsonMapOp::Insert { key, .. } | JsonMapOp::Delete { key }) => {
+                Some(key.as_str())
             }
+            _ => None,
         };
         match name.as_str() {
-            FIELDS => changed.extend(keys().iter().map(|key| name_of(key))),
+            FIELDS => changed.extend(map_key.map(&name_of)),
             LINKS => {
                 changed.insert("links".to_owned());
             }
-            ITEM if keys().iter().any(|key| key == "deleted") => {
+            ITEM if map_key == Some("deleted") => {
                 changed.insert("deleted".to_owned());
             }
             other => {
@@ -237,6 +249,20 @@ pub(crate) fn changed_in(
         }
     }
     Some(changed.into_iter().collect())
+}
+
+/// Whether a trim dropped the state at `version`: Loro's own rule for a version it can no longer show, which it
+/// checks inside `LoroDoc::diff` and doesn't export.
+fn is_trimmed_away(doc: &LoroDoc, version: &Frontiers) -> bool {
+    if !doc.is_shallow() {
+        return false;
+    }
+    let (dropped, trimmed_at) = (doc.shallow_since_vv(), doc.shallow_since_frontiers());
+    version.is_empty()
+        || version
+            .iter()
+            .any(|id| dropped.get(&id.peer).is_some_and(|end| id.counter < *end))
+        || (version != &trimmed_at && version.iter().any(|id| trimmed_at.contains(&id)))
 }
 
 /// The revision that holds the operation `op` of `doc`, and its message as the application wrote it; `None` when the

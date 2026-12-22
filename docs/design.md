@@ -73,9 +73,9 @@ UTC milliseconds, twice:
   both, being state. `Item::created_by`, `created_at`, `last_updated_by` and `last_updated_at` read them; an item
   written before SDB-39 reads none until its next write;
 - in the revision: its message starts with a line `sidedb:by {"at":…,"email":…,"name":…}`, the application's
-  message after it. `Items::history` reads each revision's author and time from it, and what it changed, by diffing
-  the revision's document against its parents' (`ItemRevision::changed`: the fields, named at the database's schema version,
-  `links` and `deleted`; none once a trim dropped the state before it). `sidedb item history <ID>` prints them.
+  message after it. `Items::history` reads each revision's author and time from it, and what it changed from the
+  revision's own operations (`ItemRevision::changed`: the fields, named at the database's schema version, `links` and
+  `deleted`; none once a trim dropped the state before it), so a history costs in proportion to its length (SDB-65). `sidedb item history <ID>` prints them.
 
 Writes of one millisecond with one message may fold into one commit, as Loro folds them (before, it was one second).
 
