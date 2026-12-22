@@ -1,0 +1,215 @@
+# ADR-009: A long list read a page at a time, from a position
+
+- **Status:** proposed, 2026-12-22 (SDB-63); to be built in SDB-64. Extends
+  [ADR-006](ADR-006-one-shape-for-the-api-and-the-command.md)
+- **Design:** §2.4, §2.5, §6
+
+## Context
+
+An application shows a long list a page at a time: a web page with a "next" link, a list that grows as it's scrolled,
+a script that works through a database in batches. What sidedb offers today:
+
+- **`Query::limit(n)`** caps `list`, `ids` and `count`. Nothing continues after the last item read.
+- **`ids(&query)` once, then `show(&ids[a..b])` for each page.** It needs no new API, and every page comes from one
+  fixed set. But the caller has to keep the IDs between pages. A web request or a run of the command keeps nothing, so
+  it reads every ID again for each page.
+- **`list(&query)?.skip(n)`** loads the document of every item it skips.
+- **`events().list`** has no limit at all.
+
+Each page read through `ids` costs the whole list. Measured in a SQLite file with the index's tables, a page of 50 from
+the middle of the list, the median of 31 runs, only the IDs (one shared Linux machine):
+
+| Items of one kind | 10,000 | 100,000 |
+|---|---|---|
+| By ID: every ID, as `ids` reads them | 0.6 ms | 7.1 ms |
+| By ID: 50 at an offset | 0.08 ms | 0.9 ms |
+| By ID: **50 after a position** | **0.004 ms** | **0.004 ms** |
+| Newest update first: every ID, as `ids` reads them | 2.2 ms | 31 ms |
+| Newest update first: 50 after a position, today's indexes | 0.6 ms | 6.5 ms |
+| Newest update first: **50 after a position, with the index of decision 6** | **0.005 ms** | **0.005 ms** |
+| By ID, a field matching half of them: every ID | 1.7 ms | 20 ms |
+| By ID, a field matching half of them: 50 after a position | 1.0 ms | 11 ms |
+| Events of a kind: every one | 1.7 ms | 19 ms |
+| Events of a kind: 50 after a position | 0.013 ms | 0.013 ms |
+
+So at 10,000 items `ids` and `show` are enough, and at 100,000 they still are for a caller that keeps the IDs. A caller
+that can't keep them pays up to 31 ms a page, before loading an item, for a page that can cost microseconds. That, and
+events having no limit, is what this ADR is for.
+
+## Decision
+
+1. **A page is read with `page`, which returns the items and where the next page starts.** `Items` and `Events` each
+   gain it, beside `list`:
+
+   ```rust
+   /// Part of a list, and where the rest of it starts.
+   #[non_exhaustive]
+   pub struct Page<T> {
+       pub entries: Vec<T>,
+       /// Where the next page starts; `None` when nothing follows.
+       pub next: Option<Position>,
+   }
+
+   /// A place in an ordered list: opaque, read and written as text (`Display`, `FromStr`, `Serialize`).
+   pub struct Position { /* private */ }
+
+   trait Items  { fn page(&self, query: &Query) -> Result<Page<Item>>; }
+   trait Events { fn page(&self, query: &EventQuery) -> Result<Page<(ItemId, Event)>>; }
+
+   impl Query      { pub fn after(self, position: Position) -> Self; }
+   impl EventQuery { pub fn limit(self, limit: u32) -> Self;
+                     pub fn after(self, position: Position) -> Self; }
+   ```
+
+   Reading every page:
+
+   ```rust
+   let query = Query::kind("task").order(Order::LastUpdateNewestFirst).limit(50);
+   let mut page = db.items().page(&query)?;
+   loop {
+       show(&page.entries);
+       let Some(next) = page.next else { break };
+       page = db.items().page(&query.clone().after(next))?;
+   }
+   ```
+
+   - **The query's limit is the page's size.** Without one the page is the whole list, and `next` is `None`. A limit
+     of 0 is refused (`Error::InvalidArgument`): it could never move on.
+   - **`next` tells the end, not a short page.** One entry more than the limit is looked for in the index, so a full
+     last page has no `next`. A page can be short and still have one: an item set aside since the query ran is left
+     out, as `list` leaves it out.
+   - **`next` comes from the index's rows, not from the items loaded.** An item another process changes between the
+     query and its load can't move the position.
+   - **`list` and `ids` honor `after` too,** as they do the limit.
+
+2. **A position is the last entry's sort key and ID, not an offset.** Every `Order` breaks ties by ID, so the two mark
+   one place. An offset counts entries: when a sync adds or removes one before it, the next page repeats or skips
+   another, and the database reads all it skips.
+
+3. **A position holds its order, and is refused with another.** Its text names the order, the key and the ID.
+   - Used with another order, or an item's position with events: `Error::InvalidArgument`, when the query is read.
+   - Text that isn't one: `MalformedPosition` from `parse`, as `MalformedCursor` for a cursor.
+   - **With other filters it's accepted:** it's still a place in that order, so a reader can change a filter and go on
+     from where they were.
+   - **Its item needn't exist:** a deleted or set-aside item's position still marks its place.
+   - It's good in any copy of the database, as it holds nothing of the copy's own. It isn't signed or secret: it
+     only chooses where a read starts, and shows an ID and a time the caller was already given.
+   - It isn't a `Cursor`, which is a place in one copy's change log. The two types keep one from being passed for the
+     other.
+
+4. **What a reader sees when the database changes between pages.** Each page is the list as it is when it's read; no
+   snapshot is kept.
+
+   | Between two pages | By ID or creation | Oldest update first | Newest update first |
+   |---|---|---|---|
+   | An item already read is edited | Nothing | Read again, at the end | Nothing |
+   | An item not yet read is edited | Read, as it is now | Read, at its new place | **Missed:** it moved before the position |
+   | An item arrives that sorts before the position | Missed | Missed | Missed |
+   | An item arrives that sorts after it | Read | Read | Read |
+   | An item not yet read is deleted | Left out | Left out | Left out |
+
+   An item can arrive before the position in any order: a sync brings items created earlier elsewhere. A caller that
+   needs one fixed set uses `ids` and `show`; one that needs every change follows `Database::changes`. Documented on
+   `page`.
+
+5. **`count` counts what `list` would list,** as it does today with the limit: with `after`, from the position on. The
+   whole match is the query without either. `Events::count` refuses a limit or a position (`Error::InvalidArgument`):
+   buckets of part of a list are never what was meant.
+
+6. **Items with no recorded time still come last, read by a second statement.** Today's `ORDER BY i.updated_at IS NULL,
+   i.updated_at DESC, i.id DESC` can't use an index, so even a first page sorts every item. Instead, the items with a
+   time are read first, then, if the page isn't full, those without, both in one read transaction:
+
+   ```sql
+   -- Newest update first; :time and :id are the position's
+   SELECT i.id, i.updated_at FROM item_index i
+   WHERE i.kind = :kind AND i.deleted = 0 AND i.updated_at IS NOT NULL AND (i.updated_at, i.id) < (:time, :id)
+   ORDER BY i.updated_at DESC, i.id DESC LIMIT :n;
+
+   -- Then those with no time: from the start, or after :id when the position is among them
+   SELECT i.id FROM item_index i
+   WHERE i.kind = :kind AND i.deleted = 0 AND i.updated_at IS NULL AND i.id < :id
+   ORDER BY i.id DESC LIMIT :rest;
+   ```
+
+   | Order | After the position | Index |
+   |---|---|---|
+   | `Id` | `i.id > :id` | `item_index_kind`, there already |
+   | `Creation` | `(i.created_at, i.id) > (…)` | new: `(kind, deleted, created_at, id)` |
+   | `CreationNewestFirst` | `(i.created_at, i.id) < (…)` | the same |
+   | `LastUpdate` | `(i.updated_at, i.id) > (…)` | new: `(kind, deleted, updated_at, id)` |
+   | `LastUpdateNewestFirst` | `(i.updated_at, i.id) < (…)` | the same |
+
+   - **The comparison is a row value,** `(a, b) < (x, y)`. The same condition written with `OR` isn't used to seek:
+     1.5 ms against 0.005 ms at 100,000 items.
+   - **`list` and `ids` use the same statements,** so a first page by time gets faster too: 6.8 ms to 0.004 ms at
+     100,000, for the latest 50.
+   - **Queries still slower than that:** a condition on a field builds its set of matches for each page (5 to 11 ms for
+     50,000 matches), and `with_deleted` by time sorts (6 ms at 100,000). A query of any kind by time uses today's
+     index on the time alone (0.016 ms).
+
+7. **Events: a position is the time, the item, and how many of that item's events at that time were read.** They're
+   listed by time, then item, then the order their rules give them. The row's own number isn't used: deriving an item
+   again replaces its rows, and they get new numbers.
+
+   ```sql
+   SELECT item, time, kind, actor, subject, group_name FROM events
+   WHERE time >= :time AND (time, item) >= (:time, :item)
+   ORDER BY time, item, seq LIMIT :n OFFSET :read;
+   ```
+
+   The offset is at most one item's events at one time. No index is added. If those events change between two pages,
+   one of them can be repeated or missed.
+
+8. **Search stays as it is.** Its order is a rank that every write can change, so a position in it means nothing by the
+   next page. It gives the best 1,000 matches, and loads each only when the iterator reaches it: `.take(20)` is a
+   limit already. A `limit` argument would only save reading the other IDs, as FTS5 has to rank every match to find
+   the best. The command, which has no iterator, gains `item search --limit N`.
+
+9. **`links`, `history` and `log` aren't paged.** An item's links and history belong to one item, and the history is
+   read from its document, which is loaded whole either way. `log` has a limit, and a longer log is read with a larger
+   one. Each can gain a page later without changing this design.
+
+10. **The command mirrors the API** (ADR-006): `item page` and `event page` take `--limit N` (50 without it) and
+    `--after POSITION`, with `item list`'s and `event list`'s filters. Text output is the entries' lines, then
+    `next<TAB>POSITION` when there's more; `--json` prints one object, `{"entries": […], "next": "…"}`, with `null` at
+    the end. `item list`, `item ids` and `item count` gain `--after`, and `event list` gains `--limit` and `--after`.
+
+11. **The past and other schema versions page the same way.** `Database::at` and `at_schema` read through the same
+    index, and no order reads a field of the schema. A position from one view is good in another.
+
+### Set aside
+
+- **Documenting `ids` and `show` as the way to page, and adding nothing:** right for a caller that keeps the IDs, and
+  still documented for it. It leaves the web request, the command and events without an answer.
+- **`Query::offset(n)`:** the simplest to add, and it jumps to page 7. It repeats and skips entries under sync, and its
+  cost grows with the offset. An application that wants numbered pages has `ids`.
+- **`after` alone, with the position taken from the last item:** no new method, but the caller builds the position for
+  the order it asked for, has to read one page too many to find the end, and takes the time from an item that may have
+  changed since the query ran.
+- **An iterator that carries its position** (`list(..)?.position()`): it's known only once the iterator has been read
+  to the limit, and is easily asked for too early.
+- **A snapshot kept between pages:** nothing in sidedb holds state for a reader, and an open read transaction would keep
+  SQLite's log from being trimmed. `ids` is the snapshot, held by the caller.
+
+## Consequences
+
+- **The API grows and little breaks:** `Page`, `Position`, `MalformedPosition`, two methods, three builders. An
+  application's own implementation of `Items` or `Events`, if it has one, must add `page`. A minor release.
+- **The index gains two indexes,** and its format goes to 9: every index is rebuilt once. Documents and stored data
+  don't change. Each index takes about 5.7 MiB for 100,000 items, and each write of an item updates both; SDB-64
+  measures what that adds to a write with `cargo bench --bench index`.
+- **§5:** a position may come from outside (a link's parameter). It's parsed strictly, and its values are bound as SQL
+  arguments, never written into the statement. No new source of synced data, and no check loosened.
+- **Tests (SDB-64):**
+  - Every order: no items, one, many; a page's size under, at and over the total; equal times; items with no time, and
+    a page that crosses from those with a time to those without, or starts among them.
+  - Reading all pages gives the same entries in the same order as `list`, for every order and size.
+  - Each row of decision 4's table, with an item written, deleted, set aside or synced in between.
+  - Refusals: a limit of 0, another order's position, an event's position for items and the reverse, malformed text,
+    a limit or a position given to `Events::count`.
+  - Positions as text: written and read back, for each order, with negative times.
+  - Events: several of one item at one time, split across pages; an item derived again between pages.
+  - Query plans: each order's statement seeks in its index, and sorts nothing for a kind alone.
+  - The command's pages, as text and as JSON; a page at a past revision and at an older schema version.
+- The design's §2.4, §2.5 and §6, and the README, describe pages once SDB-64 builds them.
