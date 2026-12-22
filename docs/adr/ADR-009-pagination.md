@@ -211,17 +211,9 @@ events having no limit, is what this ADR is for.
    let page = db.log_page(&query)?;                     // Page<DatabaseRevision>, newest first
    ```
 
-   - **A history page finds what changed only for its own revisions.** That is most of a history's cost, and it grows
-     faster than the history: each revision is compared with the state before it. Measured on an item with one field,
-     the median of 5 runs:
-
-     | Revisions | 100 | 1,000 | 3,000 |
-     |---|---|---|---|
-     | `history`, whole | 2.6 ms | 171 ms | 1,672 ms |
-     | The item alone, its document loaded | 0.1 ms | 0.8 ms | 2.8 ms |
-
-     At 3,000 that is about 0.6 ms a revision, so a page of 20 should take about 15 ms (an estimate: SDB-64 measures
-     it). The document is still loaded whole for each page.
+   - **A history page keeps the result short; it saves little time.** The item's document is loaded whole for each page,
+     and that is most of the cost: 2.8 ms of the 3.3 ms a history of 3,000 revisions takes. (Measuring for this ADR
+     found that history taking 1.7 s. SDB-65 fixed it, for whole histories and pages alike.)
    - **Oldest first, as `history` is, or `newest_first()`,** which a long history is usually read by.
    - **A history's position is the revision's place in its order** (its Lamport time and its peer) and the item's ID;
      another item's is refused. A revision a sync brings can sort before the position and be missed, as in decision 4.
