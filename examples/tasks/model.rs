@@ -695,15 +695,30 @@ pub fn labels(db: &LoroSqliteDatabase) -> anyhow::Result<BTreeMap<String, usize>
     Ok(counts)
 }
 
-/// The completed events, newest first: (task, when, its title then).
-pub fn completions(db: &LoroSqliteDatabase) -> anyhow::Result<Vec<(ItemId, i64, String)>> {
-    let mut found = Vec::new();
-    for event in db.events().list(&EventQuery::new().kind("completed"))? {
-        let (id, event) = event?;
-        found.push((id, event.time, event.subject));
+/// A completed event: the task, when, and its title then.
+pub type Completion = (ItemId, i64, String);
+
+/// A page of the completed events, newest first, and where the next page starts: `limit` events, after the position a
+/// page before it gave.
+pub fn completions(
+    db: &LoroSqliteDatabase,
+    limit: u32,
+    after: Option<Position>,
+) -> anyhow::Result<(Vec<Completion>, Option<Position>)> {
+    let mut query = EventQuery::new()
+        .kind("completed")
+        .newest_first()
+        .limit(limit);
+    if let Some(position) = after {
+        query = query.after(position);
     }
-    found.sort_by_key(|(id, time, _)| (std::cmp::Reverse(*time), *id));
-    Ok(found)
+    let page = db.events().page(&query)?;
+    let done = page
+        .entries
+        .into_iter()
+        .map(|(id, event)| (id, event.time, event.subject))
+        .collect();
+    Ok((done, page.next))
 }
 
 /// A task's short ID: the last 8 hex digits of its ID, which are random (the first are its creation time).

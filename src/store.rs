@@ -641,12 +641,37 @@ impl Store {
         }
     }
 
-    /// The events the query matches, by time, then item, then the order the kind's rules give them in.
+    /// The events the query matches, by time, then item, then the order the kind's rules give them in; or all of that
+    /// reversed.
     ///
     /// # Errors
-    /// [`Error::Sqlite`] when the store can't be read.
+    /// [`Error::InvalidArgument`] for a position made in another order or kind of list; [`Error::Sqlite`] when the
+    /// store can't be read.
     pub fn events(&self, query: &crate::EventQuery) -> Result<Vec<(ItemId, crate::Event)>> {
-        index::events(&self.conn, query)
+        let rows = index::events(&self.read()?, query, query.limit.map(u64::from))?;
+        Ok(rows.into_iter().map(|row| (row.item, row.event)).collect())
+    }
+
+    /// The events the query matches, up to its limit, and where the next ones start (ADR-009).
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] for a limit of 0; as [`Store::events`] otherwise.
+    pub(crate) fn events_page(
+        &self,
+        query: &crate::EventQuery,
+    ) -> Result<Page<(ItemId, crate::Event)>> {
+        let tx = self.read()?;
+        let (rows, more) = page_of(query.limit, |limit| index::events(&tx, query, limit))?;
+        let next = rows
+            .last()
+            .filter(|_| more)
+            .map(|row| index::event_place(&tx, row))
+            .transpose()?
+            .map(|place| Position::of_event(query.newest_first, place));
+        Ok(Page {
+            entries: rows.into_iter().map(|row| (row.item, row.event)).collect(),
+            next,
+        })
     }
 
     /// How many events the query matches in each bucket of `width` (atm: a day, for a burndown): each bucket starts
@@ -693,17 +718,8 @@ impl Store {
     /// # Errors
     /// [`Error::InvalidArgument`] for a limit of 0, which could never move on; as [`Store::query`] otherwise.
     pub(crate) fn page(&self, query: &Query) -> Result<Page<ItemId>> {
-        if query.limit == Some(0) {
-            return Err(Error::InvalidArgument(
-                "a page holds at least one entry: a limit of 0 could never move on".into(),
-            ));
-        }
-        let limit = query.limit.map(u64::from);
-        let mut items = index::query(&self.read()?, query, limit.map(|limit| limit + 1))?;
-        let more = limit.is_some_and(|limit| items.len() as u64 > limit);
-        if more {
-            items.pop();
-        }
+        let tx = self.read()?;
+        let (items, more) = page_of(query.limit, |limit| index::query(&tx, query, limit))?;
         let next = items
             .last()
             .filter(|_| more)
@@ -771,6 +787,28 @@ impl Store {
         }
         Ok(merged)
     }
+}
+
+/// The first `limit` rows `read` gives, asked for one more, and whether there was one.
+///
+/// # Errors
+/// [`Error::InvalidArgument`] for a limit of 0; what `read` fails with.
+fn page_of<R>(
+    limit: Option<u32>,
+    read: impl FnOnce(Option<u64>) -> Result<Vec<R>>,
+) -> Result<(Vec<R>, bool)> {
+    if limit == Some(0) {
+        return Err(Error::InvalidArgument(
+            "a page holds at least one entry: a limit of 0 could never move on".into(),
+        ));
+    }
+    let limit = limit.map(u64::from);
+    let mut rows = read(limit.map(|limit| limit + 1))?;
+    let more = limit.is_some_and(|limit| rows.len() as u64 > limit);
+    if more {
+        rows.pop();
+    }
+    Ok((rows, more))
 }
 
 /// Writes every change, then derives again what they changed, in the caller's transaction.

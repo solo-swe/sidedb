@@ -48,7 +48,8 @@ fails, saying so: it never guesses. `--author 'Name <email>'` writes as someone 
 | `item import <file or ->` | changes as JSON lines, all in one transaction |
 | `item history <ID>`, `item revert <ID> --to <revision>`, `item trim <ID>` | an item's revisions; sets it back to one; drops its history |
 | `schema list`, `schema show [--version V]`, `schema update <file>` | the schema's versions; one in full; a new one |
-| `event list`, `event count --width D [--by-group]` | the events the schema derives |
+| `event list`, `event count --width D [--by-group]` | the events the schema derives, oldest first (`--newest-first` for `event list`) |
+| `event page [--limit N] [--after POSITION]` | a page of what `event list` lists, 50 events by default, printed as `item page` prints one |
 | `sync [--if-due] [--message M]`, `status` | syncs now, or only when a sync is due; how syncing goes |
 | `log [--limit N]` | the database's syncs, newest first |
 | `changes [--since CURSOR]` | the items, then each change, until stopped |

@@ -74,7 +74,72 @@ fn a_position_marks_a_place_in_its_own_order_alone() {
     assert_eq!(position.in_order(Order::Creation).unwrap(), (Some(5), id));
     let refused = position.in_order(Order::CreationNewestFirst).unwrap_err();
     assert!(matches!(&refused, Error::InvalidArgument(why)
-        if why == "a position in the order created can't continue a list in the order created:desc"));
+        if why == "a position in a list of items in the order created can't continue a list of items in the order created:desc"));
+}
+
+fn event(time: i64, nth: u32) -> EventPlace {
+    EventPlace {
+        time,
+        item: ID.parse().unwrap(),
+        nth: NonZeroU32::new(nth).unwrap(),
+    }
+}
+
+#[test]
+fn an_events_position_is_written_and_read_back_as_text_both_ways() {
+    for (newest_first, name) in [(false, "event"), (true, "event:desc")] {
+        for (time, nth) in [(0, 1), (-5, 2), (i64::MIN, u32::MAX), (i64::MAX, 1)] {
+            let position = Position::of_event(newest_first, event(time, nth));
+            let text = position.to_string();
+            assert_eq!(text, format!("{name}.{time}.{ID}.{nth}"));
+            assert_eq!(text.parse(), Ok(position));
+        }
+    }
+    for text in [
+        "event".to_owned(),
+        "event.5".to_owned(),
+        format!("event.{ID}"),
+        format!("event.5.{ID}"),
+        format!("event.5.{ID}."),
+        // Counted from 1
+        format!("event.5.{ID}.0"),
+        format!("event.5.{ID}.-1"),
+        format!("event.5.{ID}.01"),
+        format!("event.5.{ID}.4294967296"),
+        format!("event.5.{ID}.1.1"),
+        format!("event.none.{ID}.1"),
+        format!("event.+5.{ID}.1"),
+        "event.5.x.1".to_owned(),
+        format!("event:asc.5.{ID}.1"),
+        format!("events.5.{ID}.1"),
+    ] {
+        assert_eq!(text.parse::<Position>(), Err(MalformedPosition), "{text:?}");
+    }
+}
+
+#[test]
+fn an_events_position_and_an_items_are_refused_in_each_others_lists() {
+    let item = Position::new(Order::Creation, Some(5), ID.parse().unwrap());
+    let oldest_first = Position::of_event(false, event(5, 1));
+    assert_eq!(oldest_first.in_events(false).unwrap(), event(5, 1));
+    let events = "a position in a list of events, oldest first can't continue a list of";
+    for (refused, want) in [
+        (
+            item.in_events(false).unwrap_err(),
+            "a position in a list of items in the order created can't continue a list of events, oldest first"
+                .to_owned(),
+        ),
+        (
+            oldest_first.in_order(Order::Creation).unwrap_err(),
+            format!("{events} items in the order created"),
+        ),
+        (
+            oldest_first.in_events(true).unwrap_err(),
+            format!("{events} events, newest first"),
+        ),
+    ] {
+        assert!(matches!(&refused, Error::InvalidArgument(why) if *why == want), "{refused:?}");
+    }
 }
 
 #[test]

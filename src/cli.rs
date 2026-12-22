@@ -170,6 +170,8 @@ pub enum SchemaCommand {
 pub enum EventCommand {
     /// List the events matching the filters, by time
     List(EventListArgs),
+    /// List one page of the events matching the filters, and where the next page starts
+    Page(EventPageArgs),
     /// Count the events matching the filters in buckets of a width
     Count(EventCountArgs),
 }
@@ -829,6 +831,58 @@ pub struct EventListArgs {
     pub read: ReadArgs,
     #[command(flatten)]
     pub filters: EventFilterArgs,
+    /// The newest first
+    #[arg(long)]
+    pub newest_first: bool,
+    /// At most this many events
+    #[arg(long, value_name = "N")]
+    pub limit: Option<u32>,
+    /// Only the events after this position: the next that event page printed, with the same order
+    #[arg(long, value_name = "POSITION")]
+    pub after: Option<String>,
+}
+
+impl TryFrom<&EventListArgs> for EventQuery {
+    type Error = Error;
+
+    /// # Errors
+    /// As for [`EventFilterArgs`]; [`Error::InvalidArgument`] for a position that isn't one.
+    fn try_from(args: &EventListArgs) -> Result<Self> {
+        let mut query = EventQuery::try_from(&args.filters)?;
+        if args.newest_first {
+            query = query.newest_first();
+        }
+        if let Some(limit) = args.limit {
+            query = query.limit(limit);
+        }
+        if let Some(position) = &args.after {
+            query = query.after(parse::position(position)?);
+        }
+        Ok(query)
+    }
+}
+
+/// `event page`: `event list`'s flags, 50 events when `--limit` gives no number.
+#[derive(Debug, Clone, clap::Args)]
+pub struct EventPageArgs {
+    #[command(flatten)]
+    pub list: EventListArgs,
+}
+
+impl TryFrom<&EventPageArgs> for EventQuery {
+    type Error = Error;
+
+    /// The query `event list` makes of the same flags, its limit 50 when none is given.
+    ///
+    /// # Errors
+    /// As for [`EventListArgs`].
+    fn try_from(args: &EventPageArgs) -> Result<Self> {
+        let query = EventQuery::try_from(&args.list)?;
+        Ok(match args.list.limit {
+            Some(_) => query,
+            None => query.limit(PAGE_LIMIT),
+        })
+    }
 }
 
 /// `event count`.

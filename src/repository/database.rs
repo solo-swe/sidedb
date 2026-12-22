@@ -640,7 +640,17 @@ impl<'a> Events for DatabaseEvents<'a> {
         Ok(self.0.store()?.events(query)?.into_iter().map(Ok))
     }
 
+    fn page(&self, query: &EventQuery) -> Result<Page<(ItemId, Event)>> {
+        self.0.store()?.events_page(query)
+    }
+
     fn count(&self, query: &EventQuery, width: Width) -> Result<Vec<EventCount>> {
+        if query.limit.is_some() || query.after.is_some() {
+            return Err(Error::InvalidArgument(
+                "a count is of every event the query matches: it takes no limit and no position"
+                    .into(),
+            ));
+        }
         let width = width.as_millis();
         let store = self.0.store()?;
         Ok(if query.by_group {

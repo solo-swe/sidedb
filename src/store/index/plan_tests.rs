@@ -6,8 +6,8 @@ use rusqlite::params_from_iter;
 use rusqlite::types::Value as SqlValue;
 
 use super::{
-    Section, event_counts_by_group_statement, event_counts_statement, events_statement,
-    links_statement, search_statement, sections,
+    Section, event_counts_by_group_statement, event_counts_statement, links_statement,
+    search_statement, sections,
 };
 use crate::schema::Schema;
 use crate::store::Store;
@@ -20,6 +20,10 @@ fn query_statement(query: &Query) -> Option<Statement> {
 
 fn section_statement(query: &Query, section: Section) -> Option<Statement> {
     super::query_statement(query, section, query.limit.map(u64::from))
+}
+
+fn events_statement(query: &EventQuery) -> Statement {
+    super::events_statement(query, None, None)
 }
 
 fn store() -> Store {
@@ -288,6 +292,51 @@ fn a_search_and_every_events_query_shape_are_answered_from_an_index() {
             "events_",
         ),
     ]);
+}
+
+#[test]
+fn a_page_of_events_seeks_its_position_in_an_index_and_sorts_only_those_of_one_time() {
+    let store = store();
+    let id = ItemId::generate();
+    for (query, index) in [
+        (EventQuery::new(), "events_time ("),
+        // A window the position is in: the position alone bounds it on its side
+        (EventQuery::new().from(0).until(100), "events_time ("),
+        (EventQuery::new().kind("done"), "events_kind (kind=? AND "),
+        (
+            EventQuery::new().kind("done").from(0).until(100),
+            "events_kind (kind=? AND ",
+        ),
+        (EventQuery::new().item(id), "events_item (item=? AND "),
+        (EventQuery::new().actor("ana"), "events_actor (actor=? AND "),
+        (
+            EventQuery::new().group("S4"),
+            "events_group (group_name=? AND ",
+        ),
+    ] {
+        for (query, past) in [(query.clone(), "time>?"), (query.newest_first(), "time<?")] {
+            let statement = super::events_statement(&query, Some((50, id, 7)), Some(51));
+            assert_eq!(
+                statement.0.matches("time <").count() + statement.0.matches("time >").count(),
+                usize::from(query.from.is_some()),
+                "{}",
+                statement.0
+            );
+            let plan = plan(&store, statement);
+            assert!(
+                plan[0].starts_with("SEARCH events USING INDEX")
+                    && plan[0].contains(index)
+                    && plan[0].contains(past),
+                "{query:?}: {plan:?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|step| step.ends_with("B-TREE FOR ORDER BY")),
+                "{query:?}: {plan:?}"
+            );
+        }
+    }
 }
 
 #[test]

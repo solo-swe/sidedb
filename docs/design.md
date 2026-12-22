@@ -170,7 +170,10 @@ status's time and actor, a list of notes), and the schema's event rules turn tha
 same events on every replica.
 
 sidedb gives the event table, derivation after every change, and a query over time windows and buckets
-(`Events::list`, `Events::count`).
+(`Events::list`, `Events::count`). A long timeline is read a page at a time (`Events::page`,
+[ADR-009](adr/ADR-009-pagination.md)), oldest or newest first (`EventQuery::newest_first`): a page of 50 from the middle
+of 5,000 events of a kind takes 47 µs, and all of them 1.9 ms. An event's position is its time, its item and which of
+the item's events at that time it is, never its row's number, which changes when the item is derived again.
 
 A merge's **concurrent writes** (§3.3) are settled by the schema's rules (`KindSchema::resolve`), each choice written as
 a normal change; one no rule settles comes out of the changes feed (`Update::Clash`, §3.5) for a person to resolve
@@ -800,7 +803,7 @@ parsed by the library's `cli` module. It prints what the method returns: a line 
 JSON with `--json`, a line per item or entry. A user works with a database and its sync, never with remotes or refs.
 - **Its commands:** `sidedb db list|show|create|update|delete|restore|revert|set-default|show-default|clear-default`;
   `sidedb item list|page|ids|count|search|show|links|create|update|delete|restore|import|history|revert|trim`;
-  `sidedb schema list|show|update`; `sidedb event list|count`; and `sidedb sync`, `status`, `log` and `changes`. Reads
+  `sidedb schema list|show|update`; `sidedb event list|page|count`; and `sidedb sync`, `status`, `log` and `changes`. Reads
   take `--at <sync or tag>` (`Database::at`) and `--schema-version <V>` (`Database::at_schema`).
 - **A database by name:** a command about one database takes `--db <name>`, or uses the clone's default
   (`sidedb db set-default`, kept by sidedb in the clone and never synced). Without either it fails, saying to name
@@ -1172,7 +1175,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `Page` (ADR-009); `ids(&Query)` and `count(&Query)`, answered from the index without loading an item; `search`, `show(&[ItemId])`, `links`,
     `history`, `create(&Kind, &Change)`, `update(id, &Change)`, `delete`, `restore`, `import`,
     `revert(ids, &Revision)`, `trim`); `Schema`, the schema handle (`list`, `show(Option<&VersionId>)`,
-    `update(&SchemaChange)`); `Events` (`list(&EventQuery)`, `count(&EventQuery, Width)`). A list returns an iterator,
+    `update(&SchemaChange)`); `Events` (`list(&EventQuery)`, `page(&EventQuery)`, `count(&EventQuery, Width)`). A list returns an iterator,
     each entry loading as it's reached.
   - **The implementations:** `GitRepository::open(&RepositoryOptions::new(path))`, a git clone (§4.1, ADR-002), and
     `InMemoryRepository::new()`, for unit tests (`.replica()` gives another replica syncing in memory), both handing

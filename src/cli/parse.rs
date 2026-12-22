@@ -188,7 +188,7 @@ pub(crate) fn order(text: &str) -> Result<Order> {
     })
 }
 
-/// Where a page ended, as `item page` prints it after `next`.
+/// Where a page ended, as `item page` and `event page` print it after `next`.
 pub(crate) fn position(text: &str) -> Result<Position> {
     text.parse()
         .map_err(|_| invalid("expected a position, as a page's next gives it", text))

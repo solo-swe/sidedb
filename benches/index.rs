@@ -304,6 +304,17 @@ fn events(c: &mut Criterion) {
         let query = EventQuery::new().kind("done").by_group();
         b.iter(|| black_box(events.count(&query, day).unwrap().len()));
     });
+    c.bench_function("events: every done one, of 5,000", |b| {
+        let query = EventQuery::new().kind("done");
+        b.iter(|| black_box(events.list(&query).unwrap().count()));
+    });
+    c.bench_function("events: a page of 50 done ones from the middle", |b| {
+        let half = u32::try_from(ITEMS / 4).unwrap();
+        let query = EventQuery::new().kind("done").newest_first();
+        let middle = events.page(&query.clone().limit(half)).unwrap().next;
+        let query = query.limit(50).after(middle.unwrap());
+        b.iter(|| black_box(events.page(&query).unwrap().entries.len()));
+    });
     // What an application did without a group: every event of the kind, grouped by itself
     c.bench_function(
         "events: one sprint's, read whole and grouped by the caller",

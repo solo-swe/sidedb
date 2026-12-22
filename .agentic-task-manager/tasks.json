@@ -5080,7 +5080,7 @@
       "description": "Read a list of items a page at a time, as [ADR-009](docs/adr/ADR-009-pagination.md) decides (accepted in CR-55). This task is decisions 1 to 6, 10 and 11 for items; events, search, and the history and the log are tasks of their own.\n\n## Change\n- `Page<T>`, `Position` and `MalformedPosition`; `Items::page(&Query)` and `Query::after(Position)`. `list`, `ids` and `count` honor `after` too.\n- Each order's statement seeks by a row value; items with no recorded time are read by a second statement, in the same read transaction (decision 6). `list` and `ids` use the same statements.\n- Two indexes: `(kind, deleted, created_at, id)` and `(kind, deleted, updated_at, id)`. The index's format goes to 9.\n- The command: `item page`, and `--after` on `item list`, `item ids` and `item count`.\n- The ADR's status to accepted; `docs/design.md` (§2.4, §5, §6), `README.md` and `CHANGELOG.md`.\n\n## Tests\nThe ADR's list, for items: every order and page size, ties, items with no time, each row of decision 4's table, the refusals, positions as text, the query plans, the command, a past revision and an older schema version. Measure what the two indexes add to a write with `cargo bench --bench index`.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [
         "01a29f5c-af66-74d1-8bf2-19dd040474fe"
       ],
@@ -5096,7 +5096,7 @@
         "README.md"
       ],
       "created_at": "2026-12-22T20:06:21Z",
-      "updated_at": "2026-12-22T23:06:47Z",
+      "updated_at": "2026-12-22T23:27:37Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "number": 64,
@@ -5113,7 +5113,7 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "commit": "d7f61ae09e4e2b1efc38808d5cfe8a60c41b454b",
+      "commit": "d65b0ebb577d5f4b843b543a7a787aad683be32e",
       "code_reviews": [
         {
           "id": "01a2a001-e1e7-752a-8ce4-725cf9eb27df",
@@ -5121,15 +5121,39 @@
         }
       ],
       "review_requested_at": "2026-12-22T23:06:47Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-22T23:06:47Z",
           "kind": "review",
           "text": "CR-57: Pages of items, and the position they continue from",
           "by": "claude:b9df1f9d"
+        },
+        {
+          "at": "2026-12-22T23:27:27Z",
+          "kind": "note",
+          "text": "Approved: in CR-57 (round 2)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-22T23:27:37Z",
+          "kind": "outcome",
+          "text": "Pages of items: Items::page, Query::after and Position, with sidedb item page and --after, and the tasks example (CR-57, approved in round 2)",
+          "by": "claude:b9df1f9d"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-22T23:06:47Z",
+          "to": "2026-12-22T23:27:27Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-22T23:27:37Z",
+      "completed_by": "claude:b9df1f9d",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a29fd8-9db8-74d7-ac00-20e6874d7992",
@@ -5223,7 +5247,7 @@
       "description": "Read events a page at a time, as [ADR-009](docs/adr/ADR-009-pagination.md) decides (decisions 5, 7 and 10).\n\n## Change\n- `Events::page(&EventQuery)`, `EventQuery::limit` and `EventQuery::after`; `Events::list` honors both, and `Events::count` refuses them (`Error::InvalidArgument`).\n- An event's position is its time, its item, and how many of that item's events at that time were read.\n- The command: `event page`, and `--limit` and `--after` on `event list`. The design, README and changelog.\n\n## Tests\nThe ADR's list, for events: every page size, several events of one item at one time split across pages, an item derived again between pages, the refusals, the query plans, the command.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a29f5c-af66-74d1-8bf2-19de41661050"
       ],
@@ -5236,7 +5260,7 @@
         "crates/sidedb-cli/src/main.rs"
       ],
       "created_at": "2026-12-22T22:55:58Z",
-      "updated_at": "2026-12-22T22:55:58Z",
+      "updated_at": "2026-12-22T23:27:37Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5246,7 +5270,21 @@
         }
       ],
       "sprint": "anywhere",
-      "number": 66
+      "number": 66,
+      "notes": [
+        {
+          "at": "2026-12-22T23:23:29Z",
+          "kind": "note",
+          "text": "Update the example too (asked in CR-57): the log command in examples/tasks reads the completed events a page at a time, with its test and README.",
+          "by": "claude:b9df1f9d"
+        }
+      ],
+      "started_at": "2026-12-22T23:27:37Z",
+      "started_by": "claude:b9df1f9d",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a29ff7-fab9-7626-b2f5-d73be1ff7537",
@@ -5274,7 +5312,7 @@
         "examples/tasks/model.rs"
       ],
       "created_at": "2026-12-22T22:55:58Z",
-      "updated_at": "2026-12-22T22:55:58Z",
+      "updated_at": "2026-12-22T23:23:29Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5284,7 +5322,15 @@
         }
       ],
       "sprint": "anywhere",
-      "number": 67
+      "number": 67,
+      "notes": [
+        {
+          "at": "2026-12-22T23:23:29Z",
+          "kind": "note",
+          "text": "Update the example too (asked in CR-57): the find command in examples/tasks reads the matches a page at a time, with its test and README.",
+          "by": "claude:b9df1f9d"
+        }
+      ]
     },
     {
       "id": "01a29ff7-fab9-7626-b2f5-d73cfac727b6",
@@ -5312,7 +5358,7 @@
         "crates/sidedb-cli/src/main.rs"
       ],
       "created_at": "2026-12-22T22:55:58Z",
-      "updated_at": "2026-12-22T22:55:58Z",
+      "updated_at": "2026-12-22T23:23:29Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5322,7 +5368,15 @@
         }
       ],
       "sprint": "anywhere",
-      "number": 68
+      "number": 68,
+      "notes": [
+        {
+          "at": "2026-12-22T23:23:29Z",
+          "kind": "note",
+          "text": "Update the example too (asked in CR-57): the history command in examples/tasks reads the revisions a page at a time, with its test and README. Look at undo and show as well, which read the whole history.",
+          "by": "claude:b9df1f9d"
+        }
+      ]
     }
   ]
 }

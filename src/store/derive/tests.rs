@@ -340,6 +340,189 @@ fn events_of_a_group_are_queried_alone_and_with_every_other_condition() {
     assert_eq!(at(s1().kind("done")), []);
 }
 
+/// Every page of `query`, `size` events each, from its start.
+fn event_pages(store: &Store, query: &EventQuery, size: u32) -> Vec<Vec<(ItemId, Event)>> {
+    let query = query.clone().limit(size);
+    let mut page = store.events_page(&query).unwrap();
+    let mut pages = Vec::new();
+    loop {
+        pages.push(page.entries);
+        let Some(next) = page.next else {
+            return pages;
+        };
+        page = store.events_page(&query.clone().after(next)).unwrap();
+    }
+}
+
+/// Three items' events: several of one item at one time, several items' at one time, and times at both ends.
+const MANY: [&[&str]; 3] = [
+    &[
+        "1000 todo ann S1",
+        "1000 started ann S1",
+        "1000 done bob S1",
+        "5000 todo ann",
+        "5000 done ann S2",
+    ],
+    &["-7 todo bob", "1000 started bob S1", "1000 done bob S2"],
+    &[
+        "-9223372036854775808 todo ann",
+        "5000 done bob S1",
+        "9223372036854775807 done ann",
+    ],
+];
+
+fn store_of_many_events() -> (Store, [ItemId; 3]) {
+    let mut store = events_store();
+    let ids = MANY.map(|entries| {
+        let id = task(&mut store, "todo");
+        transitions(&mut store, id, entries);
+        id
+    });
+    (store, ids)
+}
+
+#[test]
+fn the_pages_of_events_are_the_list_both_ways_at_every_size() {
+    let (store, [a, ..]) = store_of_many_events();
+    let queries = [
+        EventQuery::new(),
+        EventQuery::new().kind("done"),
+        EventQuery::new().kind("todo").kind("started"),
+        EventQuery::new().item(a),
+        EventQuery::new().actor("bob"),
+        EventQuery::new().group("S1"),
+        EventQuery::new().from(1000),
+        EventQuery::new().until(5000),
+        EventQuery::new().from(-7).until(5001).kind("done"),
+        EventQuery::new().kind("none"),
+    ];
+    for query in queries {
+        let oldest_first = store.events(&query).unwrap();
+        let mut newest_first = oldest_first.clone();
+        newest_first.reverse();
+        for (query, listed) in [
+            (query.clone(), oldest_first),
+            (query.newest_first(), newest_first),
+        ] {
+            assert_eq!(store.events(&query).unwrap(), listed, "{query:?}");
+            for size in 1..=u32::try_from(listed.len()).unwrap() + 1 {
+                let pages = event_pages(&store, &query, size);
+                assert_eq!(pages.concat(), listed, "{size} of {query:?}");
+                let (last, full) = pages.split_last().unwrap();
+                assert!(full.iter().all(|page| page.len() == size as usize));
+                assert_eq!(last.is_empty(), listed.is_empty());
+            }
+            // Without a limit, the whole list
+            assert_eq!(store.events_page(&query).unwrap().entries, listed);
+        }
+    }
+    let few = store.events(&EventQuery::new().limit(2)).unwrap();
+    assert_eq!(few, store.events(&EventQuery::new()).unwrap()[..2]);
+    assert_eq!(store.events(&EventQuery::new().limit(0)).unwrap(), []);
+}
+
+#[test]
+fn an_events_position_goes_on_from_the_same_event_with_other_filters() {
+    let (store, _) = store_of_many_events();
+    let turned = |query: EventQuery, newest_first: bool| {
+        if newest_first {
+            query.newest_first()
+        } else {
+            query
+        }
+    };
+    for newest_first in [false, true] {
+        let all = store
+            .events(&turned(EventQuery::new(), newest_first))
+            .unwrap();
+        // Each `done` event in turn is where a page of that kind ends: others of its item at its time aren't counted
+        // by that page, and still are read or not as they come before or after it
+        let done = turned(EventQuery::new().kind("done"), newest_first);
+        for read in 1..store.events(&done).unwrap().len() {
+            let page = store
+                .events_page(&done.clone().limit(u32::try_from(read).unwrap()))
+                .unwrap();
+            let last = page.entries.last().unwrap();
+            let at = all.iter().position(|entry| entry == last).unwrap();
+            for window in [
+                EventQuery::new(),
+                EventQuery::new().from(1000),
+                EventQuery::new().from(5000),
+                EventQuery::new().until(5000),
+                EventQuery::new().until(1000),
+                EventQuery::new().from(1000).until(1001),
+            ] {
+                let query = turned(window, newest_first);
+                let inside = store.events(&query).unwrap();
+                let want: Vec<_> = all[at + 1..]
+                    .iter()
+                    .filter(|entry| inside.contains(entry))
+                    .cloned()
+                    .collect();
+                let rest = query.after(page.next.clone().unwrap());
+                assert_eq!(store.events(&rest).unwrap(), want, "{rest:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_item_derived_again_between_two_pages_of_events_moves_no_position() {
+    for newest_first in [false, true] {
+        let (mut store, [a, ..]) = store_of_many_events();
+        let query = if newest_first {
+            EventQuery::new().item(a).newest_first()
+        } else {
+            EventQuery::new().item(a)
+        };
+        let listed = store.events(&query).unwrap();
+        for read in 1..listed.len() {
+            let page = store
+                .events_page(&query.clone().limit(u32::try_from(read).unwrap()))
+                .unwrap();
+            // The same events, in new rows
+            transitions(&mut store, a, MANY[0]);
+            let rest = query.clone().after(page.next.unwrap());
+            assert_eq!(store.events(&rest).unwrap(), listed[read..]);
+        }
+    }
+    // Fewer events at the position's time than were read there: the list goes on after them all
+    let (mut store, [a, ..]) = store_of_many_events();
+    let query = EventQuery::new().item(a).limit(2);
+    let next = store.events_page(&query).unwrap().next.unwrap();
+    transitions(&mut store, a, &["1000 todo ann", "5000 done ann"]);
+    let page = store.events_page(&query.after(next)).unwrap();
+    let times: Vec<i64> = page.entries.iter().map(|(_, event)| event.time).collect();
+    assert_eq!((times, page.next), (vec![5000], None));
+}
+
+#[test]
+fn a_position_of_another_list_and_a_page_of_no_events_are_refused() {
+    let (store, _) = store_of_many_events();
+    let next = |query: EventQuery| store.events_page(&query.limit(1)).unwrap().next.unwrap();
+    let oldest_first = next(EventQuery::new());
+    let of_items = store.page(&Query::all().limit(1)).unwrap().next.unwrap();
+    let refused = [
+        store.events_page(&EventQuery::new().limit(0)).map(drop),
+        store
+            .events(&EventQuery::new().newest_first().after(oldest_first.clone()))
+            .map(drop),
+        store
+            .events_page(&EventQuery::new().after(next(EventQuery::new().newest_first())))
+            .map(drop),
+        store
+            .events_page(&EventQuery::new().after(of_items))
+            .map(drop),
+        store.page(&Query::all().after(oldest_first)).map(drop),
+    ];
+    for refused in refused {
+        assert!(
+            matches!(refused, Err(Error::InvalidArgument(_))),
+            "{refused:?}"
+        );
+    }
+}
+
 #[test]
 fn an_items_events_are_replaced_when_it_is_derived_again() {
     let mut store = events_store();

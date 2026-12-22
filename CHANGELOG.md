@@ -6,7 +6,7 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
 ## Unreleased
 
 ### Breaking
-- **`Items` has one more required method, `page`** (below): an application's own implementation of `Items` adds it.
+- **`Items` and `Events` each have one more required method, `page`** (below): an application's own implementation adds it.
   Documents are unchanged; each database's index is rebuilt once, the first time it's opened.
 
 ### Added
@@ -15,6 +15,10 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
   hold it. `list`, `ids` and `count` go on from one too. In the command: `sidedb item page`, and `--after` on `item list`,
   `item ids` and `item count`. A page of 50 from the middle of 10,000 items, the latest changed first, takes 1.0 ms, and
   19 µs as IDs (Linux, in memory).
+- **A list of events, a page at a time, and newest first:** `Events::page(&EventQuery)`, with `EventQuery::limit` and
+  `after`, which `list` honors too and `count` refuses, and `EventQuery::newest_first`. In the command: `sidedb event
+  page`, and `--limit`, `--after` and `--newest-first` on `event list`. A page of 50 from the middle of 5,000 events
+  takes 47 µs, and all of them 1.9 ms (Linux, in memory).
 
 ### Changed
 - **A list by time is read from an index, no longer sorted:** the IDs of the 50 items changed latest of 10,000 take 17 µs,

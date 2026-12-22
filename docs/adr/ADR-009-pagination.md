@@ -1,7 +1,7 @@
 # ADR-009: A long list read a page at a time, from a position
 
-- **Status:** accepted, 2026-12-22 (SDB-63, CR-55). Items are built (SDB-64); events (SDB-66), search (SDB-67), and an
-  item's history and the log (SDB-68) are to be. Extends [ADR-006](ADR-006-one-shape-for-the-api-and-the-command.md)
+- **Status:** accepted, 2026-12-22 (SDB-63, CR-55). Items (SDB-64) and events (SDB-66) are built; search (SDB-67), and
+  an item's history and the log (SDB-68) are to be. Extends [ADR-006](ADR-006-one-shape-for-the-api-and-the-command.md)
 - **Design:** §2.4, §2.5, §6
 
 ## Context
@@ -157,18 +157,24 @@ events having no limit, is what this ADR is for.
      50,000 matches), and `with_deleted` by time sorts (6 ms at 100,000). A query of any kind by time uses today's
      index on the time alone (0.016 ms).
 
-7. **Events: a position is the time, the item, and how many of that item's events at that time were read.** They're
-   listed by time, then item, then the order their rules give them. The row's own number isn't used: deriving an item
-   again replaces its rows, and they get new numbers.
+7. **Events: a position is the time, the item, and which of that item's events at that time it is.** They're listed by
+   time, then item, then the order their rules give them. The row's own number (`seq`) isn't in the position: deriving
+   an item again replaces its rows, and they get new numbers. The page finds the row first, then reads on from it:
 
    ```sql
-   SELECT item, time, kind, actor, subject, group_name FROM events
-   WHERE time >= :time AND (time, item) >= (:time, :item)
-   ORDER BY time, item, seq LIMIT :n OFFSET :read;
+   SELECT seq FROM events WHERE item = :item AND time = :time ORDER BY seq LIMIT 1 OFFSET :nth - 1;
+
+   SELECT item, time, kind, actor, subject, group_name, seq FROM events
+   WHERE (time, item, seq) > (:time, :item, :seq)
+   ORDER BY time, item, seq LIMIT :n;
    ```
 
-   The offset is at most one item's events at one time. No index is added. If those events change between two pages,
-   one of them can be repeated or missed.
+   - **All of the item's events at that time count,** those the query's filters leave out too. So the position is the
+     same event when the filters change (decision 3), which a count of the events read wouldn't be.
+   - No index is added. If those events change between two pages, one of them can be repeated or missed.
+   - **`EventQuery::newest_first()` reverses the whole order** (added in SDB-66), for `list` and `page`: a timeline is
+     usually read from its latest event, and pages oldest first would reach it last. Its positions are its own, as each
+     `Order`'s are.
 
 8. **Search is paged the same way: a query with `limit` and `after`, and a `Page` back** (Hakan, in CR-55). Its text
    moves into a `SearchQuery`, which `search` and `search_page` take, as `list` and `page` take a `Query`:
@@ -230,7 +236,7 @@ events having no limit, is what this ADR is for.
 
 10. **The command mirrors the API** (ADR-006): `item page`, `item search-page` and `event page` take `--limit N` (50
     without it) and `--after POSITION`, with the filters or the text of `item list`, `item search` and `event list`,
-    which gain the two flags as well where they lack them. Text output is the entries' lines, then
+    which gain the two flags as well where they lack them. `event list` and `event page` take `--newest-first`. Text output is the entries' lines, then
     `next<TAB>POSITION` when there's more; `--json` prints one object, `{"entries": […], "next": "…"}`, with `null` at
     the end. `item ids` and `item count` gain `--after` too. `item history-page ID` (with `--newest-first`) and
     `log-page` do the same for a history and a log, and `log` gains `--after`.

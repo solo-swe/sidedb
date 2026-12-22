@@ -760,9 +760,38 @@ fn an_event_query_reads_from_its_flags() {
         panic!()
     };
     assert_eq!(
-        format!("{:?}", EventQuery::try_from(&args.filters).unwrap()),
+        format!("{:?}", EventQuery::try_from(&args).unwrap()),
         format!("{:?}", EventQuery::new())
     );
+}
+
+#[test]
+fn an_event_page_is_event_lists_query_fifty_events_unless_told() {
+    let position = "event:desc.5.01a29fad-95a6-762b-9f6d-9bec3ecf1b9b.2";
+    let query = |flags: &[&str]| {
+        let Command::Event(EventCommand::Page(args)) =
+            command(&[&["event", "page"], flags].concat())
+        else {
+            panic!("not event page");
+        };
+        EventQuery::try_from(&args)
+    };
+    for (flags, want) in [
+        (&[][..], EventQuery::new().limit(50)),
+        (&["--limit", "2"], EventQuery::new().limit(2)),
+        (
+            &["--kind", "done", "--newest-first", "--after", position],
+            EventQuery::new()
+                .kind("done")
+                .newest_first()
+                .limit(50)
+                .after(position.parse().unwrap()),
+        ),
+    ] {
+        assert_eq!(format!("{:?}", query(flags).unwrap()), format!("{want:?}"));
+    }
+    refused(query(&["--after", "5"]), "expected a position");
+    refused(query(&["--from", "soon"]), "a time");
 }
 
 #[test]

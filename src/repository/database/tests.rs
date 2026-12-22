@@ -344,6 +344,20 @@ fn events_are_listed_and_counted_in_buckets_whole_or_by_group() {
     assert_eq!(by_group.len(), 1);
     assert_eq!((by_group[0].group.as_str(), by_group[0].count), ("s1", 2));
 
+    // A page of them; a count is of the whole list, never of a part
+    let few = EventQuery::new().limit(2);
+    let page = events.page(&few).unwrap();
+    let rest = EventQuery::new().after(page.next.unwrap());
+    let last = events.page(&rest).unwrap();
+    assert_eq!((page.entries.len(), last.entries.len()), (2, 1));
+    assert_eq!(last.next, None);
+    for part in [few, rest] {
+        assert!(matches!(
+            events.count(&part, second),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
     // A width is a whole number of milliseconds from 1: none under one, none past u64's
     for duration in [
         std::time::Duration::ZERO,

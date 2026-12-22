@@ -11,15 +11,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::num::NonZeroU32;
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 
 use crate::expression::PartValue;
+use crate::page::EventPlace;
 use crate::query::{Condition, Direction, Edge, Order, Query, Write, WriteCondition};
 use crate::schema::{Combination, Schema};
 use crate::{
-    DerivedData, Event, EventQuery, Item, ItemId, Kind, KindSchema, Position, Result, Scalar, Value,
+    DerivedData, Event, EventQuery, Item, ItemId, Kind, KindSchema, Result, Scalar, Value,
 };
 
 /// The index's own format: a change to its tables or to what it stores bumps it, and every index is rebuilt.
@@ -463,16 +465,77 @@ fn event_conditions(query: &EventQuery) -> (String, Vec<SqlValue>) {
     (sql, args)
 }
 
-fn events_statement(query: &EventQuery) -> (String, Vec<SqlValue>) {
-    let (wheres, args) = event_conditions(query);
-    let sql = format!(
-        "SELECT item, time, kind, actor, subject, group_name FROM events{wheres} ORDER BY time, item, seq"
+/// An event as the index holds it: its row's number orders an item's events of one time, until it's derived again.
+#[derive(Debug)]
+pub(crate) struct EventRow {
+    pub(crate) item: ItemId,
+    pub(crate) event: Event,
+    seq: i64,
+}
+
+/// The events the query matches after the row `after` (its time, item and number), at most `limit`.
+fn events_statement(
+    query: &EventQuery,
+    after: Option<(i64, ItemId, i64)>,
+    limit: Option<u64>,
+) -> (String, Vec<SqlValue>) {
+    let (past, direction) = if query.newest_first {
+        ("<", " DESC")
+    } else {
+        (">", "")
+    };
+    // One bound where the list starts, the position's or the window's, whichever is further on: given both, SQLite may
+    // seek to the window's and read every event up to the position
+    let after = after.filter(|(time, ..)| {
+        if query.newest_first {
+            query.until.is_none_or(|until| *time < until)
+        } else {
+            query.from.is_none_or(|from| *time >= from)
+        }
+    });
+    let mut query = query.clone();
+    match (after, query.newest_first) {
+        (None, _) => {}
+        (Some(_), true) => query.until = None,
+        (Some(_), false) => query.from = None,
+    }
+    let (mut wheres, mut args) = event_conditions(&query);
+    if let Some((time, item, seq)) = after {
+        wheres.push_str(if wheres.is_empty() { " WHERE" } else { " AND" });
+        let _ = write!(wheres, " (time, item, seq) {past} (?, ?, ?)");
+        args.push(SqlValue::Integer(time));
+        args.push(SqlValue::Text(item.to_string()));
+        args.push(SqlValue::Integer(seq));
+    }
+    let mut sql = format!(
+        "SELECT item, time, kind, actor, subject, group_name, seq FROM events{wheres} \
+         ORDER BY time{direction}, item{direction}, seq{direction}"
     );
+    if let Some(limit) = limit {
+        sql.push_str(" LIMIT ?");
+        args.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+    }
     (sql, args)
 }
 
-pub(crate) fn events(conn: &Connection, query: &EventQuery) -> Result<Vec<(ItemId, Event)>> {
-    let (sql, args) = events_statement(query);
+/// The first `limit` events the query matches, or all of them. The query's own limit is the caller's to pass. `conn` is
+/// in a transaction: the position's row is found first.
+///
+/// # Errors
+/// [`Error::InvalidArgument`] for a position made in another order or kind of list.
+pub(crate) fn events(
+    conn: &Transaction<'_>,
+    query: &EventQuery,
+    limit: Option<u64>,
+) -> Result<Vec<EventRow>> {
+    let after = match &query.after {
+        Some(position) => {
+            let place = position.in_events(query.newest_first)?;
+            Some((place.time, place.item, event_row(conn, place)?))
+        }
+        None => None,
+    };
+    let (sql, args) = events_statement(query, after, limit);
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(params_from_iter(args), |r| {
         Ok((
@@ -484,16 +547,47 @@ pub(crate) fn events(conn: &Connection, query: &EventQuery) -> Result<Vec<(ItemI
                 subject: r.get(4)?,
                 group: r.get(5)?,
             },
+            r.get(6)?,
         ))
     })?;
     let mut events = Vec::new();
     for row in rows {
-        let (item, event) = row?;
+        let (item, event, seq) = row?;
         if let Ok(item) = item.parse() {
-            events.push((item, event));
+            events.push(EventRow { item, event, seq });
         }
     }
     Ok(events)
+}
+
+/// The number of the row at `place`. When the item has fewer events at that time by now, it's past them all.
+fn event_row(conn: &Connection, place: EventPlace) -> Result<i64> {
+    let row = conn
+        .prepare_cached(
+            "SELECT seq FROM events WHERE item = ?1 AND time = ?2 ORDER BY seq LIMIT 1 OFFSET ?3",
+        )?
+        .query_row(
+            params![place.item.to_string(), place.time, place.nth.get() - 1],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(row.unwrap_or(i64::MAX))
+}
+
+/// The place of an event [`events`] gave, in the same transaction.
+pub(crate) fn event_place(conn: &Transaction<'_>, row: &EventRow) -> Result<EventPlace> {
+    let nth: u32 = conn
+        .prepare_cached("SELECT count(*) FROM events WHERE item = ?1 AND time = ?2 AND seq <= ?3")?
+        .query_row(
+            params![row.item.to_string(), row.event.time, row.seq],
+            |r| r.get(0),
+        )?;
+    Ok(EventPlace {
+        time: row.event.time,
+        item: row.item,
+        // The row itself is counted
+        nth: NonZeroU32::new(nth).unwrap_or(NonZeroU32::MIN),
+    })
 }
 
 /// The start of a time's bucket, the multiple of the width ?1 at or below it, for negative times too. Nothing in it
@@ -760,7 +854,12 @@ fn query_statement(
         Section::WithTime => wheres.push(format!("{time} IS NOT NULL")),
         Section::WithoutTime => wheres.push(format!("{time} IS NULL")),
     }
-    match (section, query.after.as_ref().map(Position::place)) {
+    // One of another order was refused with the sections
+    let after = query
+        .after
+        .as_ref()
+        .and_then(|position| position.in_order(query.order).ok());
+    match (section, after) {
         // A row value, which SQLite seeks to: the same condition written with OR reads every row before it
         (Section::WithTime, Some((Some(at), id))) => {
             wheres.push(format!("({time}, i.id) {past} (?, ?)"));

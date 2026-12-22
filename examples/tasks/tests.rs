@@ -44,7 +44,7 @@ fn titles(tasks: &[Task]) -> Vec<&str> {
 #[test]
 fn recent_reads_every_task_once_a_page_at_a_time() {
     let (_repo, db) = store();
-    let page = |limit, after| run(&db, Command::Recent(RecentArgs { limit, after })).unwrap();
+    let page = |limit, after| run(&db, Command::Recent(PageArgs { limit, after })).unwrap();
     assert_eq!(page(2, None), ["no tasks"]);
     let ids: Vec<ItemId> = ["A", "B", "C"].map(|title| add(&db, title)).into();
     model::complete(&db, ids[0], 1_000).unwrap();
@@ -59,6 +59,23 @@ fn recent_reads_every_task_once_a_page_at_a_time() {
     for id in ids {
         assert_eq!(read.matches(&model::short_id(id)).count(), 1, "{read}");
     }
+}
+
+#[test]
+fn the_log_is_read_newest_first_a_page_at_a_time() {
+    let (_repo, db) = store();
+    for (title, day) in [("A", 1), ("B", 3), ("C", 2)] {
+        let id = add(&db, title);
+        model::complete(&db, id, day * 86_400_000).unwrap();
+    }
+    let first = lines(&db, &["log", "--limit", "2"]);
+    assert_eq!(first.len(), 3, "{first:?}");
+    assert!(first[0].starts_with("1970-01-04") && first[0].ends_with("  B"));
+    assert!(first[1].starts_with("1970-01-03") && first[1].ends_with("  C"));
+    let next = first[2].strip_prefix("more: log --after ").unwrap();
+    let last = lines(&db, &["log", "--after", next]);
+    assert_eq!(last.len(), 1, "{last:?}");
+    assert!(last[0].ends_with("  A"));
 }
 
 fn lines(db: &LoroSqliteDatabase, args: &[&str]) -> Vec<String> {
@@ -175,13 +192,16 @@ fn subtasks_open_are_derived_and_completions_are_events() {
     );
     assert_eq!(model::get(&store, subs[2]).unwrap().parent, Some(parent));
     assert_eq!(
-        model::completions(&store).unwrap(),
-        [(subs[0], 1_765_843_200_000, "Pack".to_owned())]
+        model::completions(&store, 10, None).unwrap(),
+        (vec![(subs[0], 1_765_843_200_000, "Pack".to_owned())], None)
     );
     model::restore(&store, subs[1]).unwrap();
     model::reopen(&store, subs[0]).unwrap();
     assert_eq!(model::open_subtasks(&store, parent).unwrap(), 3);
-    assert_eq!(model::completions(&store).unwrap(), []);
+    assert_eq!(
+        model::completions(&store, 10, None).unwrap(),
+        (vec![], None)
+    );
     // A project derives nothing
     let project = model::add_project(&store, "Home", "#e44").unwrap();
     let item = model::item(&store, project).unwrap().unwrap();

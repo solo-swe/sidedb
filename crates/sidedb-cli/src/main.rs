@@ -16,7 +16,9 @@ use serde::Serialize;
 use sidedb::cli::{
     Cli, Command, DatabaseView, DbCommand, EventCommand, ItemCommand, LinkQuery, SchemaCommand,
 };
-use sidedb::{Change, EventQuery, ItemId, Kind, Page, Query, Revision, SchemaChange, Settings};
+use sidedb::{
+    Change, Event, EventQuery, ItemId, Kind, Position, Query, Revision, SchemaChange, Settings,
+};
 use sidedb::{
     ChangesQuery, Database, Events, GitRepository, Items, Repository, RepositoryOptions, Schema,
     SyncOptions,
@@ -79,14 +81,23 @@ impl Printer<'_> {
     }
 
     /// A page: its entries' lines, then `next` and the position after a tab when there's more; or one JSON object.
-    fn page<T: Display + Serialize>(&mut self, page: &Page<T>) -> anyhow::Result<()> {
-        if self.json {
-            return self.json(page);
+    fn page<T: Display + Serialize>(
+        &mut self,
+        entries: &[T],
+        next: Option<&Position>,
+    ) -> anyhow::Result<()> {
+        #[derive(Serialize)]
+        struct PageObject<'a, T> {
+            entries: &'a [T],
+            next: Option<&'a Position>,
         }
-        for entry in &page.entries {
+        if self.json {
+            return self.json(&PageObject { entries, next });
+        }
+        for entry in entries {
             self.line(entry)?;
         }
-        if let Some(next) = &page.next {
+        if let Some(next) = next {
             writeln!(self.out, "next\t{next}").context("writing to stdout")?;
         }
         Ok(())
@@ -234,7 +245,8 @@ fn item(
         ItemCommand::Page(args) => {
             let query = Query::try_from(args)?;
             let db = DatabaseView::try_from(&args.list.read)?.open(repo)?;
-            print.page(&db.items().page(&query)?)?;
+            let page = db.items().page(&query)?;
+            print.page(&page.entries, page.next.as_ref())?;
         }
         ItemCommand::Ids(args) => {
             let query = Query::try_from(args)?;
@@ -332,6 +344,25 @@ fn schema(
     Ok(ExitCode::SUCCESS)
 }
 
+/// An event and its item, as `event list` prints them.
+#[derive(Serialize)]
+struct ItemEvent {
+    event: Event,
+    item: ItemId,
+}
+
+impl From<(ItemId, Event)> for ItemEvent {
+    fn from((item, event): (ItemId, Event)) -> Self {
+        Self { event, item }
+    }
+}
+
+impl Display for ItemEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}\t{}", self.item, self.event)
+    }
+}
+
 fn event(
     repo: &GitRepository,
     command: &EventCommand,
@@ -339,15 +370,20 @@ fn event(
 ) -> anyhow::Result<ExitCode> {
     match command {
         EventCommand::List(args) => {
-            let query = EventQuery::try_from(&args.filters)?;
+            let query = EventQuery::try_from(args)?;
             let db = DatabaseView::try_from(&args.read)?.open(repo)?;
-            for entry in db.events().list(&query)? {
-                let (id, event) = entry?;
-                print.either(
-                    format_args!("{id}\t{event}"),
-                    &serde_json::json!({ "item": id, "event": event }),
-                )?;
-            }
+            print.lines(
+                db.events()
+                    .list(&query)?
+                    .map(|entry| entry.map(ItemEvent::from)),
+            )?;
+        }
+        EventCommand::Page(args) => {
+            let query = EventQuery::try_from(args)?;
+            let db = DatabaseView::try_from(&args.list.read)?.open(repo)?;
+            let page = db.events().page(&query)?;
+            let entries: Vec<ItemEvent> = page.entries.into_iter().map(ItemEvent::from).collect();
+            print.page(&entries, page.next.as_ref())?;
         }
         EventCommand::Count(args) => {
             let (query, width) = <(EventQuery, sidedb::Width)>::try_from(args)?;

@@ -33,7 +33,7 @@ enum Command {
     /// List open tasks, by due date then priority
     List(ListArgs),
     /// List the tasks changed latest, done ones too, a page at a time
-    Recent(RecentArgs),
+    Recent(PageArgs),
     /// Search titles and descriptions: words, "a phrase", prefix*, OR
     Find { words: Vec<String> },
     /// Show a task: every field, its subtasks and its history's size
@@ -69,8 +69,8 @@ enum Command {
     },
     /// Set every task back to what it was at a sync or tag: a new change, which the next sync pushes
     Revert(RevertArgs),
-    /// The tasks completed, newest first
-    Log,
+    /// The tasks completed, newest first, a page at a time
+    Log(PageArgs),
     /// Merge with the other clones through a ref of the repository's remote now, without waiting for a sync to be due
     Sync,
 }
@@ -115,7 +115,7 @@ struct ListArgs {
 }
 
 #[derive(Debug, Args)]
-struct RecentArgs {
+struct PageArgs {
     /// How many tasks a page has
     #[arg(long, default_value_t = 10)]
     limit: u32,
@@ -200,7 +200,7 @@ fn run(db: &LoroSqliteDatabase, command: Command) -> anyhow::Result<Vec<String>>
         Command::Recent(args) => {
             let (tasks, next) = model::recent(db, args.limit, args.after)?;
             let mut lines = task_lines(&tasks, &names, "no tasks");
-            lines.extend(next.map(|next| format!("more: recent --after {next}")));
+            lines.extend(more("recent", next));
             lines
         }
         Command::Find { words } => {
@@ -265,7 +265,7 @@ fn run(db: &LoroSqliteDatabase, command: Command) -> anyhow::Result<Vec<String>>
         Command::Revert(args) => {
             revert_lines(&db.revert(&Revision::Database(args.to.clone()))?, &args.to)
         }
-        Command::Log => log_lines(db)?,
+        Command::Log(args) => log_lines(db, args)?,
         Command::Sync => report_lines(&db.sync(&SyncOptions::new().message("tasks: sync"))?),
     })
 }
@@ -382,15 +382,21 @@ fn revert_lines(report: &RevertReport, to: &str) -> Vec<String> {
     lines
 }
 
-fn log_lines(db: &LoroSqliteDatabase) -> anyhow::Result<Vec<String>> {
-    let done = model::completions(db)?;
+fn log_lines(db: &LoroSqliteDatabase, args: PageArgs) -> anyhow::Result<Vec<String>> {
+    let (done, next) = model::completions(db, args.limit, args.after)?;
     if done.is_empty() {
         return Ok(vec!["nothing completed yet".to_owned()]);
     }
     Ok(done
         .into_iter()
         .map(|(id, at, title)| format!("{}  {}  {title}", Date::of_millis(at), model::short_id(id)))
+        .chain(more("log", next))
         .collect())
+}
+
+/// A page's last line, when there's more: the command for the next one.
+fn more(command: &str, next: Option<Position>) -> Option<String> {
+    next.map(|next| format!("more: {command} --after {next}"))
 }
 
 fn project_names(projects: &[Project]) -> BTreeMap<ItemId, String> {

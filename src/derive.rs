@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::query::Edge;
-use crate::{Item, ItemId, Scalar};
+use crate::{Item, ItemId, Position, Scalar};
 
 /// An item one link away from the one being derived, and the link between them: its `from` is the item being derived
 /// for an outgoing link, its `to` for an incoming one.
@@ -67,8 +67,8 @@ impl Event {
     }
 }
 
-/// Which events [`Events::list`](crate::Events::list) and [`Events::count`](crate::Events::count) read:
-/// all of them by default, narrowed by each condition given.
+/// Which events [`Events::list`](crate::Events::list), [`Events::page`](crate::Events::page) and
+/// [`Events::count`](crate::Events::count) read: all of them by default, oldest first, narrowed by each condition given.
 #[derive(Debug, Clone, Default)]
 pub struct EventQuery {
     pub(crate) from: Option<i64>,
@@ -79,6 +79,9 @@ pub struct EventQuery {
     pub(crate) group: Option<String>,
     /// Counted by group: [`EventQuery::by_group`].
     pub(crate) by_group: bool,
+    pub(crate) newest_first: bool,
+    pub(crate) limit: Option<u32>,
+    pub(crate) after: Option<Position>,
 }
 
 impl EventQuery {
@@ -132,6 +135,28 @@ impl EventQuery {
     #[must_use]
     pub fn by_group(mut self) -> Self {
         self.by_group = true;
+        self
+    }
+
+    /// Listed newest first: the whole order reversed, events of one time too. A count is by time whichever is asked for.
+    #[must_use]
+    pub fn newest_first(mut self) -> Self {
+        self.newest_first = true;
+        self
+    }
+
+    /// At most `limit` events: a page's size. A count refuses it.
+    #[must_use]
+    pub fn limit(mut self, limit: u32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Only the events after `position`, where a page of the same order ended ([`Page::next`](crate::Page::next)). The
+    /// conditions may differ from that page's. A count refuses it.
+    #[must_use]
+    pub fn after(mut self, position: Position) -> Self {
+        self.after = Some(position);
         self
     }
 }

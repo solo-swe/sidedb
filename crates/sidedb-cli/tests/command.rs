@@ -679,6 +679,33 @@ fn derived_fields_and_events_the_command_adds_are_derived_by_every_clone() {
         ),
         "1970-01-05 00:00:00 UTC\t1\n"
     );
+
+    // A page of them, the newest first, and the one after it
+    let page = |flags: &[&str]| {
+        let page = ["event", "page", "--db", NAME, "--newest-first"];
+        ok(&b, &[&page[..], &["--limit", "1"], flags].concat())
+    };
+    let first = page(&[]);
+    let (event, next) = first.trim_end().split_once("\nnext\t").unwrap();
+    assert_eq!(
+        event,
+        format!("{}\t1970-01-06 00:00:00 UTC\tnamed\t-\t-\tthree", ids[1])
+    );
+    assert_eq!(
+        page(&["--after", next]),
+        format!("{}\t1970-01-04 00:00:00 UTC\tnamed\t-\t-\tone\n", ids[0])
+    );
+    let json = json_lines(&page(&["--json"]));
+    assert_eq!(json.len(), 1);
+    assert_eq!(json[0]["entries"][0]["item"], ids[1].to_string());
+    assert_eq!(json[0]["entries"][0]["event"]["subject"], "three");
+    assert_eq!(json[0]["next"], next);
+    let listed = json_lines(&ok(
+        &b,
+        &["event", "list", "--db", NAME, "--limit", "1", "--json"],
+    ));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["item"], ids[0].to_string());
 }
 
 #[test]

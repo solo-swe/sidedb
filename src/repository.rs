@@ -381,20 +381,34 @@ pub trait Schema {
 
 /// The events a database's schema derives (ADR-005).
 pub trait Events {
-    /// The events the query matches, by time, then item.
+    /// The events the query matches, by time, then item, oldest first unless it asks for the
+    /// [newest](EventQuery::newest_first). [`Events::page`] reads a long list a part at a time.
     ///
     /// # Errors
-    /// [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a position made in the other order, or in a list
+    /// of items ([`EventQuery::after`]); [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
     fn list(
         &self,
         query: &EventQuery,
     ) -> Result<impl Iterator<Item = Result<(ItemId, Event)>> + use<Self>>;
 
+    /// [`Events::list`], a page at a time, as [`Items::page`] is of items: the query's first events, as many as its
+    /// limit, and where the next page starts ([`Page::next`], passed to [`EventQuery::after`]). Without a limit it's the
+    /// whole list.
+    ///
+    /// Each page is the list as it is when it's read: an event that comes to be before the position is missed. When an
+    /// item's events at the position's own time change between two pages, one of them can be repeated or missed.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0; as [`Events::list`] otherwise.
+    fn page(&self, query: &EventQuery) -> Result<Page<(ItemId, Event)>>;
+
     /// How many events the query matches in each bucket of `width`, each starting at a multiple of it; only buckets
     /// with events, by group (with [`EventQuery::by_group`]) then time.
     ///
     /// # Errors
-    /// [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a query with a limit or a position, as a part of a
+    /// list has no whole buckets; [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
     fn count(&self, query: &EventQuery, width: Width) -> Result<Vec<EventCount>>;
 }
 

@@ -1,6 +1,7 @@
 //! A long list read a page at a time, from a position (ADR-009).
 
 use std::fmt;
+use std::num::NonZeroU32;
 use std::str::FromStr;
 
 use crate::{Error, ItemId, Order, Result};
@@ -15,18 +16,37 @@ pub struct Page<T> {
 }
 
 /// A place in an ordered list: where a page ended, for the next one to start after. It's good in any copy of the
-/// database, and with other filters, but only in the order it was made in.
+/// database, and with other filters, but only in the kind of list and the order it was made in.
 ///
 /// It's opaque, written and read as text (`Display`, `FromStr`), and neither signed nor secret: it holds an entry's ID
 /// and time. The entry needn't exist anymore.
 ///
 /// It isn't a [`Cursor`](crate::Cursor), a place in one copy's change log.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Position {
-    order: Order,
-    /// The time the order goes by; `None` in ID order, and for an item that records no time.
-    time: Option<i64>,
-    id: ItemId,
+pub struct Position(Place);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Place {
+    Item {
+        order: Order,
+        /// The time the order goes by; `None` in ID order, and for an item that records no time.
+        time: Option<i64>,
+        id: ItemId,
+    },
+    Event {
+        newest_first: bool,
+        event: EventPlace,
+    },
+}
+
+/// An event's place among all of them. Its row's number isn't in it: an item derived again gets new rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EventPlace {
+    pub(crate) time: i64,
+    pub(crate) item: ItemId,
+    /// Which of the item's events at that time it is, from 1, in the order the kind's rules give them. All of them
+    /// count, those a query leaves out too, so it's the same event under any filter.
+    pub(crate) nth: NonZeroU32,
 }
 
 /// Text that isn't a [`Position`].
@@ -34,45 +54,109 @@ pub struct Position {
 #[error("not a position: one is the text a page's `next` gave")]
 pub struct MalformedPosition;
 
+/// What a position in a list of events starts with, oldest first and newest first.
+const EVENTS: &str = "event";
+const EVENTS_NEWEST_FIRST: &str = "event:desc";
+
 impl Position {
+    /// An item's, in a list of items.
     pub(crate) fn new(order: Order, time: Option<i64>, id: ItemId) -> Self {
-        Self { order, time, id }
+        Self(Place::Item { order, time, id })
     }
 
-    /// The time and the ID of the entry it's after.
-    pub(crate) fn place(&self) -> (Option<i64>, ItemId) {
-        (self.time, self.id)
+    pub(crate) fn of_event(newest_first: bool, event: EventPlace) -> Self {
+        Self(Place::Event {
+            newest_first,
+            event,
+        })
     }
 
-    /// Its [place](Self::place), for a list in `order`.
+    /// The time and the ID of the item it's after, for a list of items in `order`.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] for a position made in another order.
+    /// [`Error::InvalidArgument`] for a position made in another order, or in another kind of list.
     pub(crate) fn in_order(&self, order: Order) -> Result<(Option<i64>, ItemId)> {
-        if self.order == order {
-            return Ok(self.place());
+        match self.0 {
+            Place::Item {
+                order: own,
+                time,
+                id,
+            } if own == order => Ok((time, id)),
+            _ => Err(self.refused_in(&items_in(order))),
         }
-        Err(Error::InvalidArgument(format!(
-            "a position in the order {} can't continue a list in the order {}",
-            self.order.name(),
-            order.name()
-        )))
+    }
+
+    /// The event it's after, for a list of events in that order.
+    ///
+    /// # Errors
+    /// As [`Position::in_order`].
+    pub(crate) fn in_events(&self, newest_first: bool) -> Result<EventPlace> {
+        match self.0 {
+            Place::Event {
+                newest_first: own,
+                event,
+            } if own == newest_first => Ok(event),
+            _ => Err(self.refused_in(events_in(newest_first))),
+        }
+    }
+
+    fn refused_in(&self, list: &str) -> Error {
+        let own = match self.0 {
+            Place::Item { order, .. } => items_in(order),
+            Place::Event { newest_first, .. } => events_in(newest_first).to_owned(),
+        };
+        Error::InvalidArgument(format!(
+            "a position in a list of {own} can't continue a list of {list}"
+        ))
+    }
+}
+
+fn items_in(order: Order) -> String {
+    format!("items in the order {}", order.name())
+}
+
+fn events_in(newest_first: bool) -> &'static str {
+    if newest_first {
+        "events, newest first"
+    } else {
+        "events, oldest first"
     }
 }
 
 /// What stands for the time of an item that records none.
 const NO_TIME: &str = "none";
 
-/// `id.<ID>`, or `<order>.<time>.<ID>`.
+/// `id.<ID>` or `<order>.<time>.<ID>` for an item, `event.<time>.<item's ID>.<nth>` for an event.
 impl fmt::Display for Position {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.", self.order.name())?;
-        match self.time {
-            _ if self.order == Order::Id => {}
-            Some(time) => write!(f, "{time}.")?,
-            None => write!(f, "{NO_TIME}.")?,
+        match self.0 {
+            Place::Item {
+                order: Order::Id,
+                id,
+                ..
+            } => write!(f, "{}.{id}", Order::Id.name()),
+            Place::Item {
+                order,
+                time: Some(time),
+                id,
+            } => write!(f, "{}.{time}.{id}", order.name()),
+            Place::Item {
+                order,
+                time: None,
+                id,
+            } => write!(f, "{}.{NO_TIME}.{id}", order.name()),
+            Place::Event {
+                newest_first,
+                event: EventPlace { time, item, nth },
+            } => {
+                let list = if newest_first {
+                    EVENTS_NEWEST_FIRST
+                } else {
+                    EVENTS
+                };
+                write!(f, "{list}.{time}.{item}.{nth}")
+            }
         }
-        write!(f, "{}", self.id)
     }
 }
 
@@ -80,18 +164,7 @@ impl FromStr for Position {
     type Err = MalformedPosition;
 
     fn from_str(text: &str) -> std::result::Result<Self, MalformedPosition> {
-        let (order, rest) = text.split_once('.').ok_or(MalformedPosition)?;
-        let order = Order::named(order).ok_or(MalformedPosition)?;
-        let (time, id) = if order == Order::Id {
-            (None, rest)
-        } else {
-            let (time, id) = rest.split_once('.').ok_or(MalformedPosition)?;
-            let time = (time != NO_TIME)
-                .then(|| time.parse().map_err(|_| MalformedPosition))
-                .transpose()?;
-            (time, id)
-        };
-        let position = Self::new(order, time, id.parse().map_err(|_| MalformedPosition)?);
+        let position = read(text).ok_or(MalformedPosition)?;
         // One text for each position: no `+5`, and no other way to write an ID
         if position.to_string() == text {
             Ok(position)
@@ -99,6 +172,30 @@ impl FromStr for Position {
             Err(MalformedPosition)
         }
     }
+}
+
+/// The position `text` is, or is another way to write.
+fn read(text: &str) -> Option<Position> {
+    let (list, rest) = text.split_once('.')?;
+    if list == EVENTS || list == EVENTS_NEWEST_FIRST {
+        let (time, rest) = rest.split_once('.')?;
+        let (item, nth) = rest.split_once('.')?;
+        let event = EventPlace {
+            time: time.parse().ok()?,
+            item: item.parse().ok()?,
+            nth: nth.parse().ok()?,
+        };
+        return Some(Position::of_event(list == EVENTS_NEWEST_FIRST, event));
+    }
+    let order = Order::named(list)?;
+    let (time, id) = match order {
+        Order::Id => (None, rest),
+        _ => match rest.split_once('.')? {
+            (NO_TIME, id) => (None, id),
+            (time, id) => (Some(time.parse().ok()?), id),
+        },
+    };
+    Some(Position::new(order, time, id.parse().ok()?))
 }
 
 /// As its text.
