@@ -38,8 +38,9 @@ events having no limit, is what this ADR is for.
 
 ## Decision
 
-1. **A page is read with `page`, which returns the items and where the next page starts.** `Items` and `Events` each
-   gain it, beside `list`:
+1. **`page` is `list`, a page at a time: it returns the entries and where the next page starts.** It takes the same
+   query as `list`, whose `limit` is the page's size (`Query::all().limit(50)` pages through every item). `Items` and
+   `Events` each gain it, beside `list`, which stays a lazy iterator over the whole list:
 
    ```rust
    /// Part of a list, and where the rest of it starts.
@@ -53,12 +54,17 @@ events having no limit, is what this ADR is for.
    /// A place in an ordered list: opaque, read and written as text (`Display`, `FromStr`, `Serialize`).
    pub struct Position { /* private */ }
 
-   trait Items  { fn page(&self, query: &Query) -> Result<Page<Item>>; }
+   trait Items  { fn page(&self, query: &Query) -> Result<Page<Item>>;
+                  fn search(&self, query: &SearchQuery) -> Result<impl Iterator<Item = Result<Item>>>;
+                  fn search_page(&self, query: &SearchQuery) -> Result<Page<Item>>; }
    trait Events { fn page(&self, query: &EventQuery) -> Result<Page<(ItemId, Event)>>; }
 
    impl Query      { pub fn after(self, position: Position) -> Self; }
    impl EventQuery { pub fn limit(self, limit: u32) -> Self;
                      pub fn after(self, position: Position) -> Self; }
+   impl SearchQuery { pub fn new(text: impl Into<String>) -> Self;
+                      pub fn limit(self, limit: u32) -> Self;
+                      pub fn after(self, position: Position) -> Self; }
    ```
 
    Reading every page:
@@ -73,8 +79,8 @@ events having no limit, is what this ADR is for.
    }
    ```
 
-   - **The query's limit is the page's size.** Without one the page is the whole list, and `next` is `None`. A limit
-     of 0 is refused (`Error::InvalidArgument`): it could never move on.
+   - **The limit can differ from one page to the next:** a position doesn't hold it. Without one the page is the whole
+     list, and `next` is `None`. A limit of 0 is refused (`Error::InvalidArgument`): it could never move on.
    - **`next` tells the end, not a short page.** One entry more than the limit is looked for in the index, so a full
      last page has no `next`. A page can be short and still have one: an item set aside since the query ran is left
      out, as `list` leaves it out.
@@ -84,10 +90,11 @@ events having no limit, is what this ADR is for.
 
 2. **A position is the last entry's sort key and ID, not an offset.** Every `Order` breaks ties by ID, so the two mark
    one place. An offset counts entries: when a sync adds or removes one before it, the next page repeats or skips
-   another, and the database reads all it skips.
+   another, and the database reads all it skips. Search is the exception (decision 8).
 
 3. **A position holds its order, and is refused with another.** Its text names the order, the key and the ID.
-   - Used with another order, or an item's position with events: `Error::InvalidArgument`, when the query is read.
+   - Used with another order, or in another kind of list (items, events, a search): `Error::InvalidArgument`, when the
+     query is read.
    - Text that isn't one: `MalformedPosition` from `parse`, as `MalformedCursor` for a cursor.
    - **With other filters it's accepted:** it's still a place in that order, so a reader can change a filter and go on
      from where they were.
@@ -161,19 +168,44 @@ events having no limit, is what this ADR is for.
    The offset is at most one item's events at one time. No index is added. If those events change between two pages,
    one of them can be repeated or missed.
 
-8. **Search stays as it is.** Its order is a rank that every write can change, so a position in it means nothing by the
-   next page. It gives the best 1,000 matches, and loads each only when the iterator reaches it: `.take(20)` is a
-   limit already. A `limit` argument would only save reading the other IDs, as FTS5 has to rank every match to find
-   the best. The command, which has no iterator, gains `item search --limit N`.
+8. **Search is paged the same way: a query with `limit` and `after`, and a `Page` back** (Hakan, in CR-55). Its text
+   moves into a `SearchQuery`, which `search` and `search_page` take, as `list` and `page` take a `Query`:
+
+   ```rust
+   let query = SearchQuery::new("loro AND page").limit(20);
+   let page = db.items().search_page(&query)?;             // the best 20
+   let rest = page.next.map(|next| query.after(next));     // the query for the 20 after them
+   ```
+
+   - **Its position is the number of matches read,** the one place an offset is used (decision 2). Matches are ordered
+     by rank, and a match's rank depends on every text in the index, so each write moves all of them a little. That
+     hardly changes their order, but it breaks a position made of a rank. Measured, reading on from the middle of the
+     matches after new texts were written:
+
+     | Matches repeated or missed after | 1 new text | 10 | 100 |
+     |---|---|---|---|
+     | By count, 3,737 matches in 10,000 texts | **0** | **1** | **16** |
+     | By rank and ID, the same | 19 | 19 | 38 |
+     | By count, 37,892 matches in 100,000 texts | **0** | **1** | **12** |
+     | By rank and ID, the same | 104 | 104 | 104 |
+
+   - **A page costs what a search costs.** FTS5 ranks every match to find the best, whichever page is asked for: 3.4 ms
+     for 3,737 matches, 42 ms for 37,892. A search with fewer matches costs less, however many texts there are.
+   - **A position is refused with another text** (`Error::InvalidArgument`): it holds a hash of its own, as a count of
+     one search's matches means nothing in another's.
+   - **The limit is 1,000 unless the query sets one,** as `search` has today, and it can be set higher. Pages go on
+     past it to the last match.
 
 9. **`links`, `history` and `log` aren't paged.** An item's links and history belong to one item, and the history is
    read from its document, which is loaded whole either way. `log` has a limit, and a longer log is read with a larger
-   one. Each can gain a page later without changing this design.
+   one. The lists of databases and of schema versions are short. Each can gain a page later without changing this
+   design.
 
-10. **The command mirrors the API** (ADR-006): `item page` and `event page` take `--limit N` (50 without it) and
-    `--after POSITION`, with `item list`'s and `event list`'s filters. Text output is the entries' lines, then
+10. **The command mirrors the API** (ADR-006): `item page`, `item search-page` and `event page` take `--limit N` (50
+    without it) and `--after POSITION`, with the filters or the text of `item list`, `item search` and `event list`,
+    which gain the two flags as well where they lack them. Text output is the entries' lines, then
     `next<TAB>POSITION` when there's more; `--json` prints one object, `{"entries": […], "next": "…"}`, with `null` at
-    the end. `item list`, `item ids` and `item count` gain `--after`, and `event list` gains `--limit` and `--after`.
+    the end. `item ids` and `item count` gain `--after` too.
 
 11. **The past and other schema versions page the same way.** `Database::at` and `at_schema` read through the same
     index, and no order reads a field of the schema. A position from one view is good in another.
@@ -187,6 +219,7 @@ events having no limit, is what this ADR is for.
 - **`after` alone, with the position taken from the last item:** no new method, but the caller builds the position for
   the order it asked for, has to read one page too many to find the end, and takes the time from an item that may have
   changed since the query ran.
+- **A search position made of the rank and the ID,** as the other orders' are: decision 8's table.
 - **An iterator that carries its position** (`list(..)?.position()`): it's known only once the iterator has been read
   to the limit, and is easily asked for too early.
 - **A snapshot kept between pages:** nothing in sidedb holds state for a reader, and an open read transaction would keep
@@ -194,8 +227,10 @@ events having no limit, is what this ADR is for.
 
 ## Consequences
 
-- **The API grows and little breaks:** `Page`, `Position`, `MalformedPosition`, two methods, three builders. An
-  application's own implementation of `Items` or `Events`, if it has one, must add `page`. A minor release.
+- **The API grows, and one call breaks:** `Page`, `Position`, `MalformedPosition` and `SearchQuery` are new, with
+  `Items::page`, `Items::search_page` and `Events::page`. `Items::search(text)` becomes
+  `search(&SearchQuery::new(text))`. An application's own implementation of `Items` or `Events`, if it has one, must
+  add the methods. A minor release, as before 1.0 one may break the API.
 - **The index gains two indexes,** and its format goes to 9: every index is rebuilt once. Documents and stored data
   don't change. Each index takes about 5.7 MiB for 100,000 items, and each write of an item updates both; SDB-64
   measures what that adds to a write with `cargo bench --bench index`.
@@ -210,6 +245,8 @@ events having no limit, is what this ADR is for.
     a limit or a position given to `Events::count`.
   - Positions as text: written and read back, for each order, with negative times.
   - Events: several of one item at one time, split across pages; an item derived again between pages.
+  - Search: all pages give the matches `search` gives, in its order, past 1,000 too; equal ranks; another text's
+    position refused; a match deleted between pages.
   - Query plans: each order's statement seeks in its index, and sorts nothing for a kind alone.
   - The command's pages, as text and as JSON; a page at a past revision and at an older schema version.
 - The design's §2.4, §2.5 and §6, and the README, describe pages once SDB-64 builds them.

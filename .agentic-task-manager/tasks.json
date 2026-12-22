@@ -5003,13 +5003,13 @@
       "description": "Write the design for reading a long result a page at a time, as `docs/adr/ADR-009-pagination.md` (or the next free ADR number), in the form of the other ADRs: status, context, decision, consequences. No code in this task: the implementation waits for its review.\n\n## Today\n- `Query::limit(n)` caps `items().list`, `ids` and `count`; nothing continues after the last item read.\n- `items().search` stops at a fixed 1,000 (`SEARCH_LIMIT` in `src/store.rs`).\n- `events().list` has no limit; `items().links` and `items().history` return everything.\n- `db.log(limit)` has a limit and no way to continue. `db.changes` already resumes from a `Cursor`, but it is a feed of changes, not a list.\n- An application can page now with `ids(&query)` once, then `show(&ids[a..b])`. `list(..)` runs the whole ID query first and loads each item as the iterator reaches it.\n\n## To decide\n1. **Whether it is worth adding**, against documenting `ids` + `show` as the way to page: measure the ID query at 10,000 and 100,000 items.\n2. **Cursor or offset.** The starting proposal is a cursor (`Query::after(..)`): every `Order` already breaks ties by ID, so a sort key and an ID mark an exact position, and a sync between two pages doesn't shift the rest.\n3. **The cursor itself:** its name (`Cursor` is taken by the changes feed), whether it is opaque text, how an application gets the next one from an iterator of items, and what happens when it is used with another query or order, is malformed, or its item was deleted or set aside.\n4. **Each `Order`, both directions,** with items that record no time, which sort last either way; and what a reader sees when an item is edited between pages in `LastUpdate` order.\n5. **`count`:** whether it counts from the cursor or the whole match.\n6. **Search:** a limit the caller sets, its default and maximum; whether it can continue at all, as rank changes with the index.\n7. **Events:** `limit` and `after` on `EventQuery`, and what makes an event's position unique (they are listed by time, then item).\n8. **`links`, `history`, `log`:** in or out of scope, with the reason.\n9. **The command:** the matching flags on `sidedb item list`, `item search` and the event list, and how the next cursor is printed.\n10. **Reads of the past** (`Database::at`) and at an older schema version: that paging works the same there.\n\n## Include\n- The API as Rust signatures, with one example that reads every page.\n- The SQL for each order, and the index each uses.\n- The alternatives considered and why not, whether the change breaks the API, and the test cases to cover.\n\nKeep it in terms of database operations: no remotes, refs or storage details in the public API.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [],
       "files": [
         "docs/adr/ADR-009-pagination.md"
       ],
       "created_at": "2026-12-22T20:06:21Z",
-      "updated_at": "2026-12-22T21:30:57Z",
+      "updated_at": "2026-12-22T21:34:43Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "review": "blocker",
@@ -5026,7 +5026,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "e50901cd6fa6b9a152707faaa285fad75db9a9dd",
+      "code_reviews": [
+        {
+          "id": "01a29fad-95a6-762b-9f6d-9bec3ecf1b9b",
+          "ref": "CR-55"
+        }
+      ],
+      "review_requested_at": "2026-12-22T21:34:43Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-22T21:34:43Z",
+          "kind": "review",
+          "text": "CR-55: ADR-009: a long list read a page at a time, from a position",
+          "by": "claude:b9df1f9d"
+        }
+      ]
     },
     {
       "id": "01a29f5c-af66-74d1-8bf2-19de41661050",
