@@ -14,7 +14,7 @@ a script that works through a database in batches. What sidedb offers today:
   fixed set. But the caller has to keep the IDs between pages. A web request or a run of the command keeps nothing, so
   it reads every ID again for each page.
 - **`list(&query)?.skip(n)`** loads the document of every item it skips.
-- **`events().list`** has no limit at all.
+- **`events().list` and `items().history`** have no limit at all, and `log` has one but can't go on past it.
 
 Each page read through `ids` costs the whole list. Measured in a SQLite file with the index's tables, a page of 50 from
 the middle of the list, the median of 31 runs, only the IDs (one shared Linux machine):
@@ -67,6 +67,8 @@ events having no limit, is what this ADR is for.
                       pub fn after(self, position: Position) -> Self; }
    ```
 
+   An item's history and a database's log are read the same way, with queries of their own (decision 9).
+
    Reading every page:
 
    ```rust
@@ -93,8 +95,8 @@ events having no limit, is what this ADR is for.
    another, and the database reads all it skips. Search is the exception (decision 8).
 
 3. **A position holds its order, and is refused with another.** Its text names the order, the key and the ID.
-   - Used with another order, or in another kind of list (items, events, a search): `Error::InvalidArgument`, when the
-     query is read.
+   - Used with another order, or in another kind of list (items, events, a search, a history, a log):
+     `Error::InvalidArgument`, when the query is read.
    - Text that isn't one: `MalformedPosition` from `parse`, as `MalformedCursor` for a cursor.
    - **With other filters it's accepted:** it's still a place in that order, so a reader can change a filter and go on
      from where they were.
@@ -196,16 +198,50 @@ events having no limit, is what this ADR is for.
    - **The limit is 1,000 unless the query sets one,** as `search` has today, and it can be set higher. Pages go on
      past it to the last match.
 
-9. **`links`, `history` and `log` aren't paged.** An item's links and history belong to one item, and the history is
-   read from its document, which is loaded whole either way. `log` has a limit, and a longer log is read with a larger
-   one. The lists of databases and of schema versions are short. Each can gain a page later without changing this
-   design.
+9. **An item's history and a database's log are paged too** (Hakan, in CR-55), as neither has a limit on its length:
+   - **A history** is trimmed only when its item's document is over 1 MiB, and never further than every replica holds
+     (design §4.2). That bounds its bytes, loosely, and not its revisions: thousands of small ones fit.
+   - **A log** gains an entry with every sync that changes an item, and nothing ever shortens it.
+
+   ```rust
+   let query = HistoryQuery::new().newest_first().limit(20);
+   let page = db.items().history_page(id, &query)?;    // HistoryPage { revisions: Page<ItemRevision>, trimmed }
+
+   let query = LogQuery::new().limit(20);
+   let page = db.log_page(&query)?;                     // Page<DatabaseRevision>, newest first
+   ```
+
+   - **A history page finds what changed only for its own revisions.** That is most of a history's cost, and it grows
+     faster than the history: each revision is compared with the state before it. Measured on an item with one field,
+     the median of 5 runs:
+
+     | Revisions | 100 | 1,000 | 3,000 |
+     |---|---|---|---|
+     | `history`, whole | 2.6 ms | 171 ms | 1,672 ms |
+     | The item alone, its document loaded | 0.1 ms | 0.8 ms | 2.8 ms |
+
+     At 3,000 that is about 0.6 ms a revision, so a page of 20 should take about 15 ms (an estimate: SDB-64 measures
+     it). The document is still loaded whole for each page.
+   - **Oldest first, as `history` is, or `newest_first()`,** which a long history is usually read by.
+   - **A history's position is the revision's place in its order** (its Lamport time and its peer) and the item's ID;
+     another item's is refused. A revision a sync brings can sort before the position and be missed, as in decision 4.
+     Revisions trimmed between two pages are left out.
+   - **A log's position is the ID of the last sync read.** The next page starts at the sync before it. New syncs come
+     first in the log, so pages never repeat or miss one. A position that isn't in the database's history is refused,
+     as `Database::at` refuses it.
+   - **`log` takes the `LogQuery` too,** in place of its `Option<usize>`. `history` stays as it is, the whole of it.
+
+   **Not paged:** an item's links, taken to be a reasonable number (Hakan, in CR-55), though the links *to* an item
+   have no limit: one for each item that links to it, 9,999 in the benchmark. They're read from the index, with no
+   document loaded. The lists of databases and of schema versions are short. Each can gain a page later without
+   changing this design.
 
 10. **The command mirrors the API** (ADR-006): `item page`, `item search-page` and `event page` take `--limit N` (50
     without it) and `--after POSITION`, with the filters or the text of `item list`, `item search` and `event list`,
     which gain the two flags as well where they lack them. Text output is the entries' lines, then
     `next<TAB>POSITION` when there's more; `--json` prints one object, `{"entries": […], "next": "…"}`, with `null` at
-    the end. `item ids` and `item count` gain `--after` too.
+    the end. `item ids` and `item count` gain `--after` too. `item history-page ID` (with `--newest-first`) and
+    `log-page` do the same for a history and a log, and `log` gains `--after`.
 
 11. **The past and other schema versions page the same way.** `Database::at` and `at_schema` read through the same
     index, and no order reads a field of the schema. A position from one view is good in another.
@@ -227,10 +263,11 @@ events having no limit, is what this ADR is for.
 
 ## Consequences
 
-- **The API grows, and one call breaks:** `Page`, `Position`, `MalformedPosition` and `SearchQuery` are new, with
-  `Items::page`, `Items::search_page` and `Events::page`. `Items::search(text)` becomes
-  `search(&SearchQuery::new(text))`. An application's own implementation of `Items` or `Events`, if it has one, must
-  add the methods. A minor release, as before 1.0 one may break the API.
+- **The API grows, and two calls break:** `Page`, `Position`, `MalformedPosition`, `SearchQuery`, `HistoryQuery`,
+  `HistoryPage` and `LogQuery` are new, with `Items::page`, `Items::search_page`, `Items::history_page`,
+  `Events::page` and `Database::log_page`. `Items::search(text)` becomes `search(&SearchQuery::new(text))`, and
+  `Database::log(Some(20))` becomes `log(&LogQuery::new().limit(20))`. An application's own implementation of these
+  traits, if it has one, must add the methods. A minor release, as before 1.0 one may break the API.
 - **The index gains two indexes,** and its format goes to 9: every index is rebuilt once. Documents and stored data
   don't change. Each index takes about 5.7 MiB for 100,000 items, and each write of an item updates both; SDB-64
   measures what that adds to a write with `cargo bench --bench index`.
@@ -247,6 +284,10 @@ events having no limit, is what this ADR is for.
   - Events: several of one item at one time, split across pages; an item derived again between pages.
   - Search: all pages give the matches `search` gives, in its order, past 1,000 too; equal ranks; another text's
     position refused; a match deleted between pages.
+  - A history, both ways: all pages give what `history` gives; revisions made apart and merged between pages; a trim
+    between pages; another item's position refused.
+  - A log: all pages give what `log` gives; a sync between pages; a position outside the history refused. Through a
+    `GitRepository` and an `InMemoryRepository`.
   - Query plans: each order's statement seeks in its index, and sorts nothing for a kind alone.
   - The command's pages, as text and as JSON; a page at a past revision and at an older schema version.
 - The design's §2.4, §2.5 and §6, and the README, describe pages once SDB-64 builds them.
