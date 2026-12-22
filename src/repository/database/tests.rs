@@ -164,6 +164,49 @@ fn ids_and_a_count_are_of_what_the_list_lists_answered_from_the_index() {
 }
 
 #[test]
+fn a_page_is_of_the_items_the_list_lists_now_in_the_past_and_at_an_older_version() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let first = db.schema().show(None).unwrap().version.unwrap();
+    for title in ["A", "B", "C"] {
+        db.items().create(&task(), &titled(title)).unwrap();
+    }
+    db.sync(&SyncOptions::new()).unwrap();
+    let synced = crate::Revision::Database(db.log(None).unwrap().next().unwrap().unwrap().id);
+    db.schema()
+        .update(
+            &SchemaChange::new(Lens::new().rename_field("task", "title", "name"))
+                .parent(first.clone()),
+        )
+        .unwrap();
+
+    let query = Query::kind("task").limit(2);
+    let page = db.items().page(&query).unwrap();
+    let names: Vec<_> = page
+        .entries
+        .iter()
+        .map(|item| item.field("name").cloned())
+        .collect();
+    let want = ["A", "B"].map(|name| Some(Value::Scalar(Scalar::from(name))));
+    assert_eq!(names, want);
+
+    // A position from one view is good in another
+    let rest = query.after(page.next.unwrap());
+    db.items().create(&task(), &Change::new()).unwrap();
+    let old = db.at_schema(&first).unwrap();
+    let page = old.items().page(&rest).unwrap();
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(title(&page.entries[0]), Some("C".to_owned()));
+    let page = db.at(&synced).unwrap().items().page(&rest).unwrap();
+    assert_eq!((page.entries.len(), page.next), (1, None));
+
+    assert!(matches!(
+        db.items().page(&Query::all().limit(0)),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+#[test]
 fn every_read_gives_an_item_its_derived_fields_from_the_index() {
     let repo = InMemoryRepository::new();
     let schema = SchemaChange::first().kind(

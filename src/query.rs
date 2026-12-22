@@ -1,6 +1,6 @@
 //! What the index answers: lists filtered by indexed fields, links both ways, and full-text search (design §2.4).
 
-use crate::{ItemId, Kind, LinkId, Scalar};
+use crate::{ItemId, Kind, LinkId, Position, Scalar};
 
 /// A list of items: of one kind or any, matching every condition on indexed fields and on who wrote them when, in ID
 /// order (creation order) unless [`Query::order`] says another.
@@ -25,6 +25,7 @@ pub struct Query {
     pub(crate) with_deleted: bool,
     pub(crate) limit: Option<u32>,
     pub(crate) order: Order,
+    pub(crate) after: Option<Position>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +65,30 @@ pub enum Order {
     LastUpdate,
     /// By the time of each one's latest change, newest first.
     LastUpdateNewestFirst,
+}
+
+/// Each order's name, in a [`Position`]'s text and the command's `--order`.
+const ORDERS: [(&str, Order); 5] = [
+    ("id", Order::Id),
+    ("created", Order::Creation),
+    ("created:desc", Order::CreationNewestFirst),
+    ("last-updated", Order::LastUpdate),
+    ("last-updated:desc", Order::LastUpdateNewestFirst),
+];
+
+impl Order {
+    pub(crate) fn name(self) -> &'static str {
+        ORDERS
+            .iter()
+            .find_map(|(name, order)| (*order == self).then_some(*name))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn named(text: &str) -> Option<Self> {
+        ORDERS
+            .iter()
+            .find_map(|(name, order)| (*name == text).then_some(*order))
+    }
 }
 
 impl Query {
@@ -146,9 +171,18 @@ impl Query {
         self
     }
 
+    /// At most `limit` items: the size of a page ([`Items::page`](crate::Items::page)).
     #[must_use]
     pub fn limit(mut self, limit: u32) -> Self {
         self.limit = Some(limit);
+        self
+    }
+
+    /// Only the items after `position`, which a page's [`next`](crate::Page::next) gave. A position made in another
+    /// order is refused when the query runs ([`Error::InvalidArgument`](crate::Error::InvalidArgument)).
+    #[must_use]
+    pub fn after(mut self, position: Position) -> Self {
+        self.after = Some(position);
         self
     }
 }

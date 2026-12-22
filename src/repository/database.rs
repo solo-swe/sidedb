@@ -23,7 +23,7 @@ use crate::sync::{
 };
 use crate::{
     Author, Change, DatabaseRevision, Direction, Edge, Error, Event, EventQuery, History, Item,
-    ItemId, Kind, Query, Result, RevertReport, Revision, SchemaChange, SchemaDescription,
+    ItemId, Kind, Page, Query, Result, RevertReport, Revision, SchemaChange, SchemaDescription,
     SchemaVersion, Settings, SyncMode, SyncReport, SyncSchedule, VersionId, Width,
 };
 
@@ -495,6 +495,15 @@ impl<'a> Items for DatabaseItems<'a> {
         Ok(ids
             .into_iter()
             .filter_map(move |id| db.item_now(id).transpose()))
+    }
+
+    fn page(&self, query: &Query) -> Result<Page<Item>> {
+        let Page { entries, next } = self.0.store()?.page(query)?;
+        let entries = entries
+            .into_iter()
+            .filter_map(|id| self.0.item_now(id).transpose())
+            .collect::<Result<_>>()?;
+        Ok(Page { entries, next })
     }
 
     fn ids(&self, query: &Query) -> Result<Vec<ItemId>> {

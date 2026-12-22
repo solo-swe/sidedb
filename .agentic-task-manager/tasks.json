@@ -5,7 +5,7 @@
     "description": "A local-first item store synced with Loro CRDTs over git refs",
     "key": "SDB",
     "format": 2,
-    "next_number": 66,
+    "next_number": 69,
     "id": "820732ab",
     "repository": "https://github.com/solo-swe/sidedb",
     "sprints": [
@@ -5003,13 +5003,13 @@
       "description": "Write the design for reading a long result a page at a time, as `docs/adr/ADR-009-pagination.md` (or the next free ADR number), in the form of the other ADRs: status, context, decision, consequences. No code in this task: the implementation waits for its review.\n\n## Today\n- `Query::limit(n)` caps `items().list`, `ids` and `count`; nothing continues after the last item read.\n- `items().search` stops at a fixed 1,000 (`SEARCH_LIMIT` in `src/store.rs`).\n- `events().list` has no limit; `items().links` and `items().history` return everything.\n- `db.log(limit)` has a limit and no way to continue. `db.changes` already resumes from a `Cursor`, but it is a feed of changes, not a list.\n- An application can page now with `ids(&query)` once, then `show(&ids[a..b])`. `list(..)` runs the whole ID query first and loads each item as the iterator reaches it.\n\n## To decide\n1. **Whether it is worth adding**, against documenting `ids` + `show` as the way to page: measure the ID query at 10,000 and 100,000 items.\n2. **Cursor or offset.** The starting proposal is a cursor (`Query::after(..)`): every `Order` already breaks ties by ID, so a sort key and an ID mark an exact position, and a sync between two pages doesn't shift the rest.\n3. **The cursor itself:** its name (`Cursor` is taken by the changes feed), whether it is opaque text, how an application gets the next one from an iterator of items, and what happens when it is used with another query or order, is malformed, or its item was deleted or set aside.\n4. **Each `Order`, both directions,** with items that record no time, which sort last either way; and what a reader sees when an item is edited between pages in `LastUpdate` order.\n5. **`count`:** whether it counts from the cursor or the whole match.\n6. **Search:** a limit the caller sets, its default and maximum; whether it can continue at all, as rank changes with the index.\n7. **Events:** `limit` and `after` on `EventQuery`, and what makes an event's position unique (they are listed by time, then item).\n8. **`links`, `history`, `log`:** in or out of scope, with the reason.\n9. **The command:** the matching flags on `sidedb item list`, `item search` and the event list, and how the next cursor is printed.\n10. **Reads of the past** (`Database::at`) and at an older schema version: that paging works the same there.\n\n## Include\n- The API as Rust signatures, with one example that reads every page.\n- The SQL for each order, and the index each uses.\n- The alternatives considered and why not, whether the change breaks the API, and the test cases to cover.\n\nKeep it in terms of database operations: no remotes, refs or storage details in the public API.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [],
       "files": [
         "docs/adr/ADR-009-pagination.md"
       ],
       "created_at": "2026-12-22T20:06:21Z",
-      "updated_at": "2026-12-22T21:59:53Z",
+      "updated_at": "2026-12-22T22:55:58Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "review": "blocker",
@@ -5027,7 +5027,7 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "commit": "0eec4b841f0e7d93ea117226045c7a0a8bd69b65",
+      "commit": "9c58ed311c19d1aba7da9b082cb3e33f9ec38acb",
       "code_reviews": [
         {
           "id": "01a29fad-95a6-762b-9f6d-9bec3ecf1b9b",
@@ -5035,28 +5035,52 @@
         }
       ],
       "review_requested_at": "2026-12-22T21:34:43Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-22T21:34:43Z",
           "kind": "review",
           "text": "CR-55: ADR-009: a long list read a page at a time, from a position",
           "by": "claude:b9df1f9d"
+        },
+        {
+          "at": "2026-12-22T22:55:32Z",
+          "kind": "note",
+          "text": "Approved: in CR-55 (round 4)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-22T22:55:58Z",
+          "kind": "outcome",
+          "text": "ADR-009 accepted in CR-55: page and Position for items, events, search, an item's history and the log.",
+          "by": "claude:b9df1f9d"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-22T21:34:43Z",
+          "to": "2026-12-22T22:55:32Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-22T22:55:58Z",
+      "completed_by": "claude:b9df1f9d",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a29f5c-af66-74d1-8bf2-19de41661050",
-      "name": "Implement pagination as the accepted design says",
+      "name": "Pages of items, and the position they continue from",
       "type": "feature",
       "priority": "P2",
       "labels": [
         "api"
       ],
-      "description": "Implement the pagination design once its review accepts it. **The accepted ADR decides the API and the scope**; split this task first if the design makes it more than one piece of work. If the design concludes that `ids` + `show` is enough, this task becomes documenting that.\n\n## Change (expected, subject to the design)\n- `Query`: continue after a position, in every `Order` (`src/query.rs`, `query_statement` in `src/store/index.rs`).\n- `items().search`: a limit the caller sets, in place of the fixed `SEARCH_LIMIT`.\n- `EventQuery`: a limit and a position (`src/derive.rs`).\n- The command's flags for the same (`src/cli.rs`), and `docs/design.md` and `README.md` where they describe these APIs.\n\n## Tests\n- Unit tests over every order and direction: no results, one page, many; page size at, under and over the total; ties on the sort key; items with no recorded time; deleted items; a malformed or mismatched cursor.\n- Reading all pages gives the same items in the same order as one unpaged read, also with items inserted, deleted or edited between pages, as the design defines it.\n- Query plan tests in `src/store/index/plan_tests.rs` for the new statements.\n- `cargo make check` passes.",
+      "description": "Read a list of items a page at a time, as [ADR-009](docs/adr/ADR-009-pagination.md) decides (accepted in CR-55). This task is decisions 1 to 6, 10 and 11 for items; events, search, and the history and the log are tasks of their own.\n\n## Change\n- `Page<T>`, `Position` and `MalformedPosition`; `Items::page(&Query)` and `Query::after(Position)`. `list`, `ids` and `count` honor `after` too.\n- Each order's statement seeks by a row value; items with no recorded time are read by a second statement, in the same read transaction (decision 6). `list` and `ids` use the same statements.\n- Two indexes: `(kind, deleted, created_at, id)` and `(kind, deleted, updated_at, id)`. The index's format goes to 9.\n- The command: `item page`, and `--after` on `item list`, `item ids` and `item count`.\n- The ADR's status to accepted; `docs/design.md` (§2.4, §5, §6), `README.md` and `CHANGELOG.md`.\n\n## Tests\nThe ADR's list, for items: every order and page size, ties, items with no time, each row of decision 4's table, the refusals, positions as text, the query plans, the command, a past revision and an older schema version. Measure what the two indexes add to a write with `cargo bench --bench index`.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a29f5c-af66-74d1-8bf2-19dd040474fe"
       ],
@@ -5072,7 +5096,7 @@
         "README.md"
       ],
       "created_at": "2026-12-22T20:06:21Z",
-      "updated_at": "2026-12-22T21:30:49Z",
+      "updated_at": "2026-12-22T22:55:58Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "number": 64,
@@ -5082,7 +5106,13 @@
           "from": "2026-12-22T21:30:49Z"
         }
       ],
-      "sprint": "anywhere"
+      "sprint": "anywhere",
+      "started_at": "2026-12-22T22:55:58Z",
+      "started_by": "claude:b9df1f9d",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a29fd8-9db8-74d7-ac00-20e6874d7992",
@@ -5095,7 +5125,7 @@
       "description": "`Items::history` slows down much faster than the history grows. Found while designing pagination (SDB-63). Measured in memory, one item with one field, the median of 5 runs:\n\n| Revisions | 100 | 1,000 | 3,000 |\n|---|---|---|---|\n| `history` | 2.6 ms | 171 ms | 1,672 ms |\n| The item alone | 0.1 ms | 0.8 ms | 2.8 ms |\n\n## Cause to confirm\n`Store::history` (`src/store.rs`) calls `changed_in` (`src/history.rs`) for each revision, and each call compares two states of the document with `LoroDoc::diff`, whose cost grows with the history.\n\n## Change\nFind what each revision changed at a cost that doesn't grow with the revisions before it, so that a whole history costs in proportion to its length. What `history` returns stays the same: the same fields, `links` and `deleted`, and `None` where a trim dropped the state before.\n\n## Tests\n- `changed` for every kind of operation (scalar, text, list, counter, link, tombstone), for several in one revision, for merged replicas, and after a trim: the same as before the change.\n- No test asserts on time. A history benchmark in `benches/index.rs` gives the numbers.\n- `cargo make check` passes.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [],
       "files": [
         "src/history.rs",
@@ -5103,7 +5133,7 @@
         "benches/index.rs"
       ],
       "created_at": "2026-12-22T22:21:43Z",
-      "updated_at": "2026-12-22T22:26:08Z",
+      "updated_at": "2026-12-22T22:54:12Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5131,15 +5161,151 @@
         }
       ],
       "review_requested_at": "2026-12-22T22:26:08Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-22T22:26:08Z",
           "kind": "review",
           "text": "CR-56: An item's history costs in proportion to its length",
           "by": "claude:b9df1f9d"
+        },
+        {
+          "at": "2026-12-22T22:54:05Z",
+          "kind": "note",
+          "text": "Approved: in CR-56 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-22T22:54:12Z",
+          "kind": "outcome",
+          "text": "A history costs in proportion to its length: 3,000 revisions in 3.3 ms, from 1.7 s. Approved in CR-56.",
+          "by": "claude:b9df1f9d"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-22T22:26:08Z",
+          "to": "2026-12-22T22:54:05Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-22T22:54:12Z",
+      "completed_by": "claude:b9df1f9d",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
+    },
+    {
+      "id": "01a29ff7-fab9-7626-b2f5-d73af38bd0e8",
+      "name": "Pages of events",
+      "type": "feature",
+      "priority": "P2",
+      "labels": [
+        "api"
+      ],
+      "description": "Read events a page at a time, as [ADR-009](docs/adr/ADR-009-pagination.md) decides (decisions 5, 7 and 10).\n\n## Change\n- `Events::page(&EventQuery)`, `EventQuery::limit` and `EventQuery::after`; `Events::list` honors both, and `Events::count` refuses them (`Error::InvalidArgument`).\n- An event's position is its time, its item, and how many of that item's events at that time were read.\n- The command: `event page`, and `--limit` and `--after` on `event list`. The design, README and changelog.\n\n## Tests\nThe ADR's list, for events: every page size, several events of one item at one time split across pages, an item derived again between pages, the refusals, the query plans, the command.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a29f5c-af66-74d1-8bf2-19de41661050"
+      ],
+      "files": [
+        "src/derive.rs",
+        "src/store/index.rs",
+        "src/repository.rs",
+        "src/repository/database.rs",
+        "src/cli.rs",
+        "crates/sidedb-cli/src/main.rs"
+      ],
+      "created_at": "2026-12-22T22:55:58Z",
+      "updated_at": "2026-12-22T22:55:58Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-22T22:55:58Z"
+        }
+      ],
+      "sprint": "anywhere",
+      "number": 66
+    },
+    {
+      "id": "01a29ff7-fab9-7626-b2f5-d73be1ff7537",
+      "name": "Pages of a search",
+      "type": "feature",
+      "priority": "P2",
+      "labels": [
+        "api"
+      ],
+      "description": "Read a search's matches a page at a time, as [ADR-009](docs/adr/ADR-009-pagination.md) decides (decisions 8 and 10).\n\n## Change\n- `SearchQuery` (`new`, `limit`, `after`) and `Items::search_page`. `Items::search` takes a `&SearchQuery` in place of its text: a break, named in the changelog.\n- The position is the number of matches read and a hash of the text; another text's is refused. The limit is 1,000 unless the query sets one, and pages go on past it.\n- The command: `item search-page`, and `--limit` and `--after` on `item search`. The examples, design, README and changelog.\n\n## Tests\nThe ADR's list, for search: all pages give what `search` gives, past 1,000 too; equal ranks; another text's position refused; a match deleted between pages; the command.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a29f5c-af66-74d1-8bf2-19de41661050"
+      ],
+      "files": [
+        "src/query.rs",
+        "src/store.rs",
+        "src/store/index.rs",
+        "src/repository.rs",
+        "src/repository/database.rs",
+        "src/cli.rs",
+        "crates/sidedb-cli/src/main.rs",
+        "examples/tasks/model.rs"
+      ],
+      "created_at": "2026-12-22T22:55:58Z",
+      "updated_at": "2026-12-22T22:55:58Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-22T22:55:58Z"
+        }
+      ],
+      "sprint": "anywhere",
+      "number": 67
+    },
+    {
+      "id": "01a29ff7-fab9-7626-b2f5-d73cfac727b6",
+      "name": "Pages of an item's history and a database's log",
+      "type": "feature",
+      "priority": "P2",
+      "labels": [
+        "api"
+      ],
+      "description": "Read an item's history and a database's log a page at a time, as [ADR-009](docs/adr/ADR-009-pagination.md) decides (decisions 9 and 10).\n\n## Change\n- `HistoryQuery` (`new`, `newest_first`, `limit`, `after`), `HistoryPage` and `Items::history_page`. What a revision changed is read only for the page's revisions.\n- `LogQuery` (`new`, `limit`, `after`) and `Database::log_page`. `Database::log` takes a `&LogQuery` in place of its `Option<usize>`: a break, named in the changelog. A log's position is the last sync read; one outside the database's history is refused.\n- The command: `item history-page` (with `--newest-first`), `log-page`, and `--after` on `log`. The design, README and changelog.\n\n## Tests\nThe ADR's list, for both: a history both ways, revisions merged between pages, a trim between pages, another item's position; a log with a sync between pages and a position outside the history, through a `GitRepository` and an `InMemoryRepository`; the command.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a29f5c-af66-74d1-8bf2-19de41661050"
+      ],
+      "files": [
+        "src/history.rs",
+        "src/store.rs",
+        "src/repository.rs",
+        "src/repository/database.rs",
+        "src/sync/git/repository.rs",
+        "src/sync/memory.rs",
+        "src/cli.rs",
+        "crates/sidedb-cli/src/main.rs"
+      ],
+      "created_at": "2026-12-22T22:55:58Z",
+      "updated_at": "2026-12-22T22:55:58Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-22T22:55:58Z"
+        }
+      ],
+      "sprint": "anywhere",
+      "number": 68
     }
   ]
 }

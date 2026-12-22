@@ -123,6 +123,9 @@ pub enum DbCommand {
 pub enum ItemCommand {
     /// List the items matching the filters, in ID order unless --order says another
     List(ItemListArgs),
+    /// A page of what `item list` lists, 50 items without --limit; then, when there are more, next and the position
+    /// --after takes
+    Page(ItemPageArgs),
     /// The IDs of the items `item list` lists, without reading the items
     Ids(ItemListArgs),
     /// How many items `item list` lists, without reading them
@@ -410,9 +413,38 @@ pub struct ItemListArgs {
     /// The most items to list
     #[arg(long, value_name = "N")]
     pub limit: Option<u32>,
+    /// Only the items after this position, which item page prints as next; in the same --order
+    #[arg(long, value_name = "POSITION")]
+    pub after: Option<String>,
     /// List deleted items too
     #[arg(long)]
     pub include_deleted: bool,
+}
+
+/// `item page`: `item list`'s filters.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct ItemPageArgs {
+    #[command(flatten)]
+    pub list: ItemListArgs,
+}
+
+/// A page's size when `--limit` gives none.
+const PAGE_LIMIT: u32 = 50;
+
+impl TryFrom<&ItemPageArgs> for Query {
+    type Error = Error;
+
+    /// The query `item list` makes of the same flags, its limit 50 when none is given.
+    ///
+    /// # Errors
+    /// As for [`ItemListArgs`].
+    fn try_from(args: &ItemPageArgs) -> Result<Self> {
+        let query = Query::try_from(&args.list)?;
+        Ok(match args.list.limit {
+            Some(_) => query,
+            None => query.limit(PAGE_LIMIT),
+        })
+    }
 }
 
 impl TryFrom<&ItemListArgs> for Query {
@@ -454,6 +486,9 @@ impl TryFrom<&ItemListArgs> for Query {
         }
         if let Some(limit) = args.limit {
             query = query.limit(limit);
+        }
+        if let Some(position) = &args.after {
+            query = query.after(parse::position(position)?);
         }
         if args.include_deleted {
             query = query.with_deleted();

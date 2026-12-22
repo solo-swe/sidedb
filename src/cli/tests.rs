@@ -352,6 +352,34 @@ fn item_ids_and_item_count_take_item_lists_filters() {
 }
 
 #[test]
+fn an_item_page_is_item_lists_query_fifty_items_unless_told() {
+    let position = "created.5.01a29fad-95a6-762b-9f6d-9bec3ecf1b9b";
+    let query = |flags: &[&str]| {
+        let Command::Item(ItemCommand::Page(args)) = command(&[&["item", "page"], flags].concat())
+        else {
+            panic!("not item page");
+        };
+        Query::try_from(&args)
+    };
+    for (flags, want) in [
+        (&[][..], Query::all().limit(50)),
+        (&["--limit", "2"], Query::all().limit(2)),
+        // Refused by the page, not made another one here
+        (&["--limit", "0"], Query::all().limit(0)),
+        (
+            &["--kind", "task", "--order", "created", "--after", position],
+            Query::kind("task")
+                .order(crate::Order::Creation)
+                .limit(50)
+                .after(position.parse().unwrap()),
+        ),
+    ] {
+        assert_eq!(format!("{:?}", query(flags).unwrap()), format!("{want:?}"));
+    }
+    refused(query(&["--after", "5"]), "expected a position");
+}
+
+#[test]
 fn an_item_list_is_one_query_with_every_filter_given() {
     let Command::Item(ItemCommand::List(args)) = command(&[
         "item",

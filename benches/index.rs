@@ -11,7 +11,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use serde_json::{Value, json};
 use sidedb::{
     Aggregate, Change, Direction, EventQuery, EventRule, FieldType, ItemId, Kind, KindSchema,
-    Query, Scalar, SchemaChange, Width,
+    Order, Query, Scalar, SchemaChange, Width,
 };
 use sidedb::{Database, Events, InMemoryRepository, Items, LoroSqliteDatabase, Repository};
 
@@ -104,6 +104,26 @@ fn queries(c: &mut Criterion) {
     });
     c.bench_function("query: 5,000 of 10,000, counted", |b| {
         b.iter(|| black_box(items.count(&done).unwrap()));
+    });
+    let latest = Query::kind("task").order(Order::LastUpdateNewestFirst);
+    c.bench_function("query: 10,000 by latest change, their IDs", |b| {
+        b.iter(|| black_box(items.ids(&latest).unwrap().len()));
+    });
+    let latest = latest.limit(50);
+    c.bench_function("query: the 50 changed latest of 10,000, their IDs", |b| {
+        b.iter(|| black_box(items.ids(&latest).unwrap().len()));
+    });
+    // A page from the middle (ADR-009): its cost is its items', wherever it starts
+    let half = Query::kind("task")
+        .order(Order::LastUpdateNewestFirst)
+        .limit(5_000);
+    let middle = items.page(&half).unwrap().next.unwrap();
+    let page = latest.after(middle);
+    c.bench_function("page: 50 of 10,000 from the middle, their IDs", |b| {
+        b.iter(|| black_box(items.ids(&page).unwrap().len()));
+    });
+    c.bench_function("page: 50 of 10,000 from the middle, the items", |b| {
+        b.iter(|| black_box(items.page(&page).unwrap().entries.len()));
     });
     c.bench_function("links to one item, 9,999 of them", |b| {
         b.iter(|| {

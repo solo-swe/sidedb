@@ -101,6 +101,16 @@ An application names a repository, never a file. Where sidedb keeps the items, a
 and changes between releases ([ADR-002](docs/adr/ADR-002-sidedb-keeps-the-store.md)): read them through the API or
 the `sidedb` command.
 
+A long list is read a page at a time ([ADR-009](docs/adr/ADR-009-pagination.md)), each page costing the same wherever it
+starts:
+
+```rust
+let query = Query::kind("task").order(Order::LastUpdateNewestFirst).limit(50);
+let page = db.items().page(&query)?;
+// page.entries, and the page after them, when page.next is there: text a "next" link can hold
+let next = page.next.map(|next| db.items().page(&query.after(next))).transpose()?;
+```
+
 The model, the merge, trimming and the encoding caveat are in the [crate's docs](https://docs.rs/sidedb).
 A whole application is in [`examples/tasks`](examples/tasks/README.md): a task manager as a CLI and as a
 [web app](examples/tasks_web/README.md) on the same tasks, with demo tasks to try, and two clones syncing through git.

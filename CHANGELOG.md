@@ -5,6 +5,21 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
 
 ## Unreleased
 
+### Breaking
+- **`Items` has one more required method, `page`** (below): an application's own implementation of `Items` adds it.
+  Documents are unchanged; each database's index is rebuilt once, the first time it's opened.
+
+### Added
+- **A list of items, a page at a time** (ADR-009): `Items::page(&Query)` gives as many items as the query's limit, and
+  the `Position` the next page starts after, which `Query::after` takes. A position is text, so a link or a script can
+  hold it. `list`, `ids` and `count` go on from one too. In the command: `sidedb item page`, and `--after` on `item list`,
+  `item ids` and `item count`. A page of 50 from the middle of 10,000 items, the latest changed first, takes 1.0 ms, and
+  19 µs as IDs (Linux, in memory).
+
+### Changed
+- **A list by time is read from an index, no longer sorted:** the IDs of the 50 items changed latest of 10,000 take 17 µs,
+  from 1.5 ms.
+
 ### Fixed
 - **An item's history costs in proportion to its length.** `Items::history`, and `sidedb item history`, compared the
   item's states before and after each revision, which replays its document for each one: a history of 1,000 revisions

@@ -126,6 +126,12 @@ older. It holds:
   `Query::created_by`, `last_updated_by`, `created_between` and `last_updated_between`, and to order by either time
   (`Query::order`; items that record no time come last).
 
+**A long list is read a page at a time** ([ADR-009](adr/ADR-009-pagination.md), SDB-64): `Items::page` gives a query's
+first items, as many as its limit, and the `Position` the next page starts after (`Query::after`), which is the last
+item's time and ID. Each order seeks to it in an index of its kind's items (index format 9), so a page costs the same
+wherever it starts. A list by time is two statements, the items with a time and then those without, as SQLite can't read
+one order of both from an index.
+
 **SQLite with FTS5** (settled, CR-422), through `rusqlite` with its bundled SQLite: one file, with queries. The spike
 measured queries under a millisecond at 10,000 items, and full-text in 2 ms at 50,000.
 
@@ -793,7 +799,7 @@ store's path. It is the API's tree: a group is a handle, a subcommand its method
 parsed by the library's `cli` module. It prints what the method returns: a line each, one value in full for `show`, and
 JSON with `--json`, a line per item or entry. A user works with a database and its sync, never with remotes or refs.
 - **Its commands:** `sidedb db list|show|create|update|delete|restore|revert|set-default|show-default|clear-default`;
-  `sidedb item list|search|show|links|create|update|delete|restore|import|history|revert|trim`;
+  `sidedb item list|page|ids|count|search|show|links|create|update|delete|restore|import|history|revert|trim`;
   `sidedb schema list|show|update`; `sidedb event list|count`; and `sidedb sync`, `status`, `log` and `changes`. Reads
   take `--at <sync or tag>` (`Database::at`) and `--schema-version <V>` (`Database::at_schema`).
 - **A database by name:** a command about one database takes `--db <name>`, or uses the clone's default
@@ -1141,6 +1147,9 @@ on real git: a revert synced to a second replica that edited concurrently, both 
   `log` does. An application that must know who wrote something signs it itself. An author's email syncs to every
   replica and can't be purged (§3.6): a database whose author mode is name-only (`sidedb db update --author-mode
   name-only`) keeps it out.
+- **A page's position** (ADR-009) may come from outside, as a link's parameter. Its text is parsed strictly, one text for
+  each position, and its time and ID are bound as SQL arguments, never written into the statement. It is neither signed
+  nor secret: it only chooses where a read starts, and holds an ID and a time its reader was already given.
 - **The store's folder** is in the clone's git folder, which only the clone's user writes: sidedb trusts it as it
   trusts the clone itself. It is never committed or pushed, so nothing in it reaches another replica except through
   a sync's checked documents.
@@ -1159,8 +1168,8 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `show_default`, `clear_default`, `create(name, Option<&SchemaChange>)`, `sync(&SyncOptions)`, `status`);
     `Database` (`show`, `update(&Settings)`, `delete`, `restore`, `revert(&Revision)`, `at(&Revision)`,
     `at_schema(&VersionId)`, `log`, `changes(&ChangesQuery)`, `with_author`, `sync(&SyncOptions)`, `status`, and its
-    handles `items()`, `schema()` and `events()`); `Items` (`list(&Query)`, `ids(&Query)` and `count(&Query)`, answered
-    from the index without loading an item, `search`, `show(&[ItemId])`, `links`,
+    handles `items()`, `schema()` and `events()`); `Items` (`list(&Query)`; `page(&Query)`, a part of that list as a
+    `Page` (ADR-009); `ids(&Query)` and `count(&Query)`, answered from the index without loading an item; `search`, `show(&[ItemId])`, `links`,
     `history`, `create(&Kind, &Change)`, `update(id, &Change)`, `delete`, `restore`, `import`,
     `revert(ids, &Revision)`, `trim`); `Schema`, the schema handle (`list`, `show(Option<&VersionId>)`,
     `update(&SchemaChange)`); `Events` (`list(&EventQuery)`, `count(&EventQuery, Width)`). A list returns an iterator,
@@ -1174,7 +1183,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `Aggregate` (`count`, `sum`, `when`; ADR-008), `VersionId`,
     `SchemaVersion`, `SchemaDescription` (§2.3, §2.5, §2.6).
   - **Writes and reads:** `Change::new().set(..).set_text(..)` and the other operations, given to `Items::create` or
-    `Items::update`; `Query`, `Order`, `Direction`, `Edge`; `Item`, `ItemId`, `Kind`, `Link`, `LinkId`, `Scalar`,
+    `Items::update`; `Query`, `Order`, `Page`, `Position`, `Direction`, `Edge`; `Item`, `ItemId`, `Kind`, `Link`, `LinkId`, `Scalar`,
     `Value`, `Author`; `History`, `ItemRevision`, `ItemRevisionId` and `Revision` (§2.1, §2.4, §4.5).
   - **The changes feed:** `Database::changes(&ChangesQuery)` yields `Update`s (`Reset`, `Item`, `Removed`, `Clash`,
     `Refused`, `SyncFailed`), each with a `Cursor`; `ChangesQuery::new().since(cursor).kind(k).follow().timeout(d)`

@@ -1,7 +1,7 @@
 # ADR-009: A long list read a page at a time, from a position
 
-- **Status:** proposed, 2026-12-22 (SDB-63); to be built in SDB-64. Extends
-  [ADR-006](ADR-006-one-shape-for-the-api-and-the-command.md)
+- **Status:** accepted, 2026-12-22 (SDB-63, CR-55). Items are built (SDB-64); events (SDB-66), search (SDB-67), and an
+  item's history and the log (SDB-68) are to be. Extends [ADR-006](ADR-006-one-shape-for-the-api-and-the-command.md)
 - **Design:** §2.4, §2.5, §6
 
 ## Context
@@ -261,8 +261,9 @@ events having no limit, is what this ADR is for.
   `Database::log(Some(20))` becomes `log(&LogQuery::new().limit(20))`. An application's own implementation of these
   traits, if it has one, must add the methods. A minor release, as before 1.0 one may break the API.
 - **The index gains two indexes,** and its format goes to 9: every index is rebuilt once. Documents and stored data
-  don't change. Each index takes about 5.7 MiB for 100,000 items, and each write of an item updates both; SDB-64
-  measures what that adds to a write with `cargo bench --bench index`.
+  don't change. Each index takes about 5.7 MiB for 100,000 items, and each write of an item updates both. Measured in
+  SDB-64 (`cargo bench --bench index`), that adds too little to a write to tell from noise: at 10,000 items, 113 µs from
+  110 µs.
 - **§5:** a position may come from outside (a link's parameter). It's parsed strictly, and its values are bound as SQL
   arguments, never written into the statement. No new source of synced data, and no check loosened.
 - **Tests (SDB-64):**

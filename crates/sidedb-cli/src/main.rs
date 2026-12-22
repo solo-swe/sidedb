@@ -16,7 +16,7 @@ use serde::Serialize;
 use sidedb::cli::{
     Cli, Command, DatabaseView, DbCommand, EventCommand, ItemCommand, LinkQuery, SchemaCommand,
 };
-use sidedb::{Change, EventQuery, ItemId, Kind, Query, Revision, SchemaChange, Settings};
+use sidedb::{Change, EventQuery, ItemId, Kind, Page, Query, Revision, SchemaChange, Settings};
 use sidedb::{
     ChangesQuery, Database, Events, GitRepository, Items, Repository, RepositoryOptions, Schema,
     SyncOptions,
@@ -74,6 +74,20 @@ impl Printer<'_> {
     ) -> anyhow::Result<()> {
         for entry in entries {
             self.line(&entry?)?;
+        }
+        Ok(())
+    }
+
+    /// A page: its entries' lines, then `next` and the position after a tab when there's more; or one JSON object.
+    fn page<T: Display + Serialize>(&mut self, page: &Page<T>) -> anyhow::Result<()> {
+        if self.json {
+            return self.json(page);
+        }
+        for entry in &page.entries {
+            self.line(entry)?;
+        }
+        if let Some(next) = &page.next {
+            writeln!(self.out, "next\t{next}").context("writing to stdout")?;
         }
         Ok(())
     }
@@ -216,6 +230,11 @@ fn item(
             let query = Query::try_from(args)?;
             let db = DatabaseView::try_from(&args.read)?.open(repo)?;
             print.lines(db.items().list(&query)?)?;
+        }
+        ItemCommand::Page(args) => {
+            let query = Query::try_from(args)?;
+            let db = DatabaseView::try_from(&args.list.read)?.open(repo)?;
+            print.page(&db.items().page(&query)?)?;
         }
         ItemCommand::Ids(args) => {
             let query = Query::try_from(args)?;

@@ -6,12 +6,21 @@ use rusqlite::params_from_iter;
 use rusqlite::types::Value as SqlValue;
 
 use super::{
-    event_counts_by_group_statement, event_counts_statement, events_statement, links_statement,
-    query_statement, search_statement,
+    Section, event_counts_by_group_statement, event_counts_statement, events_statement,
+    links_statement, search_statement, sections,
 };
 use crate::schema::Schema;
 use crate::store::Store;
-use crate::{Direction, EventQuery, FieldType, ItemId, KindSchema, Query, Scalar};
+use crate::{Direction, EventQuery, FieldType, ItemId, KindSchema, Order, Position, Query, Scalar};
+
+/// The first statement the query runs
+fn query_statement(query: &Query) -> Option<Statement> {
+    section_statement(query, sections(query).unwrap()[0])
+}
+
+fn section_statement(query: &Query, section: Section) -> Option<Statement> {
+    super::query_statement(query, section, query.limit.map(u64::from))
+}
 
 fn store() -> Store {
     Store::in_memory(
@@ -121,6 +130,68 @@ fn every_item_query_shape_is_answered_from_an_index() {
             "field_index_value",
         ),
     ]);
+}
+
+#[test]
+fn a_page_of_a_kind_seeks_its_position_in_an_index_and_sorts_nothing() {
+    let store = store();
+    let id = ItemId::generate();
+    for (order, index, time, past) in [
+        (Order::Id, "item_index_kind", "", ">"),
+        (
+            Order::Creation,
+            "item_index_kind_created",
+            "created_at",
+            ">",
+        ),
+        (
+            Order::CreationNewestFirst,
+            "item_index_kind_created",
+            "created_at",
+            "<",
+        ),
+        (
+            Order::LastUpdate,
+            "item_index_kind_updated",
+            "updated_at",
+            ">",
+        ),
+        (
+            Order::LastUpdateNewestFirst,
+            "item_index_kind_updated",
+            "updated_at",
+            "<",
+        ),
+    ] {
+        let first = Query::kind("task").order(order).limit(50);
+        let timeless = Position::new(order, None, id);
+        let mut pages = vec![(first.clone(), String::new())];
+        if order == Order::Id {
+            pages.push((first.after(timeless), "AND id>?".to_owned()));
+        } else {
+            pages.push((
+                first.clone().after(Position::new(order, Some(5), id)),
+                format!("({time},id){past}(?,?)"),
+            ));
+            pages.push((first.after(timeless), format!("AND {time}=? AND id{past}?")));
+        }
+        for (query, seek) in pages {
+            for section in sections(&query).unwrap() {
+                let plan = plan(&store, section_statement(&query, *section).unwrap());
+                let [step] = &plan[..] else {
+                    panic!("{order:?}, {section:?}: more than a search: {plan:?}");
+                };
+                assert!(
+                    step.starts_with("SEARCH i USING")
+                        && step.contains(&format!("INDEX {index} (kind=? AND deleted=?")),
+                    "{order:?}, {section:?}: {step}"
+                );
+                if section == &sections(&query).unwrap()[0] {
+                    assert!(step.contains(&seek), "{order:?}, {section:?}: {step}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

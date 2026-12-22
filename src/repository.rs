@@ -20,9 +20,9 @@ pub use memory::InMemoryRepository;
 
 use crate::{
     Author, AuthorMode, Change, DatabaseRevision, DatabaseSummary, Direction, Edge, Event,
-    EventQuery, History, Item, ItemId, Kind, Query, ReplicaId, Result, RevertReport, Revision,
-    SchemaChange, SchemaDescription, SchemaVersion, Settings, SyncMode, SyncPolicy, SyncReport,
-    SyncSchedule, SyncStatus, VersionId, Width,
+    EventQuery, History, Item, ItemId, Kind, Page, Query, ReplicaId, Result, RevertReport,
+    Revision, SchemaChange, SchemaDescription, SchemaVersion, Settings, SyncMode, SyncPolicy,
+    SyncReport, SyncSchedule, SyncStatus, VersionId, Width,
 };
 
 /// A place databases are kept, each by its name, and synced from.
@@ -201,25 +201,72 @@ pub trait Database: Sized {
 
 /// A database's items.
 pub trait Items {
-    /// The items the query matches, in ID order. The query runs first; each item loads as the iterator reaches it.
+    /// The items the query matches, in ID order unless [`Query::order`] says another. The query runs first; each item
+    /// loads as the iterator reaches it. [`Items::page`] reads a long list a part at a time.
     ///
     /// # Errors
-    /// [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read; each entry, when its item can't be.
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a position made in another order
+    /// ([`Query::after`]); [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read; each entry, when its
+    /// item can't be.
     fn list(&self, query: &Query) -> Result<impl Iterator<Item = Result<Item>> + use<Self>>;
 
-    /// The IDs of the items the query matches, as [`Items::list`] matches them (the kind, the conditions, deleted items,
-    /// the order and the limit), answered from the index without loading any item: a set to read a few of, or to look
-    /// things up in.
+    /// [`Items::list`], a page at a time: the query's first items, as many as its limit, and where the next page starts
+    /// ([`Page::next`], passed to [`Query::after`]). Without a limit it's the whole list.
+    ///
+    /// ```
+    /// # use sidedb::{Change, Database, FieldType, InMemoryRepository, Items, Kind, KindSchema, Repository, SchemaChange};
+    /// use sidedb::{Order, Query};
+    /// # let schema = SchemaChange::first().kind("task", KindSchema::new().field("title", FieldType::Scalar));
+    /// # let db = InMemoryRepository::new().create("tasks", Some(&schema))?;
+    /// # for n in 0..5 { db.items().create(&Kind::new("task"), &Change::new().set("title", n))?; }
+    /// # let mut pages = 0;
+    /// let query = Query::kind("task").order(Order::LastUpdateNewestFirst).limit(2);
+    /// let mut page = db.items().page(&query)?;
+    /// loop {
+    ///     for task in &page.entries {
+    ///         println!("{task}");
+    ///     }
+    /// #   pages += 1;
+    ///     let Some(next) = page.next else { break };
+    ///     page = db.items().page(&query.clone().after(next))?;
+    /// }
+    /// # assert_eq!(pages, 3);
+    /// # Ok::<(), sidedb::Error>(())
+    /// ```
+    ///
+    /// Only [`Page::next`] tells the end: a page can be short and have more after it, as an item set aside while it's
+    /// read is left out.
+    ///
+    /// Each page is the list as it is when it's read. Between two pages:
+    ///
+    /// - an item edited before it's read can be missed in [`Order::LastUpdateNewestFirst`](crate::Order), as it moves to
+    ///   the start; one edited after it's read is read again in [`Order::LastUpdate`](crate::Order), as it moves to the
+    ///   end;
+    /// - an item that arrives before the position is missed, in any order: a sync brings items created earlier elsewhere.
+    ///
+    /// For one fixed set, keep [`Items::ids`] and [`show`](Items::show) a part of it at a time; to miss no change, follow
+    /// [`Database::changes`].
     ///
     /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0, or a position made in another order;
+    /// [`Error::Sqlite`](crate::Error::Sqlite) when the index or an item can't be read.
+    fn page(&self, query: &Query) -> Result<Page<Item>>;
+
+    /// The IDs of the items the query matches, as [`Items::list`] matches them (the kind, the conditions, deleted items,
+    /// the order, the position and the limit), answered from the index without loading any item: a set to read a few of,
+    /// or to look things up in.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a position made in another order;
     /// [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
     fn ids(&self, query: &Query) -> Result<Vec<ItemId>>;
 
-    /// How many items the query matches, as [`Items::list`] matches them, its limit too, counted by the index without
-    /// loading any item: a filter's count.
+    /// How many items the query matches, as [`Items::list`] matches them, its position and limit too, counted by the
+    /// index without loading any item: a filter's count. How many there are over all pages is the query's count without
+    /// either.
     ///
     /// # Errors
-    /// [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
+    /// As [`Items::ids`].
     fn count(&self, query: &Query) -> Result<usize>;
 
     /// The items whose searched fields match `text`, best match first, at most 1,000; deleted items are left out.

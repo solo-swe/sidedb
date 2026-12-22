@@ -979,6 +979,38 @@ fn item_ids_and_item_count_are_of_what_item_list_lists_a_line_each_or_json() {
 }
 
 #[test]
+fn item_page_prints_a_page_and_where_the_next_starts() {
+    let scratch = Scratch::new("page");
+    let solo = items_repository(&scratch);
+    assert_eq!(ok(&solo, &["item", "page"]), "");
+    assert_eq!(
+        ok(&solo, &["item", "page", "--json"]),
+        "{\"entries\":[],\"next\":null}\n"
+    );
+    let ids: Vec<String> = (0..3).map(|_| create(&solo, &[])).collect();
+
+    let first = ok(&solo, &["item", "page", "--limit", "2"]);
+    let lines: Vec<&str> = first.lines().collect();
+    assert_eq!(lines.len(), 3, "{first}");
+    assert!(lines[0].starts_with(&ids[0]) && lines[1].starts_with(&ids[1]));
+    let next = lines[2].strip_prefix("next\t").unwrap();
+
+    let last = ok(&solo, &["item", "page", "--limit", "2", "--after", next]);
+    assert!(last.starts_with(&ids[2]), "{last}");
+    assert_eq!(last.lines().count(), 1, "{last}");
+    assert_eq!(
+        ok(&solo, &["item", "ids", "--after", next]),
+        format!("{}\n", ids[2])
+    );
+    assert_eq!(ok(&solo, &["item", "count", "--after", next]), "1\n");
+
+    let json = json_lines(&ok(&solo, &["item", "page", "--limit", "2", "--json"]));
+    assert_eq!(json.len(), 1);
+    assert_eq!(json[0]["entries"][1]["id"], ids[1].as_str());
+    assert_eq!(json[0]["next"], next);
+}
+
+#[test]
 fn item_commands_write_link_query_and_delete_through_their_methods() {
     let scratch = Scratch::new("items");
     let solo = items_repository(&scratch);

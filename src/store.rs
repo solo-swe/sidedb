@@ -13,6 +13,8 @@ mod index;
 mod memory_transport_tests;
 #[cfg(test)]
 mod merge_props;
+#[cfg(test)]
+mod page_tests;
 mod record;
 mod revert;
 mod settings;
@@ -42,8 +44,8 @@ use crate::query::{Direction, Edge, Query};
 use crate::schema::{FieldSpec, Schema, held};
 use crate::sync::PastState;
 use crate::{
-    Author, Change, Error, FieldType, Item, ItemId, Kind, KindSchema, Result, SchemaChange, Value,
-    VersionId,
+    Author, Change, Error, FieldType, Item, ItemId, Kind, KindSchema, Page, Position, Result,
+    SchemaChange, Value, VersionId,
 };
 
 /// The most items a search returns.
@@ -675,17 +677,51 @@ impl Store {
         index::event_counts_by_group(&self.conn, query, width)
     }
 
-    /// The items the query matches, in ID order.
+    /// The items the query matches, in its order.
     ///
     /// # Errors
-    /// [`Error::Sqlite`] when the store can't be read.
+    /// [`Error::InvalidArgument`] for a position made in another order; [`Error::Sqlite`] when the store can't be
+    /// read.
     pub fn query(&self, query: &Query) -> Result<Vec<ItemId>> {
-        index::query(&self.conn, query)
+        let items = index::query(&self.read()?, query, query.limit.map(u64::from))?;
+        Ok(items.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// The items the query matches, up to its limit, and where the next ones start (ADR-009). That comes from the
+    /// index's rows, which look one item past the limit: an item changed since can't move it.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] for a limit of 0, which could never move on; as [`Store::query`] otherwise.
+    pub(crate) fn page(&self, query: &Query) -> Result<Page<ItemId>> {
+        if query.limit == Some(0) {
+            return Err(Error::InvalidArgument(
+                "a page holds at least one entry: a limit of 0 could never move on".into(),
+            ));
+        }
+        let limit = query.limit.map(u64::from);
+        let mut items = index::query(&self.read()?, query, limit.map(|limit| limit + 1))?;
+        let more = limit.is_some_and(|limit| items.len() as u64 > limit);
+        if more {
+            items.pop();
+        }
+        let next = items
+            .last()
+            .filter(|_| more)
+            .map(|(id, time)| Position::new(query.order, *time, *id));
+        Ok(Page {
+            entries: items.into_iter().map(|(id, _)| id).collect(),
+            next,
+        })
     }
 
     /// How many items the query matches: [`Store::query`]'s, counted by the index.
     pub(crate) fn count(&self, query: &Query) -> Result<usize> {
-        index::count(&self.conn, query)
+        index::count(&self.read()?, query)
+    }
+
+    /// A transaction that only reads: its statements see the store at one moment.
+    fn read(&self) -> Result<Transaction<'_>> {
+        Ok(self.conn.unchecked_transaction()?)
     }
 
     /// The item's links of relation `rel` (any relation for `None`): those it holds, or those pointing to it.

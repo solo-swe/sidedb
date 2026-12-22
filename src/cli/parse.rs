@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use crate::schema::JsonScalar;
-use crate::{Author, Direction, Error, ItemId, LinkId, Order, Result, Scalar};
+use crate::{Author, Direction, Error, ItemId, LinkId, Order, Position, Result, Scalar};
 
 fn invalid(what: &str, text: &str) -> Error {
     Error::InvalidArgument(format!("{what}, not {text:?}"))
@@ -180,19 +180,18 @@ pub(crate) fn author(text: &str) -> Result<Author> {
 
 /// `id`, `created`, `created:desc`, `last-updated`, `last-updated:desc`.
 pub(crate) fn order(text: &str) -> Result<Order> {
-    Ok(match text {
-        "id" => Order::Id,
-        "created" => Order::Creation,
-        "created:desc" => Order::CreationNewestFirst,
-        "last-updated" => Order::LastUpdate,
-        "last-updated:desc" => Order::LastUpdateNewestFirst,
-        _ => {
-            return Err(invalid(
-                "expected an order: id, created, created:desc, last-updated or last-updated:desc",
-                text,
-            ));
-        }
+    Order::named(text).ok_or_else(|| {
+        invalid(
+            "expected an order: id, created, created:desc, last-updated or last-updated:desc",
+            text,
+        )
     })
+}
+
+/// Where a page ended, as `item page` prints it after `next`.
+pub(crate) fn position(text: &str) -> Result<Position> {
+    text.parse()
+        .map_err(|_| invalid("expected a position, as a page's next gives it", text))
 }
 
 /// `out` (links the item holds), `in` (links to it) or `both`.

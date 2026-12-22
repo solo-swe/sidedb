@@ -19,13 +19,13 @@ use crate::expression::PartValue;
 use crate::query::{Condition, Direction, Edge, Order, Query, Write, WriteCondition};
 use crate::schema::{Combination, Schema};
 use crate::{
-    DerivedData, Event, EventQuery, Item, ItemId, Kind, KindSchema, Result, Scalar, Value,
+    DerivedData, Event, EventQuery, Item, ItemId, Kind, KindSchema, Position, Result, Scalar, Value,
 };
 
 /// The index's own format: a change to its tables or to what it stores bumps it, and every index is rebuilt.
 /// 5 added `item_index.version`; 6, who created each item and who last updated it, and when (SDB-39); 7, an event's
-/// group, and `what` renamed `subject` (SDB-47); 8, aggregates' parts (ADR-008).
-const INDEX_FORMAT: u32 = 8;
+/// group, and `what` renamed `subject` (SDB-47); 8, aggregates' parts (ADR-008); 9, a kind's items by time (ADR-009).
+const INDEX_FORMAT: u32 = 9;
 
 const TABLES: &str = "
     CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -42,6 +42,8 @@ const TABLES: &str = "
         updated_at INTEGER
     ) STRICT;
     CREATE INDEX item_index_kind ON item_index (kind, deleted, id);
+    CREATE INDEX item_index_kind_created ON item_index (kind, deleted, created_at, id);
+    CREATE INDEX item_index_kind_updated ON item_index (kind, deleted, updated_at, id);
     CREATE INDEX item_index_created ON item_index (created_at);
     CREATE INDEX item_index_updated ON item_index (updated_at);
     CREATE TABLE field_index (
@@ -600,31 +602,111 @@ fn searched_text(value: &Value) -> Option<&str> {
     }
 }
 
+/// The items one statement of a query reads (ADR-009, decision 6). A list by time is two, those with a time and then
+/// those without: `ORDER BY time IS NULL, time` can't be read from an index, so it would sort every item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    /// All of them, by ID.
+    ById,
+    WithTime,
+    WithoutTime,
+}
+
+/// The query's statements, in the order they're read: from the one its position is in.
+///
+/// # Errors
+/// [`Error::InvalidArgument`] for a position made in another order.
+fn sections(query: &Query) -> Result<&'static [Section]> {
+    let after = query
+        .after
+        .as_ref()
+        .map(|position| position.in_order(query.order))
+        .transpose()?;
+    Ok(match (query.order, after) {
+        (Order::Id, _) => &[Section::ById],
+        (_, Some((None, _))) => &[Section::WithoutTime],
+        _ => &[Section::WithTime, Section::WithoutTime],
+    })
+}
+
+/// The first `limit` items the query matches, or all of them, each with the time its order goes by (`None` by ID). The
+/// query's own limit is the caller's to pass. `conn` is in a transaction: a query may be two statements.
+///
 /// Each condition is a set of items read from `field_index_value` alone, the sets are intersected, and only then
 /// joined with `item_index` for the kind and the tombstone: driven from the kind instead, a query probes every item of
 /// the kind (measured: 2.2 ms against well under one for 10,000 items).
-pub(crate) fn query(conn: &Connection, query: &Query) -> Result<Vec<ItemId>> {
-    match query_statement(query) {
-        Some((sql, args)) => ids(conn, &sql, args),
-        None => Ok(Vec::new()),
+///
+/// # Errors
+/// [`Error::InvalidArgument`] for a position made in another order.
+pub(crate) fn query(
+    conn: &Transaction<'_>,
+    query: &Query,
+    limit: Option<u64>,
+) -> Result<Vec<(ItemId, Option<i64>)>> {
+    let mut items = Vec::new();
+    for section in sections(query)? {
+        let left = limit.map(|limit| limit.saturating_sub(items.len() as u64));
+        if left == Some(0) {
+            break;
+        }
+        let Some((sql, args)) = query_statement(query, *section, left) else {
+            break;
+        };
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args), |r| {
+            Ok((r.get::<_, String>(0)?, r.get(1)?))
+        })?;
+        for row in rows {
+            let (id, time) = row?;
+            if let Ok(id) = id.parse() {
+                items.push((id, time));
+            }
+        }
     }
+    Ok(items)
 }
 
-/// How many items [`query`] lists, counted by SQLite: no ID leaves it.
-pub(crate) fn count(conn: &Connection, query: &Query) -> Result<usize> {
-    let Some((sql, args)) = query_statement(query) else {
-        return Ok(0);
+/// How many items [`query`] lists, up to the query's limit, counted by SQLite: no ID leaves it.
+///
+/// # Errors
+/// As [`query`].
+pub(crate) fn count(conn: &Transaction<'_>, query: &Query) -> Result<usize> {
+    let sections = match sections(query)? {
+        // Every item, so in any order: one statement
+        _ if query.limit.is_none() && query.after.is_none() => &[Section::ById],
+        sections => sections,
     };
-    let count: i64 = conn
-        .prepare_cached(&format!("SELECT count(*) FROM ({sql})"))?
-        .query_row(params_from_iter(args), |r| r.get(0))?;
+    let mut count = 0;
+    for section in sections {
+        let left = query
+            .limit
+            .map(|limit| u64::from(limit).saturating_sub(count));
+        let Some((sql, args)) = query_statement(query, *section, left) else {
+            break;
+        };
+        let counted: i64 = conn
+            .prepare_cached(&format!("SELECT count(*) FROM ({sql})"))?
+            .query_row(params_from_iter(args), |r| r.get(0))?;
+        count += counted.unsigned_abs();
+    }
     Ok(usize::try_from(count).unwrap_or(usize::MAX))
 }
 
-/// The SQL of a query and its arguments; `None` when a condition can't match anything (only values that aren't
-/// indexed).
-fn query_statement(query: &Query) -> Option<(String, Vec<SqlValue>)> {
-    let mut sql = String::from("SELECT i.id FROM item_index i");
+/// The SQL of one section of a query, at most `limit` rows of it, and its arguments; `None` when a condition can't
+/// match anything (only values that aren't indexed). The query's position is in this section or before it.
+fn query_statement(
+    query: &Query,
+    section: Section,
+    limit: Option<u64>,
+) -> Option<(String, Vec<SqlValue>)> {
+    let (time, newest_first) = match query.order {
+        Order::Id => ("NULL", false),
+        Order::Creation => ("i.created_at", false),
+        Order::CreationNewestFirst => ("i.created_at", true),
+        Order::LastUpdate => ("i.updated_at", false),
+        Order::LastUpdateNewestFirst => ("i.updated_at", true),
+    };
+    let mut sql = format!("SELECT i.id, {time} FROM item_index i");
     let mut args: Vec<SqlValue> = Vec::new();
     let mut wheres: Vec<String> = Vec::new();
     let mut sets: Vec<String> = Vec::new();
@@ -664,6 +746,51 @@ fn query_statement(query: &Query) -> Option<(String, Vec<SqlValue>)> {
         wheres.push("i.kind = ?".into());
         args.push(SqlValue::Text(kind.as_str().to_owned()));
     }
+    push_write_conditions(query, &mut wheres, &mut args);
+    if !query.with_deleted {
+        wheres.push("i.deleted = 0".into());
+    }
+    let (past, direction) = if newest_first {
+        ("<", " DESC")
+    } else {
+        (">", "")
+    };
+    match section {
+        Section::ById => {}
+        Section::WithTime => wheres.push(format!("{time} IS NOT NULL")),
+        Section::WithoutTime => wheres.push(format!("{time} IS NULL")),
+    }
+    match (section, query.after.as_ref().map(Position::place)) {
+        // A row value, which SQLite seeks to: the same condition written with OR reads every row before it
+        (Section::WithTime, Some((Some(at), id))) => {
+            wheres.push(format!("({time}, i.id) {past} (?, ?)"));
+            args.push(SqlValue::Integer(at));
+            args.push(SqlValue::Text(id.to_string()));
+        }
+        (Section::ById | Section::WithoutTime, Some((None, id))) => {
+            wheres.push(format!("i.id {past} ?"));
+            args.push(SqlValue::Text(id.to_string()));
+        }
+        // The start of the section
+        _ => {}
+    }
+    if !wheres.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&wheres.join(" AND "));
+    }
+    let _ = match section {
+        Section::WithTime => write!(sql, " ORDER BY {time}{direction}, i.id{direction}"),
+        Section::ById | Section::WithoutTime => write!(sql, " ORDER BY i.id{direction}"),
+    };
+    if let Some(limit) = limit {
+        sql.push_str(" LIMIT ?");
+        args.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+    }
+    Some((sql, args))
+}
+
+/// Adds the query's conditions on who wrote an item and when, each with its arguments.
+fn push_write_conditions(query: &Query, wheres: &mut Vec<String>, args: &mut Vec<SqlValue>) {
     for (write, condition) in &query.writes {
         let column = match write {
             Write::Creation => "created",
@@ -682,28 +809,6 @@ fn query_statement(query: &Query) -> Option<(String, Vec<SqlValue>)> {
             }
         }
     }
-    if !query.with_deleted {
-        wheres.push("i.deleted = 0".into());
-    }
-    if !wheres.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&wheres.join(" AND "));
-    }
-    sql.push_str(match query.order {
-        Order::Id => " ORDER BY i.id",
-        Order::Creation => " ORDER BY i.created_at IS NULL, i.created_at, i.id",
-        Order::CreationNewestFirst => {
-            " ORDER BY i.created_at IS NULL, i.created_at DESC, i.id DESC"
-        }
-        Order::LastUpdate => " ORDER BY i.updated_at IS NULL, i.updated_at, i.id",
-        Order::LastUpdateNewestFirst => {
-            " ORDER BY i.updated_at IS NULL, i.updated_at DESC, i.id DESC"
-        }
-    });
-    if let Some(limit) = query.limit {
-        let _ = write!(sql, " LIMIT {limit}");
-    }
-    Some((sql, args))
 }
 
 /// The kind of the item `id`, as the index holds it: `None` for an item it doesn't hold.

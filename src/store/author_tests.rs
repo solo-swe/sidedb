@@ -10,7 +10,7 @@ use super::*;
 use crate::clock::FakeClock;
 use crate::{EventQuery, EventRule, FieldType, Order, Query};
 
-const T: i64 = 1_765_843_200_000;
+pub(super) const T: i64 = 1_765_843_200_000;
 
 fn clock() -> Arc<FakeClock> {
     Arc::new(FakeClock::at_millis(T.unsigned_abs()))
@@ -29,7 +29,7 @@ fn schema() -> Schema {
     )
 }
 
-fn ada() -> Author {
+pub(super) fn ada() -> Author {
     Author::new("Ada").email("ada@example.com")
 }
 
@@ -38,7 +38,7 @@ fn bob() -> Author {
 }
 
 /// A store writing as `author`, at a clock of its own, from `T`
-fn store_by(author: Option<Author>) -> (Store, Arc<FakeClock>) {
+pub(super) fn store_by(author: Option<Author>) -> (Store, Arc<FakeClock>) {
     let clock = clock();
     let store = Store::in_memory(schema())
         .unwrap()
@@ -50,18 +50,18 @@ fn store_by(author: Option<Author>) -> (Store, Arc<FakeClock>) {
     (store, clock)
 }
 
-fn create(store: &mut Store, title: &str) -> ItemId {
+pub(super) fn create(store: &mut Store, title: &str) -> ItemId {
     store
         .put(Change::create("task").set("title", title))
         .unwrap()
 }
 
-fn item(store: &Store, id: ItemId) -> Item {
+pub(super) fn item(store: &Store, id: ItemId) -> Item {
     store.get(id).unwrap().unwrap()
 }
 
 /// An item's document as a writer before SDB-39 wrote it: no stamps, no stamp line
-fn unstamped_document(id: ItemId, title: &str, created: Option<LoroValue>) -> Vec<u8> {
+pub(super) fn unstamped_document(id: ItemId, title: &str, created: Option<LoroValue>) -> Vec<u8> {
     let doc = LoroDoc::new();
     let meta = doc.get_map(crate::item::ITEM);
     meta.insert("id", id.to_string()).unwrap();
