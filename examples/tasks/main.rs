@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Args, Parser, Subcommand};
 use model::{Date, Due, Edit, NewTask, Project, Task, TaskFilter, TaskUpdate};
 use sidedb::{Database, Items as _, LoroSqliteDatabase, SyncOptions};
-use sidedb::{ItemId, ItemRevisionId, RevertReport, Revision, SyncReport};
+use sidedb::{ItemId, ItemRevisionId, Position, RevertReport, Revision, SyncReport};
 
 #[derive(Debug, Parser)]
 #[command(name = "tasks", about = "A task manager on sidedb")]
@@ -32,6 +32,8 @@ enum Command {
     Add(AddArgs),
     /// List open tasks, by due date then priority
     List(ListArgs),
+    /// List the tasks changed latest, done ones too, a page at a time
+    Recent(RecentArgs),
     /// Search titles and descriptions: words, "a phrase", prefix*, OR
     Find { words: Vec<String> },
     /// Show a task: every field, its subtasks and its history's size
@@ -113,6 +115,16 @@ struct ListArgs {
 }
 
 #[derive(Debug, Args)]
+struct RecentArgs {
+    /// How many tasks a page has
+    #[arg(long, default_value_t = 10)]
+    limit: u32,
+    /// Where the page starts: what the page before printed last
+    #[arg(long, value_name = "POSITION")]
+    after: Option<Position>,
+}
+
+#[derive(Debug, Args)]
 struct UpdateArgs {
     id: String,
     #[arg(long)]
@@ -184,6 +196,12 @@ fn run(db: &LoroSqliteDatabase, command: Command) -> anyhow::Result<Vec<String>>
         Command::List(args) => {
             let filter = list_filter(db, &args)?;
             task_lines(&model::tasks(db, &filter)?, &names, "no tasks")
+        }
+        Command::Recent(args) => {
+            let (tasks, next) = model::recent(db, args.limit, args.after)?;
+            let mut lines = task_lines(&tasks, &names, "no tasks");
+            lines.extend(next.map(|next| format!("more: recent --after {next}")));
+            lines
         }
         Command::Find { words } => {
             task_lines(&model::find(db, &words.join(" "))?, &names, "nothing found")

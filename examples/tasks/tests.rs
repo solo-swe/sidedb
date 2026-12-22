@@ -41,6 +41,26 @@ fn titles(tasks: &[Task]) -> Vec<&str> {
     tasks.iter().map(|t| t.title.as_str()).collect()
 }
 
+#[test]
+fn recent_reads_every_task_once_a_page_at_a_time() {
+    let (_repo, db) = store();
+    let page = |limit, after| run(&db, Command::Recent(RecentArgs { limit, after })).unwrap();
+    assert_eq!(page(2, None), ["no tasks"]);
+    let ids: Vec<ItemId> = ["A", "B", "C"].map(|title| add(&db, title)).into();
+    model::complete(&db, ids[0], 1_000).unwrap();
+
+    let first = page(2, None);
+    assert_eq!(first.len(), 3, "{first:?}");
+    let next = first[2].strip_prefix("more: recent --after ").unwrap();
+    let last = page(2, Some(next.parse().unwrap()));
+    assert_eq!(last.len(), 1, "{last:?}");
+    // Each once, a done one too; which comes first is the clock's to say
+    let read = [&first[..2], &last[..]].concat().join("\n");
+    for id in ids {
+        assert_eq!(read.matches(&model::short_id(id)).count(), 1, "{read}");
+    }
+}
+
 fn lines(db: &LoroSqliteDatabase, args: &[&str]) -> Vec<String> {
     let mut argv = vec!["tasks"];
     argv.extend(args);

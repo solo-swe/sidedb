@@ -123,7 +123,10 @@ $ t undo 6c2da252
 a command is its own) and a counter, then by who made it: the clone's git `user.name`, which sidedb records with
 every write. `log` lists the `completed` events the schema derived.
 
-`t help` lists every command: `add`, `list`, `find`, `show`, `update`, `complete`,
+`recent` lists the tasks changed latest, 10 at a time, and ends with the command for the next page (`more: recent
+--after …`). It reads only that page (`db.items().page`), however many tasks there are.
+
+`t help` lists every command: `add`, `list`, `recent`, `find`, `show`, `update`, `complete`,
 `reopen`, `remove`, `restore`, `projects`, `project-add`, `labels`, `history`, `undo`, `revert`, `log` and `sync`;
 `help <command>` shows its options. A task is named by its short ID, more of its ID's end, or its whole ID.
 

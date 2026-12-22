@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use sidedb::{
     Change, Direction, Error, EventQuery, EventRule, FieldType, Item, ItemId, Kind, KindSchema,
-    Query, Scalar, SchemaChange, Value,
+    Order, Position, Query, Scalar, SchemaChange, Value,
 };
 use sidedb::{
     Database, Events as _, GitRepository, Items as _, LoroSqliteDatabase, Repository,
@@ -463,6 +463,25 @@ pub fn tasks(db: &LoroSqliteDatabase, filter: &TaskFilter) -> anyhow::Result<Vec
     Ok(found)
 }
 
+/// A page of the tasks changed latest, done ones too, and where the next page starts: `limit` tasks, after the position
+/// a page before it gave. The index reads only the page, however many tasks there are; [`tasks`] can't be read so, as
+/// it orders by due date and priority, which are the application's fields.
+pub fn recent(
+    db: &LoroSqliteDatabase,
+    limit: u32,
+    after: Option<Position>,
+) -> anyhow::Result<(Vec<Task>, Option<Position>)> {
+    let mut query = Query::kind(TASK)
+        .order(Order::LastUpdateNewestFirst)
+        .limit(limit);
+    if let Some(position) = after {
+        query = query.after(position);
+    }
+    let page = db.items().page(&query)?;
+    let tasks = page.entries.iter().filter_map(Task::from_item).collect();
+    Ok((tasks, page.next))
+}
+
 /// Whether the filter keeps the task, past what the index answered.
 fn keeps(filter: &TaskFilter, task: &Task, today: Date) -> bool {
     if filter.inbox && task.project.is_some() {
@@ -718,9 +737,6 @@ pub fn resolve_among(ids: &[ItemId], text: &str) -> anyhow::Result<ItemId> {
 
 /// The task `text` names: its whole ID or its short ID; removed tasks too, so they can be restored.
 pub fn resolve(db: &LoroSqliteDatabase, text: &str) -> anyhow::Result<ItemId> {
-    let mut ids = Vec::new();
-    for item in db.items().list(&Query::kind(TASK).with_deleted())? {
-        ids.push(item?.id());
-    }
+    let ids = db.items().ids(&Query::kind(TASK).with_deleted())?;
     resolve_among(&ids, text)
 }

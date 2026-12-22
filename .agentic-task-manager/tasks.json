@@ -5080,7 +5080,7 @@
       "description": "Read a list of items a page at a time, as [ADR-009](docs/adr/ADR-009-pagination.md) decides (accepted in CR-55). This task is decisions 1 to 6, 10 and 11 for items; events, search, and the history and the log are tasks of their own.\n\n## Change\n- `Page<T>`, `Position` and `MalformedPosition`; `Items::page(&Query)` and `Query::after(Position)`. `list`, `ids` and `count` honor `after` too.\n- Each order's statement seeks by a row value; items with no recorded time are read by a second statement, in the same read transaction (decision 6). `list` and `ids` use the same statements.\n- Two indexes: `(kind, deleted, created_at, id)` and `(kind, deleted, updated_at, id)`. The index's format goes to 9.\n- The command: `item page`, and `--after` on `item list`, `item ids` and `item count`.\n- The ADR's status to accepted; `docs/design.md` (§2.4, §5, §6), `README.md` and `CHANGELOG.md`.\n\n## Tests\nThe ADR's list, for items: every order and page size, ties, items with no time, each row of decision 4's table, the refusals, positions as text, the query plans, the command, a past revision and an older schema version. Measure what the two indexes add to a write with `cargo bench --bench index`.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [
         "01a29f5c-af66-74d1-8bf2-19dd040474fe"
       ],
@@ -5096,7 +5096,7 @@
         "README.md"
       ],
       "created_at": "2026-12-22T20:06:21Z",
-      "updated_at": "2026-12-22T22:55:58Z",
+      "updated_at": "2026-12-22T23:06:47Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "number": 64,
@@ -5112,7 +5112,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "d7f61ae09e4e2b1efc38808d5cfe8a60c41b454b",
+      "code_reviews": [
+        {
+          "id": "01a2a001-e1e7-752a-8ce4-725cf9eb27df",
+          "ref": "CR-57"
+        }
+      ],
+      "review_requested_at": "2026-12-22T23:06:47Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-22T23:06:47Z",
+          "kind": "review",
+          "text": "CR-57: Pages of items, and the position they continue from",
+          "by": "claude:b9df1f9d"
+        }
+      ]
     },
     {
       "id": "01a29fd8-9db8-74d7-ac00-20e6874d7992",
