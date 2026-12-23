@@ -5879,7 +5879,7 @@
       "description": "The feed gives `Update::SyncFailed` when syncing starts failing, and nothing when a sync succeeds after that, so a follower has to ask `Database::status()` on a timer.\n\n## Change\n- `Update::SyncRecovered` with its cursor and the time of the sync that succeeded, in `src/repository/feed.rs`: once, after a feed gave `SyncFailed` and a sync then succeeded. Its text and JSON for `sidedb changes`.\n- Given at once, whichever process or handle synced. Today a feed can learn of it only when its next wait ends: the feed's own `sync_due_now` may succeed just before `changes_after` starts to wait, and `changes_until` compares with the failures at the start of its own call.\n- `docs/design.md` §3.5, the consistency guide, `CHANGELOG.md` (0.5.0).\n\n## Not in it\nAn update when `pending_writes` clears: it would come after almost every write, and `status()` has it.\n\n## Tests\nFailing then recovered; recovered by the feed's own sync, by another handle, and between two reads; failed, recovered, failed again; failures with changing messages; never failed; a feed that started while syncing was failing; with a kind filter.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [],
       "files": [
         "src/repository/feed.rs",
@@ -5891,7 +5891,7 @@
         "CHANGELOG.md"
       ],
       "created_at": "2026-12-23T23:27:13Z",
-      "updated_at": "2026-12-23T23:28:01Z",
+      "updated_at": "2026-12-23T23:31:46Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5910,7 +5910,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "e45515bc0a665c5479d94f03755b96f34eece4e9",
+      "code_reviews": [
+        {
+          "id": "01a2a53f-1e10-7368-821b-4f5eb0068211",
+          "ref": "CR-65"
+        }
+      ],
+      "review_requested_at": "2026-12-23T23:31:46Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-23T23:31:46Z",
+          "kind": "review",
+          "text": "CR-65: The changes feed says when syncing works again",
+          "by": "claude:b9df1f9d"
+        }
+      ]
     },
     {
       "id": "01a2a53a-f3d8-760c-8cb6-023f262a6b30",
@@ -5923,13 +5940,13 @@
       "description": "An application can't list a database's unsettled clashes, nor settle one. Decide how, in an ADR reviewed before anything is built.\n\n## What is so today\n- A clash is in `change_conflicts`, tied to a `change_log` row, so it goes when the log is trimmed (`trim_log`), settled or not.\n- `ChangesQuery::new()` lists every item, and none of the clashes found before.\n- Only the replica whose sync merges the two writes records the clash. One that pulls the merged document doesn't.\n- Writing the field again marks nothing as settled.\n- `ConcurrentWrite` has each side's revision, not its author.\n\n## To decide\n- Where unsettled clashes live, so that every replica lists the same ones: worked out from the item's history, or written in a document. With what a trimmed history (§4.2) does to each.\n- What settles a clash: any later write of the field that knows both sides, a rule, a deletion, or only the new call.\n- How a person's choice of the value already kept is recorded: check whether Loro writes anything when a map's value is set to what it is.\n- Two people settling one clash at once.\n- The API and the command: a paged list (`Page<T>`) for a database and for an item, a call that settles one with a value, the feed's update when one is settled, each side's author, and what a feed read from the start gives.\n- What a sidedb 0.4 replica does with it, and the security of §5: a clash or a settlement from a remote is untrusted.\n- What it costs in a sync and in a list, for a database of 10,000 items.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [],
       "files": [
         "docs/adr/"
       ],
       "created_at": "2026-12-23T23:27:13Z",
-      "updated_at": "2026-12-23T23:27:13Z",
+      "updated_at": "2026-12-23T23:31:47Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5942,7 +5959,13 @@
       "number": 75,
       "from": [
         "IN-11"
-      ]
+      ],
+      "started_at": "2026-12-23T23:31:47Z",
+      "started_by": "claude:b9df1f9d",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a2a53a-f3d8-760c-8cb6-02400a80b18c",
