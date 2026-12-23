@@ -4,6 +4,7 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::str::FromStr;
 
+use crate::sync::git::fnv1a;
 use crate::{Error, ItemId, Order, Result};
 
 /// What a list returns: as many entries as the query's limit, all of them without one, and where the rest starts.
@@ -30,7 +31,7 @@ impl<T> IntoIterator for Page<T> {
 /// database, and with other filters, but only in the kind of list and the order it was made in.
 ///
 /// It's opaque, written and read as text (`Display`, `FromStr`), and neither signed nor secret: it holds an entry's ID
-/// and time. The entry needn't exist anymore.
+/// and time, or for a search how many matches were read. The entry needn't exist anymore.
 ///
 /// It isn't a [`Cursor`](crate::Cursor), a place in one copy's change log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +48,12 @@ enum Place {
     Event {
         newest_first: bool,
         event: EventPlace,
+    },
+    /// A count, not a match's rank: each write moves every rank a little, and hardly their order (ADR-009, decision 8).
+    Match {
+        /// [`fnv1a`] of the search's text: a count of one search's matches means nothing in another's.
+        text: u64,
+        read: NonZeroU32,
     },
 }
 
@@ -69,6 +76,8 @@ pub struct MalformedPosition;
 const EVENTS: &str = "event";
 const EVENTS_NEWEST_FIRST: &str = "event:desc";
 
+const SEARCH: &str = "search";
+
 impl Position {
     /// An item's, in a list of items.
     pub(crate) fn new(order: Order, time: Option<i64>, id: ItemId) -> Self {
@@ -79,6 +88,14 @@ impl Position {
         Self(Place::Event {
             newest_first,
             event,
+        })
+    }
+
+    /// After the first `read` matches of the search for `text`.
+    pub(crate) fn of_match(text: &str, read: NonZeroU32) -> Self {
+        Self(Place::Match {
+            text: fnv1a(text.as_bytes()),
+            read,
         })
     }
 
@@ -111,16 +128,31 @@ impl Position {
         }
     }
 
+    /// How many matches were read before it, for the search for `text`.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] for a position made in a search for another text, or in another kind of list.
+    pub(crate) fn in_search(&self, text: &str) -> Result<NonZeroU32> {
+        match self.0 {
+            Place::Match { text: own, read } if own == fnv1a(text.as_bytes()) => Ok(read),
+            Place::Match { .. } => Err(self.refused_in("another search's matches")),
+            _ => Err(self.refused_in(MATCHES)),
+        }
+    }
+
     fn refused_in(&self, list: &str) -> Error {
         let own = match self.0 {
             Place::Item { order, .. } => items_in(order),
             Place::Event { newest_first, .. } => events_in(newest_first).to_owned(),
+            Place::Match { .. } => MATCHES.to_owned(),
         };
         Error::InvalidArgument(format!(
             "a position in a list of {own} can't continue a list of {list}"
         ))
     }
 }
+
+const MATCHES: &str = "a search's matches";
 
 fn items_in(order: Order) -> String {
     format!("items in the order {}", order.name())
@@ -137,7 +169,8 @@ fn events_in(newest_first: bool) -> &'static str {
 /// What stands for the time of an item that records none.
 const NO_TIME: &str = "none";
 
-/// `id.<ID>` or `<order>.<time>.<ID>` for an item, `event.<time>.<item's ID>.<nth>` for an event.
+/// `id.<ID>` or `<order>.<time>.<ID>` for an item, `event.<time>.<item's ID>.<nth>` for an event, and
+/// `search.<the text's hash>.<read>` for a match.
 impl fmt::Display for Position {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
@@ -167,6 +200,7 @@ impl fmt::Display for Position {
                 };
                 write!(f, "{list}.{time}.{item}.{nth}")
             }
+            Place::Match { text, read } => write!(f, "{SEARCH}.{text:016x}.{read}"),
         }
     }
 }
@@ -197,6 +231,13 @@ fn read(text: &str) -> Option<Position> {
             nth: nth.parse().ok()?,
         };
         return Some(Position::of_event(list == EVENTS_NEWEST_FIRST, event));
+    }
+    if list == SEARCH {
+        let (text, matches) = rest.split_once('.')?;
+        return Some(Position(Place::Match {
+            text: u64::from_str_radix(text, 16).ok()?,
+            read: matches.parse().ok()?,
+        }));
     }
     let order = Order::named(list)?;
     let (time, id) = match order {

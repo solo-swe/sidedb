@@ -272,10 +272,8 @@ fn list(db: &LoroSqliteDatabase, query: &BTreeMap<String, String>) -> Answer {
     if let Some(words) = query.get("q").filter(|q| !q.trim().is_empty()) {
         // Best match first, among the tasks the filter keeps
         let kept: BTreeSet<ItemId> = tasks.iter().map(|t| t.id).collect();
-        tasks = model::find(db, words)?
-            .into_iter()
-            .filter(|t| kept.contains(&t.id))
-            .collect();
+        let (found, _) = model::find(db, words, 1_000, None)?;
+        tasks = found.into_iter().filter(|t| kept.contains(&t.id)).collect();
     }
     Ok(Response::json(200, &tasks_json(db, &tasks)?))
 }

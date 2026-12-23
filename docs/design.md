@@ -130,7 +130,9 @@ older. It holds:
 the query's first items, as many as its limit, and the `Position` the rest starts after (`Query::after`), which is the
 last item's time and ID. Each order seeks to it in an index of its kind's items (index format 9), so a page costs the same
 wherever it starts. A list by time is two statements, the items with a time and then those without, as SQLite can't read
-one order of both from an index.
+one order of both from an index. A search (`Items::search(&SearchQuery)`, SDB-67) returns a `Page` too, of 1,000 matches
+unless its limit says another. Its position is how many matches were read, with a hash of the text, as a match's rank
+moves with every write; each page ranks every match, so each costs what the first does.
 
 **SQLite with FTS5** (settled, CR-422), through `rusqlite` with its bundled SQLite: one file, with queries. The spike
 measured queries under a millisecond at 10,000 items, and full-text in 2 ms at 50,000.
@@ -1173,11 +1175,11 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `Database` (`show`, `update(&Settings)`, `delete`, `restore`, `revert(&Revision)`, `at(&Revision)`,
     `at_schema(&VersionId)`, `log`, `changes(&ChangesQuery)`, `with_author`, `sync(&SyncOptions)`, `status`, and its
     handles `items()`, `schema()` and `events()`); `Items` (`list(&Query)`; `ids(&Query)` and
-    `count(&Query)`, answered from the index without loading an item; `search`, `show(&[ItemId])`, `links`, `history`,
+    `count(&Query)`, answered from the index without loading an item; `search(&SearchQuery)`, `show(&[ItemId])`, `links`, `history`,
     `create(&Kind, &Change)`, `update(id, &Change)`, `delete`, `restore`, `import`,
     `revert(ids, &Revision)`, `trim`); `Schema`, the schema handle (`list`, `show(Option<&VersionId>)`,
     `update(&SchemaChange)`); `Events` (`list(&EventQuery)`, `count(&EventQuery, Width)`). A list of
-    items, IDs or events returns a `Page` (ADR-009); the others an iterator, each entry loading as it's reached.
+    items, IDs or events, and a search, returns a `Page` (ADR-009); the others an iterator, each entry loading as it's reached.
   - **The implementations:** `GitRepository::open(&RepositoryOptions::new(path))`, a git clone (§4.1, ADR-002), and
     `InMemoryRepository::new()`, for unit tests (`.replica()` gives another replica syncing in memory), both handing
     out `LoroSqliteDatabase`.
@@ -1187,7 +1189,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `Aggregate` (`count`, `sum`, `when`; ADR-008), `VersionId`,
     `SchemaVersion`, `SchemaDescription` (§2.3, §2.5, §2.6).
   - **Writes and reads:** `Change::new().set(..).set_text(..)` and the other operations, given to `Items::create` or
-    `Items::update`; `Query`, `Order`, `Page`, `Position`, `Direction`, `Edge`; `Item`, `ItemId`, `Kind`, `Link`, `LinkId`, `Scalar`,
+    `Items::update`; `Query`, `SearchQuery`, `Order`, `Page`, `Position`, `Direction`, `Edge`; `Item`, `ItemId`, `Kind`, `Link`, `LinkId`, `Scalar`,
     `Value`, `Author`; `History`, `ItemRevision`, `ItemRevisionId` and `Revision` (§2.1, §2.4, §4.5).
   - **The changes feed:** `Database::changes(&ChangesQuery)` yields `Update`s (`Reset`, `Item`, `Removed`, `Clash`,
     `Refused`, `SyncFailed`), each with a `Cursor`; `ChangesQuery::new().since(cursor).kind(k).follow().timeout(d)`

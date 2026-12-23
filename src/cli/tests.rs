@@ -379,6 +379,31 @@ fn an_item_list_goes_on_from_a_position_with_no_limit_unless_told() {
 }
 
 #[test]
+fn an_item_search_is_its_text_with_a_limit_and_a_position_when_given() {
+    let position = "search.00000000000000ff.20";
+    let query = |flags: &[&str]| {
+        let Command::Item(ItemCommand::Search(args)) =
+            command(&[&["item", "search", "loro"], flags].concat())
+        else {
+            panic!("not item search");
+        };
+        SearchQuery::try_from(&args)
+    };
+    let loro = SearchQuery::new("loro");
+    for (flags, want) in [
+        (&[][..], loro.clone().limit(1_000)),
+        (&["--limit", "2"], loro.clone().limit(2)),
+        (
+            &["--after", position],
+            loro.after(position.parse().unwrap()),
+        ),
+    ] {
+        assert_eq!(format!("{:?}", query(flags).unwrap()), format!("{want:?}"));
+    }
+    refused(query(&["--after", "5"]), "expected a position");
+}
+
+#[test]
 fn an_item_list_is_one_query_with_every_filter_given() {
     let Command::Item(ItemCommand::List(args)) = command(&[
         "item",

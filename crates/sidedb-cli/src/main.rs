@@ -17,7 +17,8 @@ use sidedb::cli::{
     Cli, Command, DatabaseView, DbCommand, EventCommand, ItemCommand, LinkQuery, SchemaCommand,
 };
 use sidedb::{
-    Change, Event, EventQuery, ItemId, Kind, Position, Query, Revision, SchemaChange, Settings,
+    Change, Event, EventQuery, ItemId, Kind, Position, Query, Revision, SchemaChange, SearchQuery,
+    Settings,
 };
 use sidedb::{
     ChangesQuery, Database, Events, GitRepository, Items, Repository, RepositoryOptions, Schema,
@@ -249,8 +250,10 @@ fn item(
             print.line(&db.items().count(&query)?)?;
         }
         ItemCommand::Search(args) => {
+            let query = SearchQuery::try_from(args)?;
             let db = DatabaseView::try_from(&args.read)?.open(repo)?;
-            print.lines(db.items().search(&args.text)?)?;
+            let page = db.items().search(&query)?;
+            print.page(page.entries, page.next.as_ref())?;
         }
         ItemCommand::Show(args) => {
             let ids = Vec::<ItemId>::try_from(args)?;

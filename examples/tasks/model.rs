@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use sidedb::{
     Change, Direction, Error, EventQuery, EventRule, FieldType, Item, ItemId, Kind, KindSchema,
-    Order, Position, Query, Scalar, SchemaChange, Value,
+    Order, Position, Query, Scalar, SchemaChange, SearchQuery, Value,
 };
 use sidedb::{
     Database, Events as _, GitRepository, Items as _, LoroSqliteDatabase, Repository,
@@ -509,19 +509,24 @@ pub fn sort(tasks: &mut [Task]) {
     tasks.sort_by_key(|t| (t.due.is_none(), t.due, t.priority, t.id));
 }
 
-/// The tasks whose title or description match the words (an FTS5 query: `"a phrase"`, `prefix*`, `OR`), best first.
-pub fn find(db: &LoroSqliteDatabase, words: &str) -> anyhow::Result<Vec<Task>> {
-    let mut found = Vec::new();
-    for item in db
-        .items()
-        .search(words)
-        .with_context(|| format!("searching for {words:?}"))?
-    {
-        if let Some(task) = Task::from_item(&item?) {
-            found.push(task);
-        }
+/// A page of the tasks whose title or description match the words (an FTS5 query: `"a phrase"`, `prefix*`, `OR`), best
+/// first, and where the next page starts: `limit` tasks, after the position a page before it gave.
+pub fn find(
+    db: &LoroSqliteDatabase,
+    words: &str,
+    limit: u32,
+    after: Option<Position>,
+) -> anyhow::Result<(Vec<Task>, Option<Position>)> {
+    let mut query = SearchQuery::new(words).limit(limit);
+    if let Some(position) = after {
+        query = query.after(position);
     }
-    Ok(found)
+    let page = db
+        .items()
+        .search(&query)
+        .with_context(|| format!("searching for {words:?}"))?;
+    let tasks = page.entries.iter().filter_map(Task::from_item).collect();
+    Ok((tasks, page.next))
 }
 
 /// The task's subtasks, removed ones left out, in order.

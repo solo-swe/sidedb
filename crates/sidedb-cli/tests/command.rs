@@ -1039,6 +1039,34 @@ fn a_limited_item_list_prints_where_the_rest_starts() {
 }
 
 #[test]
+fn a_limited_item_search_prints_where_the_rest_starts() {
+    let scratch = Scratch::new("search");
+    let solo = items_repository(&scratch);
+    let ids: Vec<String> = (0..3)
+        .map(|_| create(&solo, &["--set", "title=sign in"]))
+        .collect();
+    let search = |flags: &[&str]| {
+        let search = ["item", "search", "sign", "--limit", "2"];
+        ok(&solo, &[&search[..], flags].concat())
+    };
+
+    let first = search(&[]);
+    let lines: Vec<&str> = first.lines().collect();
+    assert_eq!(lines.len(), 3, "{first}");
+    assert!(lines[0].starts_with(&ids[0]) && lines[1].starts_with(&ids[1]));
+    let next = lines[2].strip_prefix("next\t").unwrap();
+    let json = json_lines(&search(&["--json"]));
+    assert_eq!(json.len(), 3);
+    assert_eq!(json[2], serde_json::json!({ "next": next }));
+
+    let last = search(&["--after", next]);
+    assert!(last.starts_with(&ids[2]), "{last}");
+    assert_eq!(last.lines().count(), 1, "{last}");
+    let refused = fails(&solo, &["item", "search", "in", "--after", next]);
+    assert!(refused.contains("another search's matches"), "{refused}");
+}
+
+#[test]
 fn item_commands_write_link_query_and_delete_through_their_methods() {
     let scratch = Scratch::new("items");
     let solo = items_repository(&scratch);

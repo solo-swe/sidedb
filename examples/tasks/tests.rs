@@ -78,6 +78,26 @@ fn the_log_is_read_newest_first_a_page_at_a_time() {
     assert!(last[0].ends_with("  A"));
 }
 
+#[test]
+fn find_reads_the_matches_best_first_a_page_at_a_time() {
+    let (_repo, db) = store();
+    for title in ["Pay the bill and post it", "Pay", "Pay rent"] {
+        add(&db, title);
+    }
+    assert_eq!(lines(&db, &["find", "absent"]), ["nothing found"]);
+    let first = lines(&db, &["find", "pay", "OR", "absent", "--limit", "2"]);
+    assert_eq!(first.len(), 3, "{first:?}");
+    assert!(first[0].ends_with("  Pay") && first[1].ends_with("  Pay rent"));
+    let next = first[2]
+        .strip_prefix("more: find 'pay OR absent' --after ")
+        .unwrap();
+    let last = lines(&db, &["find", "pay OR absent", "--after", next]);
+    assert_eq!(last.len(), 1, "{last:?}");
+    assert!(last[0].ends_with("  Pay the bill and post it"));
+    // Another search's position
+    fails(&db, &["find", "rent", "--after", next]);
+}
+
 fn lines(db: &LoroSqliteDatabase, args: &[&str]) -> Vec<String> {
     let mut argv = vec!["tasks"];
     argv.extend(args);
@@ -304,7 +324,7 @@ fn lists_filter_by_project_label_priority_due_and_done_and_sort_by_due_then_prio
         "Now, Soon high, Soon low"
     );
     // Labels are cleaned: no @, no blanks, each once
-    let now = model::find(&store, "now").unwrap();
+    let (now, _) = model::find(&store, "now", 10, None).unwrap();
     assert_eq!(now[0].labels, ["errand"]);
     assert_eq!(
         model::labels(&store).unwrap(),
@@ -460,7 +480,7 @@ fn what_isnt_allowed_is_refused_saying_why() {
         format!("{:#}", model::require_project(&store, "Work").unwrap_err()),
         "no project \"Work\": add it first (`project-add Work`)"
     );
-    assert!(model::find(&store, "\"unclosed").is_err());
+    assert!(model::find(&store, "\"unclosed", 10, None).is_err());
 }
 
 #[test]

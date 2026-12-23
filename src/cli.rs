@@ -18,7 +18,7 @@ pub use change::{ChangeArgs, Operation};
 
 use crate::{
     AuthorMode, Change, Direction, Error, EventQuery, ItemId, Kind, Query, Result, Revision,
-    SchemaChange, Settings, SyncMode, VersionId, Width,
+    SchemaChange, SearchQuery, Settings, SyncMode, VersionId, Width,
 };
 use crate::{ChangesQuery, Database, Repository, RepositoryOptions, SyncOptions};
 
@@ -128,7 +128,8 @@ pub enum ItemCommand {
     Ids(ItemListArgs),
     /// How many items `item list` lists, without reading them
     Count(ItemListArgs),
-    /// Search the items' searched fields: an FTS5 query, best match first
+    /// Search the items' searched fields: an FTS5 query, best match first; when the limit leaves some out, a last line,
+    /// next, has the position --after takes
     Search(ItemSearchArgs),
     /// Show items in full, by ID
     Show(ItemShowArgs),
@@ -477,6 +478,29 @@ pub struct ItemSearchArgs {
     pub read: ReadArgs,
     /// An FTS5 query: words are all required; OR, NOT, "a phrase" and prefix* work
     pub text: String,
+    /// The most items to list, 1000 when not given
+    #[arg(long, value_name = "N")]
+    pub limit: Option<u32>,
+    /// Only the matches after this position, which a search that left some out prints as next; with the same text
+    #[arg(long, value_name = "POSITION")]
+    pub after: Option<String>,
+}
+
+impl TryFrom<&ItemSearchArgs> for SearchQuery {
+    type Error = Error;
+
+    /// # Errors
+    /// [`Error::InvalidArgument`] for text after `--after` that isn't a position.
+    fn try_from(args: &ItemSearchArgs) -> Result<Self> {
+        let mut query = SearchQuery::new(args.text.as_str());
+        if let Some(limit) = args.limit {
+            query = query.limit(limit);
+        }
+        if let Some(position) = &args.after {
+            query = query.after(parse::position(position)?);
+        }
+        Ok(query)
+    }
 }
 
 /// `item show`.

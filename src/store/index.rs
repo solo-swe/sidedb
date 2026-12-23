@@ -967,23 +967,34 @@ fn links_statement(id: ItemId, rel: Option<&str>, direction: Direction) -> (Stri
     (sql, args)
 }
 
-/// Items whose searched fields match `fts`, an FTS5 query, best match first; items with the tombstone left out.
-pub(crate) fn search(conn: &Connection, fts: &str, limit: u32) -> Result<Vec<ItemId>> {
-    let (sql, args) = search_statement(fts, limit);
-    ids(conn, &sql, args)
+/// Items whose searched fields match `fts`, an FTS5 query, best match first; items with the tombstone left out. The
+/// first `skipped` are left out too, and at most `limit` given.
+pub(crate) fn search(
+    conn: &Connection,
+    fts: &str,
+    skipped: u32,
+    limit: Option<u64>,
+) -> Result<Vec<ItemId>> {
+    let (sql, args) = search_statement(fts, skipped, limit);
+    ids(conn, sql, args)
 }
 
-fn search_statement(fts: &str, limit: u32) -> (String, Vec<SqlValue>) {
-    let sql = format!(
-        "SELECT r.item FROM search s
+fn search_statement(fts: &str, skipped: u32, limit: Option<u64>) -> (&'static str, Vec<SqlValue>) {
+    let sql = "SELECT r.item FROM search s
          JOIN search_rows r ON r.row = s.rowid
          JOIN item_index i ON i.id = r.item
          WHERE search MATCH ?1 AND i.deleted = 0
          GROUP BY r.item
          ORDER BY min(s.rank), r.item
-         LIMIT {limit}"
-    );
-    (sql, vec![SqlValue::Text(fts.to_owned())])
+         LIMIT ?2 OFFSET ?3";
+    // SQLite reads a negative limit as none
+    let limit = limit.map_or(-1, |limit| i64::try_from(limit).unwrap_or(i64::MAX));
+    let args = vec![
+        SqlValue::Text(fts.to_owned()),
+        SqlValue::Integer(limit),
+        SqlValue::Integer(skipped.into()),
+    ];
+    (sql, args)
 }
 
 #[cfg(test)]

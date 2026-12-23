@@ -24,7 +24,7 @@ use crate::sync::{
 use crate::{
     Author, Change, DatabaseRevision, Direction, Edge, Error, Event, EventQuery, History, Item,
     ItemId, Kind, Page, Query, Result, RevertReport, Revision, SchemaChange, SchemaDescription,
-    SchemaVersion, Settings, SyncMode, SyncReport, SyncSchedule, VersionId, Width,
+    SchemaVersion, SearchQuery, Settings, SyncMode, SyncReport, SyncSchedule, VersionId, Width,
 };
 
 /// A database's copy in one repository: its items as Loro documents, indexed in SQLite with full-text search (design
@@ -310,6 +310,19 @@ impl LoroSqliteDatabase {
         read_item(&self.store.borrow(), id)
     }
 
+    /// The page's items. An ID the index gives has its document: a missing one was set aside since, and is left out.
+    fn items_of(&self, ids: Page<ItemId>) -> Result<Page<Item>> {
+        let entries = ids
+            .entries
+            .into_iter()
+            .filter_map(|id| self.item_now(id).transpose())
+            .collect::<Result<_>>()?;
+        Ok(Page {
+            entries,
+            next: ids.next,
+        })
+    }
+
     /// Every item it holds, deleted ones left out, and the cursor taken before they were read: what changes while
     /// they are read comes after it.
     pub(super) fn every_item(&self) -> Result<(Cursor, Vec<Item>)> {
@@ -489,13 +502,8 @@ struct DatabaseItems<'a>(&'a LoroSqliteDatabase);
 
 impl<'a> Items for DatabaseItems<'a> {
     fn list(&self, query: &Query) -> Result<Page<Item>> {
-        let Page { entries, next } = self.0.store()?.list(query)?;
-        // An ID the index gives has its document: a missing one was set aside since
-        let entries = entries
-            .into_iter()
-            .filter_map(|id| self.0.item_now(id).transpose())
-            .collect::<Result<_>>()?;
-        Ok(Page { entries, next })
+        let ids = self.0.store()?.list(query)?;
+        self.0.items_of(ids)
     }
 
     fn ids(&self, query: &Query) -> Result<Page<ItemId>> {
@@ -506,12 +514,9 @@ impl<'a> Items for DatabaseItems<'a> {
         self.0.store()?.count(query)
     }
 
-    fn search(&self, text: &str) -> Result<impl Iterator<Item = Result<Item>> + use<'a>> {
-        let ids = self.0.store()?.search(text)?;
-        let db = self.0;
-        Ok(ids
-            .into_iter()
-            .filter_map(move |id| db.item_now(id).transpose()))
+    fn search(&self, query: &SearchQuery) -> Result<Page<Item>> {
+        let ids = self.0.store()?.matches(query)?;
+        self.0.items_of(ids)
     }
 
     fn show(&self, ids: &[ItemId]) -> Result<impl Iterator<Item = Result<Item>> + use<'a>> {

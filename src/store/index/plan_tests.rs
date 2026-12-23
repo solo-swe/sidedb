@@ -243,7 +243,10 @@ fn a_search_and_every_events_query_shape_are_answered_from_an_index() {
         // The FTS5 table answers MATCH from its own index: the VIRTUAL TABLE step, under the statement's alias
         (
             "a search",
-            search_statement("loro AND page", 1000),
+            {
+                let (sql, args) = search_statement("loro AND page", 20, Some(1000));
+                (sql.to_owned(), args)
+            },
             "VIRTUAL TABLE INDEX 0:M",
         ),
         (

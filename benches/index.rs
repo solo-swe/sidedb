@@ -11,7 +11,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use serde_json::{Value, json};
 use sidedb::{
     Aggregate, Change, Direction, EventQuery, EventRule, FieldType, ItemId, Kind, KindSchema,
-    Order, Query, Scalar, SchemaChange, Width,
+    Order, Query, Scalar, SchemaChange, SearchQuery, Width,
 };
 use sidedb::{Database, Events, InMemoryRepository, Items, LoroSqliteDatabase, Repository};
 
@@ -136,7 +136,8 @@ fn queries(c: &mut Criterion) {
         });
     });
     c.bench_function("search: two words, 10,000 texts", |b| {
-        b.iter(|| black_box(items.search("loro AND page").unwrap().count()));
+        let query = SearchQuery::new("loro AND page");
+        b.iter(|| black_box(items.search(&query).unwrap().entries.len()));
     });
 }
 

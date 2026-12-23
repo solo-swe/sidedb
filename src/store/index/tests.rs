@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::schema::Schema;
 use crate::store::Store;
-use crate::{Change, Direction, Error, FieldType, ItemId, KindSchema, Query, Scalar};
+use crate::{Change, Direction, Error, FieldType, ItemId, KindSchema, Query, Scalar, SearchQuery};
 
 fn task_schema() -> KindSchema {
     KindSchema::new()
@@ -452,6 +452,110 @@ fn search_follows_changes_and_the_tombstone() {
         .unwrap();
     store.put(Change::update(id).delete()).unwrap();
     assert_eq!(store.search("back").unwrap(), []);
+}
+
+/// Every page of the search, `size` matches each
+fn match_pages(store: &Store, text: &str, size: u32) -> Vec<Vec<ItemId>> {
+    let query = SearchQuery::new(text).limit(size);
+    let mut page = store.matches(&query).unwrap();
+    let mut pages = Vec::new();
+    loop {
+        pages.push(page.entries);
+        let Some(next) = page.next else {
+            return pages;
+        };
+        page = store.matches(&query.clone().after(next)).unwrap();
+    }
+}
+
+#[test]
+fn the_pages_of_a_search_are_every_match_best_first_at_every_size() {
+    let mut store = store();
+    // Equal ranks, two of each: the more words around it, the worse the match
+    let ids = store
+        .put_all((0..6).map(|n| {
+            Change::create("task").set("title", format!("loro{}", " and more".repeat(n / 2)))
+        }))
+        .unwrap();
+    let all = store.search("loro").unwrap();
+    assert_eq!(all, ids);
+    for size in 1..=7 {
+        let pages = match_pages(&store, "loro", size);
+        assert_eq!(pages.concat(), all, "{size}");
+        let (last, full) = pages.split_last().unwrap();
+        assert!(!last.is_empty() && last.len() <= size as usize, "{size}");
+        assert!(full.iter().all(|page| page.len() == size as usize));
+    }
+    assert_eq!(match_pages(&store, "absent", 2), [Vec::<ItemId>::new()]);
+}
+
+#[test]
+fn a_search_gives_a_thousand_matches_unless_told_and_goes_on_past_them() {
+    let mut store = store();
+    let ids = store
+        .put_all((0..1_003).map(|_| Change::create("task").set("title", "loro")))
+        .unwrap();
+    let first = store.matches(&SearchQuery::new("loro")).unwrap();
+    assert_eq!(first.entries, ids[..1_000]);
+    let rest = SearchQuery::new("loro").after(first.next.unwrap());
+    let last = store.matches(&rest).unwrap();
+    assert_eq!((last.entries, last.next), (ids[1_000..].to_vec(), None));
+    let more = store
+        .matches(&SearchQuery::new("loro").limit(2_000))
+        .unwrap();
+    assert_eq!((more.entries, more.next), (ids, None));
+}
+
+#[test]
+fn a_match_deleted_between_two_pages_moves_those_after_it_by_one() {
+    let mut store = store();
+    let ids = store
+        .put_all((0..5).map(|_| Change::create("task").set("title", "loro")))
+        .unwrap();
+    let query = SearchQuery::new("loro").limit(2);
+    let next = store.matches(&query).unwrap().next.unwrap();
+    let rest = query.after(next);
+    // One not read yet is left out
+    store.put(Change::update(ids[2]).delete()).unwrap();
+    assert_eq!(store.matches(&rest).unwrap().entries, ids[3..]);
+    // One read already: the next to read takes its place, and is missed
+    store.put(Change::update(ids[0]).delete()).unwrap();
+    assert_eq!(store.matches(&rest).unwrap().entries, ids[4..]);
+    // Fewer than were read
+    for id in &ids[3..] {
+        store.put(Change::update(*id).delete()).unwrap();
+    }
+    let page = store.matches(&rest).unwrap();
+    assert_eq!((page.entries, page.next), (vec![], None));
+}
+
+#[test]
+fn a_search_refuses_a_limit_of_0_and_a_position_that_isnt_its_own() {
+    let mut store = store();
+    for _ in 0..2 {
+        store
+            .put(Change::create("task").set("title", "loro page"))
+            .unwrap();
+    }
+    let next = |text| {
+        let one = SearchQuery::new(text).limit(1);
+        store.matches(&one).unwrap().next.unwrap()
+    };
+    let of_items = store.list(&Query::all().limit(1)).unwrap().next.unwrap();
+    for query in [
+        SearchQuery::new("loro").limit(0),
+        SearchQuery::new("loro").after(next("page")),
+        SearchQuery::new("loro").after(of_items),
+    ] {
+        assert!(
+            matches!(store.matches(&query), Err(Error::InvalidArgument(_))),
+            "{query:?}"
+        );
+    }
+    assert!(matches!(
+        store.list(&Query::all().after(next("loro"))),
+        Err(Error::InvalidArgument(_))
+    ));
 }
 
 #[test]

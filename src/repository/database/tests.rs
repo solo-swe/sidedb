@@ -1,7 +1,7 @@
 use crate::{
     Author, Change, Database, Direction, Error, EventQuery, EventRule, Events, FieldType,
     InMemoryRepository, Item, ItemId, Items, Kind, KindSchema, Query, Repository, Scalar, Schema,
-    SchemaChange, SyncOptions, SyncSchedule, Value, Width,
+    SchemaChange, SearchQuery, SyncOptions, SyncSchedule, Value, Width,
 };
 use crate::{AuthorMode, Lens, SchemaVersion, Settings, SyncMode, SyncPolicy, VersionId};
 use std::time::Duration;
@@ -83,13 +83,20 @@ fn items_are_written_read_listed_searched_and_linked() {
         ["Sign-in page"]
     );
     assert_eq!(items.list(&Query::all()).unwrap().entries.len(), 2);
-    assert_eq!(items.search("form").unwrap().count(), 1);
+    let found = items.search(&SearchQuery::new("form")).unwrap();
+    assert_eq!(listed_titles(&found), ["Sign-in form"]);
+    // A page of a search goes on as a list's does
+    let both = SearchQuery::new("sign").limit(1);
+    let first = items.search(&both).unwrap();
+    let rest = items.search(&both.after(first.next.unwrap())).unwrap();
+    assert_eq!((first.entries.len(), rest.entries.len()), (1, 1));
+    assert_ne!(first.entries[0].id(), rest.entries[0].id());
+    assert_eq!(rest.next, None);
     // An iterator outlives what it was asked with
-    let found = items.search(&String::from("form")).unwrap();
     let ids = vec![page];
     let shown = items.show(&ids).unwrap();
     drop(ids);
-    assert_eq!((found.count(), shown.count()), (1, 1));
+    assert_eq!(shown.count(), 1);
     let events = db.events().list(&EventQuery::new()).unwrap();
     assert_eq!(events.entries.len(), 1);
     let edges = items
@@ -247,7 +254,12 @@ fn every_read_gives_an_item_its_derived_fields_from_the_index() {
         [want.clone(), None]
     );
     assert_eq!(
-        items.search("sign").unwrap().map(loud).collect::<Vec<_>>(),
+        items
+            .search(&SearchQuery::new("sign"))
+            .unwrap()
+            .into_iter()
+            .map(|item| loud(Ok(item)))
+            .collect::<Vec<_>>(),
         std::slice::from_ref(&want)
     );
     let feed = db.changes(&crate::ChangesQuery::new()).unwrap();
@@ -488,7 +500,8 @@ fn the_past_is_read_as_a_sync_left_it_and_never_written() {
         listed_titles(&past.items().list(&Query::all()).unwrap()),
         ["Page"]
     );
-    assert_eq!(titles(past.items().search("page").unwrap()), ["Page"]);
+    let found = past.items().search(&SearchQuery::new("page")).unwrap();
+    assert_eq!(listed_titles(&found), ["Page"]);
     assert_eq!(past.items().history(page).unwrap().revisions.len(), 1);
     assert_eq!(
         past.schema().show(None).unwrap().version,

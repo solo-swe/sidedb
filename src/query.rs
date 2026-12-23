@@ -187,6 +187,52 @@ impl Query {
     }
 }
 
+/// A full-text search of the items' searched fields, best match first; items with the tombstone are left out.
+///
+/// ```
+/// use sidedb::SearchQuery;
+/// let best_twenty = SearchQuery::new("loro AND page").limit(20);
+/// ```
+#[derive(Debug, Clone)]
+pub struct SearchQuery {
+    pub(crate) text: String,
+    pub(crate) limit: u32,
+    pub(crate) after: Option<Position>,
+}
+
+/// The most matches a search gives when its query sets no limit.
+const SEARCH_LIMIT: u32 = 1_000;
+
+impl SearchQuery {
+    /// `text` is an [FTS5 query](https://sqlite.org/fts5.html#full_text_query_syntax): words are all required, and
+    /// `OR`, `NOT`, `"a phrase"` and `prefix*` work.
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            limit: SEARCH_LIMIT,
+            after: None,
+        }
+    }
+
+    /// At most `limit` items, 1,000 unless it's set; the [`Page`](crate::Page) they come in says where the rest starts.
+    /// A search refuses 0.
+    #[must_use]
+    pub fn limit(mut self, limit: u32) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    /// Only the matches after `position`, which a page of this same text's search gave
+    /// ([`Page::next`](crate::Page::next)). Another text's is refused when the search runs
+    /// ([`Error::InvalidArgument`](crate::Error::InvalidArgument)).
+    #[must_use]
+    pub fn after(mut self, position: Position) -> Self {
+        self.after = Some(position);
+        self
+    }
+}
+
 /// Which end of its links an item is at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {

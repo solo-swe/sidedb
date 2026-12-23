@@ -21,8 +21,8 @@ pub use memory::InMemoryRepository;
 use crate::{
     Author, AuthorMode, Change, DatabaseRevision, DatabaseSummary, Direction, Edge, Event,
     EventQuery, History, Item, ItemId, Kind, Page, Query, ReplicaId, Result, RevertReport,
-    Revision, SchemaChange, SchemaDescription, SchemaVersion, Settings, SyncMode, SyncPolicy,
-    SyncReport, SyncSchedule, SyncStatus, VersionId, Width,
+    Revision, SchemaChange, SchemaDescription, SchemaVersion, SearchQuery, Settings, SyncMode,
+    SyncPolicy, SyncReport, SyncSchedule, SyncStatus, VersionId, Width,
 };
 
 /// A place databases are kept, each by its name, and synced from.
@@ -262,12 +262,18 @@ pub trait Items {
     /// As [`Items::ids`]; a limit of 0 counts 0.
     fn count(&self, query: &Query) -> Result<usize>;
 
-    /// The items whose searched fields match `text`, best match first, at most 1,000; deleted items are left out.
-    /// `text` is an [FTS5 query](https://sqlite.org/fts5.html#full_text_query_syntax).
+    /// The items whose searched fields match the query's text, best match first, deleted items left out: as many as its
+    /// limit, 1,000 unless it sets one, and where the rest starts, as [`Items::list`] gives items.
+    ///
+    /// A page starts after as many matches as were read before it. A match that's deleted, or an item that comes to
+    /// match better than those read, moves the others by one place, so one can be missed or repeated between two pages.
+    /// Every page ranks all the matches, so each costs what the first does.
     ///
     /// # Errors
-    /// [`Error::Sqlite`](crate::Error::Sqlite) for a query FTS5 can't parse; each entry, when its item can't be read.
-    fn search(&self, text: &str) -> Result<impl Iterator<Item = Result<Item>> + use<Self>>;
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0, or a position of another text's
+    /// search or of another kind of list ([`SearchQuery::after`]); [`Error::Sqlite`](crate::Error::Sqlite) for a text
+    /// FTS5 can't parse; what the first item that can't be read fails with.
+    fn search(&self, query: &SearchQuery) -> Result<Page<Item>>;
 
     /// The items `ids`, in that order.
     ///

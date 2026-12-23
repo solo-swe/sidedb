@@ -27,6 +27,7 @@ pub use revert::RevertReport;
 pub(crate) use settings::DatabaseSettings;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -40,16 +41,13 @@ use crate::clock::{Clock, SystemClock};
 use crate::item::{
     self, COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, Link, SCHEMA, TEXT_PREFIX, VERSION,
 };
-use crate::query::{Direction, Edge, Query};
+use crate::query::{Direction, Edge, Query, SearchQuery};
 use crate::schema::{FieldSpec, Schema, held};
 use crate::sync::PastState;
 use crate::{
     Author, Change, Error, FieldType, Item, ItemId, Kind, KindSchema, Page, Position, Result,
     SchemaChange, Value, VersionId,
 };
-
-/// The most items a search returns.
-const SEARCH_LIMIT: u32 = 1_000;
 
 /// The database in a store's folder. Its name says nothing on purpose: the folder's contents are sidedb's own.
 pub(crate) fn database_in(folder: &Path) -> std::path::PathBuf {
@@ -747,14 +745,30 @@ impl Store {
         index::links_of(&self.conn, id, rel, direction)
     }
 
-    /// The items whose searched fields match `fts`, best match first, at most 1,000; items with the tombstone are left
-    /// out. `fts` is an [FTS5 query](https://sqlite.org/fts5.html#full_text_query_syntax): words are all required,
-    /// `OR`, `NOT`, `"a phrase"` and `prefix*` work.
+    /// [`Store::matches`]'s entries, for a text alone.
+    #[cfg(test)]
+    pub(crate) fn search(&self, text: &str) -> Result<Vec<ItemId>> {
+        Ok(self.matches(&SearchQuery::new(text))?.entries)
+    }
+
+    /// The items the search matches, best first, up to its limit, and where the next ones start (ADR-009).
     ///
     /// # Errors
-    /// [`Error::Sqlite`] for a query FTS5 can't parse, or when the store can't be read.
-    pub fn search(&self, fts: &str) -> Result<Vec<ItemId>> {
-        index::search(&self.conn, fts, SEARCH_LIMIT)
+    /// [`Error::InvalidArgument`] for a limit of 0, or a position of another text's search or kind of list;
+    /// [`Error::Sqlite`] for a text FTS5 can't parse, or when the store can't be read.
+    pub(crate) fn matches(&self, query: &SearchQuery) -> Result<Page<ItemId>> {
+        let read = match &query.after {
+            Some(position) => position.in_search(&query.text)?.get(),
+            None => 0,
+        };
+        let (entries, more) = page_of(Some(query.limit), |limit| {
+            index::search(&self.conn, &query.text, read, limit)
+        })?;
+        // With more to come, as many were given as the limit
+        let next = NonZeroU32::new(read.saturating_add(query.limit))
+            .filter(|_| more)
+            .map(|read| Position::of_match(&query.text, read));
+        Ok(Page { entries, next })
     }
 
     /// The item's whole document, as a sync would send it.

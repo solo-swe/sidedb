@@ -143,6 +143,63 @@ fn an_events_position_and_an_items_are_refused_in_each_others_lists() {
 }
 
 #[test]
+fn a_searchs_position_is_a_count_good_for_its_own_text_alone() {
+    let read = |n| NonZeroU32::new(n).unwrap();
+    for n in [1, 20, u32::MAX] {
+        let position = Position::of_match("loro", read(n));
+        let text = position.to_string();
+        // The hash is written as it is on every machine: a position is good in any copy
+        assert_eq!(text, format!("search.{:016x}.{n}", fnv1a(b"loro")));
+        assert_eq!(text.parse(), Ok(position.clone()));
+        assert_eq!(position.in_search("loro").unwrap(), read(n));
+    }
+    let position = Position::of_match("loro", read(20));
+    let item = Position::new(Order::Creation, Some(5), ID.parse().unwrap());
+    for (refused, want) in [
+        (
+            position.in_search("loro ").map(drop),
+            "a position in a list of a search's matches can't continue a list of another search's matches",
+        ),
+        (
+            item.in_search("loro").map(drop),
+            "a position in a list of items in the order created can't continue a list of a search's matches",
+        ),
+        (
+            position.in_order(Order::Creation).map(drop),
+            "a position in a list of a search's matches can't continue a list of items in the order created",
+        ),
+        (
+            position.in_events(false).map(drop),
+            "a position in a list of a search's matches can't continue a list of events, oldest first",
+        ),
+    ] {
+        assert!(
+            matches!(&refused, Err(Error::InvalidArgument(why)) if why == want),
+            "{refused:?}"
+        );
+    }
+    for text in [
+        "search",
+        "search.5",
+        "search.00000000000000ff",
+        "search.00000000000000ff.",
+        "search.00000000000000ff.0",
+        "search.00000000000000ff.-1",
+        "search.00000000000000ff.05",
+        "search.00000000000000ff.4294967296",
+        "search.00000000000000ff.5.5",
+        "search.00000000000000FF.5",
+        "search.ff.5",
+        "search.+0000000000000ff.5",
+        "search.100000000000000ff.5",
+        "search.loro.5",
+        "search:desc.00000000000000ff.5",
+    ] {
+        assert_eq!(text.parse::<Position>(), Err(MalformedPosition), "{text:?}");
+    }
+}
+
+#[test]
 fn a_page_is_json_with_its_next_position_as_text_or_null() {
     let next = Position::new(Order::Creation, Some(5), ID.parse().unwrap());
     let page = |next| Page {

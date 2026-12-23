@@ -10,6 +10,9 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
   or a `Vec`. `for item in db.items().list(&query)?` gives each item, no longer a `Result`; the IDs are in
   `ids(&query)?.entries`; `.count()` is `.entries.len()`, or `Items::count`, which loads nothing. A list without a limit
   holds every item in memory.
+- **`Items::search` takes a `SearchQuery`** in place of its text, and returns a `Page`:
+  `db.items().search(&SearchQuery::new("loro AND page"))?`. `sidedb item search` prints the `next` line (below) when
+  there are more than 1,000 matches.
 - **A list refuses a limit of 0,** which gave an empty one.
 - **`sidedb item list` and `item ids` print one line more when `--limit` leaves items out:** `next` and a position,
   or `{"next": "…"}` with `--json`.
@@ -23,6 +26,8 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
 - **Events too, and newest first:** `EventQuery::limit` and `after`, which `Events::count` refuses, and
   `EventQuery::newest_first`. In the command: `--limit`, `--after` and `--newest-first` on `event list`. A page of 50
   from the middle of 5,000 events takes 47 µs, and all of them 1.9 ms (Linux, in memory).
+- **A search past its first 1,000 matches:** `SearchQuery::limit` sets how many it gives, and `SearchQuery::after` goes
+  on from there. In the command: `--limit` and `--after` on `item search`.
 
 ### Changed
 - **A list by time is read from an index, no longer sorted:** the IDs of the 50 items changed latest of 10,000 take 17 µs,

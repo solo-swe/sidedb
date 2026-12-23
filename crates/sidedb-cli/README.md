@@ -55,7 +55,7 @@ fails, saying so: it never guesses. `--author 'Name <email>'` writes as someone 
 Reads take `--at <sync or tag>` to read the past, and `--schema-version <V>` to read at an older schema. A value
 starting with `-` is written `--at=<value>`. `sidedb <command> --help` lists every flag.
 
-`item list`, `item ids` and `event list` take `--limit N`. When that leaves some out, a last line says where the rest
+`item list`, `item ids`, `item search` (1,000 without it) and `event list` take `--limit N`. When that leaves some out, a last line says where the rest
 starts: `next`, a tab and a position, or `{"next": "…"}` with `--json`. `--after <position>` goes on from there.
 
 ## Sync

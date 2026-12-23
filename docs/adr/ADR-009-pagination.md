@@ -1,8 +1,8 @@
 # ADR-009: A long list read a page at a time, from a position
 
 - **Status:** accepted, 2026-12-22 (SDB-63, CR-55), and changed the same day, before a release: a page is what a list
-  returns, not a method or a command of its own (Hakan, during CR-58). Items (SDB-64) and events (SDB-66) are built;
-  search (SDB-67), and an item's history and the log (SDB-68) are to be. Changes
+  returns, not a method or a command of its own (Hakan, during CR-58). Items (SDB-64), events (SDB-66)
+  and search (SDB-67) are built; an item's history and the log (SDB-68) are to be. Changes
   [ADR-006](ADR-006-one-shape-for-the-api-and-the-command.md)'s "Lists return iterators" for the lists it names
 - **Design:** §2.4, §2.5, §6
 

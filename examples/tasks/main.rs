@@ -34,8 +34,12 @@ enum Command {
     List(ListArgs),
     /// List the tasks changed latest, done ones too, a page at a time
     Recent(PageArgs),
-    /// Search titles and descriptions: words, "a phrase", prefix*, OR
-    Find { words: Vec<String> },
+    /// Search titles and descriptions, a page at a time: words, "a phrase", prefix*, OR
+    Find {
+        words: Vec<String>,
+        #[command(flatten)]
+        page: PageArgs,
+    },
     /// Show a task: every field, its subtasks and its history's size
     Show { id: String },
     /// Change a task
@@ -203,8 +207,14 @@ fn run(db: &LoroSqliteDatabase, command: Command) -> anyhow::Result<Vec<String>>
             lines.extend(more("recent", next));
             lines
         }
-        Command::Find { words } => {
-            task_lines(&model::find(db, &words.join(" "))?, &names, "nothing found")
+        Command::Find { words, page } => {
+            let words = words.join(" ");
+            let (tasks, next) = model::find(db, &words, page.limit, page.after)?;
+            let mut lines = task_lines(&tasks, &names, "nothing found");
+            // The same words again: a position is good for its own search alone
+            let quoted = words.replace('\'', r"'\''");
+            lines.extend(more(&format!("find '{quoted}'"), next));
+            lines
         }
         Command::Show { id } => show(db, &id, &names)?,
         Command::Update(args) => {
