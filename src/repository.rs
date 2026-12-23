@@ -161,7 +161,7 @@ pub trait Database: Sized {
     fn log(&self, query: &LogQuery) -> Result<Page<DatabaseRevision>>;
 
     /// One feed of what an application must not miss while the database syncs on its own schedule (ADR-006): item
-    /// changes, clashes no rule settled, documents a sync refused, and sync failures, each at a cursor
+    /// changes, clashes no rule settled, documents a sync refused, and syncing failing or working again, each at a cursor
     /// ([`Update::cursor`]) to read on from. The iterator reads as it goes: with [`ChangesQuery::follow`] it waits for
     /// each next change, and syncs whenever one is due.
     ///

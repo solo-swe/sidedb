@@ -761,6 +761,9 @@ fn the_live_view_counts_changes_keeps_the_last_status_and_numbers_its_notices() 
             refused: RefusedItem { item: id, reason },
         });
     }
+    let mut recovered = state.clone();
+    recovered.record(&Update::SyncRecovered { cursor, time: NOW });
+    assert_eq!(recovered.notice, Some((3, "synced again".to_owned())));
     state.stopped = Some("the file is gone".into());
     let json = live(&state);
     assert_eq!(json.get("changes").and_then(Json::as_i64), Some(3));

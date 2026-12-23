@@ -46,6 +46,7 @@ impl WatchState {
                 refused.reason
             ),
             Update::SyncFailed { failure, .. } => format!("not synced: {}", failure.message),
+            Update::SyncRecovered { .. } => "synced again".to_owned(),
             _ => return,
         };
         let count = self.notice.as_ref().map_or(0, |(n, _)| *n) + 1;

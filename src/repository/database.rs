@@ -306,11 +306,17 @@ impl LoroSqliteDatabase {
         self.store.borrow().now_millis()
     }
 
-    /// The items changed after `after`, waiting up to `wait` for one, or another process's write to it.
-    pub(super) fn changes_after(&self, after: Cursor, wait: Duration) -> Result<Changes> {
+    /// The items changed after `after`, waiting up to `wait` for one, for another process's write, or until syncing no
+    /// longer fails with `failure` (works, when none).
+    pub(super) fn changes_after(
+        &self,
+        after: Cursor,
+        wait: Duration,
+        failure: Option<&str>,
+    ) -> Result<Changes> {
         self.store
             .borrow_mut()
-            .changes_until(Since::After(after), wait, None)
+            .changes_until(Since::After(after), wait, failure, None)
     }
 
     /// The item `id` as it is now, the tombstone included; `None` when it isn't there.

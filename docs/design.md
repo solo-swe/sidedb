@@ -498,6 +498,7 @@ for update in db.changes(&ChangesQuery::new().follow())? { // waits for each nex
         Update::Clash { clash, .. } => page.flag(clash.item, &clash.field), // no rule settled it: let a person look
         Update::Refused { refused, .. } => page.refused(&refused),
         Update::SyncFailed { failure, .. } => page.status(&failure.message),
+        Update::SyncRecovered { time, .. } => page.synced_at(time),
         _ => {} // non_exhaustive: a later sidedb may add an update
     }
 }
@@ -520,8 +521,8 @@ for update in db.changes(&ChangesQuery::new().follow())? { // waits for each nex
 
 **The feed.** `Database::changes(&ChangesQuery)` returns an iterator of `Update`s, each at a `Cursor`:
 - **Its query:** `ChangesQuery::new()` reads every item as it is now, then ends; `.since(cursor)` reads what changed
-  after a cursor instead; `.kind(k)` only items of `k` and their clashes (refusals and sync failures come whatever
-  their kind); `.follow()` goes on, waiting for each next change; `.timeout(d)` is the longest it waits.
+  after a cursor instead; `.kind(k)` only items of `k` and their clashes (refusals, and how syncing goes, come
+  whatever their kind); `.follow()` goes on, waiting for each next change; `.timeout(d)` is the longest it waits.
 - **`Update::Reset`:** forget what was read; every item follows as `Update::Item`. First without a cursor, and for a
   cursor the database lost track of (from another copy, or older than its log keeps). So an application never writes
   its own initial load.
@@ -535,6 +536,10 @@ for update in db.changes(&ChangesQuery::new().follow())? { // waits for each nex
 - **`Update::Refused { refused }`:** a document a sync didn't take from the remote, and why (§5).
 - **`Update::SyncFailed { failure }`:** syncing fails: said when it starts failing, and again when it fails otherwise;
   a retry that fails as the last did says nothing.
+- **`Update::SyncRecovered { time }`** (SDB-74): a sync succeeded, at `time`, after a failure this feed said; once. A
+  following feed says both at once, whichever process synced: its wait ends when syncing is no longer as it last said,
+  its own sync just before the wait included. A feed remembers only what it said itself, so an application that starts
+  again reads `Database::status` first. A write that was pushed has no update: `SyncStatus::pending_writes` says it.
 - **Updates that came together share their cursor:** an application keeps it once it handled the last of them.
 - **The cursor is opaque:** the database copy's replica ID and a sequence number, raised by every write, merge and
   resolve, in its file. It is never a git commit ID: a local write has no commit until the next push, and one sync is
@@ -1202,7 +1207,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `Items::update`; `Query`, `SearchQuery`, `Order`, `Page`, `Position`, `Direction`, `Edge`; `Item`, `ItemId`, `Kind`, `Link`, `LinkId`, `Scalar`,
     `Value`, `Author`; `History`, `HistoryQuery`, `LogQuery`, `ItemRevision`, `ItemRevisionId` and `Revision` (§2.1, §2.4, §4.5).
   - **The changes feed:** `Database::changes(&ChangesQuery)` yields `Update`s (`Reset`, `Item`, `Removed`, `Clash`,
-    `Refused`, `SyncFailed`), each with a `Cursor`; `ChangesQuery::new().since(cursor).kind(k).follow().timeout(d)`
+    `Refused`, `SyncFailed`, `SyncRecovered`), each with a `Cursor`; `ChangesQuery::new().since(cursor).kind(k).follow().timeout(d)`
     (§3.5).
   - **Settings and sync:** `Settings` (the sync mode, `SyncMode`, manual or scheduled; the `SyncPolicy` schedule;
     `AuthorMode`, full or name-only), changed with `Database::update`, each replica's own and never synced; `SyncOptions`,

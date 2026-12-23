@@ -154,6 +154,13 @@ pub struct SyncStatus {
     pub last_revision: Option<String>,
 }
 
+impl SyncStatus {
+    /// The last failure, while no sync succeeded since.
+    pub(crate) fn standing_failure(&self) -> Option<&SyncFailure> {
+        self.last_failure.as_ref().filter(|_| self.failures > 0)
+    }
+}
+
 /// A sync that failed: when, and what the transport said (offline, a rejected push, a remote refusing).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]

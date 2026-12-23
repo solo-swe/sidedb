@@ -1,8 +1,12 @@
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::{ChangesQuery, Update};
+use super::super::database::Origin;
+use super::{ChangesQuery, LoroSqliteDatabase, Update};
 use crate::clock::{Clock, FakeClock};
+use crate::sync::git::scripted::{Answer, ScriptedGit, prints};
+use crate::sync::{MemoryRemote, RemoteHandle};
 use crate::{
     Change, ChangeSource, Database, FieldType, InMemoryRepository, ItemId, Items, Kind, KindSchema,
     Repository, SchemaChange, SyncOptions,
@@ -34,6 +38,7 @@ fn shapes(updates: &[Update]) -> Vec<(&'static str, Option<ItemId>)> {
             Update::Clash { clash, .. } => ("clash", Some(clash.item)),
             Update::Refused { refused, .. } => ("refused", Some(refused.item)),
             Update::SyncFailed { .. } => ("sync failed", None),
+            Update::SyncRecovered { .. } => ("sync recovered", None),
         })
         .collect()
 }
@@ -153,31 +158,54 @@ fn a_feed_carries_what_others_wrote_the_clashes_no_rule_settled_and_what_a_delet
     assert_ne!(read[0].cursor(), cursor);
 }
 
+fn memory() -> PathBuf {
+    PathBuf::from(crate::repository::memory::memory_uri())
+}
+
+/// A handle of the database "tasks" in the store at `location`, syncing with `origin`.
+fn handle(location: &Path, origin: Origin) -> LoroSqliteDatabase {
+    let schema = crate::schema::Schema::stored();
+    let store = crate::store::Store::open_named_database(location, "tasks", schema).unwrap();
+    LoroSqliteDatabase::new("tasks", location.to_owned(), store, origin, None)
+}
+
+fn in_memory(remote: &RemoteHandle) -> Origin {
+    Origin::Memory {
+        remote: remote.clone(),
+        default: crate::repository::memory::DefaultName::default(),
+    }
+}
+
+/// The clone's configuration, which names the remote.
+fn read_config(git: &ScriptedGit) {
+    git.expect(
+        &["config", "--list", "-z"],
+        prints("remote.origin.url\n/srv/x.git\0"),
+    );
+}
+
+/// A sync that fails, saying `why`.
+fn failing_sync(git: &ScriptedGit, why: &'static str) {
+    read_config(git);
+    git.expect(&["check-ref-format", "refs/sidedb/db/tasks"], prints(""));
+    git.expect(
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        prints("/srv/clone/.git\n"),
+    );
+    git.expect(
+        &["ls-remote", "--", "origin", "refs/sidedb/db/tasks"],
+        Answer::Fails(why),
+    );
+}
+
 #[test]
 fn a_feed_carries_what_a_sync_refused() {
-    use crate::sync::{MemoryRemote, RemoteHandle};
     let bad = ItemId::generate();
-    let remote: RemoteHandle = Arc::new(std::sync::Mutex::new(MemoryRemote::holding(
+    let remote: RemoteHandle = Arc::new(Mutex::new(MemoryRemote::holding(
         "tasks",
         vec![(bad, b"not loro".to_vec())],
     )));
-    let location = std::path::PathBuf::from(crate::repository::memory::memory_uri());
-    let store = crate::store::Store::open_named_database(
-        &location,
-        "tasks",
-        crate::schema::Schema::stored(),
-    )
-    .unwrap();
-    let db = super::LoroSqliteDatabase::new(
-        "tasks",
-        location,
-        store,
-        super::super::database::Origin::Memory {
-            remote,
-            default: super::super::memory::DefaultName::default(),
-        },
-        None,
-    );
+    let db = handle(&memory(), in_memory(&remote));
     let start = updates(&db, &ChangesQuery::new())[0].cursor();
     db.sync(&SyncOptions::new()).unwrap();
     let read = updates(&db, &ChangesQuery::new().since(start));
@@ -269,44 +297,12 @@ fn now_of(update: &Update) -> i64 {
 
 #[test]
 fn a_feed_says_once_that_syncing_fails_and_goes_on() {
-    use crate::sync::git::scripted::{Answer, ScriptedGit, prints};
     let git = ScriptedGit::default();
-    let location = std::path::PathBuf::from(crate::repository::memory::memory_uri());
-    let store = crate::store::Store::open_named_database(
-        &location,
-        "tasks",
-        crate::schema::Schema::stored(),
-    )
-    .unwrap();
-    let db = super::LoroSqliteDatabase::new(
-        "tasks",
-        location,
-        store,
-        super::super::database::Origin::Git(Arc::new(git.clone())),
-        None,
-    );
+    let db = handle(&memory(), Origin::Git(Arc::new(git.clone())));
     let start = updates(&db, &ChangesQuery::new())[0].cursor();
-    let offline = |git: &ScriptedGit| {
-        git.expect(
-            &["config", "--list", "-z"],
-            prints("remote.origin.url\n/srv/x.git\0"),
-        );
-        git.expect(&["check-ref-format", "refs/sidedb/db/tasks"], prints(""));
-        git.expect(
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            prints("/srv/clone/.git\n"),
-        );
-        git.expect(
-            &["ls-remote", "--", "origin", "refs/sidedb/db/tasks"],
-            Answer::Fails("offline"),
-        );
-        // Its schedule, read for when the next sync is due
-        git.expect(
-            &["config", "--list", "-z"],
-            prints("remote.origin.url\n/srv/x.git\0"),
-        );
-    };
-    offline(&git);
+    failing_sync(&git, "offline");
+    // Its schedule, read for when the next sync is due
+    read_config(&git);
     let read = updates(&db, &ChangesQuery::new().since(start));
     assert!(
         matches!(&read[..], [Update::SyncFailed { failure, .. }] if failure.message.contains("offline"))
@@ -315,10 +311,7 @@ fn a_feed_says_once_that_syncing_fails_and_goes_on() {
 
     // Followed, in its backoff: no sync, the failure that stands said once, over two reads of its schedule
     for _ in 0..2 {
-        git.expect(
-            &["config", "--list", "-z"],
-            prints("remote.origin.url\n/srv/x.git\0"),
-        );
+        read_config(&git);
     }
     let followed = ChangesQuery::new()
         .since(start)
@@ -334,4 +327,90 @@ fn a_feed_says_once_that_syncing_fails_and_goes_on() {
     assert!(matches!(feed.next(), Some(Err(crate::Error::Transport(_)))));
     assert!(feed.next().is_none());
     git.assert_done();
+}
+
+#[test]
+fn a_followed_feed_says_its_own_sync_failed_without_waiting_for_the_next() {
+    let git = ScriptedGit::default();
+    let db = handle(&memory(), Origin::Git(Arc::new(git.clone())));
+    let clock = Arc::new(FakeClock::at_millis(now()));
+    db.set_clock(clock.clone());
+    let start = updates(&db, &ChangesQuery::new())[0].cursor();
+    failing_sync(&git, "offline");
+    read_config(&git);
+    let began = clock.now_millis();
+    let mut feed = db
+        .changes(&ChangesQuery::new().since(start).follow())
+        .unwrap();
+    assert!(matches!(feed.next(), Some(Ok(Update::SyncFailed { .. }))));
+    assert_eq!(clock.now_millis(), began);
+}
+
+#[test]
+fn a_feed_says_once_and_at_once_that_syncing_works_again_whoever_synced() {
+    // Three handles of one store: the feed's, one whose syncs fail and one whose syncs succeed
+    let location = memory();
+    let remote: RemoteHandle = Arc::default();
+    let git = ScriptedGit::default();
+    let db = handle(&location, in_memory(&remote));
+    let offline = handle(&location, Origin::Git(Arc::new(git.clone())));
+    let online = handle(&location, in_memory(&remote));
+    let clock = Arc::new(FakeClock::at_millis(now()));
+    for handle in [&db, &offline, &online] {
+        handle.set_clock(clock.clone());
+    }
+    let fail = |why| {
+        failing_sync(&git, why);
+        assert!(offline.sync(&SyncOptions::new()).is_err());
+        git.assert_done();
+    };
+    db.sync(&SyncOptions::new()).unwrap();
+    let start = updates(&db, &ChangesQuery::new())[0].cursor();
+    let query = ChangesQuery::new()
+        .since(start)
+        .kind("note") // it comes whatever the kind
+        .follow()
+        .timeout(Duration::from_secs(1));
+    let mut feed = db.changes(&query).unwrap();
+    let mut next = || feed.next().map(Result::unwrap);
+    let failed = |update: Option<Update>, why: &str| matches!(update, Some(Update::SyncFailed { failure, .. }) if failure.message.contains(why));
+    let recovered = |update: Option<Update>| match update {
+        Some(Update::SyncRecovered { cursor, time }) if cursor == start => time,
+        other => panic!("{other:?}"),
+    };
+
+    // Another handle's sync: said with no time passing, then fails again, and otherwise
+    let began = clock.now_millis();
+    fail("offline");
+    assert!(failed(next(), "offline"));
+    online.sync(&SyncOptions::new()).unwrap();
+    assert_eq!(recovered(next()), began);
+    fail("offline");
+    assert!(failed(next(), "offline"));
+    fail("denied");
+    assert!(failed(next(), "denied"));
+    online.sync(&SyncOptions::new()).unwrap();
+    assert_eq!(recovered(next()), began);
+    assert_eq!(clock.now_millis(), began);
+
+    // Failed and recovered between two reads: nothing to say, until the timeout ends it
+    fail("offline");
+    online.sync(&SyncOptions::new()).unwrap();
+    assert_eq!(next(), None);
+
+    // The feed's own sync, once its backoff passed: said as it succeeds, not when the next is due
+    fail("offline");
+    let mut feed = db
+        .changes(&ChangesQuery::new().since(start).follow())
+        .unwrap();
+    let mut next = || feed.next().map(Result::unwrap);
+    assert!(failed(next(), "offline"));
+    let failed_at = clock.now_millis();
+    let time = recovered(next());
+    assert!(time > failed_at);
+    assert_eq!(clock.now_millis(), time);
+
+    // One that begins after syncing recovered has nothing to say of it
+    let quick = ChangesQuery::new().since(start);
+    assert_eq!(updates(&db, &quick), []);
 }

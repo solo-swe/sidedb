@@ -130,7 +130,7 @@ Every read is of the device's own copy, so a read never waits and works offline.
 - `Database::sync` syncs now, and `Database::changes` with `ChangesQuery::follow` waits for changes and syncs whenever
   one is due;
 - a failed sync never fails your call: it is in `Database::status`, and in the feed as `Update::SyncFailed`. Writes
-  stay on the device and go with the next sync that works.
+  stay on the device and go with the next sync that works, which the feed says too (`Update::SyncRecovered`).
 
 So two devices that both use the database see each other's writes within about a minute, or as soon as either syncs.
 A device that is offline for a week sees the week's changes at its first sync back, and they merge with what it wrote

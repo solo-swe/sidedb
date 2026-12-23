@@ -33,8 +33,8 @@ impl ChangesQuery {
         self
     }
 
-    /// Only items of `kind`, and their clashes; with several, items of any of them. Refusals and sync failures come
-    /// whatever their kind.
+    /// Only items of `kind`, and their clashes; with several, items of any of them. Refusals, and how syncing goes,
+    /// come whatever their kind.
     pub fn kind(mut self, kind: impl Into<Kind>) -> Self {
         self.kinds.insert(kind.into());
         self
@@ -90,6 +90,14 @@ pub enum Update {
         cursor: Cursor,
         failure: SyncFailure,
     },
+    /// Syncing works again: once, when a sync succeeds after a failure this feed said, whichever process synced. A feed
+    /// read on from a cursor knows of no failure an earlier feed said: [`Database::status`](super::Database::status)
+    /// says how syncing goes as it begins.
+    SyncRecovered {
+        cursor: Cursor,
+        /// When the sync succeeded, in milliseconds since the epoch.
+        time: i64,
+    },
 }
 
 impl Update {
@@ -102,7 +110,8 @@ impl Update {
             | Self::Removed { cursor, .. }
             | Self::Clash { cursor, .. }
             | Self::Refused { cursor, .. }
-            | Self::SyncFailed { cursor, .. } => *cursor,
+            | Self::SyncFailed { cursor, .. }
+            | Self::SyncRecovered { cursor, .. } => *cursor,
         }
     }
 }
@@ -116,8 +125,8 @@ pub(crate) struct ChangeFeed<'a> {
     since: Option<Cursor>,
     /// What it read and hasn't handed out yet.
     pending: VecDeque<Update>,
-    /// The failure it last said, while syncing goes on failing.
-    failure: Option<SyncFailure>,
+    /// The message of the failure it last said, until it said syncing works again.
+    failure: Option<String>,
     /// It read all it will.
     ended: bool,
 }
@@ -163,7 +172,9 @@ impl<'a> ChangeFeed<'a> {
                 (true, None, None) => now.saturating_add(30_000),
             };
             let wait = Duration::from_millis(u64::try_from(until - now).unwrap_or(0));
-            let changes = self.database.changes_after(after, wait)?;
+            // The sync above may have failed or recovered already: the wait ends at once when it isn't as last said
+            let said = self.failure.as_deref();
+            let changes = self.database.changes_after(after, wait, said)?;
             if !changes.complete {
                 self.since = None;
                 continue;
@@ -198,19 +209,22 @@ impl<'a> ChangeFeed<'a> {
                     .into_iter()
                     .map(|refused| Update::Refused { cursor, refused }),
             );
-            let failure = changes
-                .sync
-                .last_failure
-                .filter(|_| changes.sync.failures > 0);
+            let failure = changes.sync.standing_failure();
             // A retry that fails as the last did is no news
-            let said = self.failure.as_ref().map(|f| &f.message);
-            if let Some(failing) = failure.as_ref().filter(|f| said != Some(&f.message)) {
-                self.pending.push_back(Update::SyncFailed {
-                    cursor,
-                    failure: failing.clone(),
+            let message = failure.map(|f| f.message.clone());
+            if message != self.failure {
+                self.pending.extend(match failure {
+                    Some(failure) => Some(Update::SyncFailed {
+                        cursor,
+                        failure: failure.clone(),
+                    }),
+                    None => changes
+                        .sync
+                        .last_success
+                        .map(|time| Update::SyncRecovered { cursor, time }),
                 });
+                self.failure = message;
             }
-            self.failure = failure;
             self.since = Some(cursor);
             // Without following, one read is all; following, it ends once its timeout passed with nothing new
             let now = self.database.now();

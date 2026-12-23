@@ -648,6 +648,10 @@ fn each_update_is_its_cursor_what_it_is_and_what_it_says() {
             },
             "sync failed\t2026-12-18 12:00:00 UTC\toffline".to_owned(),
         ),
+        (
+            Update::SyncRecovered { cursor, time: NOON },
+            "sync recovered\t2026-12-18 12:00:00 UTC".to_owned(),
+        ),
     ];
     for (update, want) in cases {
         assert_eq!(update.to_string(), format!("{cursor}\t{want}"));
@@ -655,6 +659,10 @@ fn each_update_is_its_cursor_what_it_is_and_what_it_says() {
     assert_eq!(
         json(&Update::Removed { cursor, id }),
         format!(r#"{{"update":"removed","cursor":"{cursor}","id":"{id}"}}"#)
+    );
+    assert_eq!(
+        json(&Update::SyncRecovered { cursor, time: NOON }),
+        format!(r#"{{"update":"sync_recovered","cursor":"{cursor}","time":{NOON}}}"#)
     );
     assert!(json(&Update::Clash { cursor, clash }).contains(r#""our_revision":"1:2""#));
 }

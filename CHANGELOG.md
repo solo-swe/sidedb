@@ -16,6 +16,13 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
   - A list that a schema already named in `search`, which did nothing, is searched from now on.
   - Once a database's schema has `search_entries`, an earlier sidedb reads the database and doesn't write to it
     (`Error::UnreadableSchema`): upgrade every replica first.
+- **The changes feed says when syncing works again:** `Update::SyncRecovered`, with the time of the sync that
+  succeeded, once after an `Update::SyncFailed`. `sidedb changes` prints `sync recovered`, and with `--json`
+  `"update": "sync_recovered"`.
+
+### Fixed
+- A followed feed says at once that its own sync failed. It said so only when its next sync was due, a minute or more
+  later, or at the next change.
 
 ### Changed
 - Each database's index is rebuilt once, the first time it's opened. Documents are unchanged.

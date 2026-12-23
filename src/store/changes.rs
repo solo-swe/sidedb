@@ -71,7 +71,7 @@ impl Store {
     /// file, checking every 100 ms.
     ///
     /// It returns early for a change after `since` (a refusal included), for `since` older than the log keeps, and when
-    /// syncing starts or stops failing; a sync that brings nothing doesn't end the wait. At the timeout it returns all
+    /// syncing starts or stops failing, or fails otherwise; a sync that brings nothing doesn't end the wait. At the timeout it returns all
     /// the same: no items, the cursor as it was, the status as of now.
     ///
     /// With a zero `timeout` it returns at once, and a write this file has that no sync pushed is due at once (still
@@ -82,20 +82,23 @@ impl Store {
     /// The store's own errors: [`Error::Sqlite`], [`Error::Loro`], [`Error::MalformedDocument`].
     #[cfg(test)]
     pub(crate) fn changes(&mut self, since: Since, timeout: Duration) -> Result<Changes> {
-        self.changes_until(since, timeout, None)
+        let status = self.sync_status()?;
+        let failure = status.standing_failure().map(|f| f.message.as_str());
+        self.changes_until(since, timeout, failure, None)
     }
 
-    /// [`Store::changes`], returning as well once `stop` is set.
+    /// [`Store::changes`], returning as well once `stop` is set. `failure` is the failure the caller knows of, none when
+    /// it takes syncing to work: it returns once that is no longer so, even if it wasn't as the call began.
     pub(crate) fn changes_until(
         &mut self,
         since: Since,
         timeout: Duration,
+        failure: Option<&str>,
         stop: Option<&AtomicBool>,
     ) -> Result<Changes> {
         let (start, _) = db::log_bounds(&self.conn)?;
         let millis = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
         let deadline = self.clock.now_millis().saturating_add(millis);
-        let failing = db::schedule(&self.conn)?.failures > 0;
         loop {
             // Taken before reading: another store's commit from here on ends the wait, though it lands before the wait
             // starts. The store's own writes (a sync's) leave it as it is
@@ -107,7 +110,7 @@ impl Store {
             if timeout.is_zero()
                 || !changes.is_empty()
                 || !changes.complete
-                || (changes.sync.failures > 0) != failing
+                || changes.sync.standing_failure().map(|f| f.message.as_str()) != failure
                 || now >= deadline
                 || stopped(stop)
             {

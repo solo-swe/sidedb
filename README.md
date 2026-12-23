@@ -145,6 +145,7 @@ for update in db.changes(&ChangesQuery::new().follow())? {
         Update::Clash { clash, .. } => page.banner(&clash), // two replicas wrote a field, no rule settled it
         Update::Refused { refused, .. } => page.banner(&refused), // a document a sync didn't take, and why
         Update::SyncFailed { failure, .. } => page.status(&failure), // offline, until a sync succeeds
+        Update::SyncRecovered { time, .. } => page.synced_at(time), // back online
         _ => {}
     }
 }
@@ -157,7 +158,8 @@ for update in db.changes(&ChangesQuery::new().follow())? {
 - **It waits, and syncs while it waits:** with `follow`, the feed waits for each next change, syncing whenever one is
   due; another process's write is seen within 100 ms. `timeout` bounds each wait; without `follow` the feed reads what
   is there and ends. sidedb starts no threads: the caller's thread waits.
-- **A failed sync isn't an error:** it arrives as `SyncFailed`, and the next try backs off.
+- **A failed sync isn't an error:** it arrives as `SyncFailed`, the next try backs off, and `SyncRecovered` says when one
+  works.
 
 The web app in [`examples/tasks_web`](examples/tasks_web/README.md) follows the feed on its own thread to keep its page
 current. The [design](docs/design.md#35-what-changed-and-when-to-sync) has the details: the cursor, the change log and

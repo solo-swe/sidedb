@@ -455,6 +455,7 @@ impl Display for Update {
                 utc(failure.time),
                 escaped(first_line(&failure.message))
             ),
+            Self::SyncRecovered { time, .. } => write!(f, "sync recovered\t{}", utc(*time)),
         }
     }
 }

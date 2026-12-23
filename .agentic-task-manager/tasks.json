@@ -5,7 +5,7 @@
     "description": "A local-first item store synced with Loro CRDTs over git refs",
     "key": "SDB",
     "format": 2,
-    "next_number": 74,
+    "next_number": 77,
     "id": "820732ab",
     "repository": "https://github.com/solo-swe/sidedb",
     "sprints": [
@@ -5775,7 +5775,10 @@
       "dependencies": [
         "01a2a3f1-c8d7-7427-974f-7b6f13e381ad",
         "01a2a3f1-c8d7-7427-974f-7b7089534501",
-        "01a2a50f-d811-739b-94b9-c4a1d53010cc"
+        "01a2a50f-d811-739b-94b9-c4a1d53010cc",
+        "01a2a53a-f3d8-760c-8cb6-023ef6cf9b0d",
+        "01a2a53a-f3d8-760c-8cb6-023f262a6b30",
+        "01a2a53a-f3d8-760c-8cb6-02400a80b18c"
       ],
       "files": [
         "Cargo.toml",
@@ -5787,7 +5790,7 @@
         "tests/compose/replica/Cargo.lock"
       ],
       "created_at": "2026-12-23T17:27:41Z",
-      "updated_at": "2026-12-23T22:40:52Z",
+      "updated_at": "2026-12-23T23:27:24Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5823,7 +5826,7 @@
       "description": "GitHub had no macOS runner for the 0.5.0 commit in five attempts, and the release requires a green CI run. Let the tests run on the maintainer's own Mac stand in for the macOS job, for that case alone.\n\n## Change\n- `cargo make macos-test`, started by hand on Linux, never on its own: builds the tests, the `sidedb` command and the examples for `aarch64-apple-darwin` (cargo-zigbuild), copies them to the Mac over SSH, runs them there with its own git, and deletes them. The Mac needs git and SSH, not Rust or Xcode.\n- It tests a clean checkout of one commit. When every test passes, it can record a commit status `macos-by-hand` on that commit, with the macOS version and the chip.\n- The example tests take prebuilt examples when told to, in place of building them.\n- `release.yml`'s `ci` job accepts a green CI run, as now, or all of: every other CI job passed; the macOS job never started on a runner; the latest `macos-by-hand` status on the commit is a success, posted by the maintainer's account.\n- A macOS job that ran and failed is never bypassed. The `release` environment's approval stays.\n- `RELEASING.md` says when and how, what it doesn't cover (compiling on macOS), and that the status is the word of whoever ran it, not proof.\n\n## Tests\nThe rule's decision on each case: green, running, no run, a failed Linux or Windows job, a macOS job that failed its tests, one that never started with and without a status, a status by someone else, a failed status after a passing one.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [],
       "files": [
         ".github/workflows/release.yml",
@@ -5833,7 +5836,7 @@
         "AGENTS.md"
       ],
       "created_at": "2026-12-23T22:40:08Z",
-      "updated_at": "2026-12-23T22:56:28Z",
+      "updated_at": "2026-12-23T22:59:22Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5850,7 +5853,134 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "commit": "90173741d7aaaec1ba8628186de5cd05a5439285"
+      "commit": "e69654651638bfb35f9405e7fa052768a4d98aff",
+      "code_reviews": [
+        {
+          "id": "01a2a521-7457-760d-a4d6-1fb77b504e28",
+          "ref": "CR-64"
+        }
+      ],
+      "review_requested_at": "2026-12-23T22:59:22Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-23T22:59:22Z",
+          "kind": "review",
+          "text": "CR-64: Test a release on a Mac when GitHub has no macOS runner",
+          "by": "claude:b9df1f9d"
+        }
+      ]
+    },
+    {
+      "id": "01a2a53a-f3d8-760c-8cb6-023ef6cf9b0d",
+      "name": "The change feed says when syncing works again",
+      "type": "feature",
+      "priority": "P2",
+      "description": "The feed gives `Update::SyncFailed` when syncing starts failing, and nothing when a sync succeeds after that, so a follower has to ask `Database::status()` on a timer.\n\n## Change\n- `Update::SyncRecovered` with its cursor and the time of the sync that succeeded, in `src/repository/feed.rs`: once, after a feed gave `SyncFailed` and a sync then succeeded. Its text and JSON for `sidedb changes`.\n- Given at once, whichever process or handle synced. Today a feed can learn of it only when its next wait ends: the feed's own `sync_due_now` may succeed just before `changes_after` starts to wait, and `changes_until` compares with the failures at the start of its own call.\n- `docs/design.md` §3.5, the consistency guide, `CHANGELOG.md` (0.5.0).\n\n## Not in it\nAn update when `pending_writes` clears: it would come after almost every write, and `status()` has it.\n\n## Tests\nFailing then recovered; recovered by the feed's own sync, by another handle, and between two reads; failed, recovered, failed again; failures with changing messages; never failed; a feed that started while syncing was failing; with a kind filter.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "in_progress",
+      "dependencies": [],
+      "files": [
+        "src/repository/feed.rs",
+        "src/repository/feed/tests.rs",
+        "src/store/changes.rs",
+        "src/output.rs",
+        "docs/design.md",
+        "docs/SideDBConsistencyGuide.md",
+        "CHANGELOG.md"
+      ],
+      "created_at": "2026-12-23T23:27:13Z",
+      "updated_at": "2026-12-23T23:28:01Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-23T23:27:13Z"
+        }
+      ],
+      "sprint": "anywhere",
+      "number": 74,
+      "from": [
+        "IN-12"
+      ],
+      "started_at": "2026-12-23T23:28:01Z",
+      "started_by": "claude:b9df1f9d",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
+    },
+    {
+      "id": "01a2a53a-f3d8-760c-8cb6-023f262a6b30",
+      "name": "ADR: unsettled clashes listed and settled by a person",
+      "type": "docs",
+      "priority": "P2",
+      "labels": [
+        "adr"
+      ],
+      "description": "An application can't list a database's unsettled clashes, nor settle one. Decide how, in an ADR reviewed before anything is built.\n\n## What is so today\n- A clash is in `change_conflicts`, tied to a `change_log` row, so it goes when the log is trimmed (`trim_log`), settled or not.\n- `ChangesQuery::new()` lists every item, and none of the clashes found before.\n- Only the replica whose sync merges the two writes records the clash. One that pulls the merged document doesn't.\n- Writing the field again marks nothing as settled.\n- `ConcurrentWrite` has each side's revision, not its author.\n\n## To decide\n- Where unsettled clashes live, so that every replica lists the same ones: worked out from the item's history, or written in a document. With what a trimmed history (§4.2) does to each.\n- What settles a clash: any later write of the field that knows both sides, a rule, a deletion, or only the new call.\n- How a person's choice of the value already kept is recorded: check whether Loro writes anything when a map's value is set to what it is.\n- Two people settling one clash at once.\n- The API and the command: a paged list (`Page<T>`) for a database and for an item, a call that settles one with a value, the feed's update when one is settled, each side's author, and what a feed read from the start gives.\n- What a sidedb 0.4 replica does with it, and the security of §5: a clash or a settlement from a remote is untrusted.\n- What it costs in a sync and in a list, for a database of 10,000 items.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "docs/adr/"
+      ],
+      "created_at": "2026-12-23T23:27:13Z",
+      "updated_at": "2026-12-23T23:27:13Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-23T23:27:13Z"
+        }
+      ],
+      "sprint": "anywhere",
+      "number": 75,
+      "from": [
+        "IN-11"
+      ]
+    },
+    {
+      "id": "01a2a53a-f3d8-760c-8cb6-02400a80b18c",
+      "name": "List a database's unsettled clashes, and settle one",
+      "type": "feature",
+      "priority": "P2",
+      "description": "Build what the ADR on unsettled clashes decided: a paged list of the unsettled clashes of a database and of an item, a call that settles one with a chosen value as this replica's own change, the feed's update when one is settled, and each side's author. The same in the `sidedb` command.\n\nThe task is changed to match the ADR once it is accepted.\n\n## Also\nThe example apps where they show clashes, `docs/design.md` (§3.3, §3.5, §5, §6), the consistency guide and `CHANGELOG.md` (0.5.0).\n\n## Tests\nThe same list on every replica; a clash that outlives the change log; settled by the call, by a later write and by a rule; choosing the kept value, the other one and a new one; two people settling at once; paging; a deleted item.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a2a53a-f3d8-760c-8cb6-023f262a6b30"
+      ],
+      "files": [
+        "src/store/sync.rs",
+        "src/store/db.rs",
+        "src/repository.rs",
+        "src/repository/feed.rs",
+        "src/cli.rs",
+        "docs/design.md",
+        "docs/SideDBConsistencyGuide.md",
+        "CHANGELOG.md"
+      ],
+      "created_at": "2026-12-23T23:27:13Z",
+      "updated_at": "2026-12-23T23:27:13Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-23T23:27:13Z"
+        }
+      ],
+      "sprint": "anywhere",
+      "number": 76,
+      "from": [
+        "IN-11"
+      ]
     }
   ]
 }

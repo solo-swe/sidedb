@@ -628,7 +628,7 @@ fn a_wait_with_nothing_changed_ends_at_its_timeout_with_the_cursor_as_it_was() {
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
     });
     store
-        .changes_until(Since::Now, Duration::MAX, Some(&stop))
+        .changes_until(Since::Now, Duration::MAX, None, Some(&stop))
         .unwrap();
     assert_eq!(elapsed(&clock), 61_000);
 }
@@ -744,10 +744,14 @@ fn a_stop_flag_ends_a_wait_at_the_next_look() {
     clock.schedule(Duration::from_millis(2_030), move || {
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
     });
-    let changes = store.changes_until(Since::Now, STAYS, Some(&stop)).unwrap();
+    let changes = store
+        .changes_until(Since::Now, STAYS, None, Some(&stop))
+        .unwrap();
     assert!(changes.is_empty());
     assert_eq!(elapsed(&clock), 2_100);
     // Set before the call: it returns at once
-    store.changes_until(Since::Now, STAYS, Some(&stop)).unwrap();
+    store
+        .changes_until(Since::Now, STAYS, None, Some(&stop))
+        .unwrap();
     assert_eq!(elapsed(&clock), 2_100);
 }
