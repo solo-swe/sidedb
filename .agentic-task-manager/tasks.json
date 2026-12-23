@@ -5515,7 +5515,7 @@
       "description": "Release sidedb and sidedb-cli 0.4.0 as [RELEASING.md](RELEASING.md) says. A minor release: lists, searches, histories and logs return a `Page` (ADR-009), which breaks the API. Documents are unchanged; each index is rebuilt once.\n\n## Steps\n1. Bump `[workspace.package]` in `Cargo.toml`, the `sidedb` dependency in `crates/sidedb-cli/Cargo.toml` and the lock files to 0.4.0. `CHANGELOG.md`'s *Unreleased* section becomes *0.4.0* with the date. The README's `sidedb = \"0.3\"` becomes `\"0.4\"`.\n2. `cargo make check`, `cargo make compose-test` and `cargo publish --workspace --dry-run`. Commit.\n3. Push `main`, on the maintainer's approval (check first that no commit mentions an AI session). Wait for CI on Linux, macOS and Windows.\n4. Tag `v0.4.0` on `main` and push the tag, on the maintainer's approval.\n5. The maintainer approves the `release` deployment in GitHub. Never approved by an agent.\n6. Check both crates are on crates.io at 0.4.0.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [
         "01a29fd8-9db8-74d7-ac00-20e6874d7992",
         "01a29ff7-fab9-7626-b2f5-d73af38bd0e8",
@@ -5532,7 +5532,7 @@
         "tests/compose/replica/Cargo.lock"
       ],
       "created_at": "2026-12-23T01:23:55Z",
-      "updated_at": "2026-12-23T02:26:28Z",
+      "updated_at": "2026-12-23T19:40:43Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5557,15 +5557,39 @@
         }
       ],
       "review_requested_at": "2026-12-23T02:26:28Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-23T02:26:28Z",
           "kind": "review",
           "text": "CR-61: Release 0.4.0 on crates.io",
           "by": "claude:b9df1f9d"
+        },
+        {
+          "at": "2026-12-23T19:40:34Z",
+          "kind": "note",
+          "text": "Approved: in CR-61 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-23T19:40:43Z",
+          "kind": "outcome",
+          "text": "sidedb and sidedb-cli 0.4.0 are on crates.io, tagged v0.4.0, and approved in CR-61.",
+          "by": "claude:b9df1f9d"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-23T02:26:28Z",
+          "to": "2026-12-23T19:40:34Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-23T19:40:43Z",
+      "completed_by": "claude:b9df1f9d",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a2a3f1-c8d7-7427-974f-7b6f13e381ad",
@@ -5578,7 +5602,7 @@
       "description": "A search returns every kind, so an application that wants one kind filters the page itself, and a page of 1,000 may hold few of them (atm's need, SDB-IN-10).\n\n## Change\n- `SearchQuery::kind(kind)`: only that kind's items, filtered inside the search, so a page is full and its `next` is right.\n- `--kind` on `sidedb item search`.\n- A page's position belongs to the text and the kind: used with another kind, or with none, it is refused (ADR-009, decision 8).\n- ADR-009, `docs/design.md`, the changelog and the command's README say so. The tasks example uses it if its search is of one kind.\n\n## Tests\nOne kind among several, limits and pages within a kind, a kind with no match, a position of another kind refused, deleted items left out, the command's flag.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [],
       "files": [
         "src/query.rs",
@@ -5593,7 +5617,7 @@
         "crates/sidedb-cli/README.md"
       ],
       "created_at": "2026-12-23T17:27:41Z",
-      "updated_at": "2026-12-23T17:30:24Z",
+      "updated_at": "2026-12-23T19:41:06Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5621,15 +5645,39 @@
         }
       ],
       "review_requested_at": "2026-12-23T17:30:24Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-23T17:30:24Z",
           "kind": "review",
           "text": "CR-62: Search one kind of item",
           "by": "claude:b9df1f9d"
+        },
+        {
+          "at": "2026-12-23T19:41:01Z",
+          "kind": "note",
+          "text": "Approved: in CR-62 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-23T19:41:06Z",
+          "kind": "outcome",
+          "text": "A search can be limited to one kind: SearchQuery::kind, and --kind on sidedb item search. Approved in CR-62.",
+          "by": "claude:b9df1f9d"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-23T17:30:24Z",
+          "to": "2026-12-23T19:41:01Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-23T19:41:06Z",
+      "completed_by": "claude:b9df1f9d",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a2a3f1-c8d7-7427-974f-7b7089534501",
@@ -5642,7 +5690,7 @@
       "description": "`KindSchema::search` finds words in a text or a scalar's string only; a list field is skipped without a word. atm wants a task's labels (a list of strings) and its notes (a list of entries, each with a text) found too (SDB-IN-10).\n\n## Change\n- A searched list field's strings are searched.\n- For a list whose entries are maps, the schema names the one value of an entry to search, as a note's `text`. The entries' other values are not searched: a search would match authors and other details. (Decided by the user in the inbox's triage.)\n- Other values in the list are ignored. An item is found once, by any of its entries.\n- The schema's JSON, its checks, its lenses (`search`, `unsearch`, a field's rename) and the design say how the value is named.\n- Existing indexes are rebuilt once, from the documents.\n\n## Tests\nStrings, maps, mixed and empty lists; an entry without the named value, or with one that isn't a string; adding, changing and removing an entry; a rename and a schema update; an index of an earlier version rebuilt; a schema's JSON read back.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [],
       "files": [
         "src/schema.rs",
@@ -5653,7 +5701,7 @@
         "CHANGELOG.md"
       ],
       "created_at": "2026-12-23T17:27:41Z",
-      "updated_at": "2026-12-23T17:30:24Z",
+      "updated_at": "2026-12-23T19:41:36Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5672,6 +5720,47 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
+      },
+      "commit": "7d929633f81a9cec26679de570b0aea79607badd",
+      "code_reviews": [
+        {
+          "id": "01a2a3f7-5ed6-71cd-ba7e-84462ab85116",
+          "ref": "CR-63"
+        }
+      ],
+      "review_requested_at": "2026-12-23T17:33:47Z",
+      "notes": [
+        {
+          "at": "2026-12-23T17:33:47Z",
+          "kind": "review",
+          "text": "CR-63: Search a list field's texts",
+          "by": "claude:b9df1f9d"
+        },
+        {
+          "at": "2026-12-23T19:41:27Z",
+          "kind": "note",
+          "text": "Approved: in CR-63 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-23T19:41:36Z",
+          "kind": "outcome",
+          "text": "A search finds the strings of a list field, and with search_entries the one named text of each map entry. Approved in CR-63.",
+          "by": "claude:b9df1f9d"
+        }
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-23T17:33:47Z",
+          "to": "2026-12-23T19:41:27Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-23T19:41:36Z",
+      "completed_by": "claude:b9df1f9d",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
       }
     },
     {
@@ -5682,7 +5771,7 @@
       "description": "Release sidedb and sidedb-cli 0.5.0 as [RELEASING.md](RELEASING.md) says, with the search changes.\n\n## Steps\n1. Bump `[workspace.package]` in `Cargo.toml`, the `sidedb` dependency in `crates/sidedb-cli/Cargo.toml` and the lock files to 0.5.0. `CHANGELOG.md`'s *Unreleased* section becomes *0.5.0* with the date. The README's `sidedb = \"0.4\"` becomes `\"0.5\"`.\n2. `cargo make check`, `cargo make compose-test` and `cargo publish --workspace --dry-run`. Commit.\n3. Push `main`, on the maintainer's approval (check first that no commit mentions an AI session). Wait for CI on Linux, macOS and Windows.\n4. Tag `v0.5.0` on `main` and push the tag, on the maintainer's approval.\n5. The maintainer approves the `release` deployment in GitHub. Never approved by an agent.\n6. Check both crates are on crates.io at 0.5.0.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a2a3f1-c8d7-7427-974f-7b6f13e381ad",
         "01a2a3f1-c8d7-7427-974f-7b7089534501"
@@ -5697,7 +5786,7 @@
         "tests/compose/replica/Cargo.lock"
       ],
       "created_at": "2026-12-23T17:27:41Z",
-      "updated_at": "2026-12-23T17:27:41Z",
+      "updated_at": "2026-12-23T19:41:41Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5707,7 +5796,13 @@
         }
       ],
       "sprint": "anywhere",
-      "number": 72
+      "number": 72,
+      "started_at": "2026-12-23T19:41:41Z",
+      "started_by": "claude:b9df1f9d",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     }
   ]
 }
