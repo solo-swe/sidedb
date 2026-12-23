@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
-# Cargo's runner for the tests run.sh built: `runner.sh <host> <program> [argument…]` copies the program to the same
-# path on the Mac, and runs it there in the same folder
+# Cargo's runner for the tests run.sh built: `runner.sh <host> <folder> <program> [argument…]` copies the program to the
+# same path on the Mac, and runs it there in the same working folder. The program is in <folder>, the only place it
+# writes to on the Mac
 set -euo pipefail
 
 host="$1"
-program="$(realpath -s "$2")"
-shift 2
+folder="$2"
+program="$(realpath -s "$3")"
+shift 3
+if [[ "$program" != "$folder"/* ]]; then
+    echo "$program isn't in $folder" >&2
+    exit 1
+fi
 
-rsync -a --relative "$program" "$host:/"
+# Paths from the folder down: /var is a link on macOS, which a path from the root would have rsync replace
+rsync -a --relative "$folder/./${program#"$folder"/}" "$host:$folder/"
 
 # The variables the tests and rustdoc's doctests read
 variables=()

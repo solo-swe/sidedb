@@ -59,7 +59,7 @@ mkdir -p "$folder/tmp"
 export CARGO_TARGET_DIR="$folder/target"
 export TMPDIR="$folder/tmp" # where rustdoc puts the doctests it built, for the runner to copy
 export CARGO_PROFILE_DEV_DEBUG=0
-export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="$root/ci/macos/runner.sh $host"
+export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="$root/ci/macos/runner.sh $host $folder"
 export SIDEDB_PREBUILT_EXAMPLES=1
 export GIT_CONFIG_NOSYSTEM=1
 export GIT_CONFIG_GLOBAL="$folder/source/tests/global.gitconfig"
