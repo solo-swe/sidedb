@@ -135,14 +135,26 @@ install_crate = { crate_name = "cargo-deny", binary = "cargo-deny", test_arg = "
 command = "cargo"
 args = ["deny", "check"]
 
+# On Linux only, as the release that runs it: it needs bash and jq
+[tasks.release-rule]
+description = "Test the rule a release is published by (ci/release/), on Linux"
+condition = { platforms = ["linux"] }
+command = "ci/release/test.sh"
+
 [tasks.check]
 description = "Every check CI runs"
 clear = true # cargo-make's own check task would add a `cargo check`
-dependencies = ["fmt-check", "type-names", "module-files", "lint", "test", "coverage-gate", "deny"]
+dependencies = ["fmt-check", "type-names", "module-files", "release-rule", "lint", "test", "coverage-gate", "deny"]
 
 [tasks.dev]
 description = "Format, then every check"
-dependencies = ["fmt", "type-names", "module-files", "lint", "test", "coverage-gate", "deny"]
+dependencies = ["fmt", "type-names", "module-files", "release-rule", "lint", "test", "coverage-gate", "deny"]
+
+[tasks.macos-test]
+description = "Build the tests here and run them on a Mac by SSH: macos-test <host> [--record] (RELEASING.md)"
+condition = { platforms = ["linux"] }
+command = "ci/macos/run.sh"
+args = ["${@}"]
 
 # Fuzzing (S9, design §5): needs a nightly toolchain and cargo-fuzz, on Linux or macOS. Each target runs for
 # FUZZ_SECONDS, 5 minutes by default; a longer run by hand stays under 15 minutes. A finding is saved under

@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 /// The example's binary, built first (cargo doesn't build examples for `cargo test --test`), in the same profile and
-/// target folder as this test.
+/// target folder as this test. With `SIDEDB_PREBUILT_EXAMPLES` set it's there already: `ci/macos/run.sh` runs the tests
+/// on a machine without cargo.
 pub fn example(name: &str) -> PathBuf {
     let deps = std::env::current_exe()
         .unwrap()
@@ -14,13 +15,15 @@ pub fn example(name: &str) -> PathBuf {
         .unwrap()
         .to_path_buf();
     let profile_dir = deps.parent().unwrap();
-    let mut build = Command::new(env!("CARGO"));
-    build.args(["build", "--quiet", "--example", name]);
-    if profile_dir.file_name().is_some_and(|dir| dir == "release") {
-        build.arg("--release");
+    if std::env::var_os("SIDEDB_PREBUILT_EXAMPLES").is_none() {
+        let mut build = Command::new(env!("CARGO"));
+        build.args(["build", "--quiet", "--example", name]);
+        if profile_dir.file_name().is_some_and(|dir| dir == "release") {
+            build.arg("--release");
+        }
+        let status = build.status().unwrap();
+        assert!(status.success(), "cargo build --example {name}: {status}");
     }
-    let status = build.status().unwrap();
-    assert!(status.success(), "cargo build --example {name}: {status}");
     profile_dir
         .join("examples")
         .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
