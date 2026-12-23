@@ -154,6 +154,40 @@ fn every_lens_operation_changes_the_kinds_as_it_says() {
 }
 
 #[test]
+fn a_searched_lists_entry_key_is_in_its_versions_json_and_follows_a_rename() {
+    let searched = |schema: &Schema, field: &str| {
+        let task = schema.get(&Kind::new("task")).unwrap();
+        task.searched.get(field).cloned()
+    };
+    let text = || Some(Some("text".to_owned()));
+    let given = Schema::new().kind("task", task().search_entries("tags", "text"));
+    assert_eq!(searched(&given, "tags"), text());
+    assert_eq!(searched(&given, "notes"), Some(None));
+    let json = given.entries().unwrap()[0].1.json();
+    assert!(
+        json.contains(r#""search":["notes"],"search_entries":{"tags":"text"}"#),
+        "{json}"
+    );
+    // One without a key is written as before there were any, so it is the same version
+    let json = first().entries().unwrap()[0].1.json();
+    assert!(!json.contains("search_entries"), "{json}");
+    // The last call decides
+    let last = task().search_entries("tags", "text").search("tags");
+    assert_eq!(last.searched["tags"], None);
+
+    let renamed = after(given, Lens::new().rename_field("task", "tags", "labels")).unwrap();
+    assert_eq!(searched(&renamed, "labels"), text());
+    assert_eq!(searched(&renamed, "tags"), None);
+    let changed = Lens::new()
+        .unsearch("task", "labels")
+        .search_entries("task", "labels", "name");
+    let changed = after(renamed.clone(), changed).unwrap();
+    assert_eq!(searched(&changed, "labels"), Some(Some("name".to_owned())));
+    let dropped = after(renamed, Lens::new().drop_field("task", "labels", None)).unwrap();
+    assert_eq!(searched(&dropped, "labels"), None);
+}
+
+#[test]
 fn a_renamed_kind_keeps_its_items_name_and_the_links_to_it_follow() {
     let schema = after(first(), Lens::new().rename_kind("task", "todo")).unwrap();
     assert!(schema.get(&Kind::new("task")).is_none());
@@ -296,6 +330,32 @@ fn a_lens_operation_that_doesnt_apply_is_refused_with_its_position() {
             "no kind nowhere",
         ),
     ];
+    assert_refused(cases);
+}
+
+#[test]
+fn an_index_or_search_operation_that_doesnt_apply_is_refused() {
+    let no_entries = |field| format!("{field} is a text or a counter field, which has no entries");
+    let (notes, votes) = (no_entries("notes"), no_entries("votes"));
+    let tags_twice = Lens::new()
+        .search("task", "tags")
+        .search_entries("task", "tags", "text");
+    assert_refused(vec![
+        (Lens::new().unindex("task", "notes"), "notes isn't so"),
+        (Lens::new().search("task", "x"), "kind task has no field x"),
+        (Lens::new().search("task", "notes"), "notes is so already"),
+        (
+            Lens::new().search_entries("task", "x", "text"),
+            "kind task has no field x",
+        ),
+        (Lens::new().search_entries("task", "notes", "text"), &notes),
+        (Lens::new().search_entries("task", "votes", "text"), &votes),
+        (tags_twice, "tags is so already"),
+    ]);
+}
+
+/// Each lens is refused at its last operation, for that reason
+fn assert_refused(cases: Vec<(Lens, &str)>) {
     for (lens, reason) in cases {
         // The last operation is the one refused
         let last = lens.0.len() - 1;
@@ -675,6 +735,7 @@ fn every_lens_operation_reads_back_from_its_json() {
         .unindex("todo", "due")
         .search("todo", "due")
         .unsearch("todo", "due")
+        .search_entries("todo", "due", "text")
         .derive("todo", "x", "1")
         .underive("todo", "x")
         .resolve("todo", "name", "values[0]")
@@ -848,7 +909,7 @@ fn every_operation_in_the_guides_table_reads_as_its_rust_builds_it() {
             )
         })
         .collect();
-    assert_eq!(rows.len(), 21);
+    assert_eq!(rows.len(), 22);
     let built = [
         Lens::new().add_kind("note"),
         Lens::new().drop_kind("note"),
@@ -870,6 +931,7 @@ fn every_operation_in_the_guides_table_reads_as_its_rust_builds_it() {
         Lens::new().index("task", "due"),
         Lens::new().unindex("task", "due"),
         Lens::new().search("task", "notes"),
+        Lens::new().search_entries("task", "comments", "text"),
         Lens::new().unsearch("task", "notes"),
         Lens::new().derive("task", "late", "item.fields.status == 'late'"),
         Lens::new().underive("task", "late"),

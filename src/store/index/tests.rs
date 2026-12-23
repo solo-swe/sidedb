@@ -454,6 +454,138 @@ fn search_follows_changes_and_the_tombstone() {
     assert_eq!(store.search("back").unwrap(), []);
 }
 
+fn entry(values: &[(&str, Scalar)]) -> Scalar {
+    let values = values.iter().map(|(key, v)| ((*key).to_owned(), v.clone()));
+    Scalar::Map(values.collect())
+}
+
+/// Tasks with labels in a list field, topics in a scalar holding a list, and notes with a text each
+fn lists_schema() -> Schema {
+    Schema::new().kind(
+        "task",
+        KindSchema::new()
+            .field("labels", FieldType::List)
+            .field("topics", FieldType::Scalar)
+            .field("notes", FieldType::List)
+            .search("labels")
+            .search("topics")
+            .search_entries("notes", "text"),
+    )
+}
+
+#[test]
+fn a_search_finds_a_lists_strings_and_its_entries_named_text_alone() {
+    let mut store = Store::in_memory(lists_schema()).unwrap();
+    let topics = Scalar::List(vec!["billing".into(), Scalar::Int(7), "".into()]);
+    let id = store
+        .put(
+            Change::create("task")
+                .push("labels", "bug report")
+                .push("labels", 42)
+                .push("labels", Scalar::Null)
+                .push("labels", entry(&[("text", "unnamed".into())]))
+                .push("labels", Scalar::List(vec!["nested".into()]))
+                .push("labels", "urgent")
+                .set("topics", topics)
+                .push(
+                    "notes",
+                    entry(&[("text", "looks good".into()), ("author", "ada".into())]),
+                )
+                .push("notes", entry(&[("author", "grace".into())]))
+                .push("notes", entry(&[("text", 99.into())]))
+                .push("notes", "a plain one")
+                .push("notes", entry(&[("text", "ship it".into())])),
+        )
+        .unwrap();
+    store.put(Change::create("task")).unwrap();
+    for found in [
+        "bug",
+        "urgent",
+        "billing",
+        "good",
+        "plain",
+        "ship",
+        // Words of several entries of one list, and a phrase in one
+        "bug urgent",
+        "ship good",
+        "\"bug report\"",
+        "\"looks good\"",
+    ] {
+        assert_eq!(store.search(found).unwrap(), [id], "{found}");
+    }
+    for absent in [
+        // Not strings, not under the key, or in a list with no key
+        "42",
+        "7",
+        "99",
+        "ada",
+        "grace",
+        "unnamed",
+        "nested",
+        // A phrase across two entries, whether or not others are between them
+        "\"report urgent\"",
+        "\"good a\"",
+        "\"one ship\"",
+        // Of two fields
+        "bug billing",
+    ] {
+        assert_eq!(store.search(absent).unwrap(), [], "{absent}");
+    }
+}
+
+#[test]
+fn a_search_follows_a_lists_entries_as_they_come_and_go() {
+    let mut store = Store::in_memory(lists_schema()).unwrap();
+    let id = store.put(Change::create("task")).unwrap();
+    for (word, change) in [
+        ("urgent", Change::update(id).push("labels", "urgent")),
+        (
+            "good",
+            Change::update(id).push("notes", entry(&[("text", "good".into())])),
+        ),
+        (
+            "billing",
+            Change::update(id).set("topics", Scalar::List(vec!["billing".into()])),
+        ),
+    ] {
+        assert_eq!(store.search(word).unwrap(), [], "{word}");
+        store.put(change).unwrap();
+        assert_eq!(store.search(word).unwrap(), [id], "{word}");
+    }
+    let other = Scalar::List(vec!["taxes".into()]);
+    store.put(Change::update(id).set("topics", other)).unwrap();
+    assert_eq!(store.search("billing").unwrap(), []);
+    assert_eq!(store.search("taxes").unwrap(), [id]);
+    let empty = Scalar::List(vec![]);
+    store.put(Change::update(id).set("topics", empty)).unwrap();
+    assert_eq!(store.search("taxes").unwrap(), []);
+}
+
+#[test]
+fn an_index_from_before_lists_were_searched_is_rebuilt_with_them() {
+    let dir = tempdir();
+    let path = dir.join("store");
+    let id = {
+        let mut store = Store::open(&path, lists_schema()).unwrap();
+        store
+            .put(Change::create("task").push("labels", "urgent"))
+            .unwrap()
+    };
+    // As format 9 left it: the same tables, with no text of the list's
+    rusqlite::Connection::open(crate::store::database_in(&path))
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO search (search) VALUES ('delete-all');
+             DELETE FROM search_rows;
+             UPDATE index_meta SET value = '9' || substr(value, instr(value, char(10)));",
+        )
+        .unwrap();
+    let store = Store::open(&path, lists_schema()).unwrap();
+    assert_eq!(store.search("urgent").unwrap(), [id]);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Every page of the search, `size` matches each
 fn match_pages(store: &Store, text: &str, size: u32) -> Vec<Vec<ItemId>> {
     let query = SearchQuery::new(text).limit(size);

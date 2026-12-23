@@ -9,6 +9,7 @@
 //!   10,000 items like the spike's: 15.3 MB against 21.2 MB with FTS5's own copy, and a search as fast once its
 //!   segments are merged (0.34 ms), which a rebuild does. `search_rows` maps its rows to items and fields.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::num::NonZeroU32;
@@ -26,8 +27,9 @@ use crate::{
 
 /// The index's own format: a change to its tables or to what it stores bumps it, and every index is rebuilt.
 /// 5 added `item_index.version`; 6, who created each item and who last updated it, and when (SDB-39); 7, an event's
-/// group, and `what` renamed `subject` (SDB-47); 8, aggregates' parts (ADR-008); 9, a kind's items by time (ADR-009).
-const INDEX_FORMAT: u32 = 9;
+/// group, and `what` renamed `subject` (SDB-47); 8, aggregates' parts (ADR-008); 9, a kind's items by time (ADR-009);
+/// 10, the text of searched lists (SDB-71).
+const INDEX_FORMAT: u32 = 10;
 
 const TABLES: &str = "
     CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -232,8 +234,8 @@ pub(crate) fn write(
                 params![key, field, value],
             )?;
         }
-        if schema.is_searched(field)
-            && let Some(text) = searched_text(value)
+        if let Some(entry_key) = schema.searched.get(field)
+            && let Some(text) = searched_text(value, entry_key.as_deref())
             && !text.is_empty()
         {
             tx.execute(
@@ -689,11 +691,30 @@ fn scalar_value(scalar: &Scalar) -> Option<SqlValue> {
     })
 }
 
-fn searched_text(value: &Value) -> Option<&str> {
-    match value {
-        Value::Text(text) | Value::Scalar(Scalar::String(text)) => Some(text),
-        _ => None,
-    }
+/// Between two entries of a searched list: a private-use character, which FTS5 takes for a word of its own, so a phrase
+/// can't begin in one entry and end in the next.
+const ENTRY_BREAK: &str = " \u{E000} ";
+
+/// The text a search finds the field's value by: for a list, its strings and its maps' strings under `key`, as one, so
+/// that words from several entries match together as those of a text do.
+fn searched_text<'a>(value: &'a Value, key: Option<&str>) -> Option<Cow<'a, str>> {
+    let entries = match value {
+        Value::Text(text) | Value::Scalar(Scalar::String(text)) => return Some(text.into()),
+        Value::List(entries) | Value::Scalar(Scalar::List(entries)) => entries,
+        _ => return None,
+    };
+    let texts: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Scalar::Map(values) => values.get(key?),
+            entry => Some(entry),
+        })
+        .filter_map(|text| match text {
+            Scalar::String(text) if !text.is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    Some(texts.join(ENTRY_BREAK).into())
 }
 
 /// The items one statement of a query reads (ADR-009, decision 6). A list by time is two, those with a time and then

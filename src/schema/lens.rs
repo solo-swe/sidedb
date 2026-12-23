@@ -102,6 +102,12 @@ pub(crate) enum LensOp {
         kind: String,
         field: String,
     },
+    SearchEntries {
+        kind: String,
+        field: String,
+        /// Of an entry's text.
+        key: String,
+    },
     Unsearch {
         kind: String,
         field: String,
@@ -293,6 +299,18 @@ impl Lens {
         })
     }
 
+    /// As [`KindSchema::search_entries`]: to change how a searched field is searched, `unsearch` it first in the same
+    /// lens.
+    #[must_use]
+    pub fn search_entries(self, kind: &str, field: &str, key: &str) -> Self {
+        self.with(LensOp::SearchEntries {
+            kind: kind.into(),
+            field: field.into(),
+            key: key.into(),
+        })
+    }
+
+    /// The field is no longer searched, whichever of the two made it so.
     #[must_use]
     pub fn unsearch(self, kind: &str, field: &str) -> Self {
         self.with(LensOp::Unsearch {
@@ -556,18 +574,16 @@ impl VersionKinds {
                     return Err(format!("kind {kind} has no link relation {rel}"));
                 }
             }
-            LensOp::Index { kind, field } | LensOp::Search { kind, field } => {
-                let schema = self.kind_mut(kind)?;
-                if !schema.fields.contains_key(field) {
-                    return Err(format!("kind {kind} has no field {field}"));
-                }
-                if !set_of(schema, op).insert(field.clone()) {
-                    return Err(format!("{field} is so already"));
+            LensOp::Index { kind, field } => self.index(kind, field)?,
+            LensOp::Unindex { kind, field } => {
+                if !self.kind_mut(kind)?.indexed.remove(field) {
+                    return Err(format!("{field} isn't so"));
                 }
             }
-            LensOp::Unindex { kind, field } | LensOp::Unsearch { kind, field } => {
-                let schema = self.kind_mut(kind)?;
-                if !set_of(schema, op).remove(field) {
+            LensOp::Search { kind, field } => self.search(kind, field, None)?,
+            LensOp::SearchEntries { kind, field, key } => self.search(kind, field, Some(key))?,
+            LensOp::Unsearch { kind, field } => {
+                if self.kind_mut(kind)?.searched.remove(field).is_none() {
                     return Err(format!("{field} isn't so"));
                 }
             }
@@ -613,6 +629,37 @@ impl VersionKinds {
             } => self.add_aggregate(kind, aggregate, count.as_ref(), sum.as_ref())?,
             LensOp::DropAggregate { kind, aggregate } => self.drop_aggregate(kind, aggregate)?,
         }
+        Ok(())
+    }
+
+    /// The type of a field the kind has to have.
+    fn type_of(&mut self, kind: &str, field: &str) -> Result<FieldType, String> {
+        self.kind_mut(kind)?
+            .field_type(field)
+            .ok_or_else(|| format!("kind {kind} has no field {field}"))
+    }
+
+    fn index(&mut self, kind: &str, field: &str) -> Result<(), String> {
+        self.type_of(kind, field)?;
+        if !self.kind_mut(kind)?.indexed.insert(field.to_owned()) {
+            return Err(format!("{field} is so already"));
+        }
+        Ok(())
+    }
+
+    /// A `search`, or a `search_entries` with the key of an entry's text.
+    fn search(&mut self, kind: &str, field: &str, key: Option<&String>) -> Result<(), String> {
+        let ty = self.type_of(kind, field)?;
+        if key.is_some() && matches!(ty, FieldType::Text | FieldType::Counter) {
+            return Err(format!(
+                "{field} is a text or a counter field, which has no entries"
+            ));
+        }
+        let searched = &mut self.kind_mut(kind)?.searched;
+        if searched.contains_key(field) {
+            return Err(format!("{field} is so already"));
+        }
+        searched.insert(field.to_owned(), key.cloned());
         Ok(())
     }
 
@@ -687,10 +734,11 @@ impl VersionKinds {
             .remove(from)
             .ok_or_else(|| format!("kind {kind} has no field {from}"))?;
         schema.fields.insert(to.to_owned(), spec);
-        for set in [&mut schema.indexed, &mut schema.searched] {
-            if set.remove(from) {
-                set.insert(to.to_owned());
-            }
+        if schema.indexed.remove(from) {
+            schema.indexed.insert(to.to_owned());
+        }
+        if let Some(key) = schema.searched.remove(from) {
+            schema.searched.insert(to.to_owned(), key);
         }
         // Its rule follows it; an expression isn't rewritten (the schema guide)
         if let Some(rule) = schema.resolve.remove(from) {
@@ -846,14 +894,6 @@ fn remove_held(map: &mut BTreeMap<String, String>, field: &str) -> Result<(), St
     map.remove(field)
         .map(drop)
         .ok_or_else(|| format!("{field} isn't so"))
-}
-
-/// The set of field names an index or search operation changes.
-fn set_of<'a>(schema: &'a mut KindSchema, op: &LensOp) -> &'a mut BTreeSet<String> {
-    match op {
-        LensOp::Index { .. } | LensOp::Unindex { .. } => &mut schema.indexed,
-        _ => &mut schema.searched,
-    }
 }
 
 /// An `add_event`'s rule, from its parts.

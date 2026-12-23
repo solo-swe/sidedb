@@ -118,7 +118,9 @@ older. It holds:
 - each item's kind, its indexed fields and its tombstone, for lists and filters (atm: `kind = task and status in
   (todo, in_progress) and sprint = S`);
 - links both ways, so "what depends on this item" or "the comments of this review" is one lookup;
-- full-text search over the searched fields;
+- full-text search over the searched fields: a text, a string, or a list (index format 10, SDB-71). A list is one text
+  of its strings, and of its maps' strings under the key the schema names (`KindSchema::search_entries`), with a
+  private-use character between two entries, a word of its own to FTS5, so no phrase matches across them;
 - the derived data (§2.5);
 - each document's version, so a sync updates only what changed;
 - for each item, the version of the document its rows were read from (index format 5, SDB-26);
@@ -265,7 +267,7 @@ translates items between its versions when it reads them, never rewriting them.
 | `drop_kind`, `drop_field` (with a backwards default) | not seen; the data stays | what it last held, or the backwards default for an item written without it |
 | `rename_kind`, `rename_field` | a new name for the same physical key | the old name |
 | `convert_field` (a mapping each way) | the other key, mapped | its own key, mapped back |
-| `add_link`, `drop_link`, `index`, `unindex`, `search`, `unsearch`, `derive`, `underive` | the kind's rules and the index's | — |
+| `add_link`, `drop_link`, `index`, `unindex`, `search`, `search_entries`, `unsearch`, `derive`, `underive` | the kind's rules and the index's | — |
 
 - **Physical keys:** a field's data is under the name it was created with, and a rename keeps it. A kind keeps its
   physical name too, recorded in each item at creation. A field added or converted under a name the kind already used

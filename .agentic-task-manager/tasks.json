@@ -5578,7 +5578,7 @@
       "description": "A search returns every kind, so an application that wants one kind filters the page itself, and a page of 1,000 may hold few of them (atm's need, SDB-IN-10).\n\n## Change\n- `SearchQuery::kind(kind)`: only that kind's items, filtered inside the search, so a page is full and its `next` is right.\n- `--kind` on `sidedb item search`.\n- A page's position belongs to the text and the kind: used with another kind, or with none, it is refused (ADR-009, decision 8).\n- ADR-009, `docs/design.md`, the changelog and the command's README say so. The tasks example uses it if its search is of one kind.\n\n## Tests\nOne kind among several, limits and pages within a kind, a kind with no match, a position of another kind refused, deleted items left out, the command's flag.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [],
       "files": [
         "src/query.rs",
@@ -5593,7 +5593,7 @@
         "crates/sidedb-cli/README.md"
       ],
       "created_at": "2026-12-23T17:27:41Z",
-      "updated_at": "2026-12-23T17:27:48Z",
+      "updated_at": "2026-12-23T17:30:24Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5612,7 +5612,24 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "e51192f38a5428cebf97f9ae0344a3d520f2137f",
+      "code_reviews": [
+        {
+          "id": "01a2a3f4-456f-7619-b1cd-dd1874f60354",
+          "ref": "CR-62"
+        }
+      ],
+      "review_requested_at": "2026-12-23T17:30:24Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-23T17:30:24Z",
+          "kind": "review",
+          "text": "CR-62: Search one kind of item",
+          "by": "claude:b9df1f9d"
+        }
+      ]
     },
     {
       "id": "01a2a3f1-c8d7-7427-974f-7b7089534501",
@@ -5625,7 +5642,7 @@
       "description": "`KindSchema::search` finds words in a text or a scalar's string only; a list field is skipped without a word. atm wants a task's labels (a list of strings) and its notes (a list of entries, each with a text) found too (SDB-IN-10).\n\n## Change\n- A searched list field's strings are searched.\n- For a list whose entries are maps, the schema names the one value of an entry to search, as a note's `text`. The entries' other values are not searched: a search would match authors and other details. (Decided by the user in the inbox's triage.)\n- Other values in the list are ignored. An item is found once, by any of its entries.\n- The schema's JSON, its checks, its lenses (`search`, `unsearch`, a field's rename) and the design say how the value is named.\n- Existing indexes are rebuilt once, from the documents.\n\n## Tests\nStrings, maps, mixed and empty lists; an entry without the named value, or with one that isn't a string; adding, changing and removing an entry; a rename and a schema update; an index of an earlier version rebuilt; a schema's JSON read back.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [],
       "files": [
         "src/schema.rs",
@@ -5636,7 +5653,7 @@
         "CHANGELOG.md"
       ],
       "created_at": "2026-12-23T17:27:41Z",
-      "updated_at": "2026-12-23T17:27:41Z",
+      "updated_at": "2026-12-23T17:30:24Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5649,7 +5666,13 @@
       "number": 71,
       "from": [
         "IN-10"
-      ]
+      ],
+      "started_at": "2026-12-23T17:30:24Z",
+      "started_by": "claude:b9df1f9d",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a2a3f1-c8d7-7427-974f-7b71ff6a5156",

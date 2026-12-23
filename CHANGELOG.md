@@ -9,6 +9,16 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
 - **A search of one kind:** `SearchQuery::kind`, and `--kind` on `sidedb item search`. The filter is part of the
   search, so a page holds as many of that kind as its limit. A position is good for the text and the kind it was made
   with; one from a search without a kind is as before.
+- **Lists are searched:** a field in `KindSchema::search` may be a list, or a scalar holding one, and its strings are
+  found. For a list whose entries are maps, `KindSchema::search_entries("notes", "text")` names the one value of an
+  entry to search. In a schema's JSON it's `"search_entries": {"notes": "text"}`, and in a lens
+  `Lens::search_entries`, the operation `search_entries`.
+  - A list that a schema already named in `search`, which did nothing, is searched from now on.
+  - Once a database's schema has `search_entries`, an earlier sidedb reads the database and doesn't write to it
+    (`Error::UnreadableSchema`): upgrade every replica first.
+
+### Changed
+- Each database's index is rebuilt once, the first time it's opened. Documents are unchanged.
 
 ## 0.4.0 (2026-12-23)
 

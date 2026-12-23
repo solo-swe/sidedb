@@ -72,7 +72,7 @@ fn schema() -> SchemaChange {
                 .field("status", FieldType::Scalar)
                 .field("labels", FieldType::List)
                 .index("status")    // a Query can filter on it: a scalar or a counter
-                .search("title")    // Items::search finds words in it: a text, or a scalar's string
+                .search("title")    // Items::search finds words in it: a text, a string, or a list's strings
                 .link("project", ["project"]), // a relation; its targets' kinds (none: any kind)
         )
         .kind("project", KindSchema::new().field("name", FieldType::Scalar).index("name"))
@@ -83,6 +83,11 @@ let version = db.schema().update(&schema())?; // nothing added when the database
 let db = db.at_schema(&version)?;
 ```
 
+- **`.search_entries("comments", "text")`** searches a list whose entries are maps, such as
+  `{"text": "looks good", "author": "ada"}`: it finds words in each entry's `text`, and in none of its other values.
+  `.search` on such a list finds only the entries that are strings themselves.
+- **A list is searched as one text:** `bug urgent` finds an item with one label `bug` and another `urgent`. A phrase in
+  quotes has to be within one entry.
 - **`.derived("field", "expression")`** is a field sidedb derives from the item and its neighbors, by an expression
   in CEL, wherever the database is opened; **`.event("kind", EventRule::new(when, time))`** is an event it derives.
   See [Derived fields and events](#derived-fields-and-events).
@@ -116,8 +121,9 @@ same kinds in JSON:
 sidedb schema update --db tasks first.json
 ```
 
-A kind's JSON may have `fields`, `links`, `index`, `search`, `derive` (derived fields by their expressions), `events`
-and `resolve` (the rules that settle concurrent writes, by field). Every one is optional, and any other key is refused.
+A kind's JSON may have `fields`, `links`, `index`, `search`, `search_entries` (searched lists by the key of an entry's
+text, `{"comments": "text"}`), `derive` (derived fields by their expressions), `events`, `aggregates` and `resolve` (the
+rules that settle concurrent writes, by field). Every one is optional, and any other key is refused.
 
 ## Changing the schema
 
@@ -190,6 +196,7 @@ earlier operation of the same lens left it.
 | Index a field | `index("task", "due")` | `{"op": "index", "kind": "task", "field": "due"}` |
 | Stop indexing it | `unindex("task", "due")` | `{"op": "unindex", "kind": "task", "field": "due"}` |
 | Search a field | `search("task", "notes")` | `{"op": "search", "kind": "task", "field": "notes"}` |
+| Search a list's entries by one of their values | `search_entries("task", "comments", "text")` | `{"op": "search_entries", "kind": "task", "field": "comments", "key": "text"}` |
 | Stop searching it | `unsearch("task", "notes")` | `{"op": "unsearch", "kind": "task", "field": "notes"}` |
 | Derive a field | `derive("task", "late", "item.fields.status == 'late'")` | `{"op": "derive", "kind": "task", "field": "late", "expression": "item.fields.status == 'late'"}` |
 | Stop deriving it | `underive("task", "late")` | `{"op": "underive", "kind": "task", "field": "late"}` |
@@ -223,11 +230,14 @@ What each one does, and when it is refused:
   - Refused when the relation exists.
 - **`drop_link`:** the relation can't be written any more. Links already made stay, and read as before.
   - Refused when there is no such relation.
-- **`index`, `search`, `derive`** and their reverses change only what the index keeps. No translation is involved. A
-  database opened at the new version rebuilds its index.
-  - `index` and `search` are refused for a field the kind doesn't have; `derive` names a derived field, which isn't one
-    of the kind's fields.
-  - Refused when the field is already so, or (for a reverse) isn't.
+- **`index`, `search`, `search_entries`, `derive`** and their reverses change only what the index keeps. No translation
+  is involved. A database opened at the new version rebuilds its index.
+  - `index`, `search` and `search_entries` are refused for a field the kind doesn't have; `derive` names a derived
+    field, which isn't one of the kind's fields. `search_entries` is refused for a text or a counter too, which has no
+    entries.
+  - Refused when the field is already so, or (for a reverse) isn't. A field is searched one way: to change the key, or
+    go from `search` to `search_entries`, `unsearch` it first in the same lens.
+  - A sidedb before 0.5 can't read a version with `search_entries`: it reads the database, and doesn't write to it.
   - `derive` with an `expression` is refused when the expression is (see
     [Derived fields and events](#derived-fields-and-events)). To change an expression, `underive` the field and
     `derive` it again in the same lens.

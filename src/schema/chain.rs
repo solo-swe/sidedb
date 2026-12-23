@@ -94,6 +94,9 @@ pub(crate) struct KindDecl {
     index: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     search: BTreeSet<String>,
+    /// The searched lists whose entries are maps, each with the key of an entry's text; a field here isn't in `search`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    search_entries: BTreeMap<String, String>,
     /// The derived fields, each by its CEL expression (ADR-005).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     derive: BTreeMap<String, String>,
@@ -127,7 +130,17 @@ impl KindDecl {
                 })
                 .collect(),
             index: schema.indexed.clone(),
-            search: schema.searched.clone(),
+            search: schema
+                .searched
+                .iter()
+                .filter(|(_, key)| key.is_none())
+                .map(|(field, _)| field.clone())
+                .collect(),
+            search_entries: schema
+                .searched
+                .iter()
+                .filter_map(|(field, key)| Some((field.clone(), key.clone()?)))
+                .collect(),
             derive: schema.expressions.clone(),
             events: schema.events.clone(),
             resolve: schema.resolve.clone(),
@@ -166,7 +179,13 @@ impl KindDecl {
             })
             .collect();
         schema.indexed.clone_from(&self.index);
-        schema.searched.clone_from(&self.search);
+        schema.searched = (self.search.iter().map(|field| (field.clone(), None)))
+            .chain(
+                self.search_entries
+                    .iter()
+                    .map(|(field, key)| (field.clone(), Some(key.clone()))),
+            )
+            .collect();
         schema.expressions.clone_from(&self.derive);
         schema.events.clone_from(&self.events);
         schema.resolve.clone_from(&self.resolve);

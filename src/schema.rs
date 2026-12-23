@@ -154,7 +154,8 @@ pub struct KindSchema {
     pub(crate) fields: BTreeMap<String, FieldSpec>,
     pub(crate) links: BTreeMap<String, BTreeSet<Kind>>,
     pub(crate) indexed: BTreeSet<String>,
-    pub(crate) searched: BTreeSet<String>,
+    /// Each searched field, with the key of its entries' text when it has one ([`KindSchema::search_entries`]).
+    pub(crate) searched: BTreeMap<String, Option<String>>,
     /// The derived fields, by name: each one's CEL expression (ADR-005).
     pub(crate) expressions: BTreeMap<String, String>,
     /// The rules that settle a concurrent write (ADR-006), by field: each one's CEL expression.
@@ -269,10 +270,27 @@ impl KindSchema {
         self
     }
 
-    /// Makes [`Items::search`](crate::Items::search) find words in the field: a text, or a scalar's string.
+    /// Makes [`Items::search`](crate::Items::search) find words in the field: a text, a scalar's string, or the strings
+    /// of a list, whether the field is a list or a scalar holding one. Anything else in it isn't searched.
+    ///
+    /// A list is searched as one text: its entries can each have some of the words, but a `"phrase"` is within one.
     #[must_use]
     pub fn search(mut self, field: impl Into<String>) -> Self {
-        self.searched.insert(field.into());
+        self.searched.insert(field.into(), None);
+        self
+    }
+
+    /// As [`KindSchema::search`], for a list whose entries are maps: also finds words in each one's string under `key`,
+    /// and in none of its other values.
+    ///
+    /// ```
+    /// use sidedb::{FieldType, KindSchema};
+    /// // Each note is {"text": …, "author": …}: found by what it says, not by who wrote it
+    /// let task = KindSchema::new().field("notes", FieldType::List).search_entries("notes", "text");
+    /// ```
+    #[must_use]
+    pub fn search_entries(mut self, field: impl Into<String>, key: impl Into<String>) -> Self {
+        self.searched.insert(field.into(), Some(key.into()));
         self
     }
 
@@ -359,7 +377,7 @@ impl KindSchema {
 
     #[must_use]
     pub fn is_searched(&self, field: &str) -> bool {
-        self.searched.contains(field)
+        self.searched.contains_key(field)
     }
 
     /// A link relation, and the kinds its target may be; no kinds means any kind.
@@ -740,9 +758,9 @@ impl Schema {
         for (kind, schema) in &self.kinds {
             // Lengths first, so no name can run into the next
             let _ = write!(signature, "{}:{kind}", kind.as_str().len());
-            let marked = [("i", &schema.indexed), ("s", &schema.searched)]
-                .into_iter()
-                .flat_map(|(mark, fields)| fields.iter().map(move |f| (mark, f.as_str())))
+            // An entries' key isn't here: it's part of the version
+            let marked = (schema.indexed.iter().map(|f| ("i", f.as_str())))
+                .chain(schema.searched.keys().map(|f| ("s", f.as_str())))
                 .chain(schema.expressions.keys().map(|f| ("d", f.as_str())))
                 .chain(schema.aggregates.keys().map(|a| ("a", a.as_str())));
             for (mark, field) in marked {
