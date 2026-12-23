@@ -17,8 +17,8 @@ use sidedb::cli::{
     Cli, Command, DatabaseView, DbCommand, EventCommand, ItemCommand, LinkQuery, SchemaCommand,
 };
 use sidedb::{
-    Change, Event, EventQuery, ItemId, Kind, Position, Query, Revision, SchemaChange, SearchQuery,
-    Settings,
+    Change, Event, EventQuery, HistoryQuery, ItemId, Kind, LogQuery, Position, Query, Revision,
+    SchemaChange, SearchQuery, Settings,
 };
 use sidedb::{
     ChangesQuery, Database, Events, GitRepository, Items, Repository, RepositoryOptions, Schema,
@@ -89,6 +89,11 @@ impl Printer<'_> {
         next: Option<&Position>,
     ) -> anyhow::Result<()> {
         self.lines(entries.into_iter().map(Ok))?;
+        self.next(next)
+    }
+
+    /// A page's last line, when the list goes on.
+    fn next(&mut self, next: Option<&Position>) -> anyhow::Result<()> {
         match next {
             Some(next) => self.either(
                 format_args!("next\t{next}"),
@@ -157,7 +162,8 @@ fn run(cli: &Cli, print: &mut Printer<'_>) -> anyhow::Result<ExitCode> {
         }
         Command::Log(args) => {
             let db = DatabaseView::from(&args.db).open(&repo)?;
-            print.lines(db.log(Some(args.limit))?)?;
+            let page = db.log(&LogQuery::try_from(args)?)?;
+            print.page(page.entries, page.next.as_ref())?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Changes(args) => {
@@ -296,9 +302,18 @@ fn item(
             print.lines(db.items().import(&mut changes)?.into_iter().map(Ok))?;
         }
         ItemCommand::History(args) => {
-            let id = ItemId::try_from(args)?;
+            let (id, query) = <(ItemId, HistoryQuery)>::try_from(args)?;
             let db = DatabaseView::try_from(&args.read)?.open(repo)?;
-            print.full(&db.items().history(id)?)?;
+            let history = db.items().history(id, &query)?;
+            // One JSON object for the revisions, as `trimmed` is about them all, then `next` as every list prints it
+            print.either(
+                format_args!("{history:#}"),
+                &serde_json::json!({
+                    "revisions": history.revisions.entries,
+                    "trimmed": history.trimmed,
+                }),
+            )?;
+            print.next(history.revisions.next.as_ref())?;
         }
         ItemCommand::Revert(args) => {
             let (ids, to) = <(Vec<ItemId>, Revision)>::try_from(args)?;

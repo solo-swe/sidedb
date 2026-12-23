@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use sidedb::{
-    Change, Error, FieldType, ItemId, Kind, KindSchema, Lens, Query, SchemaChange, Settings,
-    SyncMode, Value, VersionId,
+    Change, Error, FieldType, HistoryQuery, ItemId, Kind, KindSchema, Lens, Query, SchemaChange,
+    Settings, SyncMode, Value, VersionId,
 };
 use sidedb::{
     Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
@@ -110,7 +110,8 @@ fn a_database_version_1_wrote_is_read_at_version_2_and_never_rewritten() {
     };
     let histories = |db: &LoroSqliteDatabase| -> Vec<usize> {
         ids.iter()
-            .map(|id| db.items().history(*id).unwrap().revisions.len())
+            .map(|id| db.items().history(*id, &HistoryQuery::new()).unwrap())
+            .map(|history| history.revisions.entries.len())
             .collect()
     };
 

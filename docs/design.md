@@ -788,8 +788,10 @@ application's checks read against its schema.
 **As built (S11, ADR-006):**
 - A database's handle opens its store on first use, read-only for a read and writable at the first write, so no
   caller chooses. A database read as it was (`Database::at`) refuses writes and syncs with `Error::ReadOnly`.
-- `Items::history(id)` lists the item's revisions (`ItemRevision`) from Loro's change metadata: peer, Lamport time,
-  time, message, operation count, and whether the document was trimmed.
+- `Items::history(id, &HistoryQuery)` lists the item's revisions (`ItemRevision`) from Loro's change metadata: peer,
+  Lamport time, time, message, operation count, and whether the document was trimmed.
+  - They come as a `Page` (ADR-009, SDB-68), oldest first or `newest_first`. Its position is the last revision's
+    Lamport time and peer, and the item, as another item's is refused. The document is loaded whole for each page.
   - A write records its time from 0.1, to the second. Documents written before that have none.
   - Loro folds a peer's consecutive changes with one message into one revision (ADR-007).
   - From SDB-39 each revision also has its author and its time to the millisecond, from the stamp line its message
@@ -832,7 +834,7 @@ and the position `--after` takes (ADR-009). A user works with a database and its
 - `sidedb item list --json` prints a database's items, writes not yet synced included; `sidedb item show <ID>...`
   prints the items named, and an ID the database doesn't hold fails, naming it (`Error::ItemNotFound`). Each item's
   `"derived"` is what the schema derives for it (§2.5).
-- `sidedb item history <ID>` (SDB-39) prints an item's revisions from the clone's copy, oldest first, a line each: its
+- `sidedb item history <ID>` (SDB-39) prints an item's revisions from the clone's copy, oldest first unless `--newest-first`, a line each: its
   ID, the time in UTC, the author (`Name <email>`, or `-`), the fields it changed (`-` for none, `?` when a trim
   left them unknown) and the message's first line, its control characters escaped as `log`'s are. A trimmed document
   says so first. An ID the database doesn't hold fails.
@@ -858,9 +860,11 @@ names a point and keeps it alive (a forced rewrite of the remote ref would other
 
 #### Reading a past state
 
-- `Database::log(limit)`: the database's revisions, one per sync, newest first, as far as the clone's last sync brought
+- `Database::log(&LogQuery)`: a `Page` of the database's revisions, one per sync, newest first, as far as the clone's last sync brought
   them in (`DatabaseRevision`; in a `GitRepository`, the ref's commits: the commit ID, its time, its author, its message, never item text, and the IDs of the items it changed). One
-  `git log --format=… -z --raw --no-renames <commit> -- items` call; `limit` caps it (100 by default in the command).
+  `git log --format=… -z --raw --no-renames <commit> -- items` call; the query's limit caps it. The next page (ADR-009,
+  SDB-68) is the same call from the last commit read, which must be in the database's history: a sync since comes before
+  it, so no page repeats or misses one.
 - `Database::at(&revision)`: the same database at a commit ID or a tag name, read-only: every read works on it (items,
   search, links, history, the schema, events), and a write or a sync fails with `Error::ReadOnly`.
   - It reads only what the clone's last sync brought in: its last-sync refs and its local tags. No remote is listed
@@ -868,7 +872,7 @@ names a point and keeps it alive (a forced rewrite of the remote ref would other
   - A commit ID must be in the database's history (`git merge-base --is-ancestor`), so `--at` can't read another
     ref's data by mistake. A tag may point anywhere, since naming one is choosing it, but its tree must hold
     `store.json`, like any database.
-- The command: `sidedb log [--db <name>] [--limit N]`, and `--at <sync or tag>` on every read
+- The command: `sidedb log [--db <name>] [--limit N] [--after POSITION]`, and `--at <sync or tag>` on every read
   (`sidedb item list --at v1.2 --json`), on the clone's last sync (§4.4). Both write nothing.
 
 *As built (SDB-32):*
@@ -1063,7 +1067,9 @@ on real git: a revert synced to a second replica that edited concurrently, both 
   brought in, its last-sync refs and its local tags: no remote is listed and no tag fetched for it. The `rev` a person
   gives reaches git only as hex digits or as `refs/tags/<rev>` that `git check-ref-format` accepted, after
   `--end-of-options` (or as a pattern after `--`). A commit ID must be in the database's history, so `--at` can't read
-  another ref's data. A tag may name any commit, but its tree must hold `store.json`.
+  another ref's data. A tag may name any commit, but its tree must hold `store.json`. A log's position (SDB-68), which
+  may come from a link's parameter, reaches git only as a whole object ID, 40 or 64 lowercase hex digits, and is held to
+  the same history.
 - **Malformed input:** a corrupt or hostile document must fail to import with an error, never crash the application or
   grow without bound. Each blob is checked before its import (§3.3); sidedb caps a document's size at 16 MiB and a
   pull's total at 256 MiB, the rest waiting for the next sync; the import is fuzzed. The limits are fixed, not
@@ -1173,13 +1179,14 @@ on real git: a revert synced to a second replica that edited concurrently, both 
   - **The traits:** `Repository`, databases by name (`databases`, `database(Option<&str>)`, `set_default`,
     `show_default`, `clear_default`, `create(name, Option<&SchemaChange>)`, `sync(&SyncOptions)`, `status`);
     `Database` (`show`, `update(&Settings)`, `delete`, `restore`, `revert(&Revision)`, `at(&Revision)`,
-    `at_schema(&VersionId)`, `log`, `changes(&ChangesQuery)`, `with_author`, `sync(&SyncOptions)`, `status`, and its
+    `at_schema(&VersionId)`, `log(&LogQuery)`, `changes(&ChangesQuery)`, `with_author`, `sync(&SyncOptions)`, `status`, and its
     handles `items()`, `schema()` and `events()`); `Items` (`list(&Query)`; `ids(&Query)` and
-    `count(&Query)`, answered from the index without loading an item; `search(&SearchQuery)`, `show(&[ItemId])`, `links`, `history`,
-    `create(&Kind, &Change)`, `update(id, &Change)`, `delete`, `restore`, `import`,
+    `count(&Query)`, answered from the index without loading an item; `search(&SearchQuery)`, `show(&[ItemId])`, `links`,
+    `history(id, &HistoryQuery)`, `create(&Kind, &Change)`, `update(id, &Change)`, `delete`, `restore`, `import`,
     `revert(ids, &Revision)`, `trim`); `Schema`, the schema handle (`list`, `show(Option<&VersionId>)`,
     `update(&SchemaChange)`); `Events` (`list(&EventQuery)`, `count(&EventQuery, Width)`). A list of
-    items, IDs or events, and a search, returns a `Page` (ADR-009); the others an iterator, each entry loading as it's reached.
+    items, IDs or events, a search, a history and a log come as a `Page` (ADR-009); the others as an iterator, each
+    entry loading as it's reached.
   - **The implementations:** `GitRepository::open(&RepositoryOptions::new(path))`, a git clone (§4.1, ADR-002), and
     `InMemoryRepository::new()`, for unit tests (`.replica()` gives another replica syncing in memory), both handing
     out `LoroSqliteDatabase`.
@@ -1190,7 +1197,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `SchemaVersion`, `SchemaDescription` (§2.3, §2.5, §2.6).
   - **Writes and reads:** `Change::new().set(..).set_text(..)` and the other operations, given to `Items::create` or
     `Items::update`; `Query`, `SearchQuery`, `Order`, `Page`, `Position`, `Direction`, `Edge`; `Item`, `ItemId`, `Kind`, `Link`, `LinkId`, `Scalar`,
-    `Value`, `Author`; `History`, `ItemRevision`, `ItemRevisionId` and `Revision` (§2.1, §2.4, §4.5).
+    `Value`, `Author`; `History`, `HistoryQuery`, `LogQuery`, `ItemRevision`, `ItemRevisionId` and `Revision` (§2.1, §2.4, §4.5).
   - **The changes feed:** `Database::changes(&ChangesQuery)` yields `Update`s (`Reset`, `Item`, `Removed`, `Clash`,
     `Refused`, `SyncFailed`), each with a `Cursor`; `ChangesQuery::new().since(cursor).kind(k).follow().timeout(d)`
     (§3.5).

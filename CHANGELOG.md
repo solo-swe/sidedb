@@ -13,6 +13,12 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
 - **`Items::search` takes a `SearchQuery`** in place of its text, and returns a `Page`:
   `db.items().search(&SearchQuery::new("loro AND page"))?`. `sidedb item search` prints the `next` line (below) when
   there are more than 1,000 matches.
+- **`Items::history` takes a `HistoryQuery`,** and `History::revisions` is a `Page`:
+  `db.items().history(id, &HistoryQuery::new())?.revisions.entries`. As the library's JSON, a `History` has its
+  revisions in `revisions.entries`; what `sidedb item history --json` prints of them hasn't changed.
+- **`Database::log` takes a `LogQuery`** in place of its `Option<usize>`, and returns a `Page`:
+  `db.log(&LogQuery::new().limit(20))?`.
+- **`sidedb log` lists every sync without `--limit`,** as every list does, where it stopped at 100.
 - **A list refuses a limit of 0,** which gave an empty one.
 - **`sidedb item list` and `item ids` print one line more when `--limit` leaves items out:** `next` and a position,
   or `{"next": "…"}` with `--json`.
@@ -28,6 +34,9 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
   from the middle of 5,000 events takes 47 µs, and all of them 1.9 ms (Linux, in memory).
 - **A search past its first 1,000 matches:** `SearchQuery::limit` sets how many it gives, and `SearchQuery::after` goes
   on from there. In the command: `--limit` and `--after` on `item search`.
+- **Pages of an item's history and of a database's log:** `HistoryQuery` has `newest_first`, `limit` and `after`, and
+  `LogQuery` has `limit` and `after`. In the command: `--newest-first`, `--limit` and `--after` on `item history`, and
+  `--after` on `log`.
 
 ### Changed
 - **A list by time is read from an index, no longer sorted:** the IDs of the 50 items changed latest of 10,000 take 17 µs,

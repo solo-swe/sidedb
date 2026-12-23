@@ -270,11 +270,15 @@ impl Display for Edge {
 }
 
 impl Display for History {
-    /// How many revisions, and whether a trim dropped older ones; in full (`{:#}`), a line per revision, oldest first.
+    /// How many revisions, whether more follow them, and whether a trim dropped older ones; in full (`{:#}`), a line
+    /// per revision, in the order they were asked for.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         if !f.alternate() {
-            let count = self.revisions.len();
+            let count = self.revisions.entries.len();
             write!(f, "{count} revision{}", plural(count))?;
+            if self.revisions.next.is_some() {
+                f.write_str(" and more")?;
+            }
             return if self.trimmed {
                 f.write_str(", trimmed")
             } else {
@@ -283,10 +287,10 @@ impl Display for History {
         }
         let mut first = true;
         if self.trimmed {
-            f.write_str("(trimmed: the changes before these are merged into its state)")?;
+            f.write_str("(trimmed: its earliest changes are merged into its state)")?;
             first = false;
         }
-        for revision in &self.revisions {
+        for revision in &self.revisions.entries {
             if !first {
                 f.write_str("\n")?;
             }

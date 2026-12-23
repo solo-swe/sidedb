@@ -5,9 +5,9 @@ use super::{civil_from_days, duration, escaped, utc};
 use crate::changes::{ChangeSource, Cursor, SyncFailure};
 use crate::{
     Author, AuthorMode, Change, ConcurrentWrite, DatabaseRevision, DatabaseSummary, Edge, Event,
-    FieldType, History, Item, ItemId, ItemRevision, ItemRevisionId, Kind, KindSchema, LinkId,
-    Refusal, RefusedItem, ReplicaId, RevertReport, Scalar, SchemaChange, SchemaVersion, SyncMode,
-    SyncPolicy, SyncReport, SyncSchedule, SyncStatus, Value, VersionId,
+    FieldType, History, Item, ItemId, ItemRevision, ItemRevisionId, Kind, KindSchema, LinkId, Page,
+    Position, Refusal, RefusedItem, ReplicaId, RevertReport, Scalar, SchemaChange, SchemaVersion,
+    SyncMode, SyncPolicy, SyncReport, SyncSchedule, SyncStatus, Value, VersionId,
 };
 use crate::{
     Database, DatabaseInfo, DatabaseStatus, EventCount, InMemoryRepository, Items, Repository,
@@ -450,30 +450,30 @@ fn a_history_is_its_count_or_in_full_a_line_per_revision() {
     for (revision, want) in &cases {
         assert_eq!(revision.to_string(), *want);
     }
-    let one = History {
-        revisions: vec![cases[0].0.clone()],
-        trimmed: false,
+    let history = |entries, next, trimmed| History {
+        revisions: Page { entries, next },
+        trimmed,
     };
+    let one = history(vec![cases[0].0.clone()], None, false);
     assert_eq!(one.to_string(), "1 revision");
     assert_eq!(format!("{one:#}"), cases[0].1);
-    let trimmed = History {
-        revisions: cases.iter().map(|(revision, _)| revision.clone()).collect(),
-        trimmed: true,
-    };
+    let all: Vec<ItemRevision> = cases.iter().map(|(revision, _)| revision.clone()).collect();
+    let trimmed = history(all.clone(), None, true);
     assert_eq!(trimmed.to_string(), "3 revisions, trimmed");
     assert_eq!(
         format!("{trimmed:#}"),
         format!(
-            "(trimmed: the changes before these are merged into its state)\n{}\n{}\n{}",
+            "(trimmed: its earliest changes are merged into its state)\n{}\n{}\n{}",
             cases[0].1, cases[1].1, cases[2].1
         )
     );
-    let empty = History {
-        revisions: vec![],
-        trimmed: false,
-    };
-    assert_eq!(format!("{empty:#}"), "");
-    assert!(json(&one).starts_with(r#"{"revisions":[{"id":"7:3","peer":7,"#));
+    assert_eq!(format!("{:#}", history(vec![], None, false)), "");
+    assert!(json(&one).starts_with(r#"{"revisions":{"entries":[{"id":"7:3","peer":7,"#));
+    // A page says there's more, and in full is its own revisions alone: where the rest starts is the page's to give
+    let next = Position::of_sync("c1");
+    let page = history(all, Some(next), true);
+    assert_eq!(page.to_string(), "3 revisions and more, trimmed");
+    assert_eq!(format!("{page:#}"), format!("{trimmed:#}"));
 }
 
 #[test]

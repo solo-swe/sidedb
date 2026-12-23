@@ -41,7 +41,8 @@ use crate::clock::{Clock, SystemClock};
 use crate::item::{
     self, COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, Link, SCHEMA, TEXT_PREFIX, VERSION,
 };
-use crate::query::{Direction, Edge, Query, SearchQuery};
+use crate::page::page_of;
+use crate::query::{Direction, Edge, HistoryQuery, Query, SearchQuery};
 use crate::schema::{FieldSpec, Schema, held};
 use crate::sync::PastState;
 use crate::{
@@ -506,20 +507,21 @@ impl Store {
             .transpose()
     }
 
-    /// The item's history: its revisions, oldest first, as far back as its document keeps them, each with who wrote it
-    /// and the fields it changed ([`crate::ItemRevision::changed`]), named at the store's schema version. `None` when
-    /// this replica has no such item. What `sidedb item history` prints.
+    /// What `query` asks for of the item's history: its revisions, as far back as its document keeps them, each with
+    /// who wrote it and the fields it changed ([`crate::ItemRevision::changed`]), named at the store's schema version.
+    /// `None` when this replica has no such item. What `sidedb item history` prints.
     ///
     /// # Errors
+    /// [`Error::InvalidArgument`] for a limit of 0, or a position from another item's history or the other order;
     /// [`Error::MalformedDocument`] when its document doesn't hold an item; [`Error::Sqlite`] or [`Error::Loro`] when
     /// the store can't be read.
-    pub fn history(&self, id: ItemId) -> Result<Option<crate::History>> {
+    pub fn history(&self, id: ItemId, query: &HistoryQuery) -> Result<Option<crate::History>> {
         let Some(doc) = db::load(&self.conn, id)? else {
             return Ok(None);
         };
         let kind = Item::read(id, &doc)?.kind().clone();
-        let mut history = crate::History::of(&doc);
-        for revision in &mut history.revisions {
+        let mut history = crate::History::of(&doc, id, query)?;
+        for revision in &mut history.revisions.entries {
             revision.changed = crate::history::changed_in(&doc, revision.id, |key| {
                 self.schema.field_of_key(&kind, key)
             });
@@ -795,28 +797,6 @@ impl Store {
         }
         Ok(merged)
     }
-}
-
-/// The first `limit` rows `read` gives, asked for one more, and whether there was one.
-///
-/// # Errors
-/// [`Error::InvalidArgument`] for a limit of 0; what `read` fails with.
-fn page_of<R>(
-    limit: Option<u32>,
-    read: impl FnOnce(Option<u64>) -> Result<Vec<R>>,
-) -> Result<(Vec<R>, bool)> {
-    if limit == Some(0) {
-        return Err(Error::InvalidArgument(
-            "a list's limit is at least 1: with 0 it could never move on".into(),
-        ));
-    }
-    let limit = limit.map(u64::from);
-    let mut rows = read(limit.map(|limit| limit + 1))?;
-    let more = limit.is_some_and(|limit| rows.len() as u64 > limit);
-    if more {
-        rows.pop();
-    }
-    Ok((rows, more))
 }
 
 /// Writes every change, then derives again what they changed, in the caller's transaction.

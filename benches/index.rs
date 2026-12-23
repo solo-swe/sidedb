@@ -10,8 +10,8 @@ use std::num::NonZeroU64;
 use criterion::{Criterion, criterion_group, criterion_main};
 use serde_json::{Value, json};
 use sidedb::{
-    Aggregate, Change, Direction, EventQuery, EventRule, FieldType, ItemId, Kind, KindSchema,
-    Order, Query, Scalar, SchemaChange, SearchQuery, Width,
+    Aggregate, Change, Direction, EventQuery, EventRule, FieldType, HistoryQuery, ItemId, Kind,
+    KindSchema, Order, Query, Scalar, SchemaChange, SearchQuery, Width,
 };
 use sidedb::{Database, Events, InMemoryRepository, Items, LoroSqliteDatabase, Repository};
 
@@ -405,12 +405,20 @@ fn histories(c: &mut Criterion) {
                 ]})
             }),
         );
-        assert_eq!(items.history(id).unwrap().revisions.len(), revisions);
+        let read = |query: &HistoryQuery| {
+            let history = items.history(id, query).unwrap();
+            history.revisions.entries.len()
+        };
+        let whole = HistoryQuery::new();
+        assert_eq!(read(&whole), revisions);
         c.bench_function(
             &format!("the history of an item, {revisions} revisions"),
-            |b| {
-                b.iter(|| black_box(items.history(id).unwrap().revisions.len()));
-            },
+            |b| b.iter(|| black_box(read(&whole))),
+        );
+        let latest = HistoryQuery::new().newest_first().limit(20);
+        c.bench_function(
+            &format!("the latest 20 revisions of an item, of {revisions}"),
+            |b| b.iter(|| black_box(read(&latest))),
         );
     }
 }

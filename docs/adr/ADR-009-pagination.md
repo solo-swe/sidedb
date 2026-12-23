@@ -1,8 +1,8 @@
 # ADR-009: A long list read a page at a time, from a position
 
 - **Status:** accepted, 2026-12-22 (SDB-63, CR-55), and changed the same day, before a release: a page is what a list
-  returns, not a method or a command of its own (Hakan, during CR-58). Items (SDB-64), events (SDB-66)
-  and search (SDB-67) are built; an item's history and the log (SDB-68) are to be. Changes
+  returns, not a method or a command of its own (Hakan, during CR-58). Built: items (SDB-64), events
+  (SDB-66), search (SDB-67), an item's history and the log (SDB-68). Changes
   [ADR-006](ADR-006-one-shape-for-the-api-and-the-command.md)'s "Lists return iterators" for the lists it names
 - **Design:** §2.4, §2.5, §6
 
@@ -244,7 +244,8 @@ events having no limit, is what this ADR is for.
     - **A list prints a line per entry, and one more when the limit left some out:** `next<TAB>POSITION`, or
       `{"next": "…"}` with `--json`.
     - **`--json` stays a line per entry,** not one object holding them all, so what reads `item list --json` a line at
-      a time goes on working. Only a list with a `--limit` can end with the `next` line.
+      a time goes on working. Only a list with a `--limit`, or a search, can end with the `next` line.
+      `item history` goes on printing its revisions as one object, with `trimmed`, and the `next` line after it.
 
 11. **The past and other schema versions page the same way.** `Database::at` and `at_schema` read through the same
     index, and no order reads a field of the schema. A position from one view is good in another.

@@ -200,6 +200,97 @@ fn a_searchs_position_is_a_count_good_for_its_own_text_alone() {
 }
 
 #[test]
+fn a_revisions_position_is_good_for_its_own_item_and_order_alone() {
+    let item: ItemId = ID.parse().unwrap();
+    for (newest_first, name) in [(false, "history"), (true, "history:desc")] {
+        for (lamport, peer) in [(0, 0), (7, 12), (u32::MAX, u64::MAX)] {
+            let revision = RevisionPlace { lamport, peer };
+            let position = Position::of_revision(newest_first, item, revision);
+            let text = position.to_string();
+            assert_eq!(text, format!("{name}.{lamport}.{peer}.{ID}"));
+            assert_eq!(text.parse(), Ok(position.clone()));
+            assert_eq!(position.in_history(item, newest_first).unwrap(), revision);
+        }
+    }
+    let revision = RevisionPlace {
+        lamport: 7,
+        peer: 12,
+    };
+    let oldest_first = Position::of_revision(false, item, revision);
+    let own = "a position in a list of an item's revisions, oldest first can't continue a list of";
+    for (refused, want) in [
+        (
+            oldest_first.in_history(ItemId::generate(), false).map(drop),
+            format!("{own} another item's revisions"),
+        ),
+        (
+            oldest_first.in_history(item, true).map(drop),
+            format!("{own} an item's revisions, newest first"),
+        ),
+        (
+            oldest_first.in_log().map(drop),
+            format!("{own} a database's syncs"),
+        ),
+        (
+            oldest_first.in_order(Order::Id).map(drop),
+            format!("{own} items in the order id"),
+        ),
+    ] {
+        assert!(
+            matches!(&refused, Err(Error::InvalidArgument(why)) if *why == want),
+            "{refused:?}"
+        );
+    }
+    for text in [
+        "history".to_owned(),
+        format!("history.{ID}"),
+        format!("history.7.{ID}"),
+        "history.7.12".to_owned(),
+        "history.7.12.x".to_owned(),
+        format!("history.4294967296.12.{ID}"),
+        format!("history.7.18446744073709551616.{ID}"),
+        format!("history.-7.12.{ID}"),
+        format!("history.07.12.{ID}"),
+        format!("history.7.+12.{ID}"),
+        format!("history.7.12.{ID}.1"),
+        format!("history:asc.7.12.{ID}"),
+    ] {
+        assert_eq!(text.parse::<Position>(), Err(MalformedPosition), "{text:?}");
+    }
+}
+
+#[test]
+fn a_syncs_position_is_its_whole_id_and_nothing_git_could_read_otherwise() {
+    for id in ["c1".repeat(20), "0f".repeat(32)] {
+        let position = Position::of_sync(&id);
+        assert_eq!(position.to_string(), format!("log.{id}"));
+        assert_eq!(position.to_string().parse(), Ok(position.clone()));
+        assert_eq!(position.in_log().unwrap(), id);
+    }
+    let item = Position::new(Order::Id, None, ID.parse().unwrap());
+    let refused = Position::of_sync(&"c1".repeat(20)).in_order(Order::Id);
+    assert!(matches!(refused, Err(Error::InvalidArgument(why))
+        if why == "a position in a list of a database's syncs can't continue a list of items in the order id"));
+    assert!(matches!(item.in_log(), Err(Error::InvalidArgument(why))
+        if why == "a position in a list of items in the order id can't continue a list of a database's syncs"));
+    for id in [
+        String::new(),
+        "c1c1c1c1".to_owned(),
+        "c1".repeat(19) + "c",
+        "c1".repeat(21),
+        "C1".repeat(20),
+        "g1".repeat(20),
+        "main".to_owned(),
+        format!("--output={}", "a".repeat(31)),
+        format!("{}^{{}}", "a".repeat(37)),
+        format!("{}..{}", "a".repeat(19), "b".repeat(19)),
+    ] {
+        let text = format!("log.{id}");
+        assert_eq!(text.parse::<Position>(), Err(MalformedPosition), "{text:?}");
+    }
+}
+
+#[test]
 fn a_page_is_json_with_its_next_position_as_text_or_null() {
     let next = Position::new(Order::Creation, Some(5), ID.parse().unwrap());
     let page = |next| Page {

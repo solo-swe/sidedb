@@ -11,7 +11,7 @@ use common::{
     DATA_REF, NAME, Scratch, create, create_titled, field, git, holds, item, open, open_named,
     open_without_schema, remote_head, sync, update,
 };
-use sidedb::{Change, Error, ItemId, Query, TransportError, Value};
+use sidedb::{Change, Error, ItemId, LogQuery, Query, RevisionRefusal, TransportError, Value};
 use sidedb::{Database, GitRepository, Items, Repository, RepositoryOptions, SyncOptions};
 
 /// The tasks the database holds.
@@ -429,13 +429,47 @@ fn a_database_syncs_by_its_name_through_origin_or_the_remote_git_config_names() 
     }
     // The clone's copy of what it synced is read without the network
     std::fs::rename(&other, scratch.0.join("gone.git")).unwrap();
-    let log: Vec<_> = open(&b)
-        .log(Some(10))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(log.len(), 1);
-    assert_eq!(log[0].items.len(), 1);
+    let log = open(&b).log(&LogQuery::new().limit(10)).unwrap();
+    assert_eq!((log.entries.len(), log.next), (1, None));
+    assert_eq!(log.entries[0].items.len(), 1);
+}
+
+#[test]
+fn a_log_is_read_a_page_at_a_time_whatever_is_synced_between() {
+    let scratch = Scratch::new("log-pages");
+    let bare = scratch.bare("remote.git");
+    let clone = scratch.clone_of("a", &bare);
+    let db = open(&clone);
+    for title in ["1", "2", "3"] {
+        create(&db, &Change::new().set("title", title));
+        sync(&db);
+    }
+    let whole = db.log(&LogQuery::new()).unwrap().entries;
+    assert_eq!(whole.len(), 3);
+    let two = LogQuery::new().limit(2);
+    let first = db.log(&two).unwrap();
+    assert_eq!(first.entries, whole[..2]);
+    create(&db, &Change::new().set("title", "between"));
+    sync(&db);
+    let last = db.log(&two.after(first.next.unwrap())).unwrap();
+    assert_eq!((last.entries.as_slice(), last.next), (&whole[2..], None));
+
+    // A commit of the clone's own, in no database's history
+    git(&clone, &["config", "user.name", "Ada"]);
+    git(&clone, &["config", "user.email", "ada@example.com"]);
+    git(
+        &clone,
+        &["commit", "--quiet", "--allow-empty", "-m", "code"],
+    );
+    let head = git(&clone, &["rev-parse", "HEAD"]);
+    let outside = format!("log.{head}").parse().unwrap();
+    assert!(matches!(
+        db.log(&LogQuery::new().after(outside)),
+        Err(Error::Transport(TransportError::Revision {
+            reason: RevisionRefusal::OutsideHistory { .. },
+            ..
+        }))
+    ));
 }
 
 #[test]

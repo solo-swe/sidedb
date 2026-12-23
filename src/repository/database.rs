@@ -13,6 +13,7 @@ use super::{
     Database, DatabaseInfo, DatabaseStatus, EventCount, Events, Items, Schema, SyncOptions,
 };
 use crate::change::ChangeTarget;
+use crate::page::page_of;
 use crate::schema::Schema as KindsAtVersion;
 use crate::store::{DatabaseSettings, Store};
 use crate::sync::git::{
@@ -22,9 +23,10 @@ use crate::sync::{
     CommitSnapshot, MemoryRemote, MemoryTransport, PastState, RemoteHandle, SyncLimits, Transport,
 };
 use crate::{
-    Author, Change, DatabaseRevision, Direction, Edge, Error, Event, EventQuery, History, Item,
-    ItemId, Kind, Page, Query, Result, RevertReport, Revision, SchemaChange, SchemaDescription,
-    SchemaVersion, SearchQuery, Settings, SyncMode, SyncReport, SyncSchedule, VersionId, Width,
+    Author, Change, DatabaseRevision, Direction, Edge, Error, Event, EventQuery, History,
+    HistoryQuery, Item, ItemId, Kind, LogQuery, Page, Position, Query, Result, RevertReport,
+    Revision, SchemaChange, SchemaDescription, SchemaVersion, SearchQuery, Settings, SyncMode,
+    SyncReport, SyncSchedule, VersionId, Width,
 };
 
 /// A database's copy in one repository: its items as Loro documents, indexed in SQLite with full-text search (design
@@ -45,6 +47,14 @@ pub struct LoroSqliteDatabase {
     /// Whether it found nothing to sync with (a clone without the remote): a due sync doesn't ask again while the
     /// handle lives, so a call costs no git.
     no_remote: Cell<bool>,
+}
+
+/// The refusal of a revision no sync brought in.
+fn unknown_revision(rev: &str) -> crate::TransportError {
+    crate::TransportError::Revision {
+        rev: rev.to_owned(),
+        reason: crate::RevisionRefusal::Unknown,
+    }
 }
 
 /// Where a database syncs from: what its repository makes a transport of.
@@ -94,17 +104,19 @@ impl Origin {
         }
     }
 
-    /// The database `name`'s syncs, newest first, at most `limit` of them: none before its first.
-    fn log(&self, name: &str, limit: usize) -> Result<Vec<DatabaseRevision>> {
+    /// The database `name`'s syncs, newest first, at most `limit` of them: none before its first. Only those before the
+    /// sync `after`, when it's given.
+    fn log(&self, name: &str, limit: usize, after: Option<&str>) -> Result<Vec<DatabaseRevision>> {
         match self {
             Self::Git(git) => {
                 let reader = GitReader::last_sync_of_with_git(Box::new(git.clone()), name)?;
-                Ok(match reader.database(name)? {
-                    Some(database) => reader.log(&database, limit)?,
-                    None => Vec::new(),
-                })
+                match (reader.database(name)?, after) {
+                    (Some(database), after) => Ok(reader.log(&database, limit, after)?),
+                    (None, None) => Ok(Vec::new()),
+                    (None, Some(rev)) => Err(unknown_revision(rev).into()),
+                }
             }
-            Self::Memory { remote, .. } => Ok(lock(remote).log(name, limit)),
+            Self::Memory { remote, .. } => Ok(lock(remote).log(name, limit, after)?),
         }
     }
 
@@ -113,13 +125,9 @@ impl Origin {
         match self {
             Self::Git(git) => {
                 let reader = GitReader::last_sync_of_with_git(Box::new(git.clone()), name)?;
-                let database =
-                    reader
-                        .database(name)?
-                        .ok_or_else(|| crate::TransportError::Revision {
-                            rev: rev.to_owned(),
-                            reason: crate::RevisionRefusal::Unknown,
-                        })?;
+                let database = reader
+                    .database(name)?
+                    .ok_or_else(|| unknown_revision(rev))?;
                 let at = reader.database_at(&database, rev)?;
                 Ok(CommitSnapshot {
                     documents: reader.documents(&at)?,
@@ -435,10 +443,17 @@ impl Database for LoroSqliteDatabase {
         Ok(super::feed::ChangeFeed::new(self, query))
     }
 
-    fn log(&self, limit: Option<usize>) -> Result<impl Iterator<Item = Result<DatabaseRevision>>> {
-        // As many as git counts
-        let limit = limit.unwrap_or(i32::MAX as usize);
-        Ok(self.origin.log(&self.name, limit)?.into_iter().map(Ok))
+    fn log(&self, query: &LogQuery) -> Result<Page<DatabaseRevision>> {
+        let after = query.after.as_ref().map(Position::in_log).transpose()?;
+        let (entries, more) = page_of(query.limit, |limit| {
+            let limit = limit.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+            self.origin.log(&self.name, limit, after)
+        })?;
+        let next = entries
+            .last()
+            .filter(|_| more)
+            .map(|last| Position::of_sync(&last.id));
+        Ok(Page { entries, next })
     }
 
     fn with_author(mut self, author: Author) -> Self {
@@ -535,8 +550,11 @@ impl<'a> Items for DatabaseItems<'a> {
         self.0.store()?.links_of(id, rel, direction)
     }
 
-    fn history(&self, id: ItemId) -> Result<History> {
-        self.0.store()?.history(id)?.ok_or(Error::ItemNotFound(id))
+    fn history(&self, id: ItemId, query: &HistoryQuery) -> Result<History> {
+        self.0
+            .store()?
+            .history(id, query)?
+            .ok_or(Error::ItemNotFound(id))
     }
 
     fn create(&self, kind: &Kind, change: &Change) -> Result<ItemId> {

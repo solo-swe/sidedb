@@ -566,10 +566,6 @@ fn each_item_subcommands_arguments_convert_into_what_its_method_takes() {
         (vec![id], Some("gone"))
     );
 
-    let Command::Item(ItemCommand::History(args)) = command(&["item", "history", &sid]) else {
-        panic!()
-    };
-    assert_eq!(ItemId::try_from(&args).unwrap(), id);
     let Command::Item(ItemCommand::Trim(args)) = command(&["item", "trim", &sid]) else {
         panic!()
     };
@@ -596,6 +592,52 @@ fn each_item_subcommands_arguments_convert_into_what_its_method_takes() {
         panic!()
     };
     refused(<(Vec<ItemId>, Revision)>::try_from(&bad), "revision");
+}
+
+#[test]
+fn an_items_history_and_a_log_are_whole_unless_a_limit_an_order_or_a_position_is_given() {
+    let id = ItemId::generate();
+    let sid = id.to_string();
+    let history = |flags: &[&str]| {
+        let line = [&["item", "history", &sid], flags].concat();
+        let Command::Item(ItemCommand::History(args)) = command(&line) else {
+            panic!()
+        };
+        <(ItemId, HistoryQuery)>::try_from(&args)
+    };
+    let (item, query) = history(&[]).unwrap();
+    assert_eq!(item, id);
+    assert_eq!(
+        (query.newest_first, query.limit, query.after),
+        (false, None, None)
+    );
+    let position = format!("history:desc.7.12.{sid}");
+    let (_, query) = history(&["--newest-first", "--limit", "5", "--after", &position]).unwrap();
+    assert_eq!(
+        (query.newest_first, query.limit, query.after),
+        (true, Some(5), Some(position.parse().unwrap()))
+    );
+    refused(history(&["--after", "x"]), "position");
+    let Command::Item(ItemCommand::History(bad)) = command(&["item", "history", "x"]) else {
+        panic!()
+    };
+    refused(<(ItemId, HistoryQuery)>::try_from(&bad), "ID");
+
+    let log = |flags: &[&str]| {
+        let Command::Log(args) = command(&[&["log"], flags].concat()) else {
+            panic!()
+        };
+        LogQuery::try_from(&args)
+    };
+    let query = log(&[]).unwrap();
+    assert_eq!((query.limit, query.after), (None, None));
+    let position = format!("log.{}", "c1".repeat(20));
+    let query = log(&["--limit", "5", "--after", &position]).unwrap();
+    assert_eq!(
+        (query.limit, query.after),
+        (Some(5), Some(position.parse().unwrap()))
+    );
+    refused(log(&["--after", "log.main"]), "position");
 }
 
 #[test]
@@ -633,10 +675,6 @@ fn each_other_subcommands_arguments_convert_into_what_its_method_takes() {
     let options = SyncOptions::from(&args);
     assert!(!options.if_due && options.message.is_none());
 
-    let Command::Log(args) = command(&["log"]) else {
-        panic!()
-    };
-    assert_eq!(args.limit, 100);
     for line in [
         &["db", "list", "--include-deleted"][..],
         &["db", "show-default"],
@@ -935,7 +973,7 @@ fn a_view_opens_the_database_named_or_the_default_at_a_revision_and_a_schema_ver
         .create(&Kind::new("task"), &Change::new().set("title", "a"))
         .unwrap();
     db.sync(&SyncOptions::new()).unwrap();
-    let synced = db.log(None).unwrap().next().unwrap().unwrap().id;
+    let synced = db.log(&LogQuery::new()).unwrap().entries.remove(0).id;
     db.items()
         .update(id, &Change::new().set("title", "b"))
         .unwrap();

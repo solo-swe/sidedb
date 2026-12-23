@@ -124,8 +124,10 @@ a command is its own) and a counter, then by who made it: the clone's git `user.
 every write. `log` lists the `completed` events the schema derived.
 
 `recent` lists the tasks changed latest, 10 at a time, and ends with the command for the next page (`more: recent
---after …`), as `log` and `find` do. `recent` and `log` read only their page (`db.items().list`, `db.events().list`, with
-a limit), however many tasks there are. `find` ranks every match for each page (`db.items().search`).
+--after …`), as `log`, `find` and `history` do. `recent` and `log` read only their page (`db.items().list`,
+`db.events().list`, with a limit), however many tasks there are. `find` ranks every match for each page
+(`db.items().search`), and `history` loads the task's whole document (`db.items().history`). `undo` asks for the two
+latest revisions, and `show` for all of them, to count them.
 
 `t help` lists every command: `add`, `list`, `recent`, `find`, `show`, `update`, `complete`,
 `reopen`, `remove`, `restore`, `projects`, `project-add`, `labels`, `history`, `undo`, `revert`, `log` and `sync`;

@@ -8,16 +8,18 @@ use std::collections::BTreeSet;
 
 use loro::{ContainerID, Frontiers, ID, IdSpan, JsonMapOp, JsonOpContent, LoroDoc};
 
-use crate::Author;
 use crate::author::Stamp;
 use crate::item::{COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, TEXT_PREFIX};
+use crate::page::{RevisionPlace, page_of};
+use crate::{Author, HistoryQuery, ItemId, Page, Position};
 
-/// The revisions of an item, oldest first: by Lamport time, then peer.
+/// The revisions of an item a [`HistoryQuery`] asks for, by Lamport time, then peer.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct History {
-    pub revisions: Vec<ItemRevision>,
-    /// Whether the item was trimmed: the revisions before the trim are gone, their result kept as its state.
+    pub revisions: Page<ItemRevision>,
+    /// Whether the item was trimmed: the revisions before the trim are gone, their result kept as its state. It's
+    /// about the whole history, whichever page this is.
     pub trimmed: bool,
 }
 
@@ -147,51 +149,92 @@ impl FromStr for Revision {
 #[error("not an item's revision: expected <peer>:<counter>")]
 pub struct MalformedItemRevisionId;
 
-impl History {
-    pub(crate) fn of(doc: &LoroDoc) -> Self {
-        let trimmed = doc.is_shallow();
-        let since = doc.shallow_since_vv();
-        let mut revisions = Vec::new();
-        for (peer, end) in doc.oplog_vv().iter() {
-            let mut counter = since.get(peer).copied().unwrap_or(0);
-            while counter < *end {
-                let Some(change) = doc.get_change(ID::new(*peer, counter)) else {
-                    break;
-                };
-                let (stamp, message) = match change.message.as_deref() {
-                    Some(message) => Stamp::of_message(message),
-                    None => (None, None),
-                };
-                let message = unstamped(message);
-                let len = i32::try_from(change.len).unwrap_or(i32::MAX);
-                let loro_time =
-                    (change.timestamp != 0).then(|| change.timestamp.saturating_mul(1000));
-                revisions.push(ItemRevision {
-                    id: ItemRevisionId {
-                        peer: *peer,
-                        counter: change.id.counter.saturating_add(len.saturating_sub(1)),
-                    },
-                    peer: *peer,
-                    lamport: change.lamport,
-                    time: stamp.as_ref().map(|s| s.at).or(loro_time),
-                    author: stamp.and_then(|s| s.author),
-                    message: message.map(str::to_owned),
-                    operations: u32::try_from(change.len).unwrap_or(u32::MAX),
-                    changed: None,
-                });
-                let next = change
-                    .id
-                    .counter
-                    .saturating_add(i32::try_from(change.len).unwrap_or(i32::MAX));
-                if next <= counter {
-                    break;
-                }
-                counter = next;
-            }
+impl ItemRevision {
+    fn place(&self) -> RevisionPlace {
+        RevisionPlace {
+            lamport: self.lamport,
+            peer: self.peer,
         }
-        revisions.sort_by_key(|revision| (revision.lamport, revision.peer));
-        Self { revisions, trimmed }
     }
+}
+
+impl History {
+    /// What `query` asks for of the history of `item`, whose document is `doc`, without what each revision changed.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0, or a position that isn't in this
+    /// item's history in this order.
+    pub(crate) fn of(doc: &LoroDoc, item: ItemId, query: &HistoryQuery) -> crate::Result<Self> {
+        let mut revisions = revisions_of(doc);
+        if query.newest_first {
+            revisions.reverse();
+        }
+        if let Some(position) = &query.after {
+            let read = position.in_history(item, query.newest_first)?;
+            revisions.retain(|revision| {
+                if query.newest_first {
+                    revision.place() < read
+                } else {
+                    revision.place() > read
+                }
+            });
+        }
+        let (entries, more) = page_of(query.limit, |limit| {
+            if let Some(limit) = limit {
+                revisions.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+            }
+            Ok(revisions)
+        })?;
+        let next = entries
+            .last()
+            .filter(|_| more)
+            .map(|last| Position::of_revision(query.newest_first, item, last.place()));
+        Ok(Self {
+            revisions: Page { entries, next },
+            trimmed: doc.is_shallow(),
+        })
+    }
+}
+
+/// Every revision `doc` holds, oldest first, without what each changed.
+pub(crate) fn revisions_of(doc: &LoroDoc) -> Vec<ItemRevision> {
+    let since = doc.shallow_since_vv();
+    let mut revisions = Vec::new();
+    for (peer, end) in doc.oplog_vv().iter() {
+        let mut counter = since.get(peer).copied().unwrap_or(0);
+        while counter < *end {
+            let Some(change) = doc.get_change(ID::new(*peer, counter)) else {
+                break;
+            };
+            let (stamp, message) = match change.message.as_deref() {
+                Some(message) => Stamp::of_message(message),
+                None => (None, None),
+            };
+            let message = unstamped(message);
+            let len = i32::try_from(change.len).unwrap_or(i32::MAX);
+            let loro_time = (change.timestamp != 0).then(|| change.timestamp.saturating_mul(1000));
+            revisions.push(ItemRevision {
+                id: ItemRevisionId {
+                    peer: *peer,
+                    counter: change.id.counter.saturating_add(len.saturating_sub(1)),
+                },
+                peer: *peer,
+                lamport: change.lamport,
+                time: stamp.as_ref().map(|s| s.at).or(loro_time),
+                author: stamp.and_then(|s| s.author),
+                message: message.map(str::to_owned),
+                operations: u32::try_from(change.len).unwrap_or(u32::MAX),
+                changed: None,
+            });
+            let next = change.id.counter.saturating_add(len);
+            if next <= counter {
+                break;
+            }
+            counter = next;
+        }
+    }
+    revisions.sort_by_key(ItemRevision::place);
+    revisions
 }
 
 /// What `revision` of `doc` changed (design §2.1's layout): the fields, by `name_of` their key; `links`; and `deleted`
@@ -318,23 +361,28 @@ mod tests {
 
     #[test]
     fn an_empty_document_has_no_revisions() {
-        assert_eq!(
-            History::of(&LoroDoc::new()),
-            History {
-                revisions: vec![],
-                trimmed: false
-            }
-        );
+        for query in [HistoryQuery::new(), HistoryQuery::new().limit(1)] {
+            assert_eq!(
+                History::of(&LoroDoc::new(), ItemId::generate(), &query).unwrap(),
+                History {
+                    revisions: Page {
+                        entries: vec![],
+                        next: None
+                    },
+                    trimmed: false
+                }
+            );
+        }
     }
 
     #[test]
     fn a_revision_written_without_its_time_has_none() {
         let doc = LoroDoc::new();
         commit(&doc, "a", Some("untimed"));
-        let history = History::of(&doc);
-        assert_eq!(history.revisions.len(), 1);
-        assert_eq!(history.revisions[0].time, None);
-        assert_eq!(history.revisions[0].message.as_deref(), Some("untimed"));
+        let history = revisions_of(&doc);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].time, None);
+        assert_eq!(history[0].message.as_deref(), Some("untimed"));
     }
 
     #[test]
@@ -344,11 +392,11 @@ mod tests {
         commit(&doc, "a", None);
         commit(&doc, "b", None);
         commit(&doc, "c", Some("kept apart"));
-        let history = History::of(&doc);
-        let operations: u32 = history.revisions.iter().map(|c| c.operations).sum();
+        let history = revisions_of(&doc);
+        let operations: u32 = history.iter().map(|c| c.operations).sum();
         assert_eq!(operations, 3);
         assert_eq!(
-            history.revisions.last().unwrap().message.as_deref(),
+            history.last().unwrap().message.as_deref(),
             Some("kept apart")
         );
     }
@@ -382,12 +430,8 @@ mod tests {
         let doc = LoroDoc::new();
         commit(&doc, "a", Some("sidedb:v2\nby sidedb"));
         commit(&doc, "b", Some("by hand"));
-        let history = History::of(&doc);
-        let read: Vec<Option<&str>> = history
-            .revisions
-            .iter()
-            .map(|c| c.message.as_deref())
-            .collect();
+        let history = revisions_of(&doc);
+        let read: Vec<Option<&str>> = history.iter().map(|c| c.message.as_deref()).collect();
         assert_eq!(read, [Some("by sidedb"), Some("by hand")]);
     }
 
@@ -454,7 +498,7 @@ mod tests {
         doc.get_map("m").insert("c", 1).unwrap();
         doc.set_next_commit_message("two ops");
         doc.commit();
-        let ids: Vec<ItemRevisionId> = History::of(&doc).revisions.iter().map(|c| c.id).collect();
+        let ids: Vec<ItemRevisionId> = revisions_of(&doc).iter().map(|c| c.id).collect();
         assert_eq!(
             ids,
             [
@@ -482,14 +526,136 @@ mod tests {
         trimmed
             .import(&doc.export(ExportMode::shallow_snapshot(&at)).unwrap())
             .unwrap();
-        let history = History::of(&trimmed);
+        let history = History::of(&trimmed, ItemId::generate(), &HistoryQuery::new()).unwrap();
         assert!(history.trimmed);
         let messages: Vec<_> = history
             .revisions
+            .entries
             .iter()
             .map(|c| c.message.as_deref())
             .collect();
         assert!(!messages.contains(&Some("before")), "{messages:?}");
         assert_eq!(messages.last(), Some(&Some("after")));
+    }
+
+    /// A document of `peer`'s with a revision for each message, in order
+    fn written(peer: u64, messages: &[&str]) -> LoroDoc {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(peer).unwrap();
+        for message in messages {
+            commit(&doc, message, Some(message));
+        }
+        doc
+    }
+
+    fn messages(page: &Page<ItemRevision>) -> Vec<&str> {
+        page.entries
+            .iter()
+            .map(|revision| revision.message.as_deref().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_historys_pages_are_the_whole_of_it_both_ways_whatever_their_size() {
+        let doc = written(5, &["1", "2", "3", "4", "5"]);
+        let item = ItemId::generate();
+        for (query, want) in [
+            (HistoryQuery::new(), ["1", "2", "3", "4", "5"]),
+            (
+                HistoryQuery::new().newest_first(),
+                ["5", "4", "3", "2", "1"],
+            ),
+        ] {
+            let whole = History::of(&doc, item, &query).unwrap().revisions;
+            assert_eq!((messages(&whole), &whole.next), (want.to_vec(), &None));
+            for size in 1..=6 {
+                let query = query.clone().limit(size);
+                let mut page = History::of(&doc, item, &query).unwrap().revisions;
+                let mut read = page.entries.clone();
+                while let Some(next) = page.next {
+                    assert_eq!(page.entries.len(), size as usize);
+                    page = History::of(&doc, item, &query.clone().after(next))
+                        .unwrap()
+                        .revisions;
+                    assert!(!page.entries.is_empty(), "a page of {size} after the last");
+                    read.extend(page.entries.clone());
+                }
+                assert_eq!(read, whole.entries, "pages of {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_revision_merged_in_between_two_pages_is_read_if_it_sorts_after_the_position() {
+        let item = ItemId::generate();
+        let doc = written(5, &["1", "2", "3", "4"]);
+        // Written apart, at the same Lamport time as "1": before it by its peer, and so before every other
+        let other = written(1, &["apart"]);
+        let first_page = |query: &HistoryQuery| {
+            let page = History::of(&doc, item, query).unwrap().revisions;
+            page.next.unwrap()
+        };
+        let oldest = HistoryQuery::new().limit(2);
+        let newest = HistoryQuery::new().newest_first().limit(2);
+        let (after_2, after_3) = (first_page(&oldest), first_page(&newest));
+        doc.import(&other.export(ExportMode::all_updates()).unwrap())
+            .unwrap();
+        let rest = History::of(&doc, item, &HistoryQuery::new().after(after_2)).unwrap();
+        assert_eq!(messages(&rest.revisions), ["3", "4"]);
+        let query = HistoryQuery::new().newest_first().after(after_3);
+        let rest = History::of(&doc, item, &query).unwrap();
+        assert_eq!(messages(&rest.revisions), ["2", "1", "apart"]);
+    }
+
+    #[test]
+    fn a_history_trimmed_between_two_pages_goes_on_with_what_is_left() {
+        let item = ItemId::generate();
+        let doc = written(5, &["1", "2", "3"]);
+        let at = doc.oplog_frontiers();
+        commit(&doc, "4", Some("4"));
+        commit(&doc, "5", Some("5"));
+        let position = |query: &HistoryQuery| {
+            let page = History::of(&doc, item, query).unwrap().revisions;
+            page.next.unwrap()
+        };
+        let after_1 = position(&HistoryQuery::new().limit(1));
+        let after_5 = position(&HistoryQuery::new().newest_first().limit(1));
+        let trimmed = LoroDoc::new();
+        trimmed
+            .import(&doc.export(ExportMode::shallow_snapshot(&at)).unwrap())
+            .unwrap();
+
+        let left = History::of(&trimmed, item, &HistoryQuery::new()).unwrap();
+        assert!(left.trimmed && left.revisions.entries.len() < 5);
+        // The position's own revision is gone: every one left comes after it
+        let rest = History::of(&trimmed, item, &HistoryQuery::new().after(after_1)).unwrap();
+        assert_eq!(rest, left);
+        let query = HistoryQuery::new().newest_first().after(after_5);
+        let rest = History::of(&trimmed, item, &query).unwrap();
+        let mut want = messages(&left.revisions);
+        want.pop();
+        want.reverse();
+        assert_eq!(messages(&rest.revisions), want);
+    }
+
+    #[test]
+    fn a_history_refuses_another_items_position_another_orders_and_a_limit_of_0() {
+        let doc = written(5, &["1", "2"]);
+        let item = ItemId::generate();
+        let page = History::of(&doc, item, &HistoryQuery::new().limit(1)).unwrap();
+        let next = page.revisions.next.unwrap();
+        for (item, query) in [
+            (ItemId::generate(), HistoryQuery::new().after(next.clone())),
+            (item, HistoryQuery::new().newest_first().after(next)),
+            (item, HistoryQuery::new().limit(0)),
+        ] {
+            assert!(
+                matches!(
+                    History::of(&doc, item, &query),
+                    Err(crate::Error::InvalidArgument(_))
+                ),
+                "{query:?}"
+            );
+        }
     }
 }

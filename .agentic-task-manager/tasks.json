@@ -5336,7 +5336,7 @@
       "description": "Read a search's matches a page at a time, as [ADR-009](docs/adr/ADR-009-pagination.md) decides (decisions 8 and 10). `search` itself returns the `Page`: no page method, no page command.\n\n## Change\n- `SearchQuery` (`new`, `limit`, `after`). `Items::search` takes a `&SearchQuery` in place of its text, and returns a `Page<Item>` in place of an iterator: breaks, named in the changelog.\n- The position is the number of matches read and a hash of the text; another text's is refused. The limit is 1,000 unless the query sets one, and a search goes on past it from `next`. A limit of 0 is refused.\n- The command: `--limit` and `--after` on `item search`, which ends with the `next` line when the limit left some out, as `item list` does. The design, README and changelog.\n- The example: `find` in `examples/tasks` takes a limit and a position, with its test and README.\n\n## Tests\nThe ADR's list, for search: all pages give every match in order, past 1,000 too; equal ranks; another text's position refused; a match deleted between pages; the command.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [
         "01a29f5c-af66-74d1-8bf2-19de41661050"
       ],
@@ -5351,7 +5351,7 @@
         "examples/tasks/model.rs"
       ],
       "created_at": "2026-12-22T22:55:58Z",
-      "updated_at": "2026-12-23T00:13:09Z",
+      "updated_at": "2026-12-23T00:18:00Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5368,6 +5368,12 @@
           "kind": "note",
           "text": "Update the example too (asked in CR-57): the find command in examples/tasks reads the matches a page at a time, with its test and README.",
           "by": "claude:b9df1f9d"
+        },
+        {
+          "at": "2026-12-23T00:18:00Z",
+          "kind": "review",
+          "text": "CR-59: A search returns a Page, and goes on past its first 1,000 matches",
+          "by": "claude:b9df1f9d"
         }
       ],
       "started_at": "2026-12-23T00:13:09Z",
@@ -5375,7 +5381,16 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
-      }
+      },
+      "commit": "dd030ba9fe304ec62bccb81d43119d2ac633cf39",
+      "code_reviews": [
+        {
+          "id": "01a2a043-167d-74dc-bd34-7e8df3c7e46b",
+          "ref": "CR-59"
+        }
+      ],
+      "review_requested_at": "2026-12-23T00:18:00Z",
+      "review_state": "waiting"
     },
     {
       "id": "01a29ff7-fab9-7626-b2f5-d73cfac727b6",
@@ -5388,7 +5403,7 @@
       "description": "Read an item's history and a database's log a page at a time, as [ADR-009](docs/adr/ADR-009-pagination.md) decides (decisions 9 and 10). `history` and `log` themselves return the page: no page methods, no page commands.\n\n## Change\n- `HistoryQuery` (`new`, `newest_first`, `limit`, `after`). `Items::history` takes it, and `History::revisions` becomes a `Page<ItemRevision>`, `trimmed` beside it as today. What a revision changed is read only for the page's revisions.\n- `LogQuery` (`new`, `limit`, `after`). `Database::log` takes it in place of its `Option<usize>`, and returns a `Page<DatabaseRevision>`. A log's position is the last sync read; one outside the database's history is refused.\n- Each reads the whole without a limit, and refuses a limit of 0. The breaks are named in the changelog.\n- The command: `--limit`, `--after` and `--newest-first` on `item history`, and `--after` on `log`, each ending with the `next` line when the limit left some out, as `item list` does. The design, README and changelog.\n- The example: `history` in `examples/tasks` takes a limit and a position, with its test and README. Look at `undo` and `show` as well, which read the whole history.\n\n## Tests\nThe ADR's list, for both: a history both ways, revisions merged between pages, a trim between pages, another item's position; a log with a sync between pages and a position outside the history, through a `GitRepository` and an `InMemoryRepository`; the command.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a29f5c-af66-74d1-8bf2-19de41661050"
       ],
@@ -5403,7 +5418,7 @@
         "crates/sidedb-cli/src/main.rs"
       ],
       "created_at": "2026-12-22T22:55:58Z",
-      "updated_at": "2026-12-22T23:52:54Z",
+      "updated_at": "2026-12-23T00:18:01Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5421,7 +5436,13 @@
           "text": "Update the example too (asked in CR-57): the history command in examples/tasks reads the revisions a page at a time, with its test and README. Look at undo and show as well, which read the whole history.",
           "by": "claude:b9df1f9d"
         }
-      ]
+      ],
+      "started_at": "2026-12-23T00:18:01Z",
+      "started_by": "claude:b9df1f9d",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     }
   ]
 }

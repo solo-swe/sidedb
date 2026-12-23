@@ -98,6 +98,26 @@ fn find_reads_the_matches_best_first_a_page_at_a_time() {
     fails(&db, &["find", "rent", "--after", next]);
 }
 
+#[test]
+fn a_history_is_read_oldest_first_a_page_at_a_time() {
+    let (_repo, db) = store();
+    let short = model::short_id(add(&db, "First"));
+    lines(&db, &["update", &short, "--title", "Second"]);
+    lines(&db, &["complete", &short]);
+    let whole = lines(&db, &["history", &short]);
+    assert_eq!(whole.len(), 3, "{whole:?}");
+    let first = lines(&db, &["history", &short, "--limit", "2"]);
+    assert_eq!(first[..2], whole[..2]);
+    let next = first[2]
+        .strip_prefix(&format!("more: history {short} --after "))
+        .unwrap();
+    let last = lines(&db, &["history", &short, "--after", next]);
+    assert_eq!(last, whole[2..]);
+    // Another task's position
+    let other = model::short_id(add(&db, "Other"));
+    fails(&db, &["history", &other, "--after", next]);
+}
+
 fn lines(db: &LoroSqliteDatabase, args: &[&str]) -> Vec<String> {
     let mut argv = vec!["tasks"];
     argv.extend(args);
@@ -398,7 +418,7 @@ fn an_update_writes_what_it_names_and_leaves_the_rest() {
     // Loro folds a peer's consecutive changes of one message: the two updates may be one revision
     let messages: Vec<Option<String>> = store
         .items()
-        .history(id)
+        .history(id, &HistoryQuery::new())
         .unwrap()
         .revisions
         .into_iter()

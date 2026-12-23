@@ -17,8 +17,8 @@ use std::path::PathBuf;
 pub use change::{ChangeArgs, Operation};
 
 use crate::{
-    AuthorMode, Change, Direction, Error, EventQuery, ItemId, Kind, Query, Result, Revision,
-    SchemaChange, SearchQuery, Settings, SyncMode, VersionId, Width,
+    AuthorMode, Change, Direction, Error, EventQuery, HistoryQuery, ItemId, Kind, LogQuery, Query,
+    Result, Revision, SchemaChange, SearchQuery, Settings, SyncMode, VersionId, Width,
 };
 use crate::{ChangesQuery, Database, Repository, RepositoryOptions, SyncOptions};
 
@@ -87,7 +87,8 @@ pub enum Command {
     Sync(SyncArgs),
     /// How syncing goes: a database with --db, else each one the clone keeps; syncs nothing
     Status(DbArgs),
-    /// A database's syncs, newest first, as far as the last sync brought them in
+    /// A database's syncs, newest first, as far as the last sync brought them in; when --limit leaves some out, a last
+    /// line, next, has the position --after takes
     Log(LogArgs),
     /// What changed in a database: every item, or what changed after a cursor; with --follow, as it comes
     Changes(ChangesArgs),
@@ -145,7 +146,8 @@ pub enum ItemCommand {
     Restore(ItemIdsArgs),
     /// Write changes from a file of JSON lines, all in one transaction; prints each change's item
     Import(ItemImportArgs),
-    /// Show an item's history, oldest first: a line per revision
+    /// Show an item's history, oldest first unless --newest-first: a line per revision; when --limit leaves some out, a
+    /// last line, next, has the position --after takes
     History(ItemHistoryArgs),
     /// Set items back to what they were at a sync or tag, or one item to one of its revisions
     Revert(ItemRevertArgs),
@@ -664,15 +666,36 @@ pub struct ItemHistoryArgs {
     pub read: ReadArgs,
     /// The item, by ID
     pub id: String,
+    /// The newest first
+    #[arg(long)]
+    pub newest_first: bool,
+    /// At most this many revisions
+    #[arg(long, value_name = "N")]
+    pub limit: Option<u32>,
+    /// Only the revisions after this position, which a history with a --limit prints as next; of the same item, in the
+    /// same order
+    #[arg(long, value_name = "POSITION")]
+    pub after: Option<String>,
 }
 
-impl TryFrom<&ItemHistoryArgs> for ItemId {
+/// The item, and what to read of its history.
+impl TryFrom<&ItemHistoryArgs> for (ItemId, HistoryQuery) {
     type Error = Error;
 
     /// # Errors
-    /// [`Error::InvalidArgument`] for an ID that isn't one.
+    /// [`Error::InvalidArgument`] for an ID or a position that isn't one.
     fn try_from(args: &ItemHistoryArgs) -> Result<Self> {
-        parse::item_id(&args.id)
+        let mut query = HistoryQuery::new();
+        if args.newest_first {
+            query = query.newest_first();
+        }
+        if let Some(limit) = args.limit {
+            query = query.limit(limit);
+        }
+        if let Some(position) = &args.after {
+            query = query.after(parse::position(position)?);
+        }
+        Ok((parse::item_id(&args.id)?, query))
     }
 }
 
@@ -919,9 +942,29 @@ impl From<&SyncArgs> for SyncOptions {
 pub struct LogArgs {
     #[command(flatten)]
     pub db: DbArgs,
-    /// The most syncs to list
-    #[arg(long, value_name = "N", default_value_t = 100)]
-    pub limit: usize,
+    /// At most this many syncs
+    #[arg(long, value_name = "N")]
+    pub limit: Option<u32>,
+    /// Only the syncs after this position, which a log with a --limit prints as next
+    #[arg(long, value_name = "POSITION")]
+    pub after: Option<String>,
+}
+
+impl TryFrom<&LogArgs> for LogQuery {
+    type Error = Error;
+
+    /// # Errors
+    /// [`Error::InvalidArgument`] for a position that isn't one.
+    fn try_from(args: &LogArgs) -> Result<Self> {
+        let mut query = LogQuery::new();
+        if let Some(limit) = args.limit {
+            query = query.limit(limit);
+        }
+        if let Some(position) = &args.after {
+            query = query.after(parse::position(position)?);
+        }
+        Ok(query)
+    }
 }
 
 /// `changes`.

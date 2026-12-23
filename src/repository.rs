@@ -20,9 +20,9 @@ pub use memory::InMemoryRepository;
 
 use crate::{
     Author, AuthorMode, Change, DatabaseRevision, DatabaseSummary, Direction, Edge, Event,
-    EventQuery, History, Item, ItemId, Kind, Page, Query, ReplicaId, Result, RevertReport,
-    Revision, SchemaChange, SchemaDescription, SchemaVersion, SearchQuery, Settings, SyncMode,
-    SyncPolicy, SyncReport, SyncSchedule, SyncStatus, VersionId, Width,
+    EventQuery, History, HistoryQuery, Item, ItemId, Kind, LogQuery, Page, Query, ReplicaId,
+    Result, RevertReport, Revision, SchemaChange, SchemaDescription, SchemaVersion, SearchQuery,
+    Settings, SyncMode, SyncPolicy, SyncReport, SyncSchedule, SyncStatus, VersionId, Width,
 };
 
 /// A place databases are kept, each by its name, and synced from.
@@ -150,11 +150,15 @@ pub trait Database: Sized {
     /// [`Error::UnknownSchemaVersion`](crate::Error::UnknownSchemaVersion) for a version the database doesn't keep.
     fn at_schema(&self, version: &VersionId) -> Result<Self>;
 
-    /// The database's syncs, newest first, at most `limit` of them: as far as the last sync brought them in.
+    /// The database's syncs, newest first, as far as the last sync brought them in: a page of them with
+    /// [`LogQuery::limit`], all of them without. A sync between two pages comes before both, so none is repeated or
+    /// missed.
     ///
     /// # Errors
-    /// [`Error::Transport`](crate::Error::Transport) when the history can't be read.
-    fn log(&self, limit: Option<usize>) -> Result<impl Iterator<Item = Result<DatabaseRevision>>>;
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0, or a position from another kind of
+    /// list; [`Error::Transport`](crate::Error::Transport) when the history can't be read, or doesn't hold the
+    /// position's sync ([`TransportError::Revision`](crate::TransportError::Revision)).
+    fn log(&self, query: &LogQuery) -> Result<Page<DatabaseRevision>>;
 
     /// One feed of what an application must not miss while the database syncs on its own schedule (ADR-006): item
     /// changes, clashes no rule settled, documents a sync refused, and sync failures, each at a cursor
@@ -287,11 +291,18 @@ pub trait Items {
     /// [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
     fn links(&self, id: ItemId, rel: Option<&str>, direction: Direction) -> Result<Vec<Edge>>;
 
-    /// The item's history: its revisions, oldest first, as far back as its document keeps them.
+    /// The item's history: its revisions, as far back as its document keeps them, oldest first unless
+    /// [`HistoryQuery::newest_first`]; a page of them with [`HistoryQuery::limit`], all of them without.
+    ///
+    /// Each page is the history as it is when it's read: a revision a sync brings can sort before the position, and is
+    /// then missed. The item's whole document is loaded for each page, so a limit keeps the result short, and saves
+    /// little time.
     ///
     /// # Errors
-    /// [`Error::ItemNotFound`](crate::Error::ItemNotFound) for an item the database doesn't have.
-    fn history(&self, id: ItemId) -> Result<History>;
+    /// [`Error::ItemNotFound`](crate::Error::ItemNotFound) for an item the database doesn't have;
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0, or a position from another item's
+    /// history, the other order or another kind of list.
+    fn history(&self, id: ItemId, query: &HistoryQuery) -> Result<History>;
 
     /// Creates an item of `kind` with `change`'s operations, as its first revision; its ID.
     ///

@@ -45,17 +45,18 @@ fails, saying so: it never guesses. `--author 'Name <email>'` writes as someone 
 | `item create <kind>`, `item update <ID>` | writes, with `--set`, `--unset`, `--set-text`, `--insert-text`, `--delete-text`, `--push`, `--increment`, `--link`, `--unlink`, `--message`, applied in order |
 | `item delete <ID>...`, `item restore <ID>...` | deletes items, or brings them back |
 | `item import <file or ->` | changes as JSON lines, all in one transaction |
-| `item history <ID>`, `item revert <ID> --to <revision>`, `item trim <ID>` | an item's revisions; sets it back to one; drops its history |
+| `item history <ID>`, `item revert <ID> --to <revision>`, `item trim <ID>` | an item's revisions, oldest first (or `--newest-first`); sets it back to one; drops its history |
 | `schema list`, `schema show [--version V]`, `schema update <file>` | the schema's versions; one in full; a new one |
 | `event list`, `event count --width D [--by-group]` | the events the schema derives, oldest first (`--newest-first` for `event list`) |
 | `sync [--if-due] [--message M]`, `status` | syncs now, or only when a sync is due; how syncing goes |
-| `log [--limit N]` | the database's syncs, newest first |
+| `log` | the database's syncs, newest first |
 | `changes [--since CURSOR]` | the items, then each change, until stopped |
 
 Reads take `--at <sync or tag>` to read the past, and `--schema-version <V>` to read at an older schema. A value
 starting with `-` is written `--at=<value>`. `sidedb <command> --help` lists every flag.
 
-`item list`, `item ids`, `item search` (1,000 without it) and `event list` take `--limit N`. When that leaves some out, a last line says where the rest
+`item list`, `item ids`, `item search`, `item history`, `event list` and `log` take `--limit N`; without it they list
+everything, and a search its first 1,000 matches. When the limit leaves some out, a last line says where the rest
 starts: `next`, a tab and a position, or `{"next": "…"}` with `--json`. `--after <position>` goes on from there.
 
 ## Sync

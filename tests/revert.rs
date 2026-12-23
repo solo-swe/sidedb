@@ -5,7 +5,7 @@
 mod common;
 
 use common::{DATA_REF, Scratch, create, field, git, item, open, sync, update};
-use sidedb::{Change, Revision, Value};
+use sidedb::{Change, HistoryQuery, Revision, Value};
 use sidedb::{Database, Items};
 
 #[test]
@@ -68,7 +68,8 @@ fn a_revert_to_a_tag_merges_with_concurrent_edits_and_can_be_undone() {
     assert_eq!(item(&a, task), item(&b, task));
 
     // Undone: B goes back to the commit before A's revert reached the item
-    let commits = b.items().history(task).unwrap().revisions;
+    let history = b.items().history(task, &HistoryQuery::new()).unwrap();
+    let commits = history.revisions.entries;
     let revert = commits
         .iter()
         .position(|c| {

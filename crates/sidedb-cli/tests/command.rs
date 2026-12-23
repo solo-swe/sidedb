@@ -403,8 +403,19 @@ fn the_log_lists_each_sync_newest_first_and_at_reads_one_or_a_tag_as_it_was() {
         ]
     );
     assert!(lines[0][1].ends_with(" UTC"), "{:?}", lines[0]);
-    let limited = ok(&reader, &["log", "--db", NAME, "--limit", "1"]);
-    assert_eq!(limited.lines().count(), 1);
+    // A page at a time: where the rest starts comes last
+    let limited = ok(&reader, &["log", "--db", NAME, "--limit", "2"]);
+    let limited: Vec<&str> = limited.lines().collect();
+    assert_eq!(limited.len(), 3, "{limited:?}");
+    let next = limited[2].strip_prefix("next\t").unwrap();
+    let json = json_lines(&ok(
+        &reader,
+        &["log", "--db", NAME, "--limit", "2", "--json"],
+    ));
+    assert_eq!(json[2], serde_json::json!({ "next": next }));
+    let rest = ok(&reader, &["log", "--db", NAME, "--after", next]);
+    assert!(rest.starts_with(first), "{rest}");
+    assert_eq!(rest.lines().count(), 1, "{rest}");
 
     // At a commit, by its full ID and abbreviated: the items as they were then
     for (rev, want) in [(first, vec!["A1"]), (&second[..10], at_second.clone())] {
@@ -1064,6 +1075,41 @@ fn a_limited_item_search_prints_where_the_rest_starts() {
     assert_eq!(last.lines().count(), 1, "{last}");
     let refused = fails(&solo, &["item", "search", "in", "--after", next]);
     assert!(refused.contains("another search's matches"), "{refused}");
+}
+
+#[test]
+fn a_limited_item_history_prints_where_the_rest_starts() {
+    let scratch = Scratch::new("history-pages");
+    let solo = items_repository(&scratch);
+    let id = create(&solo, &["--set", "title=1"]);
+    for title in ["2", "3"] {
+        let (set, message) = (format!("title={title}"), format!("to {title}"));
+        ok(
+            &solo,
+            &["item", "update", &id, "--set", &set, "--message", &message],
+        );
+    }
+    let history = |flags: &[&str]| ok(&solo, &[&["item", "history", &id], flags].concat());
+    let whole = history(&[]);
+    let whole: Vec<&str> = whole.lines().collect();
+    assert_eq!(whole.len(), 3, "{whole:?}");
+
+    let page = ["--newest-first", "--limit", "2"];
+    let first = history(&page);
+    let lines: Vec<&str> = first.lines().collect();
+    assert_eq!(lines[..2], [whole[2], whole[1]]);
+    let next = lines[2].strip_prefix("next\t").unwrap();
+    // As JSON, one object for the revisions, and the same last line
+    let json = json_lines(&history(&[&page[..], &["--json"]].concat()));
+    assert_eq!(json.len(), 2);
+    assert_eq!(json[0]["revisions"].as_array().unwrap().len(), 2);
+    assert_eq!(json[0]["trimmed"], false);
+    assert_eq!(json[1], serde_json::json!({ "next": next }));
+
+    let last = history(&["--newest-first", "--after", next]);
+    assert_eq!(last, format!("{}\n", whole[0]));
+    let refused = fails(&solo, &["item", "history", &id, "--after", next]);
+    assert!(refused.contains("newest first"), "{refused}");
 }
 
 #[test]

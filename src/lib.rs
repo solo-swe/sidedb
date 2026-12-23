@@ -194,7 +194,7 @@ pub use error::{Error, Result};
 pub use history::{History, ItemRevision, ItemRevisionId, MalformedItemRevisionId, Revision};
 pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
 pub use page::{MalformedPosition, Page, Position};
-pub use query::{Direction, Edge, Order, Query, SearchQuery};
+pub use query::{Direction, Edge, HistoryQuery, LogQuery, Order, Query, SearchQuery};
 pub use repository::{
     ChangesQuery, Database, DatabaseInfo, DatabaseStatus, EventCount, Events, GitRepository,
     InMemoryRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,

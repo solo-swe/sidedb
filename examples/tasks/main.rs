@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Args, Parser, Subcommand};
 use model::{Date, Due, Edit, NewTask, Project, Task, TaskFilter, TaskUpdate};
 use sidedb::{Database, Items as _, LoroSqliteDatabase, SyncOptions};
-use sidedb::{ItemId, ItemRevisionId, Position, RevertReport, Revision, SyncReport};
+use sidedb::{HistoryQuery, ItemId, ItemRevisionId, Position, RevertReport, Revision, SyncReport};
 
 #[derive(Debug, Parser)]
 #[command(name = "tasks", about = "A task manager on sidedb")]
@@ -62,8 +62,12 @@ enum Command {
     },
     /// List the labels on open tasks
     Labels,
-    /// A task's history: every revision, from every replica, each with its ID for undo --to
-    History { id: String },
+    /// A task's history, a page at a time: the revisions of every replica, each with its ID for undo --to
+    History {
+        id: String,
+        #[command(flatten)]
+        page: PageArgs,
+    },
     /// Put a task back as it was before its last revision, or at the revision --to names
     Undo {
         id: String,
@@ -120,7 +124,7 @@ struct ListArgs {
 
 #[derive(Debug, Args)]
 struct PageArgs {
-    /// How many tasks a page has
+    /// How many entries a page has
     #[arg(long, default_value_t = 10)]
     limit: u32,
     /// Where the page starts: what the page before printed last
@@ -262,7 +266,7 @@ fn run(db: &LoroSqliteDatabase, command: Command) -> anyhow::Result<Vec<String>>
                     .collect()
             }
         }
-        Command::History { id } => history_lines(db, &id)?,
+        Command::History { id, page } => history_lines(db, &id, page)?,
         Command::Undo { id, to } => {
             let id = model::resolve(db, &id)?;
             let to = match to {
@@ -317,7 +321,9 @@ fn show(
     let task = model::get(db, id)?;
     let subtasks = model::subtasks(db, id)?;
     let open = model::open_subtasks(db, id)?;
-    let revisions = db.items().history(id)?.revisions.len();
+    // The whole history: it's counted
+    let history = db.items().history(id, &HistoryQuery::new())?;
+    let revisions = history.revisions.entries.len();
     Ok(details(&task, names, &subtasks, open, revisions))
 }
 
@@ -335,18 +341,27 @@ fn project_lines(db: &LoroSqliteDatabase) -> anyhow::Result<Vec<String>> {
 }
 
 /// The task's history; `no task <id>` for an ID the database doesn't hold.
-fn history(db: &LoroSqliteDatabase, id: ItemId) -> anyhow::Result<sidedb::History> {
-    match db.items().history(id) {
+fn history(
+    db: &LoroSqliteDatabase,
+    id: ItemId,
+    query: &HistoryQuery,
+) -> anyhow::Result<sidedb::History> {
+    match db.items().history(id, query) {
         Err(sidedb::Error::ItemNotFound(_)) => anyhow::bail!("no task {id}"),
         history => Ok(history?),
     }
 }
 
-fn history_lines(db: &LoroSqliteDatabase, id: &str) -> anyhow::Result<Vec<String>> {
+fn history_lines(db: &LoroSqliteDatabase, id: &str, page: PageArgs) -> anyhow::Result<Vec<String>> {
     let id = model::resolve(db, id)?;
-    let history = history(db, id)?;
+    let mut query = HistoryQuery::new().limit(page.limit);
+    if let Some(position) = page.after {
+        query = query.after(position);
+    }
+    let history = history(db, id, &query)?;
     let mut lines: Vec<String> = history
         .revisions
+        .entries
         .iter()
         .map(|r| {
             revision_line(
@@ -361,15 +376,17 @@ fn history_lines(db: &LoroSqliteDatabase, id: &str) -> anyhow::Result<Vec<String
     if history.trimmed {
         lines.insert(0, "(earlier history trimmed)".to_owned());
     }
+    let command = format!("history {}", model::short_id(id));
+    lines.extend(more(&command, history.revisions.next));
     Ok(lines)
 }
 
 /// The task's revision before its last, in history order: what `undo` goes back to.
 fn before_last(db: &LoroSqliteDatabase, id: ItemId) -> anyhow::Result<ItemRevisionId> {
-    let revisions = history(db, id)?.revisions;
-    match revisions.len() {
-        0 | 1 => anyhow::bail!("nothing to undo: {} has one revision", model::short_id(id)),
-        n => Ok(revisions[n - 2].id),
+    let last_two = history(db, id, &HistoryQuery::new().newest_first().limit(2))?;
+    match last_two.revisions.entries.get(1) {
+        Some(revision) => Ok(revision.id),
+        None => anyhow::bail!("nothing to undo: {} has one revision", model::short_id(id)),
     }
 }
 

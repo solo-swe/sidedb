@@ -233,6 +233,82 @@ impl SearchQuery {
     }
 }
 
+/// How an item's history is read: all of it, oldest revision first, unless it says otherwise.
+///
+/// ```
+/// use sidedb::HistoryQuery;
+/// let latest_twenty = HistoryQuery::new().newest_first().limit(20);
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct HistoryQuery {
+    pub(crate) newest_first: bool,
+    pub(crate) limit: Option<u32>,
+    pub(crate) after: Option<Position>,
+}
+
+impl HistoryQuery {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn newest_first(mut self) -> Self {
+        self.newest_first = true;
+        self
+    }
+
+    /// At most `limit` revisions; the [`Page`](crate::Page) they come in says where the rest starts. A history
+    /// refuses 0.
+    #[must_use]
+    pub fn limit(mut self, limit: u32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Only the revisions after `position`, which a page of this item's history gave
+    /// ([`Page::next`](crate::Page::next)). Another item's is refused, and one made in the other order
+    /// ([`Error::InvalidArgument`](crate::Error::InvalidArgument)).
+    #[must_use]
+    pub fn after(mut self, position: Position) -> Self {
+        self.after = Some(position);
+        self
+    }
+}
+
+/// How a database's log is read: all of it, unless it says otherwise. A log is always newest first.
+///
+/// ```
+/// use sidedb::LogQuery;
+/// let latest_twenty = LogQuery::new().limit(20);
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct LogQuery {
+    pub(crate) limit: Option<u32>,
+    pub(crate) after: Option<Position>,
+}
+
+impl LogQuery {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// At most `limit` syncs; the [`Page`](crate::Page) they come in says where the rest starts. A log refuses 0.
+    #[must_use]
+    pub fn limit(mut self, limit: u32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Only the syncs before the one at `position`, which a page of the log gave ([`Page::next`](crate::Page::next)).
+    #[must_use]
+    pub fn after(mut self, position: Position) -> Self {
+        self.after = Some(position);
+        self
+    }
+}
+
 /// Which end of its links an item is at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {

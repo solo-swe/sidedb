@@ -60,15 +60,34 @@ impl MemoryRemote {
             .map(|(name, _)| name.as_str())
     }
 
-    /// The database `name`'s pushes, newest first, at most `limit` of them.
-    pub(crate) fn log(&self, name: &str, limit: usize) -> Vec<DatabaseRevision> {
-        self.commits
-            .get(name)
-            .into_iter()
-            .flat_map(|commits| commits.iter().rev())
+    /// The database `name`'s pushes, newest first, at most `limit` of them; only those before the push `after`, when
+    /// it's given.
+    ///
+    /// # Errors
+    /// [`TransportError::Revision`] for an `after` that isn't the ID of one.
+    pub(crate) fn log(
+        &self,
+        name: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<Vec<DatabaseRevision>, TransportError> {
+        let mut pushes = self.commits.get(name).map_or(&[][..], Vec::as_slice);
+        if let Some(rev) = after {
+            let at = pushes
+                .iter()
+                .position(|pushed| pushed.commit.id == rev)
+                .ok_or_else(|| TransportError::Revision {
+                    rev: rev.to_owned(),
+                    reason: RevisionRefusal::Unknown,
+                })?;
+            pushes = &pushes[..at];
+        }
+        Ok(pushes
+            .iter()
+            .rev()
             .take(limit)
             .map(|pushed| pushed.commit.clone())
-            .collect()
+            .collect())
     }
 
     /// The push `rev` names among the database `name`'s, by its ID or the start of it, and every document as it left

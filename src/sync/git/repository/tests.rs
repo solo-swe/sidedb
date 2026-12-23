@@ -293,7 +293,7 @@ fn a_log_lists_each_commit_newest_first_with_the_items_it_changed() {
         &[path(a)],
     ));
     expect_log(&git, C1, 100, Answer::Prints(out));
-    let commits = repository(&git).log(&database, 100).unwrap();
+    let commits = repository(&git).log(&database, 100, None).unwrap();
     git.assert_done();
     let summary: Vec<(&str, i64, &str, Vec<ItemId>)> = commits
         .iter()
@@ -339,7 +339,7 @@ fn a_commit_by_sidedbs_own_identity_or_by_no_one_has_no_author() {
         out.extend(commit(C1, name, email));
     }
     expect_log(&git, C1, 100, Answer::Prints(out));
-    let commits = repository(&git).log(&database, 100).unwrap();
+    let commits = repository(&git).log(&database, 100, None).unwrap();
     git.assert_done();
     let authors: Vec<_> = commits.into_iter().map(|c| c.author).collect();
     let want: Vec<_> = cases.into_iter().map(|(_, _, author)| author).collect();
@@ -366,7 +366,7 @@ fn the_databases_own_record_is_never_logged_as_an_item() {
         &[path(ItemId::DATABASE)],
     ));
     expect_log(&git, C1, 100, Answer::Prints(out));
-    let commits = repository(&git).log(&database, 100).unwrap();
+    let commits = repository(&git).log(&database, 100, None).unwrap();
     let items: Vec<Vec<ItemId>> = commits.iter().map(|c| c.items.clone()).collect();
     assert_eq!(items, [vec![a], vec![]]);
     git.assert_done();
@@ -374,13 +374,57 @@ fn the_databases_own_record_is_never_logged_as_an_item() {
 
 #[test]
 fn a_log_of_no_commits_is_empty_and_the_limit_goes_to_git() {
-    for limit in [0, 1, 100] {
+    // Without one, as many as git counts
+    for (limit, asked) in [(0, 0), (1, 1), (100, 100), (usize::MAX, 2_147_483_647)] {
         let git = ScriptedGit::default();
         let database = one_database(&git);
-        expect_log(&git, C1, limit, prints(""));
-        assert_eq!(repository(&git).log(&database, limit).unwrap(), []);
+        expect_log(&git, C1, asked, prints(""));
+        assert_eq!(repository(&git).log(&database, limit, None).unwrap(), []);
         git.assert_done();
     }
+}
+
+#[test]
+fn a_log_after_a_commit_starts_with_the_one_before_it() {
+    let item = path(ItemId::generate());
+    let entry = |id| logged(id, 1_800_000_000, "sync", std::slice::from_ref(&item));
+    let cases = [
+        // git's log from C2 starts with it, and one more than the limit is asked for to make up for it
+        ([entry(C2), entry(C3)].concat(), vec![C3]),
+        // Unless it changed no item: git leaves it out, and the one more is one too many
+        ([entry(C3), entry(C1)].concat(), vec![C3]),
+        (entry(C2), vec![]),
+        (vec![], vec![]),
+    ];
+    for (out, want) in cases {
+        let git = ScriptedGit::default();
+        let database = one_database(&git);
+        expect_commit_of(&git, C2, prints(&format!("{C2}\n")));
+        expect_is_ancestor(&git, C2, C1, prints(""));
+        expect_log(&git, C2, 2, Answer::Prints(out));
+        let commits = repository(&git).log(&database, 1, Some(C2)).unwrap();
+        let ids: Vec<&str> = commits.iter().map(|commit| commit.id.as_str()).collect();
+        assert_eq!(ids, want);
+        git.assert_done();
+    }
+}
+
+#[test]
+fn a_log_after_a_commit_outside_the_history_or_unknown_is_refused() {
+    let git = ScriptedGit::default();
+    let database = one_database(&git);
+    expect_commit_of(&git, C2, prints(&format!("{C2}\n")));
+    expect_is_ancestor(&git, C2, C1, Answer::Fails(""));
+    let outside = repository(&git).log(&database, 1, Some(C2)).unwrap_err();
+    assert_eq!(
+        outside.to_string(),
+        format!("{C2}: the revision isn't in refs/app/data's history")
+    );
+    expect_commit_of(&git, C3, Answer::Fails(""));
+    let unknown = repository(&git).log(&database, 1, Some(C3)).unwrap_err();
+    assert_eq!(unknown.to_string(), format!("{C3}: no such sync or tag"));
+    // Neither is read
+    git.assert_done();
 }
 
 #[test]
@@ -393,7 +437,7 @@ fn a_message_is_read_up_to_its_nul_whatever_it_holds() {
     let mut out = logged(C1, 0, &message, &[path(id)]);
     out.extend(b"c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2\0-5\0\xff\0e\0m\n\0");
     expect_log(&git, C1, 10, Answer::Prints(out));
-    let commits = repository(&git).log(&database, 10).unwrap();
+    let commits = repository(&git).log(&database, 10, None).unwrap();
     assert_eq!(commits[0].message, message.trim_end_matches('\n'));
     assert_eq!(commits[0].items, [id]);
     assert_eq!(
@@ -428,7 +472,7 @@ fn a_log_that_doesnt_read_fails_with_what_it_lacks() {
         let git = ScriptedGit::default();
         let database = one_database(&git);
         expect_log(&git, C1, 1, Answer::Prints(out.to_vec()));
-        let error = repository(&git).log(&database, 1).unwrap_err();
+        let error = repository(&git).log(&database, 1, None).unwrap_err();
         assert_eq!(
             error.to_string(),
             format!("git log: unreadable output: {why}")
@@ -438,7 +482,10 @@ fn a_log_that_doesnt_read_fails_with_what_it_lacks() {
     let database = one_database(&git);
     expect_log(&git, C1, 1, Answer::Fails("fatal: bad object"));
     assert_eq!(
-        repository(&git).log(&database, 1).unwrap_err().to_string(),
+        repository(&git)
+            .log(&database, 1, None)
+            .unwrap_err()
+            .to_string(),
         "git log: fatal: bad object"
     );
 }

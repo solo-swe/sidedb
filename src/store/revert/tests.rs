@@ -9,8 +9,8 @@ use crate::schema::Schema;
 use crate::store::Store;
 use crate::sync::PastState;
 use crate::{
-    Change, Error, FieldType, Item, ItemId, ItemRevisionId, Kind, KindSchema, Lens, Refusal,
-    RefusedItem, RevertReport, Scalar, Value,
+    Change, Error, FieldType, HistoryQuery, Item, ItemId, ItemRevisionId, Kind, KindSchema, Lens,
+    Refusal, RefusedItem, RevertReport, Scalar, Value,
 };
 
 /// A task kind with a field of each type and a link relation
@@ -45,10 +45,11 @@ fn get(store: &Store, id: ItemId) -> Item {
 
 fn last_revision(store: &Store, id: ItemId) -> ItemRevisionId {
     store
-        .history(id)
+        .history(id, &HistoryQuery::new())
         .unwrap()
         .unwrap()
         .revisions
+        .entries
         .last()
         .unwrap()
         .id
@@ -56,10 +57,11 @@ fn last_revision(store: &Store, id: ItemId) -> ItemRevisionId {
 
 fn commit_ids(store: &Store, id: ItemId) -> Vec<ItemRevisionId> {
     store
-        .history(id)
+        .history(id, &HistoryQuery::new())
         .unwrap()
         .unwrap()
         .revisions
+        .entries
         .iter()
         .map(|c| c.id)
         .collect()
@@ -127,10 +129,11 @@ fn report() -> RevertReport {
 
 fn last_message(store: &Store, id: ItemId) -> Option<String> {
     store
-        .history(id)
+        .history(id, &HistoryQuery::new())
         .unwrap()
         .unwrap()
         .revisions
+        .entries
         .last()
         .unwrap()
         .message

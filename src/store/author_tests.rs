@@ -96,9 +96,10 @@ fn a_store_with_an_author_records_it_and_the_time_with_every_write() {
     assert_eq!(updated.created_by(), Some(&ada()));
     assert_eq!(updated.last_updated_at(), Some(T + 1_500));
 
-    let history = store.history(id).unwrap().unwrap();
+    let history = store.history(id, &HistoryQuery::new()).unwrap().unwrap();
     let commits: Vec<_> = history
         .revisions
+        .entries
         .iter()
         .map(|c| (c.author.clone(), c.time, c.message.clone()))
         .collect();
@@ -119,7 +120,12 @@ fn without_an_author_a_write_records_its_time_alone() {
     assert_eq!(read.created_by(), None);
     assert_eq!(read.last_updated_by(), None);
     assert_eq!(read.created_at(), Some(T));
-    let commit = &store.history(id).unwrap().unwrap().revisions[0];
+    let commit = &store
+        .history(id, &HistoryQuery::new())
+        .unwrap()
+        .unwrap()
+        .revisions
+        .entries[0];
     assert_eq!((commit.author.clone(), commit.time), (None, Some(T)));
 }
 
@@ -148,10 +154,11 @@ fn two_authors_writing_at_once_read_the_same_latest_change_on_both_replicas() {
     );
     // Each commit keeps its own author
     let authors: Vec<_> = a
-        .history(id)
+        .history(id, &HistoryQuery::new())
         .unwrap()
         .unwrap()
         .revisions
+        .entries
         .iter()
         .map(|c| c.author.clone().unwrap().name)
         .collect();
@@ -178,7 +185,12 @@ fn an_item_written_before_sidedb_recorded_who_reads_none_until_its_next_write() 
         ),
         (None, None, None, None)
     );
-    let commit = &store.history(id).unwrap().unwrap().revisions[0];
+    let commit = &store
+        .history(id, &HistoryQuery::new())
+        .unwrap()
+        .unwrap()
+        .revisions
+        .entries[0];
     assert_eq!(
         (
             commit.author.clone(),
@@ -265,11 +277,12 @@ fn a_trimmed_document_keeps_who_created_it() {
     assert_eq!(read.created_by(), Some(&ada()));
     assert_eq!(read.created_at(), Some(T));
     assert_eq!(read.last_updated_at(), Some(T + 4_000));
-    let history = other.history(id).unwrap().unwrap();
+    let history = other.history(id, &HistoryQuery::new()).unwrap().unwrap();
     assert!(history.trimmed);
     // What came before the trim isn't there to compare with; what came after is
     let changed: Vec<_> = history
         .revisions
+        .entries
         .iter()
         .map(|c| c.changed.clone())
         .collect();
@@ -298,10 +311,11 @@ fn each_commit_names_what_it_changed() {
     clock.advance(Duration::from_millis(1));
     store.put(Change::update(id).delete()).unwrap();
     let changed: Vec<_> = store
-        .history(id)
+        .history(id, &HistoryQuery::new())
         .unwrap()
         .unwrap()
         .revisions
+        .entries
         .into_iter()
         .map(|c| c.changed.unwrap())
         .collect();
@@ -322,7 +336,14 @@ fn each_commit_names_what_it_changed() {
         .merge(id, &doc.export(ExportMode::snapshot()).unwrap())
         .unwrap()
         .unwrap();
-    let last = store.history(id).unwrap().unwrap().revisions.pop().unwrap();
+    let last = store
+        .history(id, &HistoryQuery::new())
+        .unwrap()
+        .unwrap()
+        .revisions
+        .entries
+        .pop()
+        .unwrap();
     assert_eq!(last.changed, Some(vec!["extra".to_owned()]));
 }
 
@@ -340,7 +361,7 @@ fn only_the_items_own_containers_name_what_a_commit_changed() {
         .insert("title", "t")
         .unwrap();
     doc.commit();
-    let commit = crate::History::of(&doc).revisions[0].id;
+    let commit = crate::history::revisions_of(&doc)[0].id;
     assert_eq!(
         crate::history::changed_in(&doc, commit, str::to_owned),
         Some(vec!["title".to_owned()])
@@ -385,8 +406,7 @@ fn changed_by_diff(doc: &LoroDoc, commit: crate::ItemRevisionId) -> Option<Vec<S
 
 /// Each commit's changes, as the history reads them, are those of the states around it
 fn assert_changes_as_by_diff(doc: &LoroDoc) -> Vec<Option<Vec<String>>> {
-    crate::History::of(doc)
-        .revisions
+    crate::history::revisions_of(doc)
         .iter()
         .map(|commit| {
             let changed = crate::history::changed_in(doc, commit.id, str::to_owned);
@@ -472,7 +492,7 @@ fn a_field_a_commit_wrote_and_set_back_is_among_its_changes() {
     fields.insert("title", "a").unwrap();
     doc.set_next_commit_message("there and back");
     doc.commit();
-    let last = crate::History::of(&doc).revisions[1].id;
+    let last = crate::history::revisions_of(&doc)[1].id;
     assert_eq!(
         crate::history::changed_in(&doc, last, str::to_owned),
         Some(vec!["title".to_owned()])
@@ -508,7 +528,14 @@ fn a_field_converted_since_is_named_by_its_name_at_the_stores_version() {
     old.put(Change::update(id).set("title", "b")).unwrap();
     new.merge(id, &old.snapshot(id)).unwrap().unwrap();
     // The old version wrote its own key: the new version names it as its field
-    let last = new.history(id).unwrap().unwrap().revisions.pop().unwrap();
+    let last = new
+        .history(id, &HistoryQuery::new())
+        .unwrap()
+        .unwrap()
+        .revisions
+        .entries
+        .pop()
+        .unwrap();
     assert_eq!(last.changed, Some(vec!["title".to_owned()]));
     // A kind the store doesn't know: keys as they are
     assert_eq!(
@@ -661,12 +688,14 @@ fn the_databases_record_is_written_by_its_author_too() {
             None,
         )))
         .unwrap();
-    let record = store.history(ItemId::DATABASE).unwrap();
+    let record = store
+        .history(ItemId::DATABASE, &HistoryQuery::new())
+        .unwrap();
     // The record is set aside from the items: read from its own table
     assert_eq!(record, None);
     let doc = db::load_set_aside(&store.conn, ItemId::DATABASE)
         .unwrap()
         .unwrap();
-    let history = crate::History::of(&doc);
-    assert!(history.revisions.iter().all(|c| c.author == Some(ada())));
+    let history = crate::history::revisions_of(&doc);
+    assert!(history.iter().all(|c| c.author == Some(ada())));
 }

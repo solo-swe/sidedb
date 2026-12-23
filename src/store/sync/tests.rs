@@ -11,8 +11,8 @@ use crate::store::Store;
 use crate::store::memory_transport_tests::MemoryTransport;
 use crate::sync::{SyncLimits, Version};
 use crate::{
-    Change, Error, FieldType, ItemId, KindSchema, Refusal, RefusedItem, ReplicaId, Scalar,
-    TransportError, Value,
+    Change, Error, FieldType, HistoryQuery, ItemId, KindSchema, Refusal, RefusedItem, ReplicaId,
+    Scalar, TransportError, Value,
 };
 
 fn schema() -> Schema {
@@ -266,15 +266,17 @@ fn a_concurrent_write_names_the_commits_that_wrote_each_value() {
         .concurrent_writes
         .try_into()
         .unwrap();
-    let history = a.history(id).unwrap().unwrap();
+    let history = a.history(id, &HistoryQuery::new()).unwrap().unwrap();
     // The last commit of each: a's first created the item
     let ours = history
         .revisions
+        .entries
         .iter()
         .rfind(|c| c.peer == a.peer)
         .unwrap();
     let theirs = history
         .revisions
+        .entries
         .iter()
         .rfind(|c| c.peer == b.peer)
         .unwrap();
@@ -352,7 +354,14 @@ fn a_rule_settles_a_concurrent_write_with_one_of_its_values_or_declines() {
         let (writes, store, id) = clash(rule, plain);
         assert_eq!(writes.len(), usize::from(reported), "{rule}: {writes:?}");
         assert_eq!(scalar(&store, id, "status"), Some(status.into()), "{rule}");
-        let last = store.history(id).unwrap().unwrap().revisions.pop().unwrap();
+        let last = store
+            .history(id, &HistoryQuery::new())
+            .unwrap()
+            .unwrap()
+            .revisions
+            .entries
+            .pop()
+            .unwrap();
         let wrote = last.message.as_deref() == Some(super::RESOLUTION);
         assert_eq!(wrote, status == "one", "{rule}: {last:?}");
         if wrote {

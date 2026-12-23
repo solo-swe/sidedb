@@ -8,7 +8,8 @@ use proptest::prelude::*;
 use crate::schema::Schema;
 use crate::store::Store;
 use crate::{
-    Aggregate, Change, Direction, FieldType, Item, ItemId, KindSchema, LinkId, Query, Scalar, Value,
+    Aggregate, Change, Direction, FieldType, HistoryQuery, Item, ItemId, KindSchema, LinkId, Query,
+    Scalar, Value,
 };
 
 const STATUSES: [&str; 3] = ["todo", "doing", "done"];
@@ -427,7 +428,8 @@ fn reverted_while_others_edit(
     }
     exchange(&mut stores, id);
 
-    let commits = stores[0].history(id).unwrap().unwrap().revisions;
+    let history = stores[0].history(id, &HistoryQuery::new());
+    let commits = history.unwrap().unwrap().revisions.entries;
     let commit = at.get(&commits).id;
     let doc = loro::LoroDoc::new();
     doc.import(&stores[0].snapshot(id)).unwrap();

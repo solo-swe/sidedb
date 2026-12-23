@@ -168,18 +168,27 @@ impl GitRepository {
         Ok(refs)
     }
 
-    /// The database's ref's commits that changed items, newest first, at most `limit` of them (design §4.5): one
-    /// `git log`. A merge commit lists no items. Configuration that would change what `git log` prints (signatures,
-    /// following renames, relative paths, hiding the first commit's files) is overridden.
+    /// The database's ref's commits that changed items, newest first, at most `limit` of them, only those before the
+    /// commit `after` when it's given (design §4.5): one `git log`. A merge commit lists no items. Configuration that
+    /// would change what `git log` prints (signatures, following renames, relative paths, hiding the first commit's
+    /// files) is overridden.
     ///
     /// # Errors
-    /// [`TransportError::Git`] when git fails, or prints what doesn't read as its log.
+    /// [`TransportError::Revision`] for an `after` outside the database's history; [`TransportError::Git`] when git
+    /// fails, or prints what doesn't read as its log.
     pub(crate) fn log(
         &self,
         database: &GitDatabase,
         limit: usize,
+        after: Option<&str>,
     ) -> Result<Vec<DatabaseRevision>, TransportError> {
-        let max_count = format!("--max-count={limit}");
+        let after = after
+            .map(|rev| self.commit_in_history(database, rev))
+            .transpose()?;
+        // The log from `after` starts with it, unless it changed no item: one more is asked for, and it's dropped
+        let count = limit.saturating_add(usize::from(after.is_some()));
+        // As many as git counts
+        let max_count = format!("--max-count={}", count.min(i32::MAX as usize));
         let listed = self.git(&[
             "log",
             "--format=%H%x00%ct%x00%an%x00%ae%x00%B",
@@ -192,11 +201,39 @@ impl GitRepository {
             "--no-show-signature",
             &max_count,
             "--end-of-options",
-            database.commit(),
+            after.as_deref().unwrap_or(database.commit()),
             "--",
             "items",
         ])?;
-        parse_log(&listed.stdout)
+        let mut commits = parse_log(&listed.stdout)?;
+        if after.is_some() && commits.first().map(|commit| &commit.id) == after.as_ref() {
+            commits.remove(0);
+        }
+        commits.truncate(limit);
+        Ok(commits)
+    }
+
+    /// The commit whose ID is `rev`, abbreviated or not.
+    ///
+    /// # Errors
+    /// [`TransportError::Revision`] when there's none, or it's outside the database's history.
+    fn commit_in_history(
+        &self,
+        database: &GitDatabase,
+        rev: &str,
+    ) -> Result<String, TransportError> {
+        let commit = self
+            .commit_of(rev)?
+            .ok_or_else(|| refused(rev, RevisionRefusal::Unknown))?;
+        if !self.is_ancestor(&commit, database.commit())? {
+            return Err(refused(
+                rev,
+                RevisionRefusal::OutsideHistory {
+                    data_ref: database.data_ref.clone(),
+                },
+            ));
+        }
+        Ok(commit)
     }
 
     /// The database as it was at `rev`, a commit ID (hex digits, abbreviated or not) or a tag's name in the clone
@@ -211,20 +248,9 @@ impl GitRepository {
         database: &GitDatabase,
         rev: &str,
     ) -> Result<GitDatabase, TransportError> {
-        let refuse = |reason| TransportError::Revision {
-            rev: rev.to_owned(),
-            reason,
-        };
+        let refuse = |reason| refused(rev, reason);
         let commit = if is_commit_id(rev) {
-            let commit = self
-                .commit_of(rev)?
-                .ok_or(refuse(RevisionRefusal::Unknown))?;
-            if !self.is_ancestor(&commit, database.commit())? {
-                return Err(refuse(RevisionRefusal::OutsideHistory {
-                    data_ref: database.data_ref.clone(),
-                }));
-            }
-            commit
+            self.commit_in_history(database, rev)?
         } else {
             let tag = format!("refs/tags/{rev}");
             if rev.is_empty()
@@ -298,6 +324,13 @@ impl GitRepository {
             return Ok(output.success);
         }
         checked(&*self.git, &args, None, &[]).map(|_| true)
+    }
+}
+
+fn refused(rev: &str, reason: RevisionRefusal) -> TransportError {
+    TransportError::Revision {
+        rev: rev.to_owned(),
+        reason,
     }
 }
 

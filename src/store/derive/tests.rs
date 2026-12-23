@@ -11,9 +11,15 @@ use crate::store::Store;
 use crate::store::index;
 use crate::store::memory_transport_tests::SharedTransport;
 use crate::{
-    Change, DerivedData, Error, Event, EventQuery, EventRule, FieldType, Item, ItemId, KindSchema,
-    Lens, Query, Scalar, SchemaChange, Value,
+    Change, DerivedData, Error, Event, EventQuery, EventRule, FieldType, HistoryQuery, Item,
+    ItemId, KindSchema, Lens, Query, Scalar, SchemaChange, Value,
 };
+
+/// How many revisions the item has.
+fn revisions(store: &Store, id: ItemId) -> usize {
+    let history = store.history(id, &HistoryQuery::new()).unwrap().unwrap();
+    history.revisions.entries.len()
+}
 
 /// The tasks a task depends on that aren't done and aren't deleted.
 const WAITING: &str = "neighbors.filter(n, n.edge.from == item.id && n.edge.rel == 'depends_on' \
@@ -831,11 +837,11 @@ fn a_kind_without_a_rule_leaves_concurrent_writes_unsettled() {
     a.put(Change::update(id).set("status", "done")).unwrap();
     b.put(Change::update(id).set("status", "blocked")).unwrap();
     a.sync(&mut transport.clone()).unwrap();
-    let before = b.history(id).unwrap().unwrap().revisions.len();
+    let before = revisions(&b, id);
     let report = b.sync(&mut transport.clone()).unwrap();
     assert_eq!(report.concurrent_writes.len(), 1);
     // Nothing written of its own: the history holds the two replicas' writes only
-    assert_eq!(b.history(id).unwrap().unwrap().revisions.len(), before + 1);
+    assert_eq!(revisions(&b, id), before + 1);
 }
 
 #[test]

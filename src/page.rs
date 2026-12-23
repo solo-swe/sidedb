@@ -31,7 +31,8 @@ impl<T> IntoIterator for Page<T> {
 /// database, and with other filters, but only in the kind of list and the order it was made in.
 ///
 /// It's opaque, written and read as text (`Display`, `FromStr`), and neither signed nor secret: it holds an entry's ID
-/// and time, or for a search how many matches were read. The entry needn't exist anymore.
+/// and time, or for a search how many matches were read. The entry needn't exist anymore, except a log's: its sync has
+/// to be in the database's history.
 ///
 /// It isn't a [`Cursor`](crate::Cursor), a place in one copy's change log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +56,20 @@ enum Place {
         text: u64,
         read: NonZeroU32,
     },
+    Revision {
+        newest_first: bool,
+        item: ItemId,
+        revision: RevisionPlace,
+    },
+    /// The ID of the last sync read.
+    Sync(String),
+}
+
+/// A revision's place in its item's history, oldest first: a peer writes one revision at a Lamport time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct RevisionPlace {
+    pub(crate) lamport: u32,
+    pub(crate) peer: u64,
 }
 
 /// An event's place among all of them. Its row's number isn't in it: an item derived again gets new rows.
@@ -78,6 +93,34 @@ const EVENTS_NEWEST_FIRST: &str = "event:desc";
 
 const SEARCH: &str = "search";
 
+/// What a position in an item's history starts with, oldest first and newest first.
+const HISTORY: &str = "history";
+const HISTORY_NEWEST_FIRST: &str = "history:desc";
+
+const LOG: &str = "log";
+
+/// The first `limit` rows `read` gives, asked for one more, and whether there was one.
+///
+/// # Errors
+/// [`Error::InvalidArgument`] for a limit of 0; what `read` fails with.
+pub(crate) fn page_of<R>(
+    limit: Option<u32>,
+    read: impl FnOnce(Option<u64>) -> Result<Vec<R>>,
+) -> Result<(Vec<R>, bool)> {
+    if limit == Some(0) {
+        return Err(Error::InvalidArgument(
+            "a list's limit is at least 1: with 0 it could never move on".into(),
+        ));
+    }
+    let limit = limit.map(u64::from);
+    let mut rows = read(limit.map(|limit| limit + 1))?;
+    let more = limit.is_some_and(|limit| rows.len() as u64 > limit);
+    if more {
+        rows.pop();
+    }
+    Ok((rows, more))
+}
+
 impl Position {
     /// An item's, in a list of items.
     pub(crate) fn new(order: Order, time: Option<i64>, id: ItemId) -> Self {
@@ -97,6 +140,19 @@ impl Position {
             text: fnv1a(text.as_bytes()),
             read,
         })
+    }
+
+    pub(crate) fn of_revision(newest_first: bool, item: ItemId, revision: RevisionPlace) -> Self {
+        Self(Place::Revision {
+            newest_first,
+            item,
+            revision,
+        })
+    }
+
+    /// After the sync `id`, the whole ID as a log gives it.
+    pub(crate) fn of_sync(id: &str) -> Self {
+        Self(Place::Sync(id.to_owned()))
     }
 
     /// The time and the ID of the item it's after, for a list of items in `order`.
@@ -140,11 +196,44 @@ impl Position {
         }
     }
 
+    /// The revision it's after, for the history of `item` in that order.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] for a position made in another item's history, in the other order, or in another
+    /// kind of list.
+    pub(crate) fn in_history(&self, item: ItemId, newest_first: bool) -> Result<RevisionPlace> {
+        match self.0 {
+            Place::Revision {
+                newest_first: own_order,
+                item: own,
+                revision,
+            } if own_order == newest_first && own == item => Ok(revision),
+            Place::Revision {
+                newest_first: own_order,
+                ..
+            } if own_order == newest_first => Err(self.refused_in("another item's revisions")),
+            _ => Err(self.refused_in(revisions_in(newest_first))),
+        }
+    }
+
+    /// The ID of the sync it's after, for a database's log.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] for a position made in another kind of list.
+    pub(crate) fn in_log(&self) -> Result<&str> {
+        match &self.0 {
+            Place::Sync(id) => Ok(id),
+            _ => Err(self.refused_in(SYNCS)),
+        }
+    }
+
     fn refused_in(&self, list: &str) -> Error {
         let own = match self.0 {
             Place::Item { order, .. } => items_in(order),
             Place::Event { newest_first, .. } => events_in(newest_first).to_owned(),
             Place::Match { .. } => MATCHES.to_owned(),
+            Place::Revision { newest_first, .. } => revisions_in(newest_first).to_owned(),
+            Place::Sync(_) => SYNCS.to_owned(),
         };
         Error::InvalidArgument(format!(
             "a position in a list of {own} can't continue a list of {list}"
@@ -153,6 +242,15 @@ impl Position {
 }
 
 const MATCHES: &str = "a search's matches";
+const SYNCS: &str = "a database's syncs";
+
+fn revisions_in(newest_first: bool) -> &'static str {
+    if newest_first {
+        "an item's revisions, newest first"
+    } else {
+        "an item's revisions, oldest first"
+    }
+}
 
 fn items_in(order: Order) -> String {
     format!("items in the order {}", order.name())
@@ -169,8 +267,9 @@ fn events_in(newest_first: bool) -> &'static str {
 /// What stands for the time of an item that records none.
 const NO_TIME: &str = "none";
 
-/// `id.<ID>` or `<order>.<time>.<ID>` for an item, `event.<time>.<item's ID>.<nth>` for an event, and
-/// `search.<the text's hash>.<read>` for a match.
+/// `id.<ID>` or `<order>.<time>.<ID>` for an item, `event.<time>.<item's ID>.<nth>` for an event,
+/// `search.<the text's hash>.<read>` for a match, `history.<Lamport time>.<peer>.<item's ID>` for a revision and
+/// `log.<ID>` for a sync.
 impl fmt::Display for Position {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
@@ -201,6 +300,19 @@ impl fmt::Display for Position {
                 write!(f, "{list}.{time}.{item}.{nth}")
             }
             Place::Match { text, read } => write!(f, "{SEARCH}.{text:016x}.{read}"),
+            Place::Revision {
+                newest_first,
+                item,
+                revision: RevisionPlace { lamport, peer },
+            } => {
+                let list = if newest_first {
+                    HISTORY_NEWEST_FIRST
+                } else {
+                    HISTORY
+                };
+                write!(f, "{list}.{lamport}.{peer}.{item}")
+            }
+            Place::Sync(ref id) => write!(f, "{LOG}.{id}"),
         }
     }
 }
@@ -238,6 +350,26 @@ fn read(text: &str) -> Option<Position> {
             text: u64::from_str_radix(text, 16).ok()?,
             read: matches.parse().ok()?,
         }));
+    }
+    if list == HISTORY || list == HISTORY_NEWEST_FIRST {
+        let (lamport, rest) = rest.split_once('.')?;
+        let (peer, item) = rest.split_once('.')?;
+        let revision = RevisionPlace {
+            lamport: lamport.parse().ok()?,
+            peer: peer.parse().ok()?,
+        };
+        let newest_first = list == HISTORY_NEWEST_FIRST;
+        return Some(Position::of_revision(
+            newest_first,
+            item.parse().ok()?,
+            revision,
+        ));
+    }
+    if list == LOG {
+        // It becomes an argument of git's: a whole object ID as git prints one, and nothing else (design §5)
+        let whole = matches!(rest.len(), 40 | 64)
+            && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        return whole.then(|| Position::of_sync(rest));
     }
     let order = Order::named(list)?;
     let (time, id) = match order {
