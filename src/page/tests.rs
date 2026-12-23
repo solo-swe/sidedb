@@ -1,4 +1,5 @@
 use super::*;
+use crate::SearchQuery;
 
 const ID: &str = "01a29fad-95a6-762b-9f6d-9bec3ecf1b9b";
 
@@ -143,25 +144,39 @@ fn an_events_position_and_an_items_are_refused_in_each_others_lists() {
 }
 
 #[test]
-fn a_searchs_position_is_a_count_good_for_its_own_text_alone() {
+fn a_searchs_position_is_a_count_good_for_its_own_text_and_kind_alone() {
     let read = |n| NonZeroU32::new(n).unwrap();
-    for n in [1, 20, u32::MAX] {
-        let position = Position::of_match("loro", read(n));
-        let text = position.to_string();
-        // The hash is written as it is on every machine: a position is good in any copy
-        assert_eq!(text, format!("search.{:016x}.{n}", fnv1a(b"loro")));
-        assert_eq!(text.parse(), Ok(position.clone()));
-        assert_eq!(position.in_search("loro").unwrap(), read(n));
+    let loro = SearchQuery::new("loro");
+    let tasks = loro.clone().kind("task");
+    // The hash is written as it is on every machine: a position is good in any copy
+    for (query, hashed) in [(&loro, &b"loro"[..]), (&tasks, b"task\0loro")] {
+        for n in [1, 20, u32::MAX] {
+            let position = Position::of_match(query, read(n));
+            let text = position.to_string();
+            assert_eq!(text, format!("search.{:016x}.{n}", fnv1a(hashed)));
+            assert_eq!(text.parse(), Ok(position.clone()));
+            // Whatever the next page's limit
+            let next = query.clone().limit(7);
+            assert_eq!(position.in_search(&next).unwrap(), read(n));
+        }
     }
-    let position = Position::of_match("loro", read(20));
+    let position = Position::of_match(&loro, read(20));
     let item = Position::new(Order::Creation, Some(5), ID.parse().unwrap());
+    let another = "a position in a list of a search's matches can't continue a list of another search's matches";
+    let of_tasks = Position::of_match(&tasks, read(20));
     for (refused, want) in [
         (
-            position.in_search("loro ").map(drop),
-            "a position in a list of a search's matches can't continue a list of another search's matches",
+            position.in_search(&SearchQuery::new("loro ")).map(drop),
+            another,
+        ),
+        (position.in_search(&tasks).map(drop), another),
+        (of_tasks.in_search(&loro).map(drop), another),
+        (
+            of_tasks.in_search(&loro.clone().kind("note")).map(drop),
+            another,
         ),
         (
-            item.in_search("loro").map(drop),
+            item.in_search(&loro).map(drop),
             "a position in a list of items in the order created can't continue a list of a search's matches",
         ),
         (

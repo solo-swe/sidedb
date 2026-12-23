@@ -203,7 +203,8 @@ events having no limit, is what this ADR is for.
    - **A page costs what a search costs.** FTS5 ranks every match to find the best, whichever page is asked for: 3.4 ms
      for 3,737 matches, 42 ms for 37,892. A search with fewer matches costs less, however many texts there are.
    - **A position is refused with another text** (`Error::InvalidArgument`): it holds a hash of its own, as a count of
-     one search's matches means nothing in another's.
+     one search's matches means nothing in another's. `SearchQuery::kind` (SDB-70) makes it another search too: the
+     hash is then of the kind and the text.
    - **The limit is 1,000 unless the query sets one,** as `search` has today, and it can be set higher. Pages go on
      past it to the last match.
 

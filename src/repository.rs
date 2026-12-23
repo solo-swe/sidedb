@@ -266,15 +266,16 @@ pub trait Items {
     /// As [`Items::ids`]; a limit of 0 counts 0.
     fn count(&self, query: &Query) -> Result<usize>;
 
-    /// The items whose searched fields match the query's text, best match first, deleted items left out: as many as its
-    /// limit, 1,000 unless it sets one, and where the rest starts, as [`Items::list`] gives items.
+    /// The items whose searched fields match the query's text, of its kind when it has one, best match first, deleted
+    /// items left out: as many as its limit, 1,000 unless it sets one, and where the rest starts, as [`Items::list`]
+    /// gives items.
     ///
     /// A page starts after as many matches as were read before it. A match that's deleted, or an item that comes to
     /// match better than those read, moves the others by one place, so one can be missed or repeated between two pages.
     /// Every page ranks all the matches, so each costs what the first does.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0, or a position of another text's
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0, or a position of another
     /// search or of another kind of list ([`SearchQuery::after`]); [`Error::Sqlite`](crate::Error::Sqlite) for a text
     /// FTS5 can't parse; what the first item that can't be read fails with.
     fn search(&self, query: &SearchQuery) -> Result<Page<Item>>;

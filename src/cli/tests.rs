@@ -379,7 +379,7 @@ fn an_item_list_goes_on_from_a_position_with_no_limit_unless_told() {
 }
 
 #[test]
-fn an_item_search_is_its_text_with_a_limit_and_a_position_when_given() {
+fn an_item_search_is_its_text_with_a_kind_a_limit_and_a_position_when_given() {
     let position = "search.00000000000000ff.20";
     let query = |flags: &[&str]| {
         let Command::Item(ItemCommand::Search(args)) =
@@ -393,6 +393,7 @@ fn an_item_search_is_its_text_with_a_limit_and_a_position_when_given() {
     for (flags, want) in [
         (&[][..], loro.clone().limit(1_000)),
         (&["--limit", "2"], loro.clone().limit(2)),
+        (&["--kind", "task"], loro.clone().kind("task")),
         (
             &["--after", position],
             loro.after(position.parse().unwrap()),

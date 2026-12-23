@@ -517,7 +517,7 @@ pub fn find(
     limit: u32,
     after: Option<Position>,
 ) -> anyhow::Result<(Vec<Task>, Option<Position>)> {
-    let mut query = SearchQuery::new(words).limit(limit);
+    let mut query = SearchQuery::new(words).kind(TASK).limit(limit);
     if let Some(position) = after {
         query = query.after(position);
     }

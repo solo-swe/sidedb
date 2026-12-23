@@ -5,7 +5,7 @@
     "description": "A local-first item store synced with Loro CRDTs over git refs",
     "key": "SDB",
     "format": 2,
-    "next_number": 70,
+    "next_number": 73,
     "id": "820732ab",
     "repository": "https://github.com/solo-swe/sidedb",
     "sprints": [
@@ -5515,7 +5515,7 @@
       "description": "Release sidedb and sidedb-cli 0.4.0 as [RELEASING.md](RELEASING.md) says. A minor release: lists, searches, histories and logs return a `Page` (ADR-009), which breaks the API. Documents are unchanged; each index is rebuilt once.\n\n## Steps\n1. Bump `[workspace.package]` in `Cargo.toml`, the `sidedb` dependency in `crates/sidedb-cli/Cargo.toml` and the lock files to 0.4.0. `CHANGELOG.md`'s *Unreleased* section becomes *0.4.0* with the date. The README's `sidedb = \"0.3\"` becomes `\"0.4\"`.\n2. `cargo make check`, `cargo make compose-test` and `cargo publish --workspace --dry-run`. Commit.\n3. Push `main`, on the maintainer's approval (check first that no commit mentions an AI session). Wait for CI on Linux, macOS and Windows.\n4. Tag `v0.4.0` on `main` and push the tag, on the maintainer's approval.\n5. The maintainer approves the `release` deployment in GitHub. Never approved by an agent.\n6. Check both crates are on crates.io at 0.4.0.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "in_review",
       "dependencies": [
         "01a29fd8-9db8-74d7-ac00-20e6874d7992",
         "01a29ff7-fab9-7626-b2f5-d73af38bd0e8",
@@ -5532,7 +5532,7 @@
         "tests/compose/replica/Cargo.lock"
       ],
       "created_at": "2026-12-23T01:23:55Z",
-      "updated_at": "2026-12-23T01:24:00Z",
+      "updated_at": "2026-12-23T02:26:28Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5548,7 +5548,143 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
+      },
+      "commit": "7c4a8fec7bf96e872773a971ac21de0973fb4749",
+      "code_reviews": [
+        {
+          "id": "01a2a0b8-af54-7763-b3ba-d0d0f52dd6ee",
+          "ref": "CR-61"
+        }
+      ],
+      "review_requested_at": "2026-12-23T02:26:28Z",
+      "review_state": "waiting",
+      "notes": [
+        {
+          "at": "2026-12-23T02:26:28Z",
+          "kind": "review",
+          "text": "CR-61: Release 0.4.0 on crates.io",
+          "by": "claude:b9df1f9d"
+        }
+      ]
+    },
+    {
+      "id": "01a2a3f1-c8d7-7427-974f-7b6f13e381ad",
+      "name": "Search one kind of item",
+      "type": "feature",
+      "priority": "P2",
+      "labels": [
+        "api"
+      ],
+      "description": "A search returns every kind, so an application that wants one kind filters the page itself, and a page of 1,000 may hold few of them (atm's need, SDB-IN-10).\n\n## Change\n- `SearchQuery::kind(kind)`: only that kind's items, filtered inside the search, so a page is full and its `next` is right.\n- `--kind` on `sidedb item search`.\n- A page's position belongs to the text and the kind: used with another kind, or with none, it is refused (ADR-009, decision 8).\n- ADR-009, `docs/design.md`, the changelog and the command's README say so. The tasks example uses it if its search is of one kind.\n\n## Tests\nOne kind among several, limits and pages within a kind, a kind with no match, a position of another kind refused, deleted items left out, the command's flag.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "in_progress",
+      "dependencies": [],
+      "files": [
+        "src/query.rs",
+        "src/page.rs",
+        "src/store/index.rs",
+        "src/store.rs",
+        "src/repository/database.rs",
+        "src/cli.rs",
+        "docs/adr/ADR-009-pagination.md",
+        "docs/design.md",
+        "CHANGELOG.md",
+        "crates/sidedb-cli/README.md"
+      ],
+      "created_at": "2026-12-23T17:27:41Z",
+      "updated_at": "2026-12-23T17:27:48Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-23T17:27:41Z"
+        }
+      ],
+      "sprint": "anywhere",
+      "number": 70,
+      "from": [
+        "IN-10"
+      ],
+      "started_at": "2026-12-23T17:27:48Z",
+      "started_by": "claude:b9df1f9d",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
       }
+    },
+    {
+      "id": "01a2a3f1-c8d7-7427-974f-7b7089534501",
+      "name": "Search a list field's texts",
+      "type": "feature",
+      "priority": "P2",
+      "labels": [
+        "api"
+      ],
+      "description": "`KindSchema::search` finds words in a text or a scalar's string only; a list field is skipped without a word. atm wants a task's labels (a list of strings) and its notes (a list of entries, each with a text) found too (SDB-IN-10).\n\n## Change\n- A searched list field's strings are searched.\n- For a list whose entries are maps, the schema names the one value of an entry to search, as a note's `text`. The entries' other values are not searched: a search would match authors and other details. (Decided by the user in the inbox's triage.)\n- Other values in the list are ignored. An item is found once, by any of its entries.\n- The schema's JSON, its checks, its lenses (`search`, `unsearch`, a field's rename) and the design say how the value is named.\n- Existing indexes are rebuilt once, from the documents.\n\n## Tests\nStrings, maps, mixed and empty lists; an entry without the named value, or with one that isn't a string; adding, changing and removing an entry; a rename and a schema update; an index of an earlier version rebuilt; a schema's JSON read back.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [],
+      "files": [
+        "src/schema.rs",
+        "src/schema/lens.rs",
+        "src/schema/chain.rs",
+        "src/store/index.rs",
+        "docs/design.md",
+        "CHANGELOG.md"
+      ],
+      "created_at": "2026-12-23T17:27:41Z",
+      "updated_at": "2026-12-23T17:27:41Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-23T17:27:41Z"
+        }
+      ],
+      "sprint": "anywhere",
+      "number": 71,
+      "from": [
+        "IN-10"
+      ]
+    },
+    {
+      "id": "01a2a3f1-c8d7-7427-974f-7b71ff6a5156",
+      "name": "Release 0.5.0 on crates.io",
+      "type": "infra",
+      "priority": "P2",
+      "description": "Release sidedb and sidedb-cli 0.5.0 as [RELEASING.md](RELEASING.md) says, with the search changes.\n\n## Steps\n1. Bump `[workspace.package]` in `Cargo.toml`, the `sidedb` dependency in `crates/sidedb-cli/Cargo.toml` and the lock files to 0.5.0. `CHANGELOG.md`'s *Unreleased* section becomes *0.5.0* with the date. The README's `sidedb = \"0.4\"` becomes `\"0.5\"`.\n2. `cargo make check`, `cargo make compose-test` and `cargo publish --workspace --dry-run`. Commit.\n3. Push `main`, on the maintainer's approval (check first that no commit mentions an AI session). Wait for CI on Linux, macOS and Windows.\n4. Tag `v0.5.0` on `main` and push the tag, on the maintainer's approval.\n5. The maintainer approves the `release` deployment in GitHub. Never approved by an agent.\n6. Check both crates are on crates.io at 0.5.0.",
+      "requirements": [],
+      "use_cases": [],
+      "status": "todo",
+      "dependencies": [
+        "01a2a3f1-c8d7-7427-974f-7b6f13e381ad",
+        "01a2a3f1-c8d7-7427-974f-7b7089534501"
+      ],
+      "files": [
+        "Cargo.toml",
+        "crates/sidedb-cli/Cargo.toml",
+        "CHANGELOG.md",
+        "Cargo.lock",
+        "README.md",
+        "fuzz/Cargo.lock",
+        "tests/compose/replica/Cargo.lock"
+      ],
+      "created_at": "2026-12-23T17:27:41Z",
+      "updated_at": "2026-12-23T17:27:41Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-23T17:27:41Z"
+        }
+      ],
+      "sprint": "anywhere",
+      "number": 72
     }
   ]
 }

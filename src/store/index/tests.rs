@@ -559,6 +559,45 @@ fn a_search_refuses_a_limit_of_0_and_a_position_that_isnt_its_own() {
 }
 
 #[test]
+fn a_search_of_a_kind_fills_its_pages_with_that_kind_alone() {
+    let note = KindSchema::new()
+        .field("title", FieldType::Scalar)
+        .search("title");
+    let mut store = Store::in_memory(schema().kind("note", note)).unwrap();
+    // Every other one a note: a page filtered after the search would be half empty
+    let ids =
+        store
+            .put_all((0..8).map(|n| {
+                Change::create(if n % 2 == 0 { "task" } else { "note" }).set("title", "loro")
+            }))
+            .unwrap();
+    let (tasks, notes): (Vec<_>, Vec<_>) = ids.chunks(2).map(|pair| (pair[0], pair[1])).unzip();
+    let of = |kind: &str| SearchQuery::new("loro").kind(kind);
+    let entries = |query: SearchQuery| store.matches(&query).unwrap().entries;
+    assert_eq!(entries(SearchQuery::new("loro")), ids);
+    assert_eq!(entries(of("task")), tasks);
+    assert_eq!(entries(of("note")), notes);
+    for absent in ["review", "nothing", ""] {
+        assert_eq!(entries(of(absent)), [], "{absent}");
+    }
+
+    let first = store.matches(&of("note").limit(3)).unwrap();
+    assert_eq!(first.entries, notes[..3]);
+    let next = first.next.unwrap();
+    let rest = store.matches(&of("note").after(next.clone())).unwrap();
+    assert_eq!((rest.entries, rest.next), (notes[3..].to_vec(), None));
+    for other in [of("task"), SearchQuery::new("loro")] {
+        assert!(matches!(
+            store.matches(&other.after(next.clone())),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    store.put(Change::update(notes[0]).delete()).unwrap();
+    assert_eq!(store.matches(&of("note")).unwrap().entries, notes[1..]);
+}
+
+#[test]
 fn a_query_fts5_cant_parse_is_an_error() {
     let mut store = store();
     store.put(Change::create("task").set("title", "x")).unwrap();

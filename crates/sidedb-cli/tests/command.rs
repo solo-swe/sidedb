@@ -1075,6 +1075,10 @@ fn a_limited_item_search_prints_where_the_rest_starts() {
     assert_eq!(last.lines().count(), 1, "{last}");
     let refused = fails(&solo, &["item", "search", "in", "--after", next]);
     assert!(refused.contains("another search's matches"), "{refused}");
+
+    let of_tasks = search(&["--kind", "task"]);
+    assert_eq!(of_tasks.lines().count(), 3, "{of_tasks}");
+    assert_eq!(search(&["--kind", "note"]), "");
 }
 
 #[test]

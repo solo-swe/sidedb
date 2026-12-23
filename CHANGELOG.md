@@ -3,6 +3,13 @@
 What each release of sidedb and sidedb-cli changed. Before 1.0, a release may break the API and the data an earlier one
 wrote (the design's §4.3); each break is named here under **Breaking**.
 
+## Unreleased
+
+### Added
+- **A search of one kind:** `SearchQuery::kind`, and `--kind` on `sidedb item search`. The filter is part of the
+  search, so a page holds as many of that kind as its limit. A position is good for the text and the kind it was made
+  with; one from a search without a kind is as before.
+
 ## 0.4.0 (2026-12-23)
 
 ### Breaking

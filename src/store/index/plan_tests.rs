@@ -11,7 +11,10 @@ use super::{
 };
 use crate::schema::Schema;
 use crate::store::Store;
-use crate::{Direction, EventQuery, FieldType, ItemId, KindSchema, Order, Position, Query, Scalar};
+use crate::{
+    Direction, EventQuery, FieldType, ItemId, KindSchema, Order, Position, Query, Scalar,
+    SearchQuery,
+};
 
 /// The first statement the query runs
 fn query_statement(query: &Query) -> Option<Statement> {
@@ -244,7 +247,17 @@ fn a_search_and_every_events_query_shape_are_answered_from_an_index() {
         (
             "a search",
             {
-                let (sql, args) = search_statement("loro AND page", 20, Some(1000));
+                let query = SearchQuery::new("loro AND page");
+                let (sql, args) = search_statement(&query, 20, Some(1000));
+                (sql.to_owned(), args)
+            },
+            "VIRTUAL TABLE INDEX 0:M",
+        ),
+        (
+            "a search of a kind",
+            {
+                let query = SearchQuery::new("loro AND page").kind("task");
+                let (sql, args) = search_statement(&query, 20, Some(1000));
                 (sql.to_owned(), args)
             },
             "VIRTUAL TABLE INDEX 0:M",

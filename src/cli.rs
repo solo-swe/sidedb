@@ -480,10 +480,14 @@ pub struct ItemSearchArgs {
     pub read: ReadArgs,
     /// An FTS5 query: words are all required; OR, NOT, "a phrase" and prefix* work
     pub text: String,
+    /// Only items of this kind
+    #[arg(long, value_name = "KIND")]
+    pub kind: Option<String>,
     /// The most items to list, 1000 when not given
     #[arg(long, value_name = "N")]
     pub limit: Option<u32>,
-    /// Only the matches after this position, which a search that left some out prints as next; with the same text
+    /// Only the matches after this position, which a search that left some out prints as next; with the same text and
+    /// kind
     #[arg(long, value_name = "POSITION")]
     pub after: Option<String>,
 }
@@ -495,6 +499,9 @@ impl TryFrom<&ItemSearchArgs> for SearchQuery {
     /// [`Error::InvalidArgument`] for text after `--after` that isn't a position.
     fn try_from(args: &ItemSearchArgs) -> Result<Self> {
         let mut query = SearchQuery::new(args.text.as_str());
+        if let Some(kind) = &args.kind {
+            query = query.kind(kind.as_str());
+        }
         if let Some(limit) = args.limit {
             query = query.limit(limit);
         }

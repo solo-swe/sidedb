@@ -756,20 +756,20 @@ impl Store {
     /// The items the search matches, best first, up to its limit, and where the next ones start (ADR-009).
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] for a limit of 0, or a position of another text's search or kind of list;
+    /// [`Error::InvalidArgument`] for a limit of 0, or a position of another search or kind of list;
     /// [`Error::Sqlite`] for a text FTS5 can't parse, or when the store can't be read.
     pub(crate) fn matches(&self, query: &SearchQuery) -> Result<Page<ItemId>> {
         let read = match &query.after {
-            Some(position) => position.in_search(&query.text)?.get(),
+            Some(position) => position.in_search(query)?.get(),
             None => 0,
         };
         let (entries, more) = page_of(Some(query.limit), |limit| {
-            index::search(&self.conn, &query.text, read, limit)
+            index::search(&self.conn, query, read, limit)
         })?;
         // With more to come, as many were given as the limit
         let next = NonZeroU32::new(read.saturating_add(query.limit))
             .filter(|_| more)
-            .map(|read| Position::of_match(&query.text, read));
+            .map(|read| Position::of_match(query, read));
         Ok(Page { entries, next })
     }
 

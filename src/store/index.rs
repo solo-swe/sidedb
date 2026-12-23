@@ -18,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_i
 
 use crate::expression::PartValue;
 use crate::page::EventPlace;
-use crate::query::{Condition, Direction, Edge, Order, Query, Write, WriteCondition};
+use crate::query::{Condition, Direction, Edge, Order, Query, SearchQuery, Write, WriteCondition};
 use crate::schema::{Combination, Schema};
 use crate::{
     DerivedData, Event, EventQuery, Item, ItemId, Kind, KindSchema, Result, Scalar, Value,
@@ -967,32 +967,39 @@ fn links_statement(id: ItemId, rel: Option<&str>, direction: Direction) -> (Stri
     (sql, args)
 }
 
-/// Items whose searched fields match `fts`, an FTS5 query, best match first; items with the tombstone left out. The
-/// first `skipped` are left out too, and at most `limit` given.
+/// Items of the query's kind whose searched fields match its text, best match first; items with the tombstone left out.
+/// The first `skipped` are left out too, and at most `limit` given: the query's own limit and position aren't read.
 pub(crate) fn search(
     conn: &Connection,
-    fts: &str,
+    query: &SearchQuery,
     skipped: u32,
     limit: Option<u64>,
 ) -> Result<Vec<ItemId>> {
-    let (sql, args) = search_statement(fts, skipped, limit);
+    let (sql, args) = search_statement(query, skipped, limit);
     ids(conn, sql, args)
 }
 
-fn search_statement(fts: &str, skipped: u32, limit: Option<u64>) -> (&'static str, Vec<SqlValue>) {
+fn search_statement(
+    query: &SearchQuery,
+    skipped: u32,
+    limit: Option<u64>,
+) -> (&'static str, Vec<SqlValue>) {
     let sql = "SELECT r.item FROM search s
          JOIN search_rows r ON r.row = s.rowid
          JOIN item_index i ON i.id = r.item
-         WHERE search MATCH ?1 AND i.deleted = 0
+         WHERE search MATCH ?1 AND i.deleted = 0 AND (?4 IS NULL OR i.kind = ?4)
          GROUP BY r.item
          ORDER BY min(s.rank), r.item
          LIMIT ?2 OFFSET ?3";
     // SQLite reads a negative limit as none
     let limit = limit.map_or(-1, |limit| i64::try_from(limit).unwrap_or(i64::MAX));
     let args = vec![
-        SqlValue::Text(fts.to_owned()),
+        SqlValue::Text(query.text.clone()),
         SqlValue::Integer(limit),
         SqlValue::Integer(skipped.into()),
+        query.kind.as_ref().map_or(SqlValue::Null, |kind| {
+            SqlValue::Text(kind.as_str().to_owned())
+        }),
     ];
     (sql, args)
 }

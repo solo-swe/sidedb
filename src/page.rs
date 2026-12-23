@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use std::str::FromStr;
 
 use crate::sync::git::fnv1a;
-use crate::{Error, ItemId, Order, Result};
+use crate::{Error, ItemId, Order, Result, SearchQuery};
 
 /// What a list returns: as many entries as the query's limit, all of them without one, and where the rest starts.
 ///
@@ -52,8 +52,8 @@ enum Place {
     },
     /// A count, not a match's rank: each write moves every rank a little, and hardly their order (ADR-009, decision 8).
     Match {
-        /// [`fnv1a`] of the search's text: a count of one search's matches means nothing in another's.
-        text: u64,
+        /// The search's [`search_hash`]: a count of one search's matches means nothing in another's.
+        search: u64,
         read: NonZeroU32,
     },
     Revision {
@@ -134,10 +134,10 @@ impl Position {
         })
     }
 
-    /// After the first `read` matches of the search for `text`.
-    pub(crate) fn of_match(text: &str, read: NonZeroU32) -> Self {
+    /// After the first `read` matches of the search.
+    pub(crate) fn of_match(query: &SearchQuery, read: NonZeroU32) -> Self {
         Self(Place::Match {
-            text: fnv1a(text.as_bytes()),
+            search: search_hash(query),
             read,
         })
     }
@@ -184,13 +184,13 @@ impl Position {
         }
     }
 
-    /// How many matches were read before it, for the search for `text`.
+    /// How many matches were read before it, for this search.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] for a position made in a search for another text, or in another kind of list.
-    pub(crate) fn in_search(&self, text: &str) -> Result<NonZeroU32> {
+    /// [`Error::InvalidArgument`] for a position made in a search for another text or kind, or in another kind of list.
+    pub(crate) fn in_search(&self, query: &SearchQuery) -> Result<NonZeroU32> {
         match self.0 {
-            Place::Match { text: own, read } if own == fnv1a(text.as_bytes()) => Ok(read),
+            Place::Match { search, read } if search == search_hash(query) => Ok(read),
             Place::Match { .. } => Err(self.refused_in("another search's matches")),
             _ => Err(self.refused_in(MATCHES)),
         }
@@ -241,6 +241,15 @@ impl Position {
     }
 }
 
+/// [`fnv1a`] of what decides which items a search finds: its text, after its kind and a NUL when it has one. The limit
+/// isn't in it: the next page may have another.
+fn search_hash(query: &SearchQuery) -> u64 {
+    match &query.kind {
+        None => fnv1a(query.text.as_bytes()),
+        Some(kind) => fnv1a(format!("{kind}\0{}", query.text).as_bytes()),
+    }
+}
+
 const MATCHES: &str = "a search's matches";
 const SYNCS: &str = "a database's syncs";
 
@@ -268,7 +277,7 @@ fn events_in(newest_first: bool) -> &'static str {
 const NO_TIME: &str = "none";
 
 /// `id.<ID>` or `<order>.<time>.<ID>` for an item, `event.<time>.<item's ID>.<nth>` for an event,
-/// `search.<the text's hash>.<read>` for a match, `history.<Lamport time>.<peer>.<item's ID>` for a revision and
+/// `search.<the search's hash>.<read>` for a match, `history.<Lamport time>.<peer>.<item's ID>` for a revision and
 /// `log.<ID>` for a sync.
 impl fmt::Display for Position {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -299,7 +308,7 @@ impl fmt::Display for Position {
                 };
                 write!(f, "{list}.{time}.{item}.{nth}")
             }
-            Place::Match { text, read } => write!(f, "{SEARCH}.{text:016x}.{read}"),
+            Place::Match { search, read } => write!(f, "{SEARCH}.{search:016x}.{read}"),
             Place::Revision {
                 newest_first,
                 item,
@@ -345,9 +354,9 @@ fn read(text: &str) -> Option<Position> {
         return Some(Position::of_event(list == EVENTS_NEWEST_FIRST, event));
     }
     if list == SEARCH {
-        let (text, matches) = rest.split_once('.')?;
+        let (search, matches) = rest.split_once('.')?;
         return Some(Position(Place::Match {
-            text: u64::from_str_radix(text, 16).ok()?,
+            search: u64::from_str_radix(search, 16).ok()?,
             read: matches.parse().ok()?,
         }));
     }

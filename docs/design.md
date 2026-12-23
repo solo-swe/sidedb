@@ -132,7 +132,8 @@ last item's time and ID. Each order seeks to it in an index of its kind's items 
 wherever it starts. A list by time is two statements, the items with a time and then those without, as SQLite can't read
 one order of both from an index. A search (`Items::search(&SearchQuery)`, SDB-67) returns a `Page` too, of 1,000 matches
 unless its limit says another. Its position is how many matches were read, with a hash of the text, as a match's rank
-moves with every write; each page ranks every match, so each costs what the first does.
+moves with every write; each page ranks every match, so each costs what the first does. `SearchQuery::kind` (SDB-70)
+keeps a search to one kind inside the query, so its pages are full; the kind is then in the position's hash too.
 
 **SQLite with FTS5** (settled, CR-422), through `rusqlite` with its bundled SQLite: one file, with queries. The spike
 measured queries under a millisecond at 10,000 items, and full-text in 2 ms at 50,000.

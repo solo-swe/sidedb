@@ -39,7 +39,7 @@ fails, saying so: it never guesses. `--author 'Name <email>'` writes as someone 
 | `db delete`, `db restore` | deletes a database, or undoes its latest deletion |
 | `db revert --to <sync or tag>` | sets every item back to how it was then, as a change of its own |
 | `db set-default <name>`, `db show-default`, `db clear-default` | the database commands use without `--db` |
-| `item list`, `item search <text>` | the items a query or a search finds |
+| `item list`, `item search <text>` | the items a query or a search finds, of one kind with `--kind` |
 | `item ids`, `item count` | what `item list` lists, as IDs or a number, without reading the items |
 | `item show <ID>...`, `item links <ID>` | items in full; the links to and from one |
 | `item create <kind>`, `item update <ID>` | writes, with `--set`, `--unset`, `--set-text`, `--insert-text`, `--delete-text`, `--push`, `--increment`, `--link`, `--unlink`, `--message`, applied in order |

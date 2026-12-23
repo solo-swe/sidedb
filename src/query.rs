@@ -191,11 +191,12 @@ impl Query {
 ///
 /// ```
 /// use sidedb::SearchQuery;
-/// let best_twenty = SearchQuery::new("loro AND page").limit(20);
+/// let best_twenty_tasks = SearchQuery::new("loro AND page").kind("task").limit(20);
 /// ```
 #[derive(Debug, Clone)]
 pub struct SearchQuery {
     pub(crate) text: String,
+    pub(crate) kind: Option<Kind>,
     pub(crate) limit: u32,
     pub(crate) after: Option<Position>,
 }
@@ -210,9 +211,17 @@ impl SearchQuery {
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
+            kind: None,
             limit: SEARCH_LIMIT,
             after: None,
         }
+    }
+
+    /// Only items of `kind`; without it, a search finds every kind's.
+    #[must_use]
+    pub fn kind(mut self, kind: impl Into<Kind>) -> Self {
+        self.kind = Some(kind.into());
+        self
     }
 
     /// At most `limit` items, 1,000 unless it's set; the [`Page`](crate::Page) they come in says where the rest starts.
@@ -223,8 +232,8 @@ impl SearchQuery {
         self
     }
 
-    /// Only the matches after `position`, which a page of this same text's search gave
-    /// ([`Page::next`](crate::Page::next)). Another text's is refused when the search runs
+    /// Only the matches after `position`, which a page of the search for this same text and kind gave
+    /// ([`Page::next`](crate::Page::next)). Another text's or kind's is refused when the search runs
     /// ([`Error::InvalidArgument`](crate::Error::InvalidArgument)).
     #[must_use]
     pub fn after(mut self, position: Position) -> Self {
