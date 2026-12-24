@@ -5771,7 +5771,7 @@
       "description": "Release sidedb and sidedb-cli 0.5.0 as [RELEASING.md](RELEASING.md) says, with the search changes.\n\n## Steps\n1. Bump `[workspace.package]` in `Cargo.toml`, the `sidedb` dependency in `crates/sidedb-cli/Cargo.toml` and the lock files to 0.5.0. `CHANGELOG.md`'s *Unreleased* section becomes *0.5.0* with the date. The README's `sidedb = \"0.4\"` becomes `\"0.5\"`.\n2. `cargo make check`, `cargo make compose-test` and `cargo publish --workspace --dry-run`. Commit.\n3. Push `main`, on the maintainer's approval (check first that no commit mentions an AI session). Wait for CI on Linux, macOS and Windows.\n4. Tag `v0.5.0` on `main` and push the tag, on the maintainer's approval.\n5. The maintainer approves the `release` deployment in GitHub. Never approved by an agent.\n6. Check both crates are on crates.io at 0.5.0.",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a2a3f1-c8d7-7427-974f-7b6f13e381ad",
         "01a2a3f1-c8d7-7427-974f-7b7089534501",
@@ -5790,7 +5790,7 @@
         "tests/compose/replica/Cargo.lock"
       ],
       "created_at": "2026-12-23T17:27:41Z",
-      "updated_at": "2026-12-23T23:27:24Z",
+      "updated_at": "2026-12-24T00:26:49Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5816,7 +5816,13 @@
           "kind": "failure",
           "text": "lease expired (claude:b9df1f9d)"
         }
-      ]
+      ],
+      "started_at": "2026-12-24T00:26:49Z",
+      "started_by": "claude:b9df1f9d",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a2a50f-d811-739b-94b9-c4a1d53010cc",
@@ -6064,7 +6070,7 @@
       "description": "Build [ADR-010](docs/adr/ADR-010-unsettled-clashes.md), accepted in CR-66: its eight decisions, and its list of tests.\n\n- **Found from the history:** a field's writes no later write knew of, when their values differ. The search stops at 2,000 changes written apart.\n- **Kept in the index,** in a table by item and field; `change_conflicts` goes, and the index's format goes to 11.\n- **`Database::clashes()`:** `Clashes::list(&ClashQuery) -> Page<Clash>` and `Clashes::settle(&ClashId, Option<Scalar>)`, refused with `Error::ClashChanged` when the clash changed. The command: `sidedb clash list` and `sidedb clash settle`.\n- **`Update::Clashes { item, clashes }`** in place of `Update::Clash`; `SyncReport::clashes` in place of `concurrent_writes`; `Clash` in place of `ConcurrentWrite`.\n- **Rules:** the choice is always written, for every unsettled clash of a pulled document.\n- **Trims** stop at what every side of an unsettled clash knew, up to a document of 8 MiB.\n\n## Also\nThe example apps, `docs/design.md` (§3.3, §3.5, §4.2, §5, §6, §8), the consistency guide, the README, `CHANGELOG.md` (0.5.0), the ADR's status, and the cost of a first pull and an index rebuild of 10,000 items, measured.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [
         "01a2a53a-f3d8-760c-8cb6-023f262a6b30"
       ],
@@ -6079,7 +6085,7 @@
         "CHANGELOG.md"
       ],
       "created_at": "2026-12-23T23:27:13Z",
-      "updated_at": "2026-12-23T23:50:18Z",
+      "updated_at": "2026-12-24T00:26:49Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -6096,6 +6102,47 @@
       "started_at": "2026-12-23T23:50:18Z",
       "started_by": "claude:b9df1f9d",
       "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      },
+      "commit": "502faf2dad0aaea1f9f95392dfbfba85e4804f33",
+      "code_reviews": [
+        {
+          "id": "01a2a570-1a99-7380-974c-8286bdbcb7bf",
+          "ref": "CR-67"
+        }
+      ],
+      "review_requested_at": "2026-12-24T00:25:17Z",
+      "notes": [
+        {
+          "at": "2026-12-24T00:25:17Z",
+          "kind": "review",
+          "text": "CR-67: List a database's unsettled clashes, and settle one",
+          "by": "claude:b9df1f9d"
+        },
+        {
+          "at": "2026-12-24T00:26:31Z",
+          "kind": "note",
+          "text": "Approved: in CR-67 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-24T00:26:49Z",
+          "kind": "outcome",
+          "text": "Every replica lists the same unsettled clashes, and anyone can settle one (ADR-010). Approved in CR-67.",
+          "by": "claude:b9df1f9d"
+        }
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-24T00:25:17Z",
+          "to": "2026-12-24T00:26:31Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-24T00:26:49Z",
+      "completed_by": "claude:b9df1f9d",
+      "completed_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       }

@@ -3,7 +3,7 @@
 What each release of sidedb and sidedb-cli changed. Before 1.0, a release may break the API and the data an earlier one
 wrote (the design's §4.3); each break is named here under **Breaking**.
 
-## 0.5.0 (2026-12-23)
+## 0.5.0 (2026-12-24)
 
 ### Breaking
 - **A clash is a `Clash`, no longer a `ConcurrentWrite`** (below). It has `sides`, two or more, each with its value, its
