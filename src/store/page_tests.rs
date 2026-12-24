@@ -66,11 +66,12 @@ fn store_of_many() -> Store {
 }
 
 /// What a list in `order` is, sorted here from the items: those with a time first, ties by ID.
-fn sorted(store: &Store, mut ids: Vec<ItemId>, order: Order) -> Vec<ItemId> {
+fn sorted(store: &Store, mut ids: Vec<ItemId>, order: &Order) -> Vec<ItemId> {
     let time = |id: ItemId| match order {
         Order::Id => None,
         Order::Creation | Order::CreationNewestFirst => item(store, id).created_at(),
         Order::LastUpdate | Order::LastUpdateNewestFirst => item(store, id).last_updated_at(),
+        Order::By(_) => panic!("by fields: order_tests"),
     };
     ids.sort_by_key(|id| (time(*id), *id));
     if matches!(
@@ -80,7 +81,7 @@ fn sorted(store: &Store, mut ids: Vec<ItemId>, order: Order) -> Vec<ItemId> {
         ids.reverse();
     }
     // Stable: each part stays in its order
-    ids.sort_by_key(|id| order != Order::Id && time(*id).is_none());
+    ids.sort_by_key(|id| *order != Order::Id && time(*id).is_none());
     ids
 }
 
@@ -97,9 +98,9 @@ fn the_pages_of_every_order_and_size_are_the_list() {
     ];
     for query in queries {
         for order in ORDERS {
-            let query = query.clone().order(order);
+            let query = query.clone().order(order.clone());
             let listed = store.query(&query).unwrap();
-            assert_eq!(listed, sorted(&store, listed.clone(), order), "{query:?}");
+            assert_eq!(listed, sorted(&store, listed.clone(), &order), "{query:?}");
             for size in 1..=u32::try_from(listed.len()).unwrap() + 1 {
                 let pages = pages(&store, &query, size);
                 assert_eq!(pages.concat(), listed, "{size} of {query:?}");
@@ -116,7 +117,7 @@ fn the_pages_of_every_order_and_size_are_the_list() {
 fn a_list_its_ids_and_its_count_go_on_from_a_position() {
     let store = store_of_many();
     for order in ORDERS {
-        let query = Query::kind("task").order(order);
+        let query = Query::kind("task").order(order.clone());
         let listed = store.query(&query).unwrap();
         assert_eq!(store.count(&query).unwrap(), listed.len());
         for read in 1..listed.len() {
@@ -161,7 +162,7 @@ fn half_read(order: Order) -> (Store, Vec<ItemId>, Query) {
 fn an_item_edited_between_two_pages_is_read_as_its_order_says() {
     for order in ORDERS {
         let edited = |n: usize| {
-            let (mut store, listed, rest) = half_read(order);
+            let (mut store, listed, rest) = half_read(order.clone());
             store
                 .put(Change::update(listed[n]).set("done", true))
                 .unwrap();
@@ -189,7 +190,7 @@ fn an_item_edited_between_two_pages_is_read_as_its_order_says() {
 #[test]
 fn an_item_that_arrives_between_two_pages_is_read_when_it_sorts_after_the_position() {
     for order in ORDERS {
-        let (mut store, listed, rest) = half_read(order);
+        let (mut store, listed, rest) = half_read(order.clone());
         // Synced in, created before all the others elsewhere, and one just created here
         let early = merge_unstamped(&mut store, Some(5));
         let late = create(&mut store, "late");
@@ -200,7 +201,7 @@ fn an_item_that_arrives_between_two_pages_is_read_when_it_sorts_after_the_positi
             Order::Creation => want.push(late),
             // The early one records no update: with those that record none, last both ways
             Order::LastUpdate => want.extend([late, early]),
-            Order::CreationNewestFirst | Order::LastUpdateNewestFirst => want.push(early),
+            _ => want.push(early),
         }
         assert_eq!(store.query(&rest.limit(9)).unwrap(), want, "{order:?}");
     }
@@ -222,16 +223,16 @@ fn an_item_deleted_between_two_pages_is_left_out_and_its_position_still_marks_it
 #[test]
 fn a_position_goes_on_with_other_filters_and_not_in_another_order() {
     for order in ORDERS {
-        let (store, listed, _) = half_read(order);
-        let query = Query::kind("task").order(order).limit(2);
+        let (store, listed, _) = half_read(order.clone());
+        let query = Query::kind("task").order(order.clone()).limit(2);
         let next = store.list(&query).unwrap().next.unwrap();
-        let others = Query::all().order(order).created_by("Ada");
+        let others = Query::all().order(order.clone()).created_by("Ada");
         assert_eq!(
             store.query(&others.after(next.clone())).unwrap(),
             listed[2..]
         );
         for other in ORDERS.into_iter().filter(|other| *other != order) {
-            let query = Query::kind("task").order(other).after(next.clone());
+            let query = Query::kind("task").order(other.clone()).after(next.clone());
             let refused = [
                 store.query(&query).map(drop),
                 store.list(&query).map(drop),

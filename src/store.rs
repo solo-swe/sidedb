@@ -16,6 +16,8 @@ mod memory_transport_tests;
 #[cfg(test)]
 mod merge_props;
 #[cfg(test)]
+mod order_tests;
+#[cfg(test)]
 mod page_tests;
 mod record;
 mod revert;
@@ -726,7 +728,7 @@ impl Store {
         let next = items
             .last()
             .filter(|_| more)
-            .map(|(id, time)| Position::new(query.order, *time, *id));
+            .map(|(id, place)| Position::of_item(&query.order, place, *id));
         Ok(Page {
             entries: items.into_iter().map(|(id, _)| id).collect(),
             next,

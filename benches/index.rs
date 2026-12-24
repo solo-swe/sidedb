@@ -11,7 +11,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use serde_json::{Value, json};
 use sidedb::{
     Aggregate, Change, Direction, EventQuery, EventRule, FieldType, HistoryQuery, ItemId, Kind,
-    KindSchema, Order, Query, Scalar, SchemaChange, SearchQuery, Width,
+    KindSchema, Order, Query, Scalar, SchemaChange, SearchQuery, SortKey, Width,
 };
 use sidedb::{Database, Events, InMemoryRepository, Items, LoroSqliteDatabase, Repository};
 
@@ -175,6 +175,47 @@ fn labels(c: &mut Criterion) {
             b.iter(|| black_box(items.count(&none).unwrap()));
         },
     );
+}
+
+/// 10,000 tasks by whether they're ready, their priority's rank and their number (ADR-011), with an index declared for it
+/// and without
+fn ordered(c: &mut Criterion) {
+    let keys = || [SortKey::descending("ready"), "rank".into(), "number".into()];
+    let kind = KindSchema::new()
+        .field("status", FieldType::Scalar)
+        .field("rank", FieldType::Scalar)
+        .field("number", FieldType::Scalar)
+        .index("status")
+        .index("rank")
+        .index("number")
+        .derived("ready", "item.fields.status == 'todo'");
+    let indexed = kind.clone().index_by(keys());
+    for (name, kind) in [("an index declared", indexed), ("no index declared", kind)] {
+        let db = database(&SchemaChange::first().kind("task", kind));
+        import(
+            &db,
+            (0..ITEMS).map(|n| {
+                json!({"create": "task", "ops": [
+                    {"op": "set", "field": "status", "value": STATUSES[n % STATUSES.len()]},
+                    {"op": "set", "field": "rank", "value": n * 31 % 4},
+                    {"op": "set", "field": "number", "value": n},
+                ]})
+            }),
+        );
+        let items = db.items();
+        let all = Query::kind("task").order(Order::by(keys()));
+        let middle = items.ids(&all.clone().limit(5_000)).unwrap().next.unwrap();
+        let page = all.limit(50).after(middle);
+        c.bench_function(
+            &format!("ordered: 50 of 10,000 by three fields from the middle, their IDs, {name}"),
+            |b| b.iter(|| black_box(items.ids(&page).unwrap().entries.len())),
+        );
+        let done = page.eq("status", "done");
+        c.bench_function(
+            &format!("ordered: the same, of the 5,000 done ones, {name}"),
+            |b| b.iter(|| black_box(items.ids(&done).unwrap().entries.len())),
+        );
+    }
 }
 
 const SPRINT_TASKS: usize = 2_000;
@@ -459,5 +500,7 @@ fn histories(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, queries, labels, writes, events, calls, histories);
+criterion_group!(
+    benches, queries, labels, ordered, writes, events, calls, histories
+);
 criterion_main!(benches);

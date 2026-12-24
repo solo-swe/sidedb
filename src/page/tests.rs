@@ -20,7 +20,7 @@ fn a_position_is_written_and_read_back_as_text_in_every_order() {
             (Some(i64::MAX), "9223372036854775807"),
             (None, "none"),
         ] {
-            let position = Position::new(order, time, id);
+            let position = Position::new(order.clone(), time, id);
             let text = position.to_string();
             assert_eq!(text, format!("{name}.{written}.{ID}"));
             assert_eq!(text.parse(), Ok(position));
@@ -29,6 +29,73 @@ fn a_position_is_written_and_read_back_as_text_in_every_order() {
     let by_id = Position::new(Order::Id, None, id);
     assert_eq!(by_id.to_string(), format!("id.{ID}"));
     assert_eq!(by_id.to_string().parse(), Ok(by_id));
+}
+
+#[test]
+fn a_position_by_fields_is_written_and_read_back_with_its_values() {
+    let id: ItemId = ID.parse().unwrap();
+    let keys = vec![
+        SortKey::descending("ready"),
+        "a.b,c:desc".into(),
+        "n".into(),
+        "x".into(),
+        "y".into(),
+    ];
+    let order = Order::By(keys);
+    let values = vec![
+        SortValue::Integer(-1),
+        SortValue::Text("S.3, é".into()),
+        SortValue::Nothing,
+        SortValue::Real(2.5_f64.to_bits()),
+        SortValue::Compound,
+    ];
+    let place = SortPlace::Fields(values.clone());
+    let position = Position::of_item(&order, &place, id);
+    let text = position.to_string();
+    assert_eq!(
+        text,
+        format!(
+            "by.ready:desc,a%2Eb%2Cc%3Adesc,n,x,y.i-1,sS%2E3%2C%20%C3%A9,-,r4004000000000000,c.{ID}"
+        )
+    );
+    assert_eq!(text.parse(), Ok(position.clone()));
+    assert_eq!(position.in_fields(&order).unwrap(), (&values[..], id));
+
+    // Another direction is another order, and so is a time's
+    for other in [
+        Order::by(["ready", "a.b,c:desc", "n", "x", "y"]),
+        Order::Creation,
+    ] {
+        let refused = position.in_fields(&other).unwrap_err();
+        assert!(
+            matches!(&refused, Error::InvalidArgument(why)
+                if why.starts_with("a position in a list of items in the order ready:desc,a.b,c:desc:asc,n,x,y can't")),
+            "{refused}"
+        );
+    }
+    let by_id = Position::new(Order::Id, None, id);
+    assert!(by_id.in_fields(&order).is_err());
+    assert_eq!(by_id.in_fields(&Order::Id).unwrap(), (&[][..], id));
+
+    for text in [
+        "by".to_owned(),
+        format!("by.{ID}"),
+        format!("by.n.{ID}"),
+        format!("by.n..{ID}"),
+        format!("by.n,m.i1.{ID}"),
+        format!("by.n.i1,i2.{ID}"),
+        format!("by.n.i+1.{ID}"),
+        format!("by.n.i.{ID}"),
+        format!("by.n.x1.{ID}"),
+        format!("by.n.-1.{ID}"),
+        format!("by.n.r1.{ID}"),
+        format!("by.n.s%zz.{ID}"),
+        format!("by.a b.i1.{ID}"),
+        format!("by.%zz.i1.{ID}"),
+        "by.n.i1.x".to_owned(),
+    ] {
+        assert_eq!(text.parse::<Position>(), Err(MalformedPosition), "{text:?}");
+    }
 }
 
 #[test]
@@ -72,8 +139,8 @@ fn text_that_isnt_a_position_is_refused() {
 fn a_position_marks_a_place_in_its_own_order_alone() {
     let id: ItemId = ID.parse().unwrap();
     let position = Position::new(Order::Creation, Some(5), id);
-    assert_eq!(position.in_order(Order::Creation).unwrap(), (Some(5), id));
-    let refused = position.in_order(Order::CreationNewestFirst).unwrap_err();
+    assert_eq!(position.in_order(&Order::Creation).unwrap(), (Some(5), id));
+    let refused = position.in_order(&Order::CreationNewestFirst).unwrap_err();
     assert!(matches!(&refused, Error::InvalidArgument(why)
         if why == "a position in a list of items in the order created can't continue a list of items in the order created:desc"));
 }
@@ -131,7 +198,7 @@ fn an_events_position_and_an_items_are_refused_in_each_others_lists() {
                 .to_owned(),
         ),
         (
-            oldest_first.in_order(Order::Creation).unwrap_err(),
+            oldest_first.in_order(&Order::Creation).unwrap_err(),
             format!("{events} items in the order created"),
         ),
         (
@@ -180,7 +247,7 @@ fn a_searchs_position_is_a_count_good_for_its_own_text_and_kind_alone() {
             "a position in a list of items in the order created can't continue a list of a search's matches",
         ),
         (
-            position.in_order(Order::Creation).map(drop),
+            position.in_order(&Order::Creation).map(drop),
             "a position in a list of a search's matches can't continue a list of items in the order created",
         ),
         (
@@ -247,7 +314,7 @@ fn a_revisions_position_is_good_for_its_own_item_and_order_alone() {
             format!("{own} a database's syncs"),
         ),
         (
-            oldest_first.in_order(Order::Id).map(drop),
+            oldest_first.in_order(&Order::Id).map(drop),
             format!("{own} items in the order id"),
         ),
     ] {
@@ -283,7 +350,7 @@ fn a_syncs_position_is_its_whole_id_and_nothing_git_could_read_otherwise() {
         assert_eq!(position.in_log().unwrap(), id);
     }
     let item = Position::new(Order::Id, None, ID.parse().unwrap());
-    let refused = Position::of_sync(&"c1".repeat(20)).in_order(Order::Id);
+    let refused = Position::of_sync(&"c1".repeat(20)).in_order(&Order::Id);
     assert!(matches!(refused, Err(Error::InvalidArgument(why))
         if why == "a position in a list of a database's syncs can't continue a list of items in the order id"));
     assert!(matches!(item.in_log(), Err(Error::InvalidArgument(why))

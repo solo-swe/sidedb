@@ -4,7 +4,9 @@ use clap::Parser;
 
 use super::parse;
 use super::*;
-use crate::{Direction, FieldType, InMemoryRepository, Items, KindSchema, Order, Scalar, Schema};
+use crate::{
+    Direction, FieldType, InMemoryRepository, Items, KindSchema, Order, Scalar, Schema, SortKey,
+};
 
 fn command(args: &[&str]) -> Command {
     let mut line = vec!["sidedb"];
@@ -173,11 +175,22 @@ fn authors_orders_directions_and_ids_read_as_they_are_written() {
         ("created:desc", Order::CreationNewestFirst),
         ("last-updated", Order::LastUpdate),
         ("last-updated:desc", Order::LastUpdateNewestFirst),
+        ("title", Order::by(["title"])),
+        (
+            "ready:desc,rank,number:asc",
+            Order::by([SortKey::descending("ready"), "rank".into(), "number".into()]),
+        ),
+        (
+            "field:created:desc,field:id",
+            Order::by([SortKey::descending("created"), "id".into()]),
+        ),
     ];
     for (text, want) in orders {
         assert_eq!(parse::order(text).unwrap(), want);
     }
-    refused(parse::order("title"), "expected an order");
+    for text in ["", "rank,", ",rank", ":desc", "field:"] {
+        refused(parse::order(text), "expected an order");
+    }
     let directions = [
         ("out", Direction::Outgoing),
         ("in", Direction::Incoming),
@@ -483,7 +496,7 @@ fn an_item_list_is_one_query_with_every_filter_given() {
         ),
         (
             ItemListArgs {
-                order: Some("x".into()),
+                order: Some("x,".into()),
                 ..ItemListArgs::default()
             },
             "expected an order",

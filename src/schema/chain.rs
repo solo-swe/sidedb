@@ -8,7 +8,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use super::{Aggregate, EventRule, FieldSpec, KindSchema, Lens, VersionKinds};
-use crate::{Error, FieldType, Kind, Result};
+use crate::{Error, FieldType, Kind, Result, SortKey};
 
 /// The most bytes one version's JSON may have, in a database's record or a schema file: data from a remote is capped
 /// (design §5).
@@ -92,6 +92,9 @@ pub(crate) struct KindDecl {
     links: BTreeMap<String, BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     index: BTreeSet<String>,
+    /// The keys of each index over several fields (ADR-011).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    index_by: BTreeSet<Vec<SortKey>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     search: BTreeSet<String>,
     /// The searched lists whose entries are maps, each with the key of an entry's text; a field here isn't in `search`.
@@ -130,6 +133,7 @@ impl KindDecl {
                 })
                 .collect(),
             index: schema.indexed.clone(),
+            index_by: schema.indexes.clone(),
             search: schema
                 .searched
                 .iter()
@@ -179,6 +183,7 @@ impl KindDecl {
             })
             .collect();
         schema.indexed.clone_from(&self.index);
+        schema.indexes.clone_from(&self.index_by);
         schema.searched = (self.search.iter().map(|field| (field.clone(), None)))
             .chain(
                 self.search_entries

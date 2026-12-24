@@ -6271,7 +6271,7 @@
       "number": 78,
       "name": "Index a list field's elements, for exact filters",
       "type": "feature",
-      "status": "in_progress",
+      "status": "done",
       "description": "Build the list-element part of the accepted design: an indexed list field keeps a row per scalar element, so `Query::eq` and `Query::is_in` match a whole element, items with an empty or missing list can be asked for, and `Items::ids` and `Items::count` answer from the index.\n\nIncludes the lens and the `sidedb` command, the guides and changelog, unit tests of every case (empty, one, many, repeated elements, elements that are maps or lists, a deleted item) and query-plan tests, and the index benchmark.",
       "priority": "P1",
       "labels": [
@@ -6290,7 +6290,7 @@
         "benches/index.rs"
       ],
       "created_at": "2026-12-24T08:44:07Z",
-      "updated_at": "2026-12-24T09:02:14Z",
+      "updated_at": "2026-12-24T09:25:13Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint": "anywhere",
@@ -6309,17 +6309,54 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "worker": {
-        "who": "claude:b9df1f9d",
-        "since": "2026-12-24T09:02:14Z"
-      }
+      "commit": "6f6caef70ed786fec35fc94c1cc1e788a73cc147",
+      "code_reviews": [
+        {
+          "id": "01a2a756-09f3-716e-b19d-3d9c2373d8ce",
+          "ref": "CR-70"
+        }
+      ],
+      "review_requested_at": "2026-12-24T09:16:03Z",
+      "notes": [
+        {
+          "at": "2026-12-24T09:16:03Z",
+          "kind": "review",
+          "text": "CR-70: Lists indexed by their elements, on a table per kind (ADR-011)",
+          "by": "claude:b9df1f9d"
+        },
+        {
+          "at": "2026-12-24T09:22:56Z",
+          "kind": "note",
+          "text": "Approved: in CR-70 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-24T09:25:13Z",
+          "kind": "outcome",
+          "text": "Approved in CR-70: lists indexed by their elements, Query::empty, and a table per kind with a row per item.",
+          "by": "claude:b9df1f9d"
+        }
+      ],
+      "completed_at": "2026-12-24T09:25:13Z",
+      "completed_by": "claude:b9df1f9d",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      },
+      "reviews": [
+        {
+          "from": "2026-12-24T09:16:03Z",
+          "to": "2026-12-24T09:22:56Z",
+          "outcome": "approved"
+        }
+      ]
     },
     {
       "id": "01a2a738-ce67-7614-ac7e-28bf16cbe2d4",
       "number": 79,
       "name": "Order a query by a declared multi-column index",
       "type": "feature",
-      "status": "todo",
+      "status": "in_progress",
       "description": "Build the ordering part of the accepted design: the schema declares indexes over several fields and derived fields, and `Query::order` lists in their order, each field ascending or descending, with `after` and `limit` working as in the orders there are.\n\nIncludes the lens and the `sidedb` command, the guides and changelog, unit tests of every case (ties, missing values in both directions, mixed directions, a position in each part, a derived value changed by another item) and query-plan tests showing a page is read from the index, and the index benchmark.",
       "priority": "P1",
       "labels": [
@@ -6339,7 +6376,7 @@
         "benches/index.rs"
       ],
       "created_at": "2026-12-24T08:44:07Z",
-      "updated_at": "2026-12-24T08:44:07Z",
+      "updated_at": "2026-12-24T09:23:17Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint": "anywhere",
@@ -6351,7 +6388,17 @@
       ],
       "from": [
         "IN-14"
-      ]
+      ],
+      "started_at": "2026-12-24T09:23:17Z",
+      "started_by": "claude:b9df1f9d",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      },
+      "worker": {
+        "who": "claude:b9df1f9d",
+        "since": "2026-12-24T09:23:17Z"
+      }
     },
     {
       "id": "01a2a738-ce67-7614-ac7e-28c07791c2a3",

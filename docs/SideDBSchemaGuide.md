@@ -90,7 +90,17 @@ let db = db.at_schema(&version)?;
   A scalar field whose value is a list is indexed the same way. Use one when entries are taken out, as a `list` field
   only grows.
 - **`empty("status")`** is, for any indexed field, the items with no value, null or an empty list.
-- A kind has at most 500 indexed and derived fields.
+- **A list in the order of your own fields:** `Query::kind("task").order(Order::by([SortKey::descending("ready"),
+  "rank".into(), "number".into()]))` lists the ready tasks first, then by rank, then by number. The fields are indexed or
+  derived ones: scalars, counters, derived fields and aggregates, and not lists. An item without a value for one comes
+  after those with one, in either direction.
+- **`.index_by([SortKey::descending("ready"), "rank".into(), "number".into()])`** declares an index for that order, so a
+  page of it is read at once, wherever it starts. Without one the list is the same, and each page sorts every item: 2 ms
+  or so for 10,000.
+  - Put a field the list is filtered on before the others: `.index_by(["sprint", "rank"])` is for
+    `.eq("sprint", "S3").order(Order::by(["rank"]))`.
+  - Its fields can be filtered on too, with no `index` of their own.
+- **Limits:** a kind has at most 500 indexed and derived fields and 32 of these indexes, and an index 8 fields.
 - **`.search_entries("comments", "text")`** searches a list whose entries are maps, such as
   `{"text": "looks good", "author": "ada"}`: it finds words in each entry's `text`, and in none of its other values.
   `.search` on such a list finds only the entries that are strings themselves.
@@ -129,7 +139,8 @@ same kinds in JSON:
 sidedb schema update --db tasks first.json
 ```
 
-A kind's JSON may have `fields`, `links`, `index`, `search`, `search_entries` (searched lists by the key of an entry's
+A kind's JSON may have `fields`, `links`, `index`, `index_by` (each index over several fields as a list of their names,
+`[["ready:desc", "rank"]]`), `search`, `search_entries` (searched lists by the key of an entry's
 text, `{"comments": "text"}`), `derive` (derived fields by their expressions), `events`, `aggregates` and `resolve` (the
 rules that settle concurrent writes, by field). Every one is optional, and any other key is refused.
 
@@ -203,6 +214,8 @@ earlier operation of the same lens left it.
 | Drop a link relation | `drop_link("task", "blocks")` | `{"op": "drop_link", "kind": "task", "rel": "blocks"}` |
 | Index a field | `index("task", "due")` | `{"op": "index", "kind": "task", "field": "due"}` |
 | Stop indexing it | `unindex("task", "due")` | `{"op": "unindex", "kind": "task", "field": "due"}` |
+| Index several fields together | `index_by("task", [SortKey::descending("ready"), "rank".into()])` | `{"op": "index_by", "kind": "task", "keys": ["ready:desc", "rank"]}` |
+| Stop indexing them so | `unindex_by("task", [SortKey::descending("ready"), "rank".into()])` | `{"op": "unindex_by", "kind": "task", "keys": ["ready:desc", "rank"]}` |
 | Search a field | `search("task", "notes")` | `{"op": "search", "kind": "task", "field": "notes"}` |
 | Search a list's entries by one of their values | `search_entries("task", "comments", "text")` | `{"op": "search_entries", "kind": "task", "field": "comments", "key": "text"}` |
 | Stop searching it | `unsearch("task", "notes")` | `{"op": "unsearch", "kind": "task", "field": "notes"}` |
@@ -231,6 +244,13 @@ What each one does, and when it is refused:
   - **`backwards_default`** (scalars only): what those versions read for an item that was never given the field (an
     item created at this version or a later one).
   - Refused when there is no such field, or when a backwards default is given for a field that isn't a scalar.
+- **`index_by`** and **`unindex_by`** change only what the index keeps, as `index` does. An index is named by its keys, in
+  their order and directions.
+  - Refused when the kind has that index already, or (for `unindex_by`) hasn't.
+  - The change is refused when a key of an index isn't a scalar, a counter, a derived field or an aggregate once the
+    whole lens is applied. So to stop deriving a field, or make it a list, `unindex_by` its indexes in the same lens.
+    `drop_field` takes them with it.
+  - A sidedb before 0.6 can't read a version with `index_by`: it reads the database, and doesn't write to it.
 - **`rename_field`:** the same data, under the new name. Being indexed or searched follows the rename.
   - Refused when there is no such field, or the new name is taken.
 - **`convert_field`** changes the field's type, with a mapping each way. See [Converting a field](#converting-a-field).

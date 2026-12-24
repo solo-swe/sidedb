@@ -909,7 +909,8 @@ fn every_operation_in_the_guides_table_reads_as_its_rust_builds_it() {
             )
         })
         .collect();
-    assert_eq!(rows.len(), 22);
+    assert_eq!(rows.len(), 24);
+    let ready = || [SortKey::descending("ready"), "rank".into()];
     let built = [
         Lens::new().add_kind("note"),
         Lens::new().drop_kind("note"),
@@ -930,6 +931,8 @@ fn every_operation_in_the_guides_table_reads_as_its_rust_builds_it() {
         Lens::new().drop_link("task", "blocks"),
         Lens::new().index("task", "due"),
         Lens::new().unindex("task", "due"),
+        Lens::new().index_by("task", ready()),
+        Lens::new().unindex_by("task", ready()),
         Lens::new().search("task", "notes"),
         Lens::new().search_entries("task", "comments", "text"),
         Lens::new().unsearch("task", "notes"),

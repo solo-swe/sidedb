@@ -428,7 +428,8 @@ pub struct ItemListArgs {
     /// Only items whose latest change was written from START, before END
     #[arg(long, value_name = "START..END")]
     pub last_updated_between: Option<String>,
-    /// The order: id, created, created:desc, last-updated, last-updated:desc
+    /// The order: id, created, created:desc, last-updated, last-updated:desc, or indexed and derived fields of the --kind,
+    /// as ready:desc,rank,number (a field named as one of those is field:created)
     #[arg(long, value_name = "ORDER")]
     pub order: Option<String>,
     /// The most items to list

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::aggregate::{self, AggregateRule, CountRule, SumRule};
 use super::{Aggregate, Conversion, EventRule, FieldSpec, KindSchema, VersionKinds};
 use crate::expression::Expression;
-use crate::{FieldType, Kind, Scalar, Value};
+use crate::{FieldType, Kind, Scalar, SortKey, Value};
 
 /// The change from one schema version to the next: operations applied in order. Built with its methods, or read from
 /// JSON as part of a [`SchemaChange`](crate::SchemaChange). [The schema guide] says what each operation does, when it
@@ -97,6 +97,15 @@ pub(crate) enum LensOp {
     Unindex {
         kind: String,
         field: String,
+    },
+    /// An index over several fields (ADR-011).
+    IndexBy {
+        kind: String,
+        keys: Vec<SortKey>,
+    },
+    UnindexBy {
+        kind: String,
+        keys: Vec<SortKey>,
     },
     Search {
         kind: String,
@@ -287,6 +296,28 @@ impl Lens {
         self.with(LensOp::Unindex {
             kind: kind.into(),
             field: field.into(),
+        })
+    }
+
+    /// As [`KindSchema::index_by`](crate::KindSchema::index_by): the index's business, no translation.
+    #[must_use]
+    pub fn index_by<K: Into<SortKey>>(self, kind: &str, keys: impl IntoIterator<Item = K>) -> Self {
+        self.with(LensOp::IndexBy {
+            kind: kind.into(),
+            keys: keys.into_iter().map(Into::into).collect(),
+        })
+    }
+
+    /// The index with exactly these keys goes.
+    #[must_use]
+    pub fn unindex_by<K: Into<SortKey>>(
+        self,
+        kind: &str,
+        keys: impl IntoIterator<Item = K>,
+    ) -> Self {
+        self.with(LensOp::UnindexBy {
+            kind: kind.into(),
+            keys: keys.into_iter().map(Into::into).collect(),
         })
     }
 
@@ -516,6 +547,11 @@ fn conversion_refused(
     })
 }
 
+fn key_names(keys: &[SortKey]) -> String {
+    let names: Vec<String> = keys.iter().map(ToString::to_string).collect();
+    names.join(", ")
+}
+
 impl VersionKinds {
     fn kind_mut(&mut self, kind: &str) -> Result<&mut KindSchema, String> {
         self.kinds
@@ -578,6 +614,17 @@ impl VersionKinds {
             LensOp::Unindex { kind, field } => {
                 if !self.kind_mut(kind)?.indexed.remove(field) {
                     return Err(format!("{field} isn't so"));
+                }
+            }
+            // Whether its keys are fields to order by is checked on the kinds the whole lens leads to, where it's set
+            LensOp::IndexBy { kind, keys } => {
+                if !self.kind_mut(kind)?.indexes.insert(keys.clone()) {
+                    return Err(format!("the index by {} is there", key_names(keys)));
+                }
+            }
+            LensOp::UnindexBy { kind, keys } => {
+                if !self.kind_mut(kind)?.indexes.remove(keys) {
+                    return Err(format!("kind {kind} has no index by {}", key_names(keys)));
                 }
             }
             LensOp::Search { kind, field } => self.search(kind, field, None)?,
@@ -737,6 +784,15 @@ impl VersionKinds {
         if schema.indexed.remove(from) {
             schema.indexed.insert(to.to_owned());
         }
+        schema.indexes = std::mem::take(&mut schema.indexes)
+            .into_iter()
+            .map(|mut keys| {
+                for key in keys.iter_mut().filter(|key| key.field == from) {
+                    to.clone_into(&mut key.field);
+                }
+                keys
+            })
+            .collect();
         if let Some(key) = schema.searched.remove(from) {
             schema.searched.insert(to.to_owned(), key);
         }
@@ -817,6 +873,9 @@ impl VersionKinds {
             ));
         }
         schema.indexed.remove(field);
+        schema
+            .indexes
+            .retain(|keys| keys.iter().all(|key| key.field != field));
         schema.searched.remove(field);
         schema.resolve.remove(field);
         let physical = schema.physical(&Kind::from(kind));

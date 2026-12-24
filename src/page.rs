@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use crate::clash::{decoded, encoded};
 use crate::sync::git::fnv1a;
-use crate::{Error, ItemId, Order, Result, SearchQuery};
+use crate::{Error, ItemId, Order, Result, SearchQuery, SortKey};
 
 /// What a list returns: as many entries as the query's limit, all of them without one, and where the rest starts.
 ///
@@ -32,7 +32,7 @@ impl<T> IntoIterator for Page<T> {
 /// database, and with other filters, but only in the kind of list and the order it was made in.
 ///
 /// It's opaque, written and read as text (`Display`, `FromStr`), and neither signed nor secret: it holds an entry's ID
-/// and time, or for a search how many matches were read. The entry needn't exist anymore, except a log's: its sync has
+/// and time, its values for the fields a list goes by, or for a search how many matches were read. The entry needn't exist anymore, except a log's: its sync has
 /// to be in the database's history.
 ///
 /// It isn't a [`Cursor`](crate::Cursor), a place in one copy's change log.
@@ -45,6 +45,12 @@ enum Place {
         order: Order,
         /// The time the order goes by; `None` in ID order, and for an item that records no time.
         time: Option<i64>,
+        id: ItemId,
+    },
+    /// An item's, in a list by fields: its value for each key.
+    Sorted {
+        keys: Vec<SortKey>,
+        values: Vec<SortValue>,
         id: ItemId,
     },
     Event {
@@ -70,6 +76,53 @@ enum Place {
     },
 }
 
+/// What an item has for a [`SortKey`], as the index holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SortValue {
+    Nothing,
+    Integer(i64),
+    /// A double's bits: read back exactly, and compared for the position's own sake, not to sort.
+    Real(u64),
+    Text(String),
+    /// A list or a map, one like another.
+    Compound,
+}
+
+impl SortValue {
+    /// One word without a `.` or a `,`: `-`, `i5`, `r4004000000000000`, `stodo` or `c`.
+    fn written(&self) -> String {
+        match self {
+            Self::Nothing => "-".into(),
+            Self::Integer(n) => format!("i{n}"),
+            Self::Real(bits) => format!("r{bits:016x}"),
+            Self::Text(text) => format!("s{}", encoded(text)),
+            Self::Compound => "c".into(),
+        }
+    }
+
+    fn read(text: &str) -> Option<Self> {
+        let kind = text.chars().next()?;
+        let rest = &text[kind.len_utf8()..];
+        Some(match kind {
+            '-' => Self::Nothing,
+            'i' => Self::Integer(rest.parse().ok()?),
+            'r' => Self::Real(u64::from_str_radix(rest, 16).ok()?),
+            's' => Self::Text(decoded(rest)?),
+            'c' => Self::Compound,
+            _ => return None,
+        })
+    }
+}
+
+/// What a list of items goes by, for one of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SortPlace {
+    /// `None` in ID order, and for an item that records no time.
+    Time(Option<i64>),
+    /// Its value for each key of [`Order::By`].
+    Fields(Vec<SortValue>),
+}
+
 /// A revision's place in its item's history, oldest first: a peer writes one revision at a Lamport time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct RevisionPlace {
@@ -91,6 +144,9 @@ pub(crate) struct EventPlace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("not a position: one is the text a page's `next` gave")]
 pub struct MalformedPosition;
+
+/// What a position in a list by fields starts with.
+const BY_FIELDS: &str = "by";
 
 /// What a position in a list of events starts with, oldest first and newest first.
 const EVENTS: &str = "event";
@@ -129,9 +185,22 @@ pub(crate) fn page_of<R>(
 }
 
 impl Position {
-    /// An item's, in a list of items.
+    /// An item's, in a list of items in an order that goes by no field.
     pub(crate) fn new(order: Order, time: Option<i64>, id: ItemId) -> Self {
         Self(Place::Item { order, time, id })
+    }
+
+    /// An item's, in a list in `order`, at the place the list has it.
+    pub(crate) fn of_item(order: &Order, place: &SortPlace, id: ItemId) -> Self {
+        match (order, place) {
+            (Order::By(keys), SortPlace::Fields(values)) => Self(Place::Sorted {
+                keys: keys.clone(),
+                values: values.clone(),
+                id,
+            }),
+            (_, SortPlace::Time(time)) => Self::new(order.clone(), *time, id),
+            (_, SortPlace::Fields(_)) => Self::new(order.clone(), None, id),
+        }
     }
 
     pub(crate) fn of_event(newest_first: bool, event: EventPlace) -> Self {
@@ -173,14 +242,27 @@ impl Position {
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] for a position made in another order, or in another kind of list.
-    pub(crate) fn in_order(&self, order: Order) -> Result<(Option<i64>, ItemId)> {
-        match self.0 {
+    pub(crate) fn in_order(&self, order: &Order) -> Result<(Option<i64>, ItemId)> {
+        match &self.0 {
             Place::Item {
                 order: own,
                 time,
                 id,
-            } if own == order => Ok((time, id)),
+            } if own == order => Ok((*time, *id)),
             _ => Err(self.refused_in(&items_in(order))),
+        }
+    }
+
+    /// The value for each key, none by ID, and the ID of the item it's after, for a list in `order`: by fields or by ID.
+    ///
+    /// # Errors
+    /// As [`Position::in_order`].
+    pub(crate) fn in_fields(&self, order: &Order) -> Result<(&[SortValue], ItemId)> {
+        match (&self.0, order) {
+            (Place::Sorted { keys, values, id }, Order::By(wanted)) if keys == wanted => {
+                Ok((values, *id))
+            }
+            _ => self.in_order(order).map(|(_, id)| (&[][..], id)),
         }
     }
 
@@ -253,11 +335,12 @@ impl Position {
     }
 
     fn refused_in(&self, list: &str) -> Error {
-        let own = match self.0 {
+        let own = match &self.0 {
             Place::Item { order, .. } => items_in(order),
-            Place::Event { newest_first, .. } => events_in(newest_first).to_owned(),
+            Place::Sorted { keys, .. } => items_in(&Order::By(keys.clone())),
+            Place::Event { newest_first, .. } => events_in(*newest_first).to_owned(),
             Place::Match { .. } => MATCHES.to_owned(),
-            Place::Revision { newest_first, .. } => revisions_in(newest_first).to_owned(),
+            Place::Revision { newest_first, .. } => revisions_in(*newest_first).to_owned(),
             Place::Sync(_) => SYNCS.to_owned(),
             Place::Clash { .. } => CLASHES.to_owned(),
         };
@@ -288,7 +371,7 @@ fn revisions_in(newest_first: bool) -> &'static str {
     }
 }
 
-fn items_in(order: Order) -> String {
+fn items_in(order: &Order) -> String {
     format!("items in the order {}", order.name())
 }
 
@@ -303,17 +386,34 @@ fn events_in(newest_first: bool) -> &'static str {
 /// What stands for the time of an item that records none.
 const NO_TIME: &str = "none";
 
-/// `id.<ID>` or `<order>.<time>.<ID>` for an item, `event.<time>.<item's ID>.<nth>` for an event,
+/// `id.<ID>` or `<order>.<time>.<ID>` for an item, `by.<key>,<key>.<value>,<value>.<ID>` for one in a list by fields
+/// (each field encoded, with `:desc` after a descending one; each value as `SortValue::written` has it), `event.<time>.<item's ID>.<nth>` for an event,
 /// `search.<the search's hash>.<read>` for a match, `history.<Lamport time>.<peer>.<item's ID>` for a revision,
 /// `log.<ID>` for a sync and `clash.<item's ID>.<field, encoded>` for a clash.
 impl fmt::Display for Position {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
+        match &self.0 {
             Place::Item {
                 order: Order::Id,
                 id,
                 ..
             } => write!(f, "{}.{id}", Order::Id.name()),
+            Place::Sorted { keys, values, id } => {
+                let keys: Vec<String> = keys
+                    .iter()
+                    .map(|key| {
+                        let direction = if key.descending { ":desc" } else { "" };
+                        encoded(&key.field) + direction
+                    })
+                    .collect();
+                let values: Vec<String> = values.iter().map(SortValue::written).collect();
+                write!(
+                    f,
+                    "{BY_FIELDS}.{}.{}.{id}",
+                    keys.join(","),
+                    values.join(",")
+                )
+            }
             Place::Item {
                 order,
                 time: Some(time),
@@ -328,7 +428,7 @@ impl fmt::Display for Position {
                 newest_first,
                 event: EventPlace { time, item, nth },
             } => {
-                let list = if newest_first {
+                let list = if *newest_first {
                     EVENTS_NEWEST_FIRST
                 } else {
                     EVENTS
@@ -341,15 +441,15 @@ impl fmt::Display for Position {
                 item,
                 revision: RevisionPlace { lamport, peer },
             } => {
-                let list = if newest_first {
+                let list = if *newest_first {
                     HISTORY_NEWEST_FIRST
                 } else {
                     HISTORY
                 };
                 write!(f, "{list}.{lamport}.{peer}.{item}")
             }
-            Place::Sync(ref id) => write!(f, "{LOG}.{id}"),
-            Place::Clash { item, ref field } => write!(f, "{CLASH}.{item}.{}", encoded(field)),
+            Place::Sync(id) => write!(f, "{LOG}.{id}"),
+            Place::Clash { item, field } => write!(f, "{CLASH}.{item}.{}", encoded(field)),
         }
     }
 }
@@ -411,6 +511,31 @@ fn read(text: &str) -> Option<Position> {
     if list == CLASH {
         let (item, field) = rest.split_once('.')?;
         return Some(Position::of_clash(item.parse().ok()?, &decoded(field)?));
+    }
+    if list == BY_FIELDS {
+        let (keys, rest) = rest.split_once('.')?;
+        let (values, id) = rest.split_once('.')?;
+        let keys = keys
+            .split(',')
+            .map(|key| {
+                let field = key.strip_suffix(":desc");
+                Some(SortKey {
+                    field: decoded(field.unwrap_or(key))?,
+                    descending: field.is_some(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let values = values
+            .split(',')
+            .map(SortValue::read)
+            .collect::<Option<Vec<_>>>()?;
+        let place = Place::Sorted {
+            id: id.parse().ok()?,
+            keys,
+            values,
+        };
+        return matches!(&place, Place::Sorted { keys, values, .. } if keys.len() == values.len())
+            .then_some(Position(place));
     }
     let order = Order::named(list)?;
     let (time, id) = match order {

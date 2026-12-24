@@ -22,7 +22,7 @@ pub(crate) use lens::JsonScalar;
 pub use lens::{Lens, Mapping};
 
 use crate::expression::{self, Expression, KindRules, PartRule};
-use crate::{Error, Item, ItemId, Result, Scalar, Value};
+use crate::{Error, Item, ItemId, Result, Scalar, SortKey, Value};
 
 /// The application's name for what an item is (atm: `task`, `review`): set when the item is created, never changed.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -148,12 +148,20 @@ impl FieldSpec {
     }
 }
 
+/// The most fields of a kind the index has a column for (ADR-011): an SQLite table has at most 2,000.
+const MAX_COLUMNS: usize = 500;
+/// The most indexes over several fields a kind has: each write of an item keeps them all.
+const MAX_INDEXES: usize = 32;
+const MAX_KEYS: usize = 8;
+
 /// A kind's fields and link relations, and which fields the index answers queries and searches on.
 #[derive(Debug, Clone, Default)]
 pub struct KindSchema {
     pub(crate) fields: BTreeMap<String, FieldSpec>,
     pub(crate) links: BTreeMap<String, BTreeSet<Kind>>,
     pub(crate) indexed: BTreeSet<String>,
+    /// The keys of each index over several fields ([`KindSchema::index_by`]).
+    pub(crate) indexes: BTreeSet<Vec<SortKey>>,
     /// Each searched field, with the key of its entries' text when it has one ([`KindSchema::search_entries`]).
     pub(crate) searched: BTreeMap<String, Option<String>>,
     /// The derived fields, by name: each one's CEL expression (ADR-005).
@@ -278,6 +286,30 @@ impl KindSchema {
         self
     }
 
+    /// An index over several fields, for a list in their order ([`Order::by`](crate::Order::by)): each page is read from
+    /// it, whatever its place in the list. One that begins with fields a query filters to one value serves that query's
+    /// order by the fields after them.
+    ///
+    /// A key is a scalar, a counter, a derived field or an aggregate. A field here can be filtered on and ordered by, with
+    /// no [`KindSchema::index`] of its own. A schema update refuses more than 8 keys, or more than 32 such indexes of a
+    /// kind.
+    ///
+    /// ```
+    /// use sidedb::{FieldType, KindSchema, SortKey};
+    /// let task = KindSchema::new()
+    ///     .field("sprint", FieldType::Scalar)
+    ///     .field("rank", FieldType::Scalar)
+    ///     .field("started_at", FieldType::Scalar)
+    ///     .index_by([SortKey::descending("started_at")])
+    ///     .index_by(["sprint", "rank"]); // a sprint's tasks by rank
+    /// ```
+    #[must_use]
+    pub fn index_by<K: Into<SortKey>>(mut self, keys: impl IntoIterator<Item = K>) -> Self {
+        self.indexes
+            .insert(keys.into_iter().map(Into::into).collect());
+        self
+    }
+
     /// Makes [`Items::search`](crate::Items::search) find words in the field: a text, a scalar's string, or the strings
     /// of a list, whether the field is a list or a scalar holding one. Anything else in it isn't searched.
     ///
@@ -378,15 +410,60 @@ impl KindSchema {
             .filter(|field| !self.fields.contains_key(*field))
     }
 
-    /// The fields the index has a column for, by name: those indexed, but a text, and those derived.
+    /// The fields the index has a column for, by name: those indexed, alone or with others, but a text, and those
+    /// derived.
     pub(crate) fn columns(&self) -> BTreeSet<&str> {
+        let keys = self.indexes.iter().flatten().map(|key| key.field.as_str());
         self.indexed
             .iter()
             .map(String::as_str)
+            .chain(keys.filter(|field| self.fields.contains_key(*field)))
             .filter(|field| self.field_type(field) != Some(FieldType::Text))
             .chain(self.derived_fields())
             .chain(self.aggregates.keys().map(String::as_str))
             .collect()
+    }
+
+    /// Whether an index can have the field as a key: it has a column, and isn't a list.
+    pub(crate) fn sorts_by(&self, field: &str) -> bool {
+        self.columns().contains(field) && self.field_type(field) != Some(FieldType::List)
+    }
+
+    /// Why one of its indexes, or how many there are, is refused (ADR-011).
+    pub(crate) fn check_indexes(&self) -> Result<(), String> {
+        let columns = self.columns().len();
+        if columns > MAX_COLUMNS {
+            return Err(format!(
+                "{columns} indexed and derived fields, over the limit of {MAX_COLUMNS}"
+            ));
+        }
+        if self.indexes.len() > MAX_INDEXES {
+            return Err(format!(
+                "{} indexes over several fields, over the limit of {MAX_INDEXES}",
+                self.indexes.len()
+            ));
+        }
+        for keys in &self.indexes {
+            if keys.is_empty() || keys.len() > MAX_KEYS {
+                return Err(format!(
+                    "an index by {} fields: it takes 1 to {MAX_KEYS}",
+                    keys.len()
+                ));
+            }
+            let mut fields = BTreeSet::new();
+            for key in keys {
+                if !fields.insert(&key.field) {
+                    return Err(format!("an index by {} twice", key.field));
+                }
+                if !self.sorts_by(&key.field) {
+                    return Err(format!(
+                        "an index by {}, which isn't a scalar, a counter, a derived field or an aggregate of it",
+                        key.field
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -554,12 +631,11 @@ impl Schema {
         self.kinds.get(kind)
     }
 
-    /// Each kind the index has columns for, with their fields ([`KindSchema::columns`]).
-    pub(crate) fn columns(&self) -> impl Iterator<Item = (&Kind, BTreeSet<&str>)> {
+    /// Each kind the index has a table for: those with a column ([`KindSchema::columns`]).
+    pub(crate) fn tables(&self) -> impl Iterator<Item = (&Kind, &KindSchema)> {
         self.kinds
             .iter()
-            .map(|(kind, schema)| (kind, schema.columns()))
-            .filter(|(_, fields)| !fields.is_empty())
+            .filter(|(_, schema)| !schema.columns().is_empty())
     }
 
     /// The version it opens a database at, `None` for a schema with no kinds.
@@ -792,6 +868,13 @@ impl Schema {
                 .chain(schema.aggregates.keys().map(|a| ("a", a.as_str())));
             for (mark, field) in marked {
                 let _ = write!(signature, ";{mark}{}:{field}", field.len());
+            }
+            for keys in &schema.indexes {
+                let _ = write!(signature, ";b{}", keys.len());
+                for key in keys {
+                    let key = key.to_string();
+                    let _ = write!(signature, ",{}:{key}", key.len());
+                }
             }
             signature.push('\n');
         }

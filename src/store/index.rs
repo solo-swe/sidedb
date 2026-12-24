@@ -7,6 +7,7 @@
 //!   SQLite index (ADR-011). `field_columns` says which column has which field: names come with the schema, from
 //!   anywhere, so none is written into SQL. It is read for each statement, never worked out from a handle's own schema:
 //!   another handle on this file may have rebuilt the index at another version;
+//!   `declared_indexes` has the keys of each index over several fields the schema declares (`table_list`);
 //! - `element_index`: a row per different element of an indexed list;
 //! - `link_index`: each link, looked up from either end;
 //! - `search`: FTS5, contentless: it keeps the words' index but not the text, which the documents hold. Measured on
@@ -14,6 +15,8 @@
 //!   segments are merged (0.34 ms), which a rebuild does. `search_rows` maps its rows to items and fields;
 //! - `clash_index` and `clash_sides`: each unsettled clash found in a document's history (ADR-010), and the writes it is
 //!   between. A deleted item keeps its rows, which no list gives.
+
+mod table_list;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,16 +27,17 @@ use loro::LoroDoc;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 
+use self::table_list::KeyColumn;
 use crate::clash;
 use crate::expression::PartValue;
-use crate::page::EventPlace;
+use crate::page::{EventPlace, SortPlace};
 use crate::query::{
     ClashQuery, Condition, Direction, Edge, Order, Query, SearchQuery, Write, WriteCondition,
 };
 use crate::schema::{Combination, Schema};
 use crate::{
-    Author, Clash, ClashId, ClashSide, DerivedData, Event, EventQuery, Item, ItemId, Kind,
-    KindSchema, Result, Scalar, Value,
+    Author, Clash, ClashId, ClashSide, DerivedData, Event, EventQuery, FieldType, Item, ItemId,
+    Kind, KindSchema, Result, Scalar, Value,
 };
 
 /// The index's own format: a change to its tables or to what it stores bumps it, and every index is rebuilt.
@@ -67,9 +71,16 @@ const TABLES: &str = "
         field TEXT NOT NULL,
         table_number INTEGER NOT NULL,
         column_number INTEGER NOT NULL,
+        list INTEGER NOT NULL,
         PRIMARY KEY (kind, field)
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX field_columns_field ON field_columns (field);
+    CREATE TABLE declared_indexes (
+        table_number INTEGER NOT NULL,
+        index_number INTEGER NOT NULL,
+        keys TEXT NOT NULL,
+        PRIMARY KEY (table_number, index_number)
+    ) STRICT, WITHOUT ROWID;
     CREATE TABLE element_index (
         table_number INTEGER NOT NULL,
         column_number INTEGER NOT NULL,
@@ -145,6 +156,7 @@ const DROP: &str = "
     DROP TABLE IF EXISTS search_rows;
     DROP TABLE IF EXISTS link_index;
     DROP TABLE IF EXISTS element_index;
+    DROP TABLE IF EXISTS declared_indexes;
     DROP TABLE IF EXISTS field_columns;
     DROP TABLE IF EXISTS field_index;
     DROP TABLE IF EXISTS item_index;
@@ -157,11 +169,17 @@ const DROP: &str = "
 struct FieldColumn {
     table: i64,
     column: i64,
+    /// Whether the field is a list, found by its elements alone; a scalar holding one isn't.
+    list: bool,
 }
 
-/// Creates each kind's table and says in `field_columns` what its columns hold.
+/// A statement the index runs: its SQL and its arguments.
+type Statement = (String, Vec<SqlValue>);
+
+/// Creates each kind's table with its indexes, and says in `field_columns` and `declared_indexes` what they hold.
 fn create_field_tables(tx: &Transaction<'_>, schema: &Schema) -> Result<()> {
-    for (table, (kind, fields)) in (0_i64..).zip(schema.columns()) {
+    for (table, (kind, kind_schema)) in (0_i64..).zip(schema.tables()) {
+        let fields = kind_schema.columns();
         let columns: String = (0..fields.len()).fold(String::new(), |mut sql, n| {
             let _ = write!(sql, ", c{n} ANY");
             sql
@@ -171,14 +189,46 @@ fn create_field_tables(tx: &Transaction<'_>, schema: &Schema) -> Result<()> {
                  item TEXT PRIMARY KEY REFERENCES items (id), deleted INTEGER NOT NULL{columns}
              ) STRICT, WITHOUT ROWID;"
         ))?;
-        for (column, field) in (0_i64..).zip(fields) {
+        for (column, field) in (0_i64..).zip(&fields) {
             tx.execute_batch(&format!(
                 "CREATE INDEX fields_{table}_c{column} ON fields_{table} (deleted, c{column}, item);"
             ))?;
             tx.prepare_cached(
-                "INSERT INTO field_columns (kind, field, table_number, column_number) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO field_columns (kind, field, table_number, column_number, list)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )?
-            .execute(params![kind.as_str(), field, table, column])?;
+            .execute(params![
+                kind.as_str(),
+                field,
+                table,
+                column,
+                kind_schema.field_type(field) == Some(FieldType::List)
+            ])?;
+        }
+        for (number, keys) in (0_i64..).zip(&kind_schema.indexes) {
+            // A key there's no order by is refused where a schema is set: an index with one, forged, is left out
+            let Some(keys) = keys
+                .iter()
+                .map(|key| {
+                    let column = fields.iter().position(|field| *field == key.field)?;
+                    let column = i64::try_from(column).ok()?;
+                    kind_schema.sorts_by(&key.field).then_some(KeyColumn {
+                        column,
+                        descending: key.descending,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let terms = KeyColumn::terms(&keys, "");
+            tx.execute_batch(&format!(
+                "CREATE INDEX fields_{table}_i{number} ON fields_{table} (deleted, {terms}item);"
+            ))?;
+            tx.prepare_cached(
+                "INSERT INTO declared_indexes (table_number, index_number, keys) VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![table, number, KeyColumn::written(&keys)])?;
         }
     }
     Ok(())
@@ -200,12 +250,13 @@ fn drop_tables(tx: &Transaction<'_>) -> Result<()> {
 /// The columns of the kind's table, in their order, each with its field; none for a kind with no table.
 fn columns_of_kind(conn: &Connection, kind: &Kind) -> Result<Vec<(String, FieldColumn)>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT field, table_number, column_number FROM field_columns WHERE kind = ?1 ORDER BY column_number",
+        "SELECT field, table_number, column_number, list FROM field_columns WHERE kind = ?1 ORDER BY column_number",
     )?;
     let rows = stmt.query_map([kind.as_str()], |r| {
         let column = FieldColumn {
             table: r.get(1)?,
             column: r.get(2)?,
+            list: r.get(3)?,
         };
         Ok((r.get(0)?, column))
     })?;
@@ -219,12 +270,13 @@ fn columns_of_field(
     field: &str,
 ) -> Result<Vec<FieldColumn>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT table_number, column_number FROM field_columns WHERE field = ?1 AND (?2 IS NULL OR kind = ?2)",
+        "SELECT table_number, column_number, list FROM field_columns WHERE field = ?1 AND (?2 IS NULL OR kind = ?2)",
     )?;
     let rows = stmt.query_map(params![field, kind.map(Kind::as_str)], |r| {
         Ok(FieldColumn {
             table: r.get(0)?,
             column: r.get(1)?,
+            list: r.get(2)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -244,8 +296,8 @@ fn write_fields(tx: &Transaction<'_>, key: &str, item: &Item, schema: &KindSchem
         SqlValue::Integer(item.is_deleted().into()),
     ];
     let (mut names, mut updates) = (String::new(), String::new());
-    for (field, FieldColumn { table, column }) in &columns {
-        let value = item.field(field).filter(|_| schema.is_indexed(field));
+    for (field, FieldColumn { table, column, .. }) in &columns {
+        let value = item.field(field).filter(|_| !schema.is_derived(field));
         for element in value.into_iter().flat_map(elements) {
             tx.prepare_cached(
                 "INSERT OR IGNORE INTO element_index (table_number, column_number, deleted, value, item)
@@ -703,7 +755,7 @@ pub(crate) fn write_total(
                 .query_row(args, |r| r.get::<_, SqlValue>(0))?,
         },
     };
-    for FieldColumn { table, column } in columns_of_field(tx, Some(kind), name)? {
+    for FieldColumn { table, column, .. } in columns_of_field(tx, Some(kind), name)? {
         tx.prepare_cached(&format!(
             "UPDATE fields_{table} SET c{column} = ?2 WHERE item = ?1"
         ))?
@@ -1079,7 +1131,8 @@ enum Section {
     WithoutTime,
 }
 
-/// The query's statements, in the order they're read: from the one its position is in.
+/// The query's statements, in the order they're read: from the one its position is in. A query by fields has none:
+/// `table_list` answers it.
 ///
 /// # Errors
 /// [`Error::InvalidArgument`] for a position made in another order.
@@ -1087,29 +1140,32 @@ fn sections(query: &Query) -> Result<&'static [Section]> {
     let after = query
         .after
         .as_ref()
-        .map(|position| position.in_order(query.order))
+        .map(|position| position.in_order(&query.order))
         .transpose()?;
-    Ok(match (query.order, after) {
+    Ok(match (&query.order, after) {
         (Order::Id, _) => &[Section::ById],
         (_, Some((None, _))) => &[Section::WithoutTime],
         _ => &[Section::WithTime, Section::WithoutTime],
     })
 }
 
-/// The first `limit` items the query matches, or all of them, each with the time its order goes by (`None` by ID). The
-/// query's own limit is the caller's to pass. `conn` is in a transaction: a query may be two statements.
+/// The first `limit` items the query matches, or all of them, each with its place in the query's order. The query's own
+/// limit is the caller's to pass. `conn` is in a transaction: a query may be several statements.
 ///
 /// Each condition is a set of items read from the indexes of its field's columns alone, the sets are intersected, and
 /// only then joined with `item_index` for the times: driven from the kind instead, a query probes every item of the kind
 /// (measured: 2.2 ms against well under one for 10,000 items).
 ///
 /// # Errors
-/// [`Error::InvalidArgument`] for a position made in another order.
+/// [`Error::InvalidArgument`] for a position made in another order, or an order there can't be ([`Order::by`]).
 pub(crate) fn query(
     conn: &Transaction<'_>,
     query: &Query,
     limit: Option<u64>,
-) -> Result<Vec<(ItemId, Option<i64>)>> {
+) -> Result<Vec<(ItemId, SortPlace)>> {
+    if table_list::answers(query) {
+        return table_list::read(conn, query, limit);
+    }
     let mut items = Vec::new();
     for section in sections(query)? {
         let left = limit.map(|limit| limit.saturating_sub(items.len() as u64));
@@ -1126,7 +1182,7 @@ pub(crate) fn query(
         for row in rows {
             let (id, time) = row?;
             if let Ok(id) = id.parse() {
-                items.push((id, time));
+                items.push((id, SortPlace::Time(time)));
             }
         }
     }
@@ -1138,6 +1194,10 @@ pub(crate) fn query(
 /// # Errors
 /// As [`query`].
 pub(crate) fn count(conn: &Transaction<'_>, query: &Query) -> Result<usize> {
+    if table_list::answers(query) {
+        let count = table_list::count(conn, query)?;
+        return Ok(usize::try_from(count).unwrap_or(usize::MAX));
+    }
     let sections = match sections(query)? {
         // Every item, so in any order: one statement
         _ if query.limit.is_none() && query.after.is_none() => &[Section::ById],
@@ -1159,14 +1219,8 @@ pub(crate) fn count(conn: &Transaction<'_>, query: &Query) -> Result<usize> {
     Ok(usize::try_from(count).unwrap_or(usize::MAX))
 }
 
-/// The items a condition on a field keeps, as a `SELECT` of their IDs, its arguments added to `args`; `None` when it
-/// can't match anything: a field that isn't indexed, or only values no column or element holds.
-fn condition_statement(
-    conn: &Connection,
-    query: &Query,
-    (field, condition): (&str, &Condition),
-    args: &mut Vec<SqlValue>,
-) -> Result<Option<String>> {
+/// Whether a condition matches a field with no value, and the values it matches: a list or a map is none.
+fn condition_values(condition: &Condition) -> (bool, Vec<SqlValue>) {
     let values: Vec<SqlValue> = match condition {
         Condition::Eq(value) => vec![value],
         Condition::In(values) => values.iter().collect(),
@@ -1179,19 +1233,43 @@ fn condition_statement(
     let (nulls, others): (Vec<_>, Vec<_>) = values
         .into_iter()
         .partition(|v| matches!(v, SqlValue::Null));
-    let deleted = if query.with_deleted {
+    (!nulls.is_empty(), others)
+}
+
+/// On the tombstone of a row: every index of a field begins with it.
+fn deleted_condition(query: &Query) -> &'static str {
+    if query.with_deleted {
         "deleted IN (0, 1)"
     } else {
         "deleted = 0"
-    };
+    }
+}
+
+/// The items a condition on a field keeps, as a `SELECT` of their IDs, its arguments added to `args`; `None` when it
+/// can't match anything: a field that isn't indexed, or only values no column or element holds.
+fn condition_statement(
+    conn: &Connection,
+    query: &Query,
+    (field, condition): (&str, &Condition),
+    args: &mut Vec<SqlValue>,
+) -> Result<Option<String>> {
+    let (none, others) = condition_values(condition);
+    let deleted = deleted_condition(query);
     let values = vec!["?"; others.len()].join(", ");
     let mut selects = Vec::new();
-    for FieldColumn { table, column } in columns_of_field(conn, query.kind.as_ref(), field)? {
+    for place in columns_of_field(conn, query.kind.as_ref(), field)? {
+        let FieldColumn {
+            table,
+            column,
+            list,
+        } = place;
         if !others.is_empty() {
-            selects.push(format!(
-                "SELECT item FROM fields_{table} WHERE {deleted} AND c{column} IN ({values})"
-            ));
-            args.extend(others.iter().cloned());
+            if !list {
+                selects.push(format!(
+                    "SELECT item FROM fields_{table} WHERE {deleted} AND c{column} IN ({values})"
+                ));
+                args.extend(others.iter().cloned());
+            }
             // DISTINCT isn't needed for several of a list's elements: the set is one of an IN or an INTERSECT
             selects.push(format!(
                 "SELECT item FROM element_index
@@ -1199,7 +1277,7 @@ fn condition_statement(
             ));
             args.extend(others.iter().cloned());
         }
-        if !nulls.is_empty() {
+        if none {
             selects.push(format!(
                 "SELECT item FROM fields_{table} WHERE {deleted} AND c{column} IS NULL"
             ));
@@ -1220,7 +1298,7 @@ fn query_statement(
     limit: Option<u64>,
 ) -> Result<Option<(String, Vec<SqlValue>)>> {
     let (time, newest_first) = match query.order {
-        Order::Id => ("NULL", false),
+        Order::Id | Order::By(_) => ("NULL", false),
         Order::Creation => ("i.created_at", false),
         Order::CreationNewestFirst => ("i.created_at", true),
         Order::LastUpdate => ("i.updated_at", false),
@@ -1261,7 +1339,7 @@ fn query_statement(
     let after = query
         .after
         .as_ref()
-        .and_then(|position| position.in_order(query.order).ok());
+        .and_then(|position| position.in_order(&query.order).ok());
     match (section, after) {
         // A row value, which SQLite seeks to: the same condition written with OR reads every row before it
         (Section::WithTime, Some((Some(at), id))) => {

@@ -1,7 +1,7 @@
 # ADR-011: Indexes the schema declares, list elements, and counts by value
 
-- **Status:** accepted, 2026-12-24 (SDB-77, CR-69). Built: the tables and list elements (SDB-78). To build: order
-  (SDB-79), counts (SDB-80)
+- **Status:** accepted, 2026-12-24 (SDB-77, CR-69). Built: the tables and list elements (SDB-78), order
+  (SDB-79). To build: counts (SDB-80)
 - **Design:** §2.4, §4.3, §6. Extends [ADR-009](ADR-009-pagination.md): a new order, paged as the others are
 
 ## Context
@@ -81,7 +81,8 @@ The row per item is better at everything measured, declared indexes or not. A wh
    - **Ties go by ID,** ascending.
    - **An item with no value for a key comes after those with one,** in either direction, as for the times. Null is no
      value. That is what the `IS NULL` columns above are for: SQLite alone puts them first or last by direction.
-   - **Values of several types** go as SQLite orders them: numbers, then strings (by their bytes). `true` is 1.
+   - **Values of several types** go as SQLite orders them: numbers, then strings (by their bytes), then the lists
+     and maps a scalar holds, one like another. `true` is 1.
    - **Without an index that fits, the query still runs, and sorts:** 2 ms at 10,000 items, 39 ms at 100,000. That is what
      SQLite does, and a small database never needs the index. An index fits when its keys are the order's, after any
      fields the query filters to one value.
@@ -143,7 +144,9 @@ The row per item is better at everything measured, declared indexes or not. A wh
      0.5 and 1.7 ms.
 
 8. **Lenses:** `Lens::index_by(kind, keys)` and `unindex_by(kind, keys)`. A renamed field is renamed in the indexes that name
-   it. Dropping a field drops them, as it drops the field's own index.
+   it. Dropping a field drops them, as it drops the field's own index. A derived field or an aggregate doesn't take its indexes
+   along, as a lens changes an expression by dropping and adding it: a change that leaves an index without a key is
+   refused.
 
 9. **The command mirrors it** (ADR-006):
 

@@ -4,7 +4,9 @@
 use std::time::Duration;
 
 use crate::schema::JsonScalar;
-use crate::{Author, ClashId, Direction, Error, ItemId, LinkId, Order, Position, Result, Scalar};
+use crate::{
+    Author, ClashId, Direction, Error, ItemId, LinkId, Order, Position, Result, Scalar, SortKey,
+};
 
 fn invalid(what: &str, text: &str) -> Error {
     Error::InvalidArgument(format!("{what}, not {text:?}"))
@@ -185,13 +187,23 @@ pub(crate) fn author(text: &str) -> Result<Author> {
 }
 
 /// `id`, `created`, `created:desc`, `last-updated`, `last-updated:desc`.
+/// `id`, `created`, `last-updated` (the last two with `:desc` or without), or fields: `ready:desc,rank,number`. A field with
+/// one of those names is `field:created`.
 pub(crate) fn order(text: &str) -> Result<Order> {
-    Order::named(text).ok_or_else(|| {
-        invalid(
-            "expected an order: id, created, created:desc, last-updated or last-updated:desc",
+    if let Some(order) = Order::named(text) {
+        return Ok(order);
+    }
+    let keys: Vec<SortKey> = text
+        .split(',')
+        .map(|key| SortKey::read(key.strip_prefix("field:").unwrap_or(key)))
+        .collect();
+    if keys.iter().any(|key| key.field.is_empty()) {
+        return Err(invalid(
+            "expected an order: id, created, created:desc, last-updated, last-updated:desc, or fields, as ready:desc,rank",
             text,
-        )
-    })
+        ));
+    }
+    Ok(Order::by(keys))
 }
 
 /// Where a list's limit ended it, as the command prints it after `next`.

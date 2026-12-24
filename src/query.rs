@@ -50,9 +50,90 @@ pub(crate) enum WriteCondition {
     Between(i64, i64),
 }
 
-/// The order of a [`Query`]'s items. An item that records no time (written before sidedb recorded one) comes after
-/// the others, in either direction; ties go by ID.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// A field to order by, and which way: a name alone is ascending.
+///
+/// Values go numbers first, then strings by their bytes, then lists and maps; a boolean is the number 0 or 1. In text (a
+/// schema's JSON, the command's `--order`) it is the name, with `:desc` after it when it's descending.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SortKey {
+    pub(crate) field: String,
+    pub(crate) descending: bool,
+}
+
+const DESCENDING: &str = ":desc";
+/// Written only after a name that itself ends as a direction does.
+const ASCENDING: &str = ":asc";
+
+impl SortKey {
+    #[must_use]
+    pub fn ascending(field: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            descending: false,
+        }
+    }
+
+    #[must_use]
+    pub fn descending(field: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            descending: true,
+        }
+    }
+
+    /// The key a text names.
+    pub(crate) fn read(text: &str) -> Self {
+        match (text.strip_suffix(DESCENDING), text.strip_suffix(ASCENDING)) {
+            (Some(field), _) => Self::descending(field),
+            (None, Some(field)) => Self::ascending(field),
+            (None, None) => Self::ascending(text),
+        }
+    }
+}
+
+/// Ascending, whatever the name ends with.
+impl From<&str> for SortKey {
+    fn from(field: &str) -> Self {
+        Self::ascending(field)
+    }
+}
+
+/// As from a `&str`.
+impl From<String> for SortKey {
+    fn from(field: String) -> Self {
+        Self::ascending(field)
+    }
+}
+
+/// As its text.
+impl serde::Serialize for SortKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SortKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|text| Self::read(&text))
+    }
+}
+
+impl std::fmt::Display for SortKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let direction = if self.descending {
+            DESCENDING
+        } else if self.field.ends_with(DESCENDING) || self.field.ends_with(ASCENDING) {
+            ASCENDING
+        } else {
+            ""
+        };
+        write!(f, "{}{direction}", self.field)
+    }
+}
+
+/// The order of a [`Query`]'s items. An item that has nothing to go by comes after the others, in either direction: one
+/// that records no time (written before sidedb recorded one), or without a value for a field. Ties go by ID.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Order {
     /// By ID: creation order, whichever replica created them.
@@ -66,6 +147,8 @@ pub enum Order {
     LastUpdate,
     /// By the time of each one's latest change, newest first.
     LastUpdateNewestFirst,
+    /// By fields of the kind, the first one first: see [`Order::by`].
+    By(Vec<SortKey>),
 }
 
 /// Each order's name, in a [`Position`]'s text and the command's `--order`.
@@ -78,17 +161,45 @@ const ORDERS: [(&str, Order); 5] = [
 ];
 
 impl Order {
-    pub(crate) fn name(self) -> &'static str {
-        ORDERS
-            .iter()
-            .find_map(|(name, order)| (*order == self).then_some(*name))
-            .unwrap_or_default()
+    /// By indexed and derived fields of the query's kind, each its own way.
+    ///
+    /// A page costs the same wherever it starts when the kind declares an index with these keys
+    /// ([`KindSchema::index_by`](crate::KindSchema::index_by)), after any fields the query filters to one value. Without
+    /// one the list is the same, and every page sorts all the items.
+    ///
+    /// A list refuses ([`Error::InvalidArgument`](crate::Error::InvalidArgument)) no keys, a field named twice, a list
+    /// field, one that isn't indexed or derived, and a query without a kind.
+    ///
+    /// ```
+    /// use sidedb::{Order, Query, SortKey};
+    /// let next_tasks = Query::kind("task")
+    ///     .eq("sprint", "S3")
+    ///     .order(Order::by([SortKey::descending("ready"), "rank".into(), "number".into()]))
+    ///     .limit(50);
+    /// ```
+    #[must_use]
+    pub fn by<K: Into<SortKey>>(keys: impl IntoIterator<Item = K>) -> Self {
+        Self::By(keys.into_iter().map(Into::into).collect())
     }
 
-    pub(crate) fn named(text: &str) -> Option<Self> {
+    /// As an error names it.
+    pub(crate) fn name(&self) -> String {
+        if let Self::By(keys) = self {
+            let keys: Vec<String> = keys.iter().map(ToString::to_string).collect();
+            return keys.join(",");
+        }
         ORDERS
             .iter()
-            .find_map(|(name, order)| (*name == text).then_some(*order))
+            .find_map(|(name, order)| (order == self).then_some(*name))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// One of those that go by no field.
+    pub(crate) fn named(text: &str) -> Option<Self> {
+        ORDERS
+            .into_iter()
+            .find_map(|(name, order)| (name == text).then_some(order))
     }
 }
 

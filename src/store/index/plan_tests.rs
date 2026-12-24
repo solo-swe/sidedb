@@ -9,15 +9,20 @@ use super::{
     Section, event_counts_by_group_statement, event_counts_statement, links_statement,
     search_statement, sections,
 };
+use crate::page::{SortPlace, SortValue};
 use crate::schema::Schema;
 use crate::store::Store;
 use crate::{
     ClashQuery, Direction, EventQuery, FieldType, ItemId, KindSchema, Order, Position, Query,
-    Scalar, SearchQuery,
+    Scalar, SearchQuery, SortKey,
 };
 
 /// The first statement the query runs
 fn query_statement(query: &Query) -> Option<Statement> {
+    if super::table_list::answers(query) {
+        let statements = super::table_list::statements(&store().conn, query);
+        return statements.unwrap().into_iter().next();
+    }
     section_statement(&store(), query, sections(query).unwrap()[0])
 }
 
@@ -121,6 +126,16 @@ fn every_item_query_shape_is_answered_from_an_index() {
                     .eq("sprint", "S3"),
             )
             .unwrap(),
+            "fields_0_c1 (deleted=? AND c1=?)",
+        ),
+        (
+            "a kind and a field, by time",
+            query_statement(
+                &Query::kind("task")
+                    .eq("status", "todo")
+                    .order(Order::Creation),
+            )
+            .unwrap(),
             STATUS,
         ),
         (
@@ -190,14 +205,16 @@ fn a_page_of_a_kind_seeks_its_position_in_an_index_and_sorts_nothing() {
             "<",
         ),
     ] {
-        let first = Query::kind("task").order(order).limit(50);
-        let timeless = Position::new(order, None, id);
+        let first = Query::kind("task").order(order.clone()).limit(50);
+        let timeless = Position::new(order.clone(), None, id);
         let mut pages = vec![(first.clone(), String::new())];
         if order == Order::Id {
             pages.push((first.after(timeless), "AND id>?".to_owned()));
         } else {
             pages.push((
-                first.clone().after(Position::new(order, Some(5), id)),
+                first
+                    .clone()
+                    .after(Position::new(order.clone(), Some(5), id)),
                 format!("({time},id){past}(?,?)"),
             ));
             pages.push((first.after(timeless), format!("AND {time}=? AND id{past}?")));
@@ -219,6 +236,149 @@ fn a_page_of_a_kind_seeks_its_position_in_an_index_and_sorts_nothing() {
             }
         }
     }
+}
+
+/// Tasks by status, rank and number, with the indexes named, and `rows` of them
+fn ordered_store(rows: i64) -> Store {
+    let store = Store::in_memory(
+        Schema::new().kind(
+            "task",
+            KindSchema::new()
+                .field("number", FieldType::Scalar)
+                .field("rank", FieldType::Scalar)
+                .field("status", FieldType::Scalar)
+                .index("status")
+                .index_by([SortKey::descending("rank"), "number".into()])
+                .index_by(["status", "rank"]),
+        ),
+    )
+    .unwrap();
+    // Rows alone: a plan reads no document
+    store
+        .conn
+        .execute_batch(&format!(
+            "INSERT INTO items WITH RECURSIVE s (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < {rows})
+                 SELECT printf('%d', n), 'task', x'', x'' FROM s;
+             INSERT INTO fields_0 SELECT id, 0, 1, 1, 'todo' FROM items;"
+        ))
+        .unwrap();
+    store
+}
+
+#[test]
+fn a_page_by_fields_seeks_in_the_index_that_fits_and_sorts_nothing() {
+    let store = ordered_store(1_001);
+    let id = ItemId::generate();
+    let two = Order::by([SortKey::descending("rank"), "number".into()]);
+    let place = |values: Vec<SortValue>| SortPlace::Fields(values);
+    let (one, five) = (SortValue::Integer(1), SortValue::Integer(5));
+    let tasks = Query::kind("task");
+    let todo = tasks.clone().eq("status", "todo");
+    let cases = [
+        // (the query, where its position is, the index, how many statements)
+        (&tasks, two.clone(), None, "fields_0_i0", 1),
+        (
+            &tasks,
+            two.clone(),
+            Some(vec![one.clone(), five.clone()]),
+            "fields_0_i0",
+            5,
+        ),
+        (
+            &tasks,
+            two.clone(),
+            Some(vec![one.clone(), SortValue::Nothing]),
+            "fields_0_i0",
+            3,
+        ),
+        (
+            &tasks,
+            two.clone(),
+            Some(vec![SortValue::Nothing; 2]),
+            "fields_0_i0",
+            1,
+        ),
+        // Over 1,000 match the filter: looked for along the order's index
+        (&todo, two.clone(), None, "fields_0_i0", 1),
+        // The index begins with the filtered field
+        (&todo, Order::by(["rank"]), None, "fields_0_i1", 1),
+        (
+            &todo,
+            Order::by(["rank"]),
+            Some(vec![one.clone()]),
+            "fields_0_i1",
+            3,
+        ),
+        // One key, and no index that has it last with a value: its column's
+        (&tasks, Order::by(["number"]), None, "fields_0_c0", 2),
+        (
+            &tasks,
+            Order::by(["number"]),
+            Some(vec![five]),
+            "fields_0_c0",
+            3,
+        ),
+    ];
+    for (query, order, after, index, statements) in cases {
+        let mut query = query.clone().order(order.clone());
+        if let Some(values) = after {
+            query = query.after(Position::of_item(&order, &place(values), id));
+        }
+        let steps = super::table_list::statements(&store.conn, &query).unwrap();
+        assert_eq!(steps.len(), statements, "{query:?}");
+        for step in steps {
+            let plan = plan(&store, step);
+            let [step] = &plan[..] else {
+                panic!("{query:?}: more than a search: {plan:?}");
+            };
+            assert!(
+                step.starts_with("SEARCH f USING")
+                    && step.contains(&format!("INDEX {index} (deleted=?")),
+                "{query:?}: {step}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_filter_few_items_match_is_read_first_and_a_list_by_id_sorts_nothing() {
+    let store = ordered_store(1);
+    let todo = Query::kind("task").eq("status", "todo");
+    let one = |query: &Query| {
+        let mut steps = super::table_list::statements(&store.conn, query).unwrap();
+        assert_eq!(steps.len(), 1, "{query:?}");
+        plan(&store, steps.remove(0))
+    };
+    // Rank and number, after a filter no index begins with that order for
+    let steps = one(&todo.clone().order(Order::by(["rank", "number"])));
+    let sorts = |plan: &[String]| plan.iter().any(|step| step.contains("FOR ORDER BY"));
+    assert!(
+        steps
+            .iter()
+            .any(|step| step.contains("fields_0_c2 (deleted=? AND c2=?)"))
+            && steps
+                .iter()
+                .any(|step| step.contains("SEARCH f USING PRIMARY KEY (item=?)"))
+            && sorts(&steps),
+        "{steps:?}"
+    );
+    let steps = one(&todo
+        .limit(50)
+        .after(Position::new(Order::Id, None, ItemId::generate())));
+    assert!(
+        steps[0].contains("fields_0_c2 (deleted=? AND c2=? AND item>?)") && !sorts(&steps),
+        "{steps:?}"
+    );
+    // A label's items, looked up by ID: not every item of the kind
+    let labeled = Query::kind("task").eq("labels", "ui").eq("status", "todo");
+    let steps = plan(
+        &super::plan_tests::store(),
+        query_statement(&labeled).unwrap(),
+    );
+    assert!(
+        steps[0].contains("SEARCH f USING PRIMARY KEY (item=?)") && !sorts(&steps),
+        "{steps:?}"
+    );
 }
 
 #[test]
