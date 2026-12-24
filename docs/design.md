@@ -137,6 +137,10 @@ unless its limit says another. Its position is how many matches were read, with 
 moves with every write; each page ranks every match, so each costs what the first does. `SearchQuery::kind` (SDB-70)
 keeps a search to one kind inside the query, so its pages are full; the kind is then in the position's hash too.
 
+**Proposed for 0.6.0** ([ADR-011](adr/ADR-011-query-indexes.md), SDB-77): indexes over several fields that the schema
+declares and SQLite keeps, for lists in the order of an application's own fields; a list's elements indexed one by one;
+and counts of a query's items by a field's values.
+
 **SQLite with FTS5** (settled, CR-422), through `rusqlite` with its bundled SQLite: one file, with queries. The spike
 measured queries under a millisecond at 10,000 items, and full-text in 2 ms at 50,000.
 

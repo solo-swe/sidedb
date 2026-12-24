@@ -5,7 +5,7 @@
     "description": "A local-first item store synced with Loro CRDTs over git refs",
     "key": "SDB",
     "format": 2,
-    "next_number": 77,
+    "next_number": 82,
     "id": "820732ab",
     "repository": "https://github.com/solo-swe/sidedb",
     "sprints": [
@@ -5771,7 +5771,7 @@
       "description": "Release sidedb and sidedb-cli 0.5.0 as [RELEASING.md](RELEASING.md) says, with the search changes.\n\n## Steps\n1. Bump `[workspace.package]` in `Cargo.toml`, the `sidedb` dependency in `crates/sidedb-cli/Cargo.toml` and the lock files to 0.5.0. `CHANGELOG.md`'s *Unreleased* section becomes *0.5.0* with the date. The README's `sidedb = \"0.4\"` becomes `\"0.5\"`.\n2. `cargo make check`, `cargo make compose-test` and `cargo publish --workspace --dry-run`. Commit.\n3. Push `main`, on the maintainer's approval (check first that no commit mentions an AI session). Wait for CI on Linux, macOS and Windows.\n4. Tag `v0.5.0` on `main` and push the tag, on the maintainer's approval.\n5. The maintainer approves the `release` deployment in GitHub. Never approved by an agent.\n6. Check both crates are on crates.io at 0.5.0.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [
         "01a2a3f1-c8d7-7427-974f-7b6f13e381ad",
         "01a2a3f1-c8d7-7427-974f-7b7089534501",
@@ -5790,7 +5790,7 @@
         "tests/compose/replica/Cargo.lock"
       ],
       "created_at": "2026-12-23T17:27:41Z",
-      "updated_at": "2026-12-24T00:26:49Z",
+      "updated_at": "2026-12-24T01:00:02Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5801,7 +5801,7 @@
       ],
       "sprint": "anywhere",
       "number": 72,
-      "commit": "feaec0a4781f8cf970a75f3a85a65ce3b680b1fc",
+      "commit": "02430360746e712ee574d50400b4ca5dde7f153e",
       "attempts": [
         {
           "from": "2026-12-23T19:41:41Z",
@@ -5815,11 +5815,49 @@
           "at": "2026-12-23T22:40:52Z",
           "kind": "failure",
           "text": "lease expired (claude:b9df1f9d)"
+        },
+        {
+          "at": "2026-12-24T00:51:10Z",
+          "kind": "review",
+          "text": "CR-68: Release 0.5.0 on crates.io",
+          "by": "claude:b9df1f9d"
+        },
+        {
+          "at": "2026-12-24T00:59:56Z",
+          "kind": "note",
+          "text": "Approved: in CR-68 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-24T01:00:02Z",
+          "kind": "outcome",
+          "text": "sidedb and sidedb-cli 0.5.0 are on crates.io, from the tag v0.5.0. Approved in CR-68.",
+          "by": "claude:b9df1f9d"
         }
       ],
       "started_at": "2026-12-24T00:26:49Z",
       "started_by": "claude:b9df1f9d",
       "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      },
+      "code_reviews": [
+        {
+          "id": "01a2a587-cf3b-7000-bdfa-2108bf1342f3",
+          "ref": "CR-68"
+        }
+      ],
+      "review_requested_at": "2026-12-24T00:51:10Z",
+      "reviews": [
+        {
+          "from": "2026-12-24T00:51:10Z",
+          "to": "2026-12-24T00:59:56Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-24T01:00:02Z",
+      "completed_by": "claude:b9df1f9d",
+      "completed_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       }
@@ -6146,6 +6184,199 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       }
+    },
+    {
+      "id": "01a2a738-ce67-7614-ac7e-28bd43c4388c",
+      "number": 77,
+      "name": "Design: declared multi-column indexes, list elements, and counts by group",
+      "type": "docs",
+      "status": "in_progress",
+      "description": "Write the ADR for three additions to what the index answers, with measured costs, before any of them is built. Asked by atm (SDB-IN-14, SDB-IN-15), which pages lists of 5,000 tasks.\n\n## Questions it settles\n- **Order by fields:** the schema declares multi-column indexes (fields and derived fields, each ascending or descending), and SQLite's own indexes answer them. `field_index` has a row per item and field, so the columns of one index aren't in one row: how they are stored, and what a write and a rebuild cost.\n- **Paging** in such an order: the position, mixed directions without reading every row before it, items with no value last in either direction.\n- **Filters with an order:** an index that begins with the filtered fields; what a query costs, or whether it is refused, when no declared index fits.\n- **Derived fields** in an index: the rows follow when another item's change alters the value.\n- **List elements:** a row per element of an indexed list, so `eq` and `is_in` match a whole element; asking for the items whose list is empty or missing.\n- **Counts by group:** how many items have each value of a field (scalar, derived or a list's elements), with the query's filters; items with none; its paging, as a list-like result is a `Page`.\n- The schema's versions and lenses (rename, remove, index and unindex), the `sidedb` command, and what breaks for 0.6.0.\n\n## Done when\nThe ADR is accepted in review, and `docs/design.md` names it.",
+      "priority": "P1",
+      "labels": [
+        "query"
+      ],
+      "dependencies": [],
+      "requirements": [],
+      "use_cases": [],
+      "files": [
+        "docs/adr/ADR-011-query-indexes.md",
+        "docs/design.md"
+      ],
+      "created_at": "2026-12-24T08:44:07Z",
+      "updated_at": "2026-12-24T08:47:07Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint": "anywhere",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-24T08:44:07Z"
+        }
+      ],
+      "from": [
+        "IN-14",
+        "IN-15"
+      ],
+      "started_at": "2026-12-24T08:47:07Z",
+      "started_by": "claude:b9df1f9d",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      },
+      "worker": {
+        "who": "claude:b9df1f9d",
+        "since": "2026-12-24T08:47:07Z"
+      }
+    },
+    {
+      "id": "01a2a738-ce67-7614-ac7e-28be2f865e43",
+      "number": 78,
+      "name": "Index a list field's elements, for exact filters",
+      "type": "feature",
+      "status": "todo",
+      "description": "Build the list-element part of the accepted design: an indexed list field keeps a row per scalar element, so `Query::eq` and `Query::is_in` match a whole element, items with an empty or missing list can be asked for, and `Items::ids` and `Items::count` answer from the index.\n\nIncludes the lens and the `sidedb` command, the guides and changelog, unit tests of every case (empty, one, many, repeated elements, elements that are maps or lists, a deleted item) and query-plan tests, and the index benchmark.",
+      "priority": "P1",
+      "labels": [
+        "query"
+      ],
+      "dependencies": [
+        "01a2a738-ce67-7614-ac7e-28bd43c4388c"
+      ],
+      "requirements": [],
+      "use_cases": [],
+      "files": [
+        "src/store/index.rs",
+        "src/schema.rs",
+        "src/query.rs",
+        "src/cli.rs",
+        "benches/index.rs"
+      ],
+      "created_at": "2026-12-24T08:44:07Z",
+      "updated_at": "2026-12-24T08:44:07Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint": "anywhere",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-24T08:44:07Z"
+        }
+      ],
+      "from": [
+        "IN-15"
+      ]
+    },
+    {
+      "id": "01a2a738-ce67-7614-ac7e-28bf16cbe2d4",
+      "number": 79,
+      "name": "Order a query by a declared multi-column index",
+      "type": "feature",
+      "status": "todo",
+      "description": "Build the ordering part of the accepted design: the schema declares indexes over several fields and derived fields, and `Query::order` lists in their order, each field ascending or descending, with `after` and `limit` working as in the orders there are.\n\nIncludes the lens and the `sidedb` command, the guides and changelog, unit tests of every case (ties, missing values in both directions, mixed directions, a position in each part, a derived value changed by another item) and query-plan tests showing a page is read from the index, and the index benchmark.",
+      "priority": "P1",
+      "labels": [
+        "query"
+      ],
+      "dependencies": [
+        "01a2a738-ce67-7614-ac7e-28bd43c4388c"
+      ],
+      "requirements": [],
+      "use_cases": [],
+      "files": [
+        "src/store/index.rs",
+        "src/schema.rs",
+        "src/query.rs",
+        "src/page.rs",
+        "src/cli.rs",
+        "benches/index.rs"
+      ],
+      "created_at": "2026-12-24T08:44:07Z",
+      "updated_at": "2026-12-24T08:44:07Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint": "anywhere",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-24T08:44:07Z"
+        }
+      ],
+      "from": [
+        "IN-14"
+      ]
+    },
+    {
+      "id": "01a2a738-ce67-7614-ac7e-28c07791c2a3",
+      "number": 80,
+      "name": "Count a query's items by a field's values",
+      "type": "feature",
+      "status": "todo",
+      "description": "Build the grouping part of the accepted design: how many of a query's items have each value of an indexed field, a derived field or a list's elements, with the query's filters, answered from the index in one query.\n\nIncludes the `sidedb` command, the guides and changelog, unit tests of every case (no items, items without a value, an item counted once in each of its elements' groups, filters, deleted items) and query-plan tests, and the index benchmark.",
+      "priority": "P1",
+      "labels": [
+        "query"
+      ],
+      "dependencies": [
+        "01a2a738-ce67-7614-ac7e-28bd43c4388c",
+        "01a2a738-ce67-7614-ac7e-28be2f865e43"
+      ],
+      "requirements": [],
+      "use_cases": [],
+      "files": [
+        "src/store/index.rs",
+        "src/query.rs",
+        "src/repository.rs",
+        "src/cli.rs",
+        "benches/index.rs"
+      ],
+      "created_at": "2026-12-24T08:44:07Z",
+      "updated_at": "2026-12-24T08:44:07Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint": "anywhere",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-24T08:44:07Z"
+        }
+      ],
+      "from": [
+        "IN-15"
+      ]
+    },
+    {
+      "id": "01a2a73b-8cd1-7138-8d31-7b45ba981121",
+      "number": 81,
+      "name": "Profile what sidedb adds on top of SQLite, and cut it",
+      "type": "feature",
+      "status": "todo",
+      "description": "SQLite answers a page's query in microseconds, and sidedb's calls take up to milliseconds. Find where the time goes, and fix what isn't needed. Asked by Hakan.\n\n## Measured so far\n`cargo bench --bench index`, 10,000 items in memory, 0.5.0:\n\n| Call | Time |\n|---|---|\n| A page of 50 from the middle, the IDs | 19 µs |\n| The same page, the items | 955 µs |\n| 5,000 items, their IDs | 1.9 ms |\n| 5,000 items, listed | 95 ms |\n| 5,000 items, counted | 1.5 ms |\n| A search matching many items, listed | 21 ms |\n\nThe SQL of such a page alone takes about 5 µs ([ADR-009](docs/adr/ADR-009-pagination.md)). Reading an item costs about 19 µs: `db::load` in `src/store/db.rs` imports its whole Loro document, history included, to give its current values.\n\n## Work\n1. **Profile** each kind of call, in memory and in a file: one item, a page, a long list, a count, a search, a write, a sync that brings nothing, opening a database, and a run of the `sidedb` command. Split each into SQLite, Loro, deriving, and sidedb's own code.\n2. **Propose the fixes** with what each saves and costs, and have them reviewed before building one that changes the storage. The first to weigh: keep each item's current values in the index, so a read imports no document. It costs space and time on each write, and it touches the same tables as SDB-77.\n3. **Build** what is agreed, with the benchmarks before and after, and add a benchmark for each call that has none.\n\nThe index stays derived from the documents, and what a read gives doesn't change.",
+      "priority": "P1",
+      "labels": [
+        "performance"
+      ],
+      "dependencies": [],
+      "requirements": [],
+      "use_cases": [],
+      "files": [
+        "benches/index.rs",
+        "src/store/db.rs",
+        "src/store/index.rs",
+        "src/repository/database.rs",
+        "docs/design.md"
+      ],
+      "created_at": "2026-12-24T08:47:07Z",
+      "updated_at": "2026-12-24T08:47:07Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint": "anywhere",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-24T08:47:07Z"
+        }
+      ]
     }
   ]
 }
