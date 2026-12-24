@@ -474,6 +474,45 @@ fn calls(c: &mut Criterion) {
     }
 }
 
+/// Reads and a write of items written 10 times each, as a live task is: they cost what new items' do (SDB-81)
+fn rewritten(c: &mut Criterion) {
+    let db = database(
+        &SchemaChange::first().kind("task", KindSchema::new().field("status", FieldType::Scalar)),
+    );
+    let ids = import(
+        &db,
+        (0..1_000).map(|_| {
+            json!({"create": "task", "ops": [{"op": "set", "field": "status", "value": "todo"}]})
+        }),
+    );
+    for round in 1..10 {
+        import(
+            &db,
+            ids.iter().map(|id| {
+                let status = format!("s{round}");
+                json!({"update": id.to_string(), "ops": [{"op": "set", "field": "status", "value": status}]})
+            }),
+        );
+    }
+    let items = db.items();
+    let one = [ids[500]];
+    c.bench_function("a read of one item, written 10 times", |b| {
+        b.iter(|| black_box(items.show(&one).unwrap().count()));
+    });
+    let page = Query::kind("task").limit(50);
+    c.bench_function("page: 50 items, each written 10 times", |b| {
+        b.iter(|| black_box(items.list(&page).unwrap().entries.len()));
+    });
+    let mut n = 0;
+    c.bench_function("a write of one item, written 10 times or more", |b| {
+        b.iter(|| {
+            n += 1;
+            let change = Change::new().set("status", format!("w{}", n % 7));
+            items.update(ids[n % ids.len()], &change).unwrap();
+        });
+    });
+}
+
 /// An item's history of 100 to 3,000 revisions: its cost grows with its length, no faster (SDB-65)
 fn histories(c: &mut Criterion) {
     for revisions in [100, 1_000, 3_000] {
@@ -513,6 +552,6 @@ fn histories(c: &mut Criterion) {
 }
 
 criterion_group!(
-    benches, queries, labels, ordered, writes, events, calls, histories
+    benches, queries, labels, ordered, writes, events, calls, rewritten, histories
 );
 criterion_main!(benches);

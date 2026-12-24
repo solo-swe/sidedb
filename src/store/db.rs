@@ -2,8 +2,9 @@
 //! transaction writes them together and they can never disagree.
 //!
 //! - `items`: an item's last folded snapshot, its kind and its current version vector;
-//! - `updates`: the updates written since that snapshot, in order: a write appends one instead of rewriting the
-//!   snapshot, and every `FOLD_AT` of them are folded into a new snapshot;
+//! - `updates`: the updates written since that snapshot, in order: a write to an item with a large snapshot appends one
+//!   instead of rewriting it, and every `FOLD_AT` of them are folded into a new one. A small snapshot is rewritten by
+//!   every write;
 //! - `meta`: what the store keeps about itself (its replica's ID, the Loro that last wrote it, the name its application
 //!   opens it by, the deletions it applied);
 //! - `change_log` and `sync_state`: what changed, by whom, and the sync schedule every process on the file shares (design
@@ -13,7 +14,7 @@
 
 use std::path::Path;
 
-use loro::{ExportMode, LoroDoc, VersionVector};
+use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
 use super::index;
@@ -36,8 +37,12 @@ pub(crate) const LOG_ROWS: i64 = 10_000;
 /// The source a refusal's log row has.
 const REFUSED: &str = "refused";
 
-/// How many pending updates an item may have before a write folds them into its snapshot.
+/// How many pending updates an item with a large snapshot may have before a write folds them into it.
 pub(crate) const FOLD_AT: i64 = 32;
+
+/// The most bytes of a small snapshot, which every write replaces: Loro writes and reads one in microseconds, and takes
+/// several times as long to import even a few pending updates, at each read and each write (SDB-81).
+pub(crate) const SMALL_SNAPSHOT: i64 = 16 * 1024;
 
 const SCHEMA: &str = "
     CREATE TABLE items (
@@ -266,11 +271,13 @@ pub(crate) fn replace_document(
 /// The item's document as it stands: its snapshot with its pending updates imported. `None` when there's no such item.
 pub(crate) fn load(conn: &Connection, id: ItemId) -> Result<Option<LoroDoc>> {
     let key = id.to_string();
-    let Some(snapshot) = conn
-        .query_row("SELECT snapshot FROM items WHERE id = ?1", [&key], |row| {
-            row.get::<_, Vec<u8>>(0)
-        })
-        .optional()?
+    let Some(snapshot) = one(
+        conn,
+        "SELECT snapshot FROM items WHERE id = ?1",
+        [&key],
+        |row| row.get::<_, Vec<u8>>(0),
+    )
+    .optional()?
     else {
         return Ok(None);
     };
@@ -417,9 +424,12 @@ pub(crate) fn remove_item(
 
 /// A value the store keeps about itself in `meta`.
 pub(crate) fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
-    Ok(conn
-        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
-        .optional()?)
+    Ok(
+        one(conn, "SELECT value FROM meta WHERE key = ?1", [key], |r| {
+            r.get(0)
+        })
+        .optional()?,
+    )
 }
 
 pub(crate) fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
@@ -444,14 +454,14 @@ pub(crate) fn item_count(conn: &Connection) -> Result<usize> {
 
 /// The item's kind from the index, `None` when there's no such item.
 pub(crate) fn kind_of(conn: &Connection, id: ItemId) -> Result<Option<Kind>> {
-    Ok(conn
-        .query_row(
-            "SELECT kind FROM item_index WHERE id = ?1",
-            [id.to_string()],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .map(Kind::new))
+    Ok(one(
+        conn,
+        "SELECT kind FROM item_index WHERE id = ?1",
+        [id.to_string()],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()?
+    .map(Kind::new))
 }
 
 /// What a write stores for one item, in the caller's transaction.
@@ -471,9 +481,9 @@ pub(crate) struct ItemRow<'a> {
     pub clashes: Option<&'a [Clash]>,
 }
 
-/// Writes the item's document, its index rows and its change log row: the changes since it was loaded as one pending
-/// update, or a new snapshot when the item is new or has `FOLD_AT` pending updates. Returns the items it linked to
-/// before the write.
+/// Writes the item's document, its index rows and its change log row. The document is a new snapshot when the item is
+/// new, its stored snapshot is at most [`SMALL_SNAPSHOT`] or it has [`FOLD_AT`] pending updates; otherwise the changes
+/// since it was loaded are one more pending update. Returns the items it linked to before the write.
 pub(crate) fn write(tx: &Transaction<'_>, row: &ItemRow<'_>) -> Result<Vec<ItemId>> {
     let id = row.item.id();
     let key = id.to_string();
@@ -485,27 +495,43 @@ pub(crate) fn write(tx: &Transaction<'_>, row: &ItemRow<'_>) -> Result<Vec<ItemI
         Vec::new()
     };
     let version = row.doc.oplog_vv().encode();
-    let pending: i64 = tx.query_row(
-        "SELECT count(*) FROM updates WHERE item = ?1",
+    // The stored snapshot's size, which SQLite reads without the snapshot, and when the item was last written
+    let (stored, pending, written): (i64, i64, Option<i64>) = one(
+        tx,
+        "SELECT coalesce((SELECT length(snapshot) FROM items WHERE id = ?1), 0),
+                (SELECT count(*) FROM updates WHERE item = ?1),
+                (SELECT updated_at FROM item_index WHERE id = ?1)",
         [&key],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     match row.loaded {
-        Some(loaded) if pending + 1 < FOLD_AT => {
+        Some(loaded) if stored > SMALL_SNAPSHOT && pending + 1 < FOLD_AT => {
             let update = row.doc.export(ExportMode::updates(loaded))?;
-            tx.execute(
+            run(
+                tx,
                 "INSERT INTO updates (item, bytes) VALUES (?1, ?2)",
                 params![key, update],
             )?;
-            tx.execute(
+            run(
+                tx,
                 "UPDATE items SET version = ?2 WHERE id = ?1",
                 params![key, version],
             )?;
         }
         _ => {
-            let snapshot = row.doc.export(ExportMode::snapshot())?;
-            tx.execute("DELETE FROM updates WHERE item = ?1", [&key])?;
-            tx.execute(
+            // This replica's own second write of a millisecond; a trimmed document has no change to fold from
+            let folds = row.clashes.is_none()
+                && written.is_some()
+                && written == row.item.last_updated_at()
+                && !row.doc.is_shallow();
+            let snapshot = if folds {
+                folded(row.doc)?.export(ExportMode::snapshot())?
+            } else {
+                row.doc.export(ExportMode::snapshot())?
+            };
+            run(tx, "DELETE FROM updates WHERE item = ?1", [&key])?;
+            run(
+                tx,
                 "INSERT INTO items (id, kind, version, snapshot) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (id) DO UPDATE SET version = excluded.version, snapshot = excluded.snapshot",
                 params![key, row.item.kind().as_str(), version, snapshot],
@@ -524,6 +550,25 @@ pub(crate) fn write(tx: &Transaction<'_>, row: &ItemRow<'_>) -> Result<Vec<ItemI
         && !clash::same_clashes(&index::clashes_of(tx, id)?, &listed);
     log_change(tx, row.item, row.source, row.time, clashes_changed)?;
     Ok(former_targets)
+}
+
+/// The document with its writes of one millisecond folded into one revision, as a replica that imports them has them
+/// (ADR-007): Loro folds changes it imports, and never one into a change it read from a snapshot.
+fn folded(doc: &LoroDoc) -> Result<LoroDoc> {
+    let folded = LoroDoc::new();
+    folded.import(&doc.export(ExportMode::all_updates())?)?;
+    // A field written empty is a root container no change holds: opened, the snapshot has it again
+    if let LoroValue::Map(roots) = doc.get_deep_value() {
+        for (name, value) in roots.iter() {
+            match value {
+                LoroValue::String(_) => drop(folded.get_text(name.as_str())),
+                LoroValue::List(_) => drop(folded.get_list(name.as_str())),
+                LoroValue::Double(_) => drop(folded.get_counter(name.as_str())),
+                _ => drop(folded.get_map(name.as_str())),
+            }
+        }
+    }
+    Ok(folded)
 }
 
 /// Adds a change log row for the item as it now is, and whether its clashes changed, dropping the oldest rows past
@@ -580,12 +625,12 @@ fn trim_log(tx: &Transaction<'_>, newest: i64) -> Result<()> {
 
 /// The newest sequence number in the log, 0 when it's empty; and the oldest kept, `None` when it's empty.
 pub(crate) fn log_bounds(conn: &Connection) -> Result<(i64, Option<i64>)> {
-    one(
+    Ok(one(
         conn,
         "SELECT coalesce(max(seq), 0), min(seq) FROM change_log",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
-    )
+    )?)
 }
 
 /// A number SQLite changes when another connection commits to the file, and never for this one's own commits: how a
@@ -594,19 +639,20 @@ pub(crate) fn data_version(conn: &Connection) -> Result<i64> {
     Ok(conn.pragma_query_value(None, "data_version", |r| r.get(0))?)
 }
 
-/// The one row a query returns.
+/// The one row a query returns, its statement kept compiled for the next call: compiling one takes several times as
+/// long as running it (SDB-81).
 fn one<T>(
     conn: &Connection,
     sql: &str,
     params: impl rusqlite::Params,
     read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
-) -> Result<T> {
-    Ok(conn.query_row(sql, params, read)?)
+) -> rusqlite::Result<T> {
+    conn.prepare_cached(sql)?.query_row(params, read)
 }
 
-/// Runs a statement that returns no rows.
-fn run(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<()> {
-    conn.execute(sql, params)?;
+/// Runs a statement that returns no rows, kept compiled as [`one`]'s is.
+pub(super) fn run(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<()> {
+    conn.prepare_cached(sql)?.execute(params)?;
     Ok(())
 }
 
@@ -694,7 +740,7 @@ pub(crate) fn schedule(conn: &Connection) -> Result<Schedule> {
 pub(crate) type SyncRecord = (Option<i64>, Option<(i64, String)>, u32, Option<String>);
 
 pub(crate) fn sync_record(conn: &Connection) -> Result<SyncRecord> {
-    one(
+    Ok(one(
         conn,
         "SELECT last_success, failure_time, failure_message, failures, last_commit FROM sync_state",
         [],
@@ -705,7 +751,7 @@ pub(crate) fn sync_record(conn: &Connection) -> Result<SyncRecord> {
             };
             Ok((r.get(0)?, failure, r.get(3)?, r.get(4)?))
         },
-    )
+    )?)
 }
 
 /// Records that a sync starts now.
@@ -745,12 +791,12 @@ pub(crate) fn record_failure(conn: &Connection, now: i64, message: &str) -> Resu
 /// The first `write` row in `(start, end]`, a write some store on the file made while a sync ran: the sync may not
 /// have pushed it.
 pub(crate) fn first_write_between(conn: &Connection, start: i64, end: i64) -> Result<Option<i64>> {
-    one(
+    Ok(one(
         conn,
         "SELECT min(seq) FROM change_log WHERE seq > ?1 AND seq <= ?2 AND source = 'write'",
         [start, end],
         |r| r.get(0),
-    )
+    )?)
 }
 
 #[cfg(test)]

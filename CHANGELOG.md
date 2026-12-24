@@ -35,6 +35,9 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
 ### Changed
 - The index keeps a kind's indexed and derived fields in one row per item. Each database's index is rebuilt once, the
   first time it's opened. Documents are unchanged.
+- **Reads and writes of items written several times are faster:** with items written 6 times each, a page of 50 takes
+  0.76 ms (it was 2.4 ms) and a write 133 µs (260 µs). An item that an earlier sidedb wrote gets faster to read with its
+  next write.
 
 ## 0.5.0 (2026-12-24)
 

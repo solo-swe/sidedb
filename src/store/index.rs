@@ -28,6 +28,7 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 
 use self::table_list::KeyColumn;
+use super::db::run;
 use crate::clash;
 use crate::expression::PartValue;
 use crate::page::{EventPlace, SortPlace, SortValue};
@@ -401,15 +402,17 @@ pub(crate) fn write(
         vec![SqlValue::Text(key.clone())],
     )?;
     former_targets.retain(|target| !item.links().any(|(_, link)| link.target == *target));
-    tx.execute(
+    run(
+        tx,
         "DELETE FROM search WHERE rowid IN (SELECT row FROM search_rows WHERE item = ?1)",
         [&key],
     )?;
     for table in ["search_rows", "link_index"] {
-        tx.execute(&format!("DELETE FROM {table} WHERE item = ?1"), [&key])?;
+        run(tx, &format!("DELETE FROM {table} WHERE item = ?1"), [&key])?;
     }
     let (created, updated) = (item.created_by(), item.last_updated_by());
-    tx.execute(
+    run(
+        tx,
         "INSERT INTO item_index (id, kind, deleted, version, created_name, created_email, created_at,
              updated_name, updated_email, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -432,7 +435,8 @@ pub(crate) fn write(
         ],
     )?;
     for (link, edge) in item.links() {
-        tx.execute(
+        run(
+            tx,
             "INSERT INTO link_index (item, link, rel, target) VALUES (?1, ?2, ?3, ?4)",
             params![key, link.to_string(), edge.rel, edge.target.to_string()],
         )?;
@@ -446,11 +450,13 @@ pub(crate) fn write(
             && let Some(text) = searched_text(value, entry_key.as_deref())
             && !text.is_empty()
         {
-            tx.execute(
+            run(
+                tx,
                 "INSERT INTO search_rows (item, field) VALUES (?1, ?2)",
                 params![key, field],
             )?;
-            tx.execute(
+            run(
+                tx,
                 "INSERT INTO search (rowid, body) VALUES (last_insert_rowid(), ?1)",
                 [text],
             )?;
@@ -635,7 +641,7 @@ pub(crate) fn write_derived(
     derived: &DerivedData,
 ) -> Result<()> {
     let key = id.to_string();
-    tx.execute("DELETE FROM events WHERE item = ?1", [&key])?;
+    run(tx, "DELETE FROM events WHERE item = ?1", [&key])?;
     if let Some((kind, schema)) = schema
         && schema.derived_fields().next().is_some()
     {

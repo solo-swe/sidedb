@@ -576,10 +576,82 @@ fn tempdir() -> std::path::PathBuf {
     dir
 }
 
+/// The size of the item's stored snapshot
+fn snapshot_size(store: &Store, id: ItemId) -> i64 {
+    store
+        .conn
+        .query_row(
+            "SELECT length(snapshot) FROM items WHERE id = ?1",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
 #[test]
-fn writes_append_updates_until_they_are_folded() {
+fn a_write_to_a_small_item_leaves_no_pending_update() {
     let mut store = memory(schema());
     let id = task(&mut store, "T", "");
+    for _ in 0..3 {
+        store
+            .put(Change::update(id).increment("votes", 1.0))
+            .unwrap();
+        assert_eq!(db::pending_updates(&store.conn, id), 0);
+    }
+    assert!(snapshot_size(&store, id) <= db::SMALL_SNAPSHOT);
+    assert_eq!(field(&store, id, "votes"), Some(Value::Counter(3.0)));
+}
+
+#[test]
+fn the_updates_an_earlier_sidedb_left_pending_are_read_and_folded_by_the_next_write() {
+    let mut store = memory(schema());
+    let id = task(&mut store, "T", "");
+    let key = id.to_string();
+    let snapshot: Vec<u8> = store
+        .conn
+        .query_row("SELECT snapshot FROM items WHERE id = ?1", [&key], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let before = db::load(&store.conn, id).unwrap().unwrap().oplog_vv();
+    store
+        .put(Change::update(id).increment("votes", 1.0))
+        .unwrap();
+    // As 0.5.0 stored that write: the snapshot from before it, and an update
+    let update = db::load(&store.conn, id)
+        .unwrap()
+        .unwrap()
+        .export(loro::ExportMode::updates(&before))
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE items SET snapshot = ?2 WHERE id = ?1",
+            rusqlite::params![key, snapshot],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO updates (item, bytes) VALUES (?1, ?2)",
+            rusqlite::params![key, update],
+        )
+        .unwrap();
+    assert_eq!(field(&store, id, "votes"), Some(Value::Counter(1.0)));
+    store
+        .put(Change::update(id).increment("votes", 1.0))
+        .unwrap();
+    assert_eq!(db::pending_updates(&store.conn, id), 0);
+    assert_eq!(field(&store, id, "votes"), Some(Value::Counter(2.0)));
+}
+
+#[test]
+fn writes_to_a_large_item_append_updates_until_they_are_folded() {
+    let mut store = memory(schema());
+    // IDs, as Loro compresses a text that repeats itself
+    let text: String = (0..2_000).map(|_| ItemId::generate().to_string()).collect();
+    let id = task(&mut store, "T", &text);
+    assert!(snapshot_size(&store, id) > db::SMALL_SNAPSHOT);
     assert_eq!(db::pending_updates(&store.conn, id), 0);
     for n in 1..db::FOLD_AT {
         store
@@ -907,6 +979,50 @@ fn writes_with_one_message_are_revisions_of_their_own_unless_in_one_millisecond(
     // b: its title and its stamp; c, d and e, of one millisecond, folded: their titles, and the stamp once (a map
     // value set again to what it holds writes nothing)
     assert_eq!(&operations[1..], [2, 4], "{operations:?}");
+}
+
+#[test]
+fn writes_of_one_millisecond_are_one_revision_on_every_replica_and_after_a_later_write() {
+    let clock = Arc::new(FakeClock::at_millis(1_700_000_000_000));
+    let mut writer = memory(schema()).with_clock(clock.clone());
+    let id = task(&mut writer, "T", "");
+    let mut synced = replica_of(&writer, id, schema());
+    clock.advance(Duration::from_secs(1));
+    for title in ["a", "b"] {
+        writer
+            .put(Change::update(id).set("title", title).message("edit"))
+            .unwrap();
+    }
+    clock.advance(Duration::from_secs(1));
+    writer
+        .put(Change::update(id).set("title", "c").message("edit"))
+        .unwrap();
+    // The later write folded what the two of one millisecond left pending
+    assert_eq!(db::pending_updates(&writer.conn, id), 0);
+    sync(&mut writer, &mut synced, id);
+    let new = replica_of(&writer, id, schema());
+    for (replica, store) in [("writer", &writer), ("synced", &synced), ("new", &new)] {
+        let history = store.history(id, &HistoryQuery::new()).unwrap().unwrap();
+        assert_eq!(history.revisions.entries.len(), 3, "{replica}");
+    }
+}
+
+#[test]
+fn a_field_written_empty_stays_through_a_second_write_of_its_millisecond() {
+    let clock = Arc::new(FakeClock::at_millis(1_700_000_000_000));
+    let mut store = memory(schema()).with_clock(clock);
+    let id = task(&mut store, "T", "");
+    store
+        .put(Change::update(id).increment("votes", 0.0))
+        .unwrap();
+    let before = store.get(id).unwrap().unwrap();
+    assert_eq!(before.field("description"), text("").as_ref());
+    store.put(Change::update(id).set("title", "U")).unwrap();
+    let after = store.get(id).unwrap().unwrap();
+    assert_eq!(after.field("title"), scalar("U").as_ref());
+    for (name, value) in before.fields().filter(|(name, _)| *name != "title") {
+        assert_eq!(after.field(name), Some(value), "{name}");
+    }
 }
 
 #[test]

@@ -729,6 +729,19 @@ Where a replica keeps its documents between commands. **sidedb chooses the place
 a write is one transaction that also updates the index, so the two can never disagree. Files per item (A, B) cost the
 most on Windows. D makes every command pay for git processes, and applications like atm run many short commands.
 
+- **A small item is stored whole at every write** (SDB-81): when its stored snapshot is at most 16 KiB, a write replaces
+  it. Only a larger one gets pending updates, up to 32 before they are folded in. Loro imports a small snapshot in about
+  6 µs, and four pending updates took it 35 µs more, at each read and each write. *Measured* in a file, 5,000 items
+  written 6 times each, before and after: a read of one item 69 and 18.5 µs, a page of 50 2.4 and 0.76 ms, a write 260
+  and 133 µs. Over 10,000 writes the median and the 95th percentile are both lower; the slowest few are the
+  disk's, either way.
+  - An update an earlier sidedb left pending is read as before, and folded in by the item's next write.
+  - Loro never folds a change into one it read from a snapshot, so a replica's second write to an item within one
+    millisecond is folded by sidedb first: its revisions are the same on every replica (ADR-007).
+- **What a call costs** (SDB-81, the same file): SQLite's part is 15 to 90 µs. Each item read is another 14 µs, about
+  6 to import its document and 8 to read its values, so a list costs what its items do and `ids`, `count` and `count_by`
+  read none. Opening a database takes 1.5 to 2 ms, about 1.2 of it three git processes. A sync that brings nothing takes 16
+  to 20 ms with a remote on the same disk, in about ten git processes.
 - **The change log and the sync schedule** (§3.5) are tables in the same file, written in the same transactions; so
   are the set-aside documents of a deleted database (§3.6), its settings (§3.5), and its name, which is how
   `Repository::databases` (`sidedb db list`) finds it without a readable path.
