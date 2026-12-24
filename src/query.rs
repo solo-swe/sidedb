@@ -32,6 +32,7 @@ pub struct Query {
 pub(crate) enum Condition {
     Eq(Scalar),
     In(Vec<Scalar>),
+    Empty,
 }
 
 /// Which of an item's recorded writes a condition is about.
@@ -106,7 +107,14 @@ impl Query {
         }
     }
 
-    /// Items whose indexed `field` equals `value`. Integers and floats compare by number: `2` matches `2.0`.
+    /// Items whose indexed `field` equals `value`, or is a list with an element that does. Integers and floats compare by
+    /// number: `2` matches `2.0`. Null matches as [`Query::empty`].
+    ///
+    /// ```
+    /// use sidedb::Query;
+    /// // The tasks with both labels
+    /// let both = Query::kind("task").eq("labels", "ui").eq("labels", "urgent");
+    /// ```
     #[must_use]
     pub fn eq(mut self, field: impl Into<String>, value: impl Into<Scalar>) -> Self {
         self.conditions
@@ -114,7 +122,15 @@ impl Query {
         self
     }
 
-    /// Items whose indexed `field` equals any of `values`; none matches nothing.
+    /// Items with nothing in the indexed `field`: no value, null, or an empty list. An item of a kind without the field
+    /// isn't one, nor is any item when the field isn't indexed.
+    #[must_use]
+    pub fn empty(mut self, field: impl Into<String>) -> Self {
+        self.conditions.push((field.into(), Condition::Empty));
+        self
+    }
+
+    /// Items whose indexed `field` equals any of `values`, or is a list with an element that does; none matches nothing.
     #[must_use]
     pub fn is_in(
         mut self,

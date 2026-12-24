@@ -636,11 +636,16 @@ impl Store {
     /// # Errors
     /// [`Error::Sqlite`] when the store can't be read.
     pub fn derived(&self, id: ItemId) -> Result<BTreeMap<String, crate::Scalar>> {
-        let Some(kind) = db::kind_of(&self.conn, id)? else {
+        if !self.schema.derives() {
+            return Ok(BTreeMap::new());
+        }
+        // In one transaction: another process may rebuild the index, its columns with it, between two statements
+        let tx = self.read()?;
+        let Some(kind) = db::kind_of(&tx, id)? else {
             return Ok(BTreeMap::new());
         };
         match self.schema.get(&kind) {
-            Some(schema) => index::derived_fields(&self.conn, id, schema),
+            Some(schema) => index::derived_fields(&tx, id, &kind, schema),
             None => Ok(BTreeMap::new()),
         }
     }

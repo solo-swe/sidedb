@@ -3,6 +3,26 @@
 What each release of sidedb and sidedb-cli changed. Before 1.0, a release may break the API and the data an earlier one
 wrote (the design's §4.3); each break is named here under **Breaking**.
 
+## Unreleased
+
+### Breaking
+- **`Query::eq` with null, and `is_in` with null among its values, also find the items where the field was never set.**
+  They found only a null that was written.
+- **A filter on an indexed scalar field finds the items whose value is a list holding the value asked for.** It found none
+  of them.
+- A schema change that gives a kind more than 500 indexed and derived fields is refused (`Error::SchemaChangeRefused`).
+
+### Added
+- **Lists are indexed by their elements** (ADR-011): with a list in `KindSchema::index`, `Query::eq("labels", "ui")` finds
+  the items labeled `ui`, and `is_in` those with any of several labels. It works for a list field, and for a scalar
+  holding a list. A list that a schema already named in `index`, which did nothing, is indexed from now on.
+- **`Query::empty`**, and `--empty` in the command: the items with nothing in a field, that is no value, null or an empty
+  list.
+
+### Changed
+- The index keeps a kind's indexed and derived fields in one row per item. Each database's index is rebuilt once, the
+  first time it's opened. Documents are unchanged.
+
 ## 0.5.0 (2026-12-24)
 
 ### Breaking

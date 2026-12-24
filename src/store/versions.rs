@@ -8,7 +8,7 @@ use rusqlite::{Connection, Transaction};
 
 use super::{Committer, db, deletion};
 use crate::schema::{KindDecl, check_aggregates, first_kinds};
-use crate::schema::{Schema, SchemaChain, VersionEntry};
+use crate::schema::{Schema, SchemaChain, VersionEntry, VersionKinds};
 use crate::{Error, ItemId, Result, Scalar, SchemaChange, Value, VersionId};
 
 /// The record's fields that hold the versions: `schema:<version>`.
@@ -136,6 +136,23 @@ fn aggregate_refused((kind, name, reason): (String, String, String)) -> Error {
     Error::ExpressionRefused { kind, name, reason }
 }
 
+/// The most fields of a kind the index has a column for (ADR-011): an SQLite table has at most 2,000.
+const MAX_COLUMNS: usize = 500;
+
+/// # Errors
+/// [`Error::SchemaChangeRefused`] for a kind with more indexed and derived fields than [`MAX_COLUMNS`].
+fn check_columns(kinds: &VersionKinds) -> Result<()> {
+    for (kind, schema) in &kinds.kinds {
+        let columns = schema.columns().len();
+        if columns > MAX_COLUMNS {
+            return Err(Error::SchemaChangeRefused(format!(
+                "kind {kind} has {columns} indexed and derived fields, over the limit of {MAX_COLUMNS}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Adds `change` to the database's chain, as one commit of `committer`'s; the version it names.
 pub(crate) fn set(
     tx: &Transaction<'_>,
@@ -170,8 +187,9 @@ pub(crate) fn set(
                     reason,
                 })?;
         }
-        check_aggregates(&first_kinds(&change.kinds.clone().unwrap_or_default()).kinds)
-            .map_err(aggregate_refused)?;
+        let kinds = first_kinds(&change.kinds.clone().unwrap_or_default());
+        check_aggregates(&kinds.kinds).map_err(aggregate_refused)?;
+        check_columns(&kinds)?;
         publish(tx, committer, &[(id.clone(), entry)])?;
         return Ok(id);
     };
@@ -206,6 +224,7 @@ pub(crate) fn set(
             reason,
         })?;
     check_aggregates(&to.kinds).map_err(aggregate_refused)?;
+    check_columns(&to)?;
     if let Some(expected) = &change.kinds {
         let reached: std::collections::BTreeMap<String, KindDecl> = to
             .kinds

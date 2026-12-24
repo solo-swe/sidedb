@@ -262,8 +262,16 @@ impl KindSchema {
         self
     }
 
-    /// Makes [`Items::list`](crate::Items::list) able to filter on the field: a scalar or a counter. A scalar's
-    /// list or map value isn't indexed.
+    /// Makes [`Items::list`](crate::Items::list) able to filter on the field: a scalar, a counter, or a list, whether the
+    /// field is a list or a scalar holding one. A list is found by each of its strings, numbers and booleans, whole. A
+    /// text isn't indexed ([`KindSchema::search`] finds its words), nor is a map.
+    ///
+    /// ```
+    /// use sidedb::{FieldType, KindSchema, Query};
+    /// let task = KindSchema::new().field("labels", FieldType::List).index("labels");
+    /// let of_the_ui = Query::kind("task").eq("labels", "ui");
+    /// let unlabeled = Query::kind("task").empty("labels");
+    /// ```
     #[must_use]
     pub fn index(mut self, field: impl Into<String>) -> Self {
         self.indexed.insert(field.into());
@@ -368,6 +376,17 @@ impl KindSchema {
             .keys()
             .map(String::as_str)
             .filter(|field| !self.fields.contains_key(*field))
+    }
+
+    /// The fields the index has a column for, by name: those indexed, but a text, and those derived.
+    pub(crate) fn columns(&self) -> BTreeSet<&str> {
+        self.indexed
+            .iter()
+            .map(String::as_str)
+            .filter(|field| self.field_type(field) != Some(FieldType::Text))
+            .chain(self.derived_fields())
+            .chain(self.aggregates.keys().map(String::as_str))
+            .collect()
     }
 
     #[must_use]
@@ -533,6 +552,14 @@ impl Schema {
     #[must_use]
     pub fn get(&self, kind: &Kind) -> Option<&KindSchema> {
         self.kinds.get(kind)
+    }
+
+    /// Each kind the index has columns for, with their fields ([`KindSchema::columns`]).
+    pub(crate) fn columns(&self) -> impl Iterator<Item = (&Kind, BTreeSet<&str>)> {
+        self.kinds
+            .iter()
+            .map(|(kind, schema)| (kind, schema.columns()))
+            .filter(|(_, fields)| !fields.is_empty())
     }
 
     /// The version it opens a database at, `None` for a schema with no kinds.

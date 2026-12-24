@@ -1,6 +1,7 @@
 # ADR-011: Indexes the schema declares, list elements, and counts by value
 
-- **Status:** proposed, 2026-12-24 (SDB-77). To build: list elements (SDB-78), order (SDB-79), counts (SDB-80)
+- **Status:** accepted, 2026-12-24 (SDB-77, CR-69). Built: the tables and list elements (SDB-78). To build: order
+  (SDB-79), counts (SDB-80)
 - **Design:** §2.4, §4.3, §6. Extends [ADR-009](ADR-009-pagination.md): a new order, paged as the others are
 
 ## Context
@@ -61,6 +62,9 @@ The row per item is better at everything measured, declared indexes or not. A wh
    ```
 
    - **No name from the schema is written into SQL.** Tables and columns are numbered, as a schema arrives by sync.
+   - **The index says which column holds which field** (`field_columns`), and every statement looks it up. A handle can't work
+     it out from its own schema: another handle on the file, opened at another version (`Database::at_schema`), may have
+     rebuilt the index with other numbers (found building SDB-78).
    - A derived field or an aggregate is an update of its column, in the transaction that derives it, as now. So when a
      task is done, the tasks it was blocking move in the index with that same write.
    - A query without a kind reads the tables of the kinds that have the field.
@@ -115,8 +119,8 @@ The row per item is better at everything measured, declared indexes or not. A wh
    - `eq("labels", "ui")` is the items with that element, whole; `is_in` those with any of several. Two `eq` on one list ask
      for both elements.
    - Elements that are strings, numbers or booleans are indexed. A map, a list or a null in the list isn't.
-   - **`Query::empty(field)`** is the items with nothing there: no value, null, or an empty list. The item's row has the
-     list's length for it, so a list holding only maps isn't empty. It works for every indexed field.
+   - **`Query::empty(field)`** is the items with nothing there: no value, null, or an empty list. The item's row has a mark
+     for a list with entries, so one holding only maps isn't empty. It works for every indexed field.
    - **`eq(field, Scalar::Null)` becomes the same question** for a scalar. Today it finds a null that was written, and not a
      field never set; with a column per field the two are one, as a derived field's already are (ADR-005).
 

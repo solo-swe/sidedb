@@ -71,7 +71,8 @@ fn schema() -> SchemaChange {
                 .field("title", FieldType::Text)
                 .field("status", FieldType::Scalar)
                 .field("labels", FieldType::List)
-                .index("status")    // a Query can filter on it: a scalar or a counter
+                .index("status")    // a Query can filter on it: a scalar, a counter or a list
+                .index("labels")
                 .search("title")    // Items::search finds words in it: a text, a string, or a list's strings
                 .link("project", ["project"]), // a relation; its targets' kinds (none: any kind)
         )
@@ -83,6 +84,13 @@ let version = db.schema().update(&schema())?; // nothing added when the database
 let db = db.at_schema(&version)?;
 ```
 
+- **An indexed list is found by each of its elements,** whole: `Query::kind("task").eq("labels", "ui")` is the tasks
+  labeled `ui`, and not those labeled `ui-kit`. Two `eq` ask for both labels, `is_in` for any of several, and
+  `empty("labels")` for the tasks with none. Its strings, numbers and booleans are elements; a map or a list in it isn't.
+  A scalar field whose value is a list is indexed the same way. Use one when entries are taken out, as a `list` field
+  only grows.
+- **`empty("status")`** is, for any indexed field, the items with no value, null or an empty list.
+- A kind has at most 500 indexed and derived fields.
 - **`.search_entries("comments", "text")`** searches a list whose entries are maps, such as
   `{"text": "looks good", "author": "ada"}`: it finds words in each entry's `text`, and in none of its other values.
   `.search` on such a list finds only the entries that are strings themselves.
@@ -109,7 +117,7 @@ same kinds in JSON:
 {"kinds": {
   "task": {
     "fields": {"title": "text", "status": "scalar", "labels": "list"},
-    "index": ["status"],
+    "index": ["status", "labels"],
     "search": ["title"],
     "links": {"project": ["project"]}
   },

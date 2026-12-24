@@ -963,6 +963,7 @@ fn the_guides_first_version_in_json_is_the_one_its_rust_declares() {
                 .field("status", FieldType::Scalar)
                 .field("labels", FieldType::List)
                 .index("status")
+                .index("labels")
                 .search("title")
                 .link("project", ["project"]),
         )

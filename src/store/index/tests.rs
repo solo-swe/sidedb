@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 
 use crate::schema::Schema;
 use crate::store::Store;
-use crate::{Change, Direction, Error, FieldType, ItemId, KindSchema, Query, Scalar, SearchQuery};
+use crate::{
+    Change, Direction, Error, FieldType, ItemId, KindSchema, Query, Scalar, SchemaChange,
+    SearchQuery,
+};
 
 fn task_schema() -> KindSchema {
     KindSchema::new()
@@ -102,17 +105,15 @@ fn conditions_on_indexed_fields_all_apply() {
 }
 
 #[test]
-fn text_and_lists_are_never_indexed_nor_numbers_searched() {
+fn a_text_is_never_indexed_nor_numbers_searched() {
     // A schema that asks for what can't be done: the store indexes and searches what it can, and nothing else
     let schema = Schema::new().kind(
         "note",
         KindSchema::new()
             .field("body", FieldType::Text)
-            .field("tags", FieldType::List)
             .field("rank", FieldType::Scalar)
             .field("votes", FieldType::Counter)
             .index("body")
-            .index("tags")
             .search("rank")
             .search("votes"),
     );
@@ -121,7 +122,6 @@ fn text_and_lists_are_never_indexed_nor_numbers_searched() {
         .put(
             Change::create("note")
                 .set_text("body", "hello")
-                .push("tags", "a")
                 .set("rank", 42)
                 .increment("votes", 3.0),
         )
@@ -132,10 +132,7 @@ fn text_and_lists_are_never_indexed_nor_numbers_searched() {
             .unwrap(),
         []
     );
-    assert_eq!(
-        store.query(&Query::kind("note").eq("tags", "a")).unwrap(),
-        []
-    );
+    assert_eq!(store.query(&Query::kind("note").empty("body")).unwrap(), []);
     assert_eq!(store.search("42").unwrap(), []);
     assert_eq!(store.search("3").unwrap(), []);
 }
@@ -186,31 +183,269 @@ fn numbers_compare_by_value_and_null_matches_null() {
 }
 
 #[test]
-fn a_list_or_map_value_isnt_indexed() {
+fn a_scalars_list_is_found_by_its_elements_and_a_map_by_nothing() {
     let mut store = store();
+    let tags = |value: Scalar| Query::kind("task").eq("tags", value);
+    let empty = Query::kind("task").empty("tags");
+    let list = Scalar::List(vec!["a".into(), "b".into()]);
     let id = store
-        .put(Change::create("task").set("tags", Scalar::List(vec!["a".into()])))
+        .put(Change::create("task").set("tags", list.clone()))
         .unwrap();
-    assert_eq!(
-        store
-            .query(&Query::kind("task").eq("tags", Scalar::List(vec!["a".into()])))
-            .unwrap(),
-        []
-    );
+    assert_eq!(store.query(&tags("a".into())).unwrap(), [id]);
+    assert_eq!(store.query(&tags("b".into())).unwrap(), [id]);
+    assert_eq!(store.query(&tags(list)).unwrap(), [], "a whole list");
+    assert_eq!(store.query(&empty).unwrap(), []);
+
+    let map = Scalar::Map(BTreeMap::from([("a".to_owned(), "a".into())]));
     store
-        .put(Change::update(id).set("tags", Scalar::Map(BTreeMap::new())))
+        .put(Change::update(id).set("tags", map.clone()))
         .unwrap();
-    assert_eq!(
-        store
-            .query(&Query::kind("task").eq("tags", Scalar::Map(BTreeMap::new())))
-            .unwrap(),
-        []
-    );
+    for value in [map, "a".into()] {
+        assert_eq!(store.query(&tags(value)).unwrap(), []);
+    }
+    assert_eq!(store.query(&empty).unwrap(), [], "a map is something");
+
+    store
+        .put(Change::update(id).set("tags", Scalar::List(Vec::new())))
+        .unwrap();
+    assert_eq!(store.query(&empty).unwrap(), [id]);
+
     store.put(Change::update(id).set("tags", "a")).unwrap();
-    assert_eq!(
-        store.query(&Query::kind("task").eq("tags", "a")).unwrap(),
-        [id]
+    assert_eq!(store.query(&tags("a".into())).unwrap(), [id]);
+    assert_eq!(store.query(&tags("b".into())).unwrap(), []);
+}
+
+fn labeled_schema() -> Schema {
+    Schema::new()
+        .kind(
+            "task",
+            KindSchema::new()
+                .field("labels", FieldType::List)
+                .field("status", FieldType::Scalar)
+                .index("labels")
+                .index("status"),
+        )
+        .kind(
+            "note",
+            KindSchema::new()
+                .field("labels", FieldType::List)
+                .index("labels"),
+        )
+}
+
+fn labeled(store: &mut Store, kind: &str, labels: &[Scalar]) -> ItemId {
+    let mut change = Change::create(kind);
+    for label in labels {
+        change = change.push("labels", label.clone());
+    }
+    store.put(change).unwrap()
+}
+
+#[test]
+fn a_list_is_found_by_each_of_its_elements_whole() {
+    let mut store = Store::in_memory(labeled_schema()).unwrap();
+    let ui = labeled(&mut store, "task", &["ui".into()]);
+    let kit = labeled(&mut store, "task", &["ui-kit".into(), "spike-2".into()]);
+    let both = labeled(
+        &mut store,
+        "task",
+        &["ui".into(), "spike-2".into(), "ui".into()],
     );
+    let odd = labeled(
+        &mut store,
+        "task",
+        &[
+            Scalar::Null,
+            Scalar::Int(2),
+            Scalar::Bool(true),
+            Scalar::Float(f64::NAN),
+            Scalar::List(vec!["nested".into()]),
+            Scalar::Map(BTreeMap::from([("text".to_owned(), "inner".into())])),
+        ],
+    );
+    let maps = labeled(&mut store, "task", &[Scalar::Map(BTreeMap::new())]);
+    let none = labeled(&mut store, "task", &[]);
+    let other_kind = labeled(&mut store, "note", &["ui".into()]);
+    let tasks = || Query::kind("task");
+    let any = |values: &[&str]| tasks().is_in("labels", values.iter().map(|v| Scalar::from(*v)));
+    let cases: Vec<(Query, Vec<ItemId>)> = vec![
+        (tasks().eq("labels", "ui"), vec![ui, both]),
+        (tasks().eq("labels", "ui-kit"), vec![kit]),
+        (tasks().eq("labels", "spike"), vec![]),
+        (tasks().eq("labels", "UI"), vec![]),
+        // In two of the values: listed once
+        (any(&["ui", "spike-2"]), vec![ui, kit, both]),
+        (any(&[]), vec![]),
+        // Every condition applies: the items with both elements
+        (
+            tasks().eq("labels", "ui").eq("labels", "spike-2"),
+            vec![both],
+        ),
+        (tasks().eq("labels", 2.0), vec![odd]),
+        (tasks().eq("labels", true), vec![odd]),
+        (tasks().eq("labels", "nested"), vec![]),
+        (tasks().eq("labels", "inner"), vec![]),
+        // How many entries a list has isn't a value of it
+        (tasks().eq("labels", 1), vec![odd]),
+        (tasks().empty("labels"), vec![none]),
+        (tasks().eq("labels", Scalar::Null), vec![none]),
+        (
+            tasks().is_in("labels", [Scalar::Null, "ui-kit".into()]),
+            vec![kit, none],
+        ),
+        (tasks().with_deleted().empty("labels"), vec![none]),
+        (Query::all().eq("labels", "ui"), vec![ui, both, other_kind]),
+        (Query::all().empty("labels"), vec![none]),
+        // Only tasks have a status; nothing has an owner
+        (
+            Query::all().empty("status"),
+            vec![ui, kit, both, odd, maps, none],
+        ),
+        (Query::all().empty("owner"), vec![]),
+        (Query::kind("note").empty("status"), vec![]),
+    ];
+    for (query, expected) in cases {
+        assert_eq!(store.query(&query).unwrap(), expected, "{query:?}");
+        assert_eq!(store.count(&query).unwrap(), expected.len(), "{query:?}");
+        let paged = store.query(&query.clone().limit(1)).unwrap();
+        assert_eq!(paged, expected[..expected.len().min(1)], "{query:?}");
+    }
+}
+
+#[test]
+fn a_lists_elements_follow_its_changes_and_its_items_tombstone() {
+    let mut store = Store::in_memory(labeled_schema()).unwrap();
+    let id = labeled(&mut store, "task", &["ui".into()]);
+    let ui = Query::kind("task").eq("labels", "ui");
+    let empty = Query::kind("task").empty("labels");
+
+    store.put(Change::update(id).delete()).unwrap();
+    assert_eq!(store.query(&ui).unwrap(), []);
+    assert_eq!(store.query(&ui.clone().with_deleted()).unwrap(), [id]);
+    store.put(Change::update(id).restore()).unwrap();
+    assert_eq!(store.query(&ui).unwrap(), [id]);
+
+    store.put(Change::update(id).push("labels", "api")).unwrap();
+    let api = Query::kind("task").eq("labels", "api");
+    for query in [&ui, &api] {
+        assert_eq!(store.query(query).unwrap(), [id], "{query:?}");
+    }
+    assert_eq!(store.query(&empty).unwrap(), []);
+
+    // Set aside, as a deletion of the database does: no row stays
+    let bare = labeled(&mut store, "task", &[]);
+    assert_eq!(store.query(&empty).unwrap(), [bare]);
+    let tx = store.conn.unchecked_transaction().unwrap();
+    for id in [id, bare] {
+        super::remove(&tx, id).unwrap();
+    }
+    for table in ["fields_1", "element_index"] {
+        let rows: i64 = tx
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "{table}");
+    }
+}
+
+#[test]
+fn a_field_never_set_is_empty_as_null_is() {
+    let mut store = store();
+    let unset = store.put(Change::create("task")).unwrap();
+    let null = store
+        .put(Change::create("task").set("status", Scalar::Null))
+        .unwrap();
+    task(&mut store, "todo", "S1");
+    let review = store.put(Change::create("review")).unwrap();
+    for query in [
+        Query::kind("task").empty("status"),
+        Query::kind("task").eq("status", Scalar::Null),
+    ] {
+        assert_eq!(store.query(&query).unwrap(), [unset, null], "{query:?}");
+    }
+    let any_kind = Query::all().empty("status");
+    assert_eq!(store.query(&any_kind).unwrap(), [unset, null, review]);
+}
+
+#[test]
+fn a_schema_has_at_most_500_indexed_and_derived_fields_a_kind() {
+    let kind = |indexed: usize| {
+        (0..indexed).fold(KindSchema::new().derived("one", "1"), |schema, n| {
+            let field = format!("f{n}");
+            schema.field(&field, FieldType::Scalar).index(field)
+        })
+    };
+    let refused = |result: crate::Result<crate::VersionId>| {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, Error::SchemaChangeRefused(reason) if reason.contains("501 indexed and derived")),
+            "{error}"
+        );
+    };
+    let mut store = Store::in_memory(Schema::stored()).unwrap();
+    refused(store.set_schema(&SchemaChange::first().kind("task", kind(500))));
+    store
+        .set_schema(&SchemaChange::first().kind("task", kind(499)))
+        .unwrap();
+    let id = store.put(Change::create("task").set("f498", "v")).unwrap();
+    let last = Query::kind("task").eq("f498", "v");
+    assert_eq!(store.query(&last).unwrap(), [id]);
+    refused(store.set_schema(&SchemaChange::new(
+        crate::Lens::new().derive("task", "two", "2"),
+    )));
+}
+
+#[test]
+fn a_schemas_names_are_never_sql() {
+    let (kind, field) = ("a kind'); --", "x\" ANY); DROP TABLE items; --");
+    let schema = Schema::new().kind(
+        kind,
+        KindSchema::new()
+            .field(field, FieldType::Scalar)
+            .index(field)
+            .derived("d' OR 1", "'derived'"),
+    );
+    let mut store = Store::in_memory(schema).unwrap();
+    let id = store.put(Change::create(kind).set(field, "v")).unwrap();
+    for query in [
+        Query::kind(kind).eq(field, "v"),
+        Query::all().eq("d' OR 1", "derived"),
+    ] {
+        assert_eq!(store.query(&query).unwrap(), [id], "{query:?}");
+    }
+}
+
+#[test]
+fn a_handle_reads_the_right_fields_of_an_index_another_built_at_another_version() {
+    let dir = tempdir();
+    let path = dir.join("store");
+    let mut store = Store::open(&path, labeled_schema()).unwrap();
+    let id = labeled(&mut store, "task", &["ui".into()]);
+    store.put(Change::update(id).set("status", "todo")).unwrap();
+    // A kind and a field that sort first: every table and column moves along by one
+    let newer = labeled_schema().lens(
+        crate::Lens::new()
+            .add_kind("area")
+            .add_field("area", "name", FieldType::Scalar, None)
+            .index("area", "name")
+            .add_field("task", "area", FieldType::Scalar, None)
+            .index("task", "area"),
+    );
+    let other = Store::open(&path, newer).unwrap();
+    for (query, expected) in [
+        (Query::kind("task").eq("labels", "ui"), vec![id]),
+        (Query::kind("task").eq("status", "todo"), vec![id]),
+        (Query::kind("task").eq("status", "ui"), vec![]),
+        (Query::kind("task").empty("status"), vec![]),
+    ] {
+        assert_eq!(store.query(&query).unwrap(), expected, "{query:?}");
+        assert_eq!(other.query(&query).unwrap(), expected, "{query:?}");
+    }
+    // A write through the older handle lands in the columns there are
+    store.put(Change::update(id).set("status", "done")).unwrap();
+    let done = Query::kind("task").eq("status", "done");
+    assert_eq!(other.query(&done).unwrap(), [id]);
+    drop((store, other));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -264,7 +499,7 @@ fn an_update_moves_the_item_between_queries() {
         store
             .query(&Query::kind("task").eq("status", Scalar::Null))
             .unwrap(),
-        []
+        [id]
     );
 }
 

@@ -51,7 +51,8 @@ pub(crate) fn refresh(tx: &Transaction<'_>, schema: &Schema, changed: &ChangedIt
         };
         if let Some(neighbors) = neighbors {
             let derived = derive(schema, &item, &neighbors);
-            index::write_derived(tx, id, schema.get(item.kind()), &derived)?;
+            let kind = schema.get(item.kind()).map(|own| (item.kind(), own));
+            index::write_derived(tx, id, kind, &derived)?;
         }
         if !schema.parts_of(item.kind()).is_empty() {
             totals.extend(index::replace_parts(tx, id, &parts(schema, &item))?);

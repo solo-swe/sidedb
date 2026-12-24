@@ -405,12 +405,17 @@ pub struct ItemListArgs {
     /// Only items of this kind
     #[arg(long, value_name = "KIND")]
     pub kind: Option<String>,
-    /// Only items whose indexed FIELD equals VALUE (read as JSON when it reads as JSON, else as a string); repeatable
+    /// Only items whose indexed FIELD equals VALUE (read as JSON when it reads as JSON, else as a string), or is a list
+    /// holding it; repeatable
     #[arg(long, value_name = "FIELD=VALUE")]
     pub eq: Vec<String>,
-    /// Only items whose indexed FIELD equals one of the values, split at commas or a JSON array; repeatable
+    /// Only items whose indexed FIELD equals one of the values, split at commas or a JSON array, or is a list holding
+    /// one; repeatable
     #[arg(long, value_name = "FIELD=A,B")]
     pub is_in: Vec<String>,
+    /// Only items with nothing in the indexed FIELD: no value, null, or an empty list; repeatable
+    #[arg(long, value_name = "FIELD")]
+    pub empty: Vec<String>,
     /// Only items whose creator's email or name is this
     #[arg(long, value_name = "WHO")]
     pub created_by: Option<String>,
@@ -456,6 +461,9 @@ impl TryFrom<&ItemListArgs> for Query {
         for is_in in &args.is_in {
             let (field, values) = parse::field_values(is_in)?;
             query = query.is_in(field, values);
+        }
+        for field in &args.empty {
+            query = query.empty(field);
         }
         if let Some(who) = &args.created_by {
             query = query.created_by(who);

@@ -415,6 +415,8 @@ fn an_item_list_is_one_query_with_every_filter_given() {
         "status=open",
         "--is-in",
         "sprint=S1,S2",
+        "--empty",
+        "labels",
         "--created-by",
         "ada",
         "--last-updated-by",
@@ -434,6 +436,7 @@ fn an_item_list_is_one_query_with_every_filter_given() {
     let want = Query::kind("task")
         .eq("status", "open")
         .is_in("sprint", [Scalar::from("S1"), Scalar::from("S2")])
+        .empty("labels")
         .created_by("ada")
         .last_updated_by("bob")
         .created_between(0, 1000)

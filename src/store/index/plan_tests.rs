@@ -18,11 +18,11 @@ use crate::{
 
 /// The first statement the query runs
 fn query_statement(query: &Query) -> Option<Statement> {
-    section_statement(query, sections(query).unwrap()[0])
+    section_statement(&store(), query, sections(query).unwrap()[0])
 }
 
-fn section_statement(query: &Query, section: Section) -> Option<Statement> {
-    super::query_statement(query, section, query.limit.map(u64::from))
+fn section_statement(store: &Store, query: &Query, section: Section) -> Option<Statement> {
+    super::query_statement(&store.conn, query, section, query.limit.map(u64::from)).unwrap()
 }
 
 fn events_statement(query: &EventQuery) -> Statement {
@@ -37,8 +37,10 @@ fn store() -> Store {
                 .field("status", FieldType::Scalar)
                 .field("sprint", FieldType::Scalar)
                 .field("description", FieldType::Text)
+                .field("labels", FieldType::List)
                 .index("status")
                 .index("sprint")
+                .index("labels")
                 .search("description")
                 .link("depends_on", ["task"]),
         ),
@@ -85,6 +87,9 @@ fn assert_indexed(shapes: Vec<(&str, Statement, &str)>) {
     }
 }
 
+/// A seek in the index of `status`, the third column by name after `labels` and `sprint`
+const STATUS: &str = "fields_0_c2 (deleted=? AND c2=?)";
+
 #[test]
 fn every_item_query_shape_is_answered_from_an_index() {
     assert_indexed(vec![
@@ -101,7 +106,12 @@ fn every_item_query_shape_is_answered_from_an_index() {
         (
             "a kind and a field",
             query_statement(&Query::kind("task").eq("status", "todo")).unwrap(),
-            "field_index_value",
+            STATUS,
+        ),
+        (
+            "a kind and a field, deleted ones too",
+            query_statement(&Query::kind("task").eq("status", "todo").with_deleted()).unwrap(),
+            STATUS,
         ),
         (
             "a kind, a field in a set, another field (the spike's query)",
@@ -111,17 +121,17 @@ fn every_item_query_shape_is_answered_from_an_index() {
                     .eq("sprint", "S3"),
             )
             .unwrap(),
-            "field_index_value",
+            STATUS,
         ),
         (
             "a field alone",
             query_statement(&Query::all().eq("status", "todo")).unwrap(),
-            "field_index_value",
+            STATUS,
         ),
         (
             "a field that is null",
             query_statement(&Query::kind("task").eq("status", Scalar::Null)).unwrap(),
-            "field_index_value",
+            STATUS,
         ),
         (
             "a field null or a value",
@@ -129,12 +139,22 @@ fn every_item_query_shape_is_answered_from_an_index() {
                 &Query::kind("task").is_in("status", [Scalar::Null, Scalar::from("todo")]),
             )
             .unwrap(),
-            "field_index_value",
+            STATUS,
         ),
         (
             "a limit",
             query_statement(&Query::kind("task").eq("status", "todo").limit(5)).unwrap(),
-            "field_index_value",
+            STATUS,
+        ),
+        (
+            "an element of a list",
+            query_statement(&Query::kind("task").eq("labels", "ui")).unwrap(),
+            "element_index USING PRIMARY KEY (table_number=? AND column_number=? AND deleted=? AND value=?)",
+        ),
+        (
+            "a list with nothing in it",
+            query_statement(&Query::kind("task").empty("labels")).unwrap(),
+            "fields_0_c0 (deleted=? AND c0=?)",
         ),
     ]);
 }
@@ -184,7 +204,7 @@ fn a_page_of_a_kind_seeks_its_position_in_an_index_and_sorts_nothing() {
         }
         for (query, seek) in pages {
             for section in sections(&query).unwrap() {
-                let plan = plan(&store, section_statement(&query, *section).unwrap());
+                let plan = plan(&store, section_statement(&store, &query, *section).unwrap());
                 let [step] = &plan[..] else {
                     panic!("{order:?}, {section:?}: more than a search: {plan:?}");
                 };

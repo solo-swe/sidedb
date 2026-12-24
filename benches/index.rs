@@ -141,6 +141,42 @@ fn queries(c: &mut Criterion) {
     });
 }
 
+/// 10,000 tasks, four in five of them with two labels of 50 (ADR-011)
+fn labels(c: &mut Criterion) {
+    let db = database(
+        &SchemaChange::first().kind(
+            "task",
+            KindSchema::new()
+                .field("labels", FieldType::List)
+                .index("labels"),
+        ),
+    );
+    import(
+        &db,
+        (0..ITEMS).map(|n| {
+            let labels = [n % 20, 20 + n % 30].map(|label| format!("label-{label}"));
+            let ops: Vec<Value> = labels
+                .iter()
+                .filter(|_| n % 5 > 0)
+                .map(|label| json!({"op": "push", "field": "labels", "value": label}))
+                .collect();
+            json!({"create": "task", "ops": ops})
+        }),
+    );
+    let items = db.items();
+    let one = Query::kind("task").eq("labels", "label-3");
+    c.bench_function("labels: the 500 tasks of 10,000 with one, their IDs", |b| {
+        b.iter(|| black_box(items.ids(&one).unwrap().entries.len()));
+    });
+    let none = Query::kind("task").empty("labels");
+    c.bench_function(
+        "labels: the 2,000 tasks of 10,000 with none, counted",
+        |b| {
+            b.iter(|| black_box(items.count(&none).unwrap()));
+        },
+    );
+}
+
 const SPRINT_TASKS: usize = 2_000;
 
 /// What a sprint keeps of its tasks.
@@ -423,5 +459,5 @@ fn histories(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, queries, writes, events, calls, histories);
+criterion_group!(benches, queries, labels, writes, events, calls, histories);
 criterion_main!(benches);

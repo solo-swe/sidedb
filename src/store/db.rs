@@ -130,9 +130,14 @@ const CLASH_CHANGES: &str = "
     ALTER TABLE change_log ADD COLUMN clashes INTEGER NOT NULL DEFAULT 0;
 ";
 
+/// How many statements a connection keeps compiled.
+const PREPARED_STATEMENTS: usize = 128;
+
 /// Opens the connection's database, creating the tables in an empty one.
 pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    // A write runs more different statements than the 16 rusqlite keeps: each would be compiled again every time
+    conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENTS);
     // WAL: readers in other processes don't block a writer. NORMAL: a power loss can lose the last commits, but a
     // crash or a kill never leaves a transaction half written
     conn.pragma_update(None, "journal_mode", "WAL")?;
