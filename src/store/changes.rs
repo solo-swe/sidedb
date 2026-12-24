@@ -36,7 +36,7 @@ impl fmt::Debug for SyncTarget {
 }
 
 impl Store {
-    /// Where the log ends now, as a cursor.
+    /// Where the log ends now, as a cursor: read from the log alone, no item loaded.
     pub(crate) fn cursor(&self) -> Result<Cursor> {
         Ok(Cursor {
             replica: self.replica,
@@ -259,6 +259,8 @@ impl Store {
         let mut refused = Vec::new();
         for row in db::log_after(&self.conn, after)? {
             match row.source {
+                // The database's own record, which no application reads
+                Ok(_) if row.item == ItemId::DATABASE => {}
                 Ok(source) => {
                     let entry = items.entry(row.item).or_insert_with(|| {
                         (

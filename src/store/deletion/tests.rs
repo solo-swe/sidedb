@@ -314,7 +314,8 @@ fn an_item_a_deletion_in_force_names_is_set_aside_again_wherever_it_turns_up() {
 /// Writes to the record by hand, in its own transaction.
 fn write_record(store: &Store, edit: impl FnOnce(&loro::LoroMap) -> crate::Result<()>) {
     let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
-    super::write_record(&tx, store.committer(), "by hand", edit).unwrap();
+    let source = crate::changes::ChangeSource::Write;
+    super::write_record(&tx, store.committer(), source, "by hand", edit).unwrap();
     tx.commit().unwrap();
 }
 
@@ -590,7 +591,7 @@ fn a_record_that_fails_its_checks_is_refused_and_asks_for_no_trim() {
     delete(&store);
     let before = record_doc(&store).oplog_vv();
     let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
-    let merged = super::merge_record(&tx, b"not a document").unwrap();
+    let merged = super::merge_record(&tx, b"not a document", 0).unwrap();
     tx.commit().unwrap();
     assert_eq!(merged, Err(Refusal::Corrupt));
     assert_eq!(record_doc(&store).oplog_vv(), before);

@@ -452,6 +452,10 @@ impl Database for LoroSqliteDatabase {
         Ok(super::feed::ChangeFeed::new(self, query))
     }
 
+    fn cursor(&self) -> Result<Cursor> {
+        self.store()?.cursor()
+    }
+
     fn log(&self, query: &LogQuery) -> Result<Page<DatabaseRevision>> {
         let after = query.after.as_ref().map(Position::in_log).transpose()?;
         let (entries, more) = page_of(query.limit, |limit| {

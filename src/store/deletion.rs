@@ -148,11 +148,12 @@ impl DeletionRecord {
     }
 }
 
-/// Writes to the database's record, as one commit of the store's peer: the record is created the first time. Returns
-/// its version after.
+/// Writes to the database's record, as one commit of the store's peer, logged as `source`'s: the record is created the
+/// first time. Returns its version after.
 pub(crate) fn write_record(
     tx: &Transaction<'_>,
     committer: Committer,
+    source: ChangeSource,
     message: &str,
     edit: impl FnOnce(&LoroMap) -> Result<()>,
 ) -> Result<VersionVector> {
@@ -171,6 +172,7 @@ pub(crate) fn write_record(
     committer.prepare(&doc, Some(message));
     doc.commit();
     db::write_set_aside(tx, ItemId::DATABASE, &doc)?;
+    db::log_record(tx, RECORD_KIND, source, committer.millis)?;
     Ok(doc.oplog_vv())
 }
 
@@ -182,13 +184,14 @@ pub(crate) fn delete(tx: &Transaction<'_>, committer: Committer) -> Result<Optio
     }
     let held = db::item_count(tx)?;
     let deletion = ItemId::generate().to_string();
-    write_record(tx, committer, "delete the database", |fields| {
+    let source = ChangeSource::Write;
+    write_record(tx, committer, source, "delete the database", |fields| {
         fields.insert(&format!("{DELETION}{deletion}"), committer.millis)?;
         Ok(())
     })?;
     // Without the application's schema: its items are logged as the database's own reads them
     let schema = super::versions::settle(tx, Schema::stored())?.schema;
-    apply(tx, &schema, committer, ChangeSource::Write)?;
+    apply(tx, &schema, committer, source)?;
     Ok(Some(held))
 }
 
@@ -203,7 +206,8 @@ pub(crate) fn restore(tx: &Transaction<'_>, committer: Committer) -> Result<Opti
     let restorable = record.restorable();
     let mut restored = record.restored();
     restored.insert(latest);
-    let version = write_record(tx, committer, "restore the database", |fields| {
+    let source = ChangeSource::Write;
+    let version = write_record(tx, committer, source, "restore the database", |fields| {
         fields.insert(&format!("{RESTORE}{latest}"), committer.millis)?;
         drop_items_of(fields, &restored)
     })?;
@@ -213,7 +217,11 @@ pub(crate) fn restore(tx: &Transaction<'_>, committer: Committer) -> Result<Opti
 
 /// Drops what deletions a restore undid set aside from the record, when it still names any: one a replica that
 /// learned of a deletion before its restore set aside, its fields merged in after the restore dropped the rest.
-pub(crate) fn drop_restored(tx: &Transaction<'_>, committer: Committer) -> Result<()> {
+pub(crate) fn drop_restored(
+    tx: &Transaction<'_>,
+    committer: Committer,
+    source: ChangeSource,
+) -> Result<()> {
     let record = DeletionRecord::read(tx)?;
     if !record.names_restored() {
         return Ok(());
@@ -221,6 +229,7 @@ pub(crate) fn drop_restored(tx: &Transaction<'_>, committer: Committer) -> Resul
     let version = write_record(
         tx,
         committer,
+        source,
         "drop what restored deletions set aside",
         |fields| drop_items_of(fields, &record.restored()),
     )?;
@@ -351,14 +360,20 @@ pub(crate) fn apply(
     if !new.is_empty() {
         let held: Vec<ItemId> = db::versions(tx)?.into_iter().map(|(id, _)| id).collect();
         if !held.is_empty() {
-            write_record(tx, committer, "set aside for a deletion", |fields| {
-                for deletion in &new {
-                    for item in &held {
-                        fields.insert(&format!("{DELETED}{deletion}:{item}"), true)?;
+            write_record(
+                tx,
+                committer,
+                source,
+                "set aside for a deletion",
+                |fields| {
+                    for deletion in &new {
+                        for item in &held {
+                            fields.insert(&format!("{DELETED}{deletion}:{item}"), true)?;
+                        }
                     }
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                },
+            )?;
             record = DeletionRecord::read(tx)?;
         }
         applied.extend(new);
@@ -415,8 +430,13 @@ pub(crate) fn bring_back(
 }
 
 /// Merges another replica's copy of the database's record into this one, as [`merge_set_aside`]. A restore new to this
-/// replica asks the syncs to trim the record's history: it still holds what the restored deletion set aside.
-pub(crate) fn merge_record(tx: &Transaction<'_>, bytes: &[u8]) -> Result<Result<(), Refusal>> {
+/// replica asks the syncs to trim the record's history: it still holds what the restored deletion set aside. Logged at
+/// `time` as a pull.
+pub(crate) fn merge_record(
+    tx: &Transaction<'_>,
+    bytes: &[u8],
+    time: i64,
+) -> Result<Result<(), Refusal>> {
     let restores = DeletionRecord::read(tx)?.restored().len();
     let merged = match merged_set_aside(tx, ItemId::DATABASE, bytes)? {
         Ok(merged) => merged,
@@ -425,6 +445,7 @@ pub(crate) fn merge_record(tx: &Transaction<'_>, bytes: &[u8]) -> Result<Result<
     if DeletionRecord::of(&merged).restored().len() > restores {
         trim_record_through(tx, &merged.oplog_vv())?;
     }
+    db::log_record(tx, RECORD_KIND, ChangeSource::Pull, time)?;
     Ok(Ok(()))
 }
 

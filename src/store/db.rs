@@ -596,6 +596,27 @@ fn log_change(
     trim_log(tx, seq)
 }
 
+/// Adds a row for a change to the database's own record: a cursor moves past it, as past any change, and a feed gives
+/// nothing for it.
+pub(crate) fn log_record(
+    tx: &Transaction<'_>,
+    kind: &str,
+    source: ChangeSource,
+    time: i64,
+) -> Result<()> {
+    let seq = tx
+        .prepare_cached(
+            "INSERT INTO change_log (item, kind, deleted, source, time) VALUES (?1, ?2, 0, ?3, ?4)",
+        )?
+        .insert(params![
+            ItemId::DATABASE.to_string(),
+            kind,
+            source.as_str(),
+            time
+        ])?;
+    trim_log(tx, seq)
+}
+
 /// Adds a row for an item a sync refused, with why; `kind` is the store's own copy's, or empty for an item it lacks.
 pub(crate) fn log_refusal(
     tx: &Transaction<'_>,
@@ -623,14 +644,14 @@ fn trim_log(tx: &Transaction<'_>, newest: i64) -> Result<()> {
     Ok(())
 }
 
-/// The newest sequence number in the log, 0 when it's empty; and the oldest kept, `None` when it's empty.
+/// The newest sequence number in the log, 0 when it's empty; and the oldest kept, `None` when it's empty. Each its own
+/// query: SQLite looks one up, and reads the whole log for both at once.
+pub(crate) const LOG_BOUNDS: &str = "SELECT coalesce((SELECT max(seq) FROM change_log), 0),
+            (SELECT min(seq) FROM change_log)";
+
+/// The log's bounds, by [`LOG_BOUNDS`].
 pub(crate) fn log_bounds(conn: &Connection) -> Result<(i64, Option<i64>)> {
-    Ok(one(
-        conn,
-        "SELECT coalesce(max(seq), 0), min(seq) FROM change_log",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?)
+    Ok(one(conn, LOG_BOUNDS, [], |r| Ok((r.get(0)?, r.get(1)?)))?)
 }
 
 /// A number SQLite changes when another connection commits to the file, and never for this one's own commits: how a

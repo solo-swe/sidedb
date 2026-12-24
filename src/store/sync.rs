@@ -129,7 +129,7 @@ impl Store {
     fn pull_set_aside(&mut self, id: ItemId, bytes: &[u8], report: &mut SyncReport) -> Result<()> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let merged = if id == ItemId::DATABASE {
-            deletion::merge_record(&tx, bytes)?
+            deletion::merge_record(&tx, bytes, self.clock.now_millis())?
         } else {
             deletion::merge_set_aside(&tx, id, bytes)?
         };
@@ -217,9 +217,9 @@ impl Store {
             }
         }
 
-        // The schema's versions the remote didn't bring, pushed with the rest
+        // The schema's versions the remote didn't bring, pushed with the rest: no write left for the next sync
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        self.publish_versions(&tx)?;
+        self.publish_versions(&tx, ChangeSource::Pull)?;
         tx.commit()?;
         self.unpublished.clear();
         self.log_refusals(&report.refused)?;

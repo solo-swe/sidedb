@@ -9,7 +9,7 @@ use crate::sync::git::scripted::{Answer, ScriptedGit, prints};
 use crate::sync::{MemoryRemote, RemoteHandle};
 use crate::{
     Change, ChangeSource, ClashQuery, Clashes, Database, FieldType, InMemoryRepository, ItemId,
-    Items, Kind, KindSchema, Repository, SchemaChange, SyncOptions,
+    Items, Kind, KindSchema, Repository, Schema, SchemaChange, SyncOptions,
 };
 
 fn schema() -> SchemaChange {
@@ -221,6 +221,99 @@ fn a_feed_gives_an_items_clashes_whole_whenever_they_change_and_after_every_item
         shapes(&read),
         [("item", Some(note)), ("clashes", Some(note))]
     );
+}
+
+/// The schema with a field more.
+fn ranked() -> SchemaChange {
+    SchemaChange::new(crate::Lens::new().add_field("task", "rank", FieldType::Scalar, None))
+}
+
+#[test]
+fn the_cursor_moves_with_each_change_and_a_feed_reads_on_from_it() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let items = db.items();
+    let mut last = db.cursor().unwrap();
+    // Nothing changed: the same, and the one a feed gives; nor is a setting, or a schema it has already, a change
+    db.update(&crate::Settings::new().sync(crate::SyncMode::Manual))
+        .unwrap();
+    db.schema().update(&schema()).unwrap();
+    assert_eq!(db.cursor().unwrap(), last);
+    assert_eq!(updates(&db, &ChangesQuery::new())[0].cursor(), last);
+    let mut moved = |what: &str| {
+        let now = db.cursor().unwrap();
+        assert_ne!(now, last, "{what}");
+        std::mem::replace(&mut last, now)
+    };
+
+    let a = items.create(&Kind::new("task"), &titled("A")).unwrap();
+    let start = moved("a write");
+    assert_eq!(
+        shapes(&updates(&db, &ChangesQuery::new().since(start))),
+        [("item", Some(a))]
+    );
+    items.delete(&[a], None).unwrap();
+    moved("an item deleted");
+    items.restore(&[a], None).unwrap();
+    moved("an item restored");
+    db.schema().update(&ranked()).unwrap();
+    let before = moved("a schema change");
+    // Which a feed has nothing to say of
+    assert_eq!(updates(&db, &ChangesQuery::new().since(before)), []);
+    db.delete().unwrap();
+    moved("the database deleted");
+    db.restore().unwrap();
+    moved("the database restored");
+}
+
+#[test]
+fn the_cursor_moves_with_what_a_sync_brings_and_not_with_one_that_brings_nothing() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let a = db.items().create(&Kind::new("task"), &titled("A")).unwrap();
+    db.sync(&SyncOptions::new()).unwrap();
+    let theirs = repo.replica().database(Some("tasks")).unwrap();
+    theirs.sync(&SyncOptions::new()).unwrap();
+    let mut last = db.cursor().unwrap();
+    // A sync that brings nothing
+    db.sync(&SyncOptions::new()).unwrap();
+    assert_eq!(db.cursor().unwrap(), last);
+
+    // Another replica's write, then its schema change
+    theirs.items().update(a, &titled("Theirs")).unwrap();
+    theirs.sync(&SyncOptions::new()).unwrap();
+    db.sync(&SyncOptions::new()).unwrap();
+    assert_ne!(db.cursor().unwrap(), last);
+    last = db.cursor().unwrap();
+    theirs.schema().update(&ranked()).unwrap();
+    theirs.sync(&SyncOptions::new()).unwrap();
+    db.sync(&SyncOptions::new()).unwrap();
+    assert_ne!(db.cursor().unwrap(), last);
+    assert_eq!(updates(&db, &ChangesQuery::new().since(last)), []);
+
+    // A deletion of a database that holds nothing, which no item's row tells
+    let empty = repo.create("empty", None).unwrap();
+    let before = empty.cursor().unwrap();
+    empty.delete().unwrap();
+    assert_ne!(empty.cursor().unwrap(), before);
+}
+
+#[test]
+fn the_cursor_moves_with_another_handles_write() {
+    let location = memory();
+    let remote: RemoteHandle = Arc::default();
+    let db = handle(&location, in_memory(&remote));
+    let other = handle(&location, in_memory(&remote));
+    let before = db.cursor().unwrap();
+    other.schema().update(&schema()).unwrap();
+    let after = db.cursor().unwrap();
+    assert_ne!(after, before);
+    other
+        .items()
+        .create(&Kind::new("task"), &titled("A"))
+        .unwrap();
+    assert_ne!(db.cursor().unwrap(), after);
+    assert_eq!(db.cursor().unwrap(), other.cursor().unwrap());
 }
 
 fn memory() -> PathBuf {

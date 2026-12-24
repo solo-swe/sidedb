@@ -565,6 +565,12 @@ for update in db.changes(&ChangesQuery::new().follow())? { // waits for each nex
   resolve, in its file. It is never a git commit ID: a local write has no commit until the next push, and one sync is
   many steps (a pull, merges, a push). It reads and writes as text (`Display`, `FromStr`), for a command that keeps it
   between runs (`sidedb changes --since CURSOR`).
+- **`Database::cursor()`** (SDB-83) gives the cursor after the latest change, read from the end of the log with no item
+  loaded: a stamp an application compares to tell whether an answer it served still holds, or where a feed starts from
+  now. It is taken before what it stamps is read, so a change in between makes the stamp old, never wrong.
+- **The database's own record moves the cursor too**: a schema version, set here or pulled, can rename what an answer
+  shows, and a deletion of a database that holds nothing has no item's row to tell it. It has a row in the log under the
+  nil item ID, for which the feed gives nothing. One set here is a write no sync pushed yet, as an item's is.
 - `SyncStatus::last_revision` is in the status, not the cursor: a page can show it, and link it to `sidedb log` or
   `Database::at` (§4.5).
 
@@ -1228,7 +1234,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
   - **The traits:** `Repository`, databases by name (`databases`, `database(Option<&str>)`, `set_default`,
     `show_default`, `clear_default`, `create(name, Option<&SchemaChange>)`, `sync(&SyncOptions)`, `status`);
     `Database` (`show`, `update(&Settings)`, `delete`, `restore`, `revert(&Revision)`, `at(&Revision)`,
-    `at_schema(&VersionId)`, `log(&LogQuery)`, `changes(&ChangesQuery)`, `with_author`, `sync(&SyncOptions)`, `status`, and its
+    `at_schema(&VersionId)`, `log(&LogQuery)`, `changes(&ChangesQuery)`, `cursor()`, `with_author`, `sync(&SyncOptions)`, `status`, and its
     handles `items()`, `clashes()`, `schema()` and `events()`); `Items` (`list(&Query)`; `ids(&Query)` and
     `count(&Query)`, answered from the index without loading an item; `search(&SearchQuery)`, `show(&[ItemId])`, `links`,
     `history(id, &HistoryQuery)`, `create(&Kind, &Change)`, `update(id, &Change)`, `delete`, `restore`, `import`,

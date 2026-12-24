@@ -442,6 +442,10 @@ fn calls(c: &mut Criterion) {
                 }),
             ));
         }
+        // Read from the end of the log, whatever the database holds (SDB-83)
+        c.bench_function(&format!("the latest cursor, of {size} items"), |b| {
+            b.iter(|| black_box(db.cursor().unwrap()));
+        });
         let items = db.items();
         let one = [ids[ids.len() / 2]];
         c.bench_function(&format!("a read of one item, of {size}"), |b| {

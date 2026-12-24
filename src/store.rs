@@ -205,7 +205,7 @@ impl Store {
         }
         let committer = self.committer();
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        deletion::drop_restored(&tx, committer)?;
+        deletion::drop_restored(&tx, committer, source)?;
         let back = deletion::apply(&tx, &self.schema, committer, source)?;
         deletion::bring_back(&tx, &self.schema, &back, source, committer.millis)?;
         tx.commit()?;
@@ -309,9 +309,9 @@ impl Store {
         Ok(store)
     }
 
-    /// Adds the schema's versions the database still lacks to its record, in `tx`. The caller clears `unpublished`
-    /// once `tx` commits: the record then holds every one.
-    fn publish_versions(&self, tx: &Transaction<'_>) -> Result<()> {
+    /// Adds the schema's versions the database still lacks to its record, in `tx`, logged as `source`'s. The caller
+    /// clears `unpublished` once `tx` commits: the record then holds every one.
+    fn publish_versions(&self, tx: &Transaction<'_>, source: ChangeSource) -> Result<()> {
         if self.unpublished.is_empty() {
             return Ok(());
         }
@@ -322,7 +322,7 @@ impl Store {
             .filter(|(id, _)| !chain.entries.contains_key(id))
             .cloned()
             .collect();
-        versions::publish(tx, self.committer(), &missing)
+        versions::publish(tx, self.committer(), source, &missing)
     }
 
     /// The store, reading the time from `clock` instead of the system's.
@@ -483,7 +483,7 @@ impl Store {
         self.writable()?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         // Its own versions first: the change may start from one of them
-        self.publish_versions(&tx)?;
+        self.publish_versions(&tx, ChangeSource::Write)?;
         let id = versions::set(&tx, self.committer(), change)?;
         tx.commit()?;
         self.unpublished.clear();
@@ -566,7 +566,7 @@ impl Store {
         // Immediate: the items are read and written under the write lock, so another process's write to one can't
         // land in between and be folded away
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        self.publish_versions(&tx)?;
+        self.publish_versions(&tx, ChangeSource::Write)?;
         let ids = put_in_all(
             &tx,
             &self.schema,
@@ -593,7 +593,7 @@ impl Store {
     ) -> Result<RevertReport> {
         self.writable()?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        self.publish_versions(&tx)?;
+        self.publish_versions(&tx, ChangeSource::Write)?;
         let targets = revert::targets(&tx, past, ids)?;
         let message = format!("revert to {}", past.commit());
         let report = revert::revert(&tx, &self.schema, self.committer(), targets, &message)?;
@@ -619,7 +619,7 @@ impl Store {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let doc = db::load(&tx, id)?.ok_or(Error::ItemNotFound(id))?;
         let past = revert::past_of(&doc, id, revision)?;
-        self.publish_versions(&tx)?;
+        self.publish_versions(&tx, ChangeSource::Write)?;
         let message = format!("revert to {revision}");
         let report = revert::revert(
             &tx,
@@ -771,7 +771,7 @@ impl Store {
         if !listed.iter().any(|known| known.id == *clash) {
             return Err(Error::ClashChanged(clash.clone()));
         }
-        self.publish_versions(&tx)?;
+        self.publish_versions(&tx, ChangeSource::Write)?;
         let settlement = Change::update(clash.item).settle(clash.field.as_str(), value);
         put_in_all(
             &tx,

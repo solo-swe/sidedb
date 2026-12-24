@@ -19,7 +19,7 @@ pub use git::GitRepository;
 pub use memory::InMemoryRepository;
 
 use crate::{
-    Author, AuthorMode, Change, Clash, ClashId, ClashQuery, CountQuery, DatabaseRevision,
+    Author, AuthorMode, Change, Clash, ClashId, ClashQuery, CountQuery, Cursor, DatabaseRevision,
     DatabaseSummary, Direction, Edge, Event, EventQuery, History, HistoryQuery, Item, ItemId, Kind,
     LogQuery, Page, Query, ReplicaId, Result, RevertReport, Revision, Scalar, SchemaChange,
     SchemaDescription, SchemaVersion, SearchQuery, Settings, SyncMode, SyncPolicy, SyncReport,
@@ -173,6 +173,30 @@ pub trait Database: Sized {
         &self,
         query: &ChangesQuery,
     ) -> Result<impl Iterator<Item = Result<Update>> + use<'_, Self>>;
+
+    /// The cursor after the latest change the database holds, its own or synced, without reading any item: a stamp to
+    /// tell whether an answer still holds, or where a feed starts from now ([`ChangesQuery::since`]). A write, a merge,
+    /// a refusal, a schema change and the database's deletion or restore each move it; a sync that brings nothing and a
+    /// change of its settings don't.
+    ///
+    /// Take it before reading what it stamps: a change in between then makes the stamp old, never wrong.
+    ///
+    /// ```
+    /// # use sidedb::{Change, Database, FieldType, InMemoryRepository, Items, Kind, KindSchema, Query, Repository, SchemaChange};
+    /// # let schema = SchemaChange::first().kind("task", KindSchema::new().field("title", FieldType::Scalar));
+    /// # let db = InMemoryRepository::new().create("tasks", Some(&schema))?;
+    /// let stamp = db.cursor()?;
+    /// let answer = db.items().list(&Query::kind("task").limit(50))?;
+    /// // Asked again: the answer still holds
+    /// assert_eq!(db.cursor()?, stamp);
+    /// db.items().create(&Kind::new("task"), &Change::new().set("title", "Ship it"))?;
+    /// assert_ne!(db.cursor()?, stamp);
+    /// # Ok::<(), sidedb::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`](crate::Error::Sqlite) when the database can't be read.
+    fn cursor(&self) -> Result<Cursor>;
 
     /// The database, writing as `author` (SDB-39): each change records it, with its time.
     #[must_use]

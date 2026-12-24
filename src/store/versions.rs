@@ -7,6 +7,7 @@
 use rusqlite::{Connection, Transaction};
 
 use super::{Committer, db, deletion};
+use crate::changes::ChangeSource;
 use crate::schema::{KindDecl, check_aggregates, first_kinds};
 use crate::schema::{Schema, SchemaChain, VersionEntry, VersionKinds};
 use crate::{Error, ItemId, Result, Scalar, SchemaChange, Value, VersionId};
@@ -61,12 +62,13 @@ impl super::Store {
 pub(crate) fn publish(
     tx: &Transaction<'_>,
     committer: Committer,
+    source: ChangeSource,
     versions: &[(VersionId, VersionEntry)],
 ) -> Result<()> {
     if versions.is_empty() {
         return Ok(());
     }
-    deletion::write_record(tx, committer, "set the schema", |fields| {
+    deletion::write_record(tx, committer, source, "set the schema", |fields| {
         for (id, entry) in versions {
             fields.insert(&format!("{PREFIX}{id}"), entry.json())?;
         }
@@ -184,7 +186,7 @@ pub(crate) fn set(
         let kinds = first_kinds(&change.kinds.clone().unwrap_or_default());
         check_aggregates(&kinds.kinds).map_err(aggregate_refused)?;
         check_indexes(&kinds)?;
-        publish(tx, committer, &[(id.clone(), entry)])?;
+        publish(tx, committer, ChangeSource::Write, &[(id.clone(), entry)])?;
         return Ok(id);
     };
     let parent = match &change.parent {
@@ -234,7 +236,7 @@ pub(crate) fn set(
     }
     // Checked as a new one is: a version the database keeps already adds nothing
     if !chain.entries.contains_key(&id) {
-        publish(tx, committer, &[(id.clone(), entry)])?;
+        publish(tx, committer, ChangeSource::Write, &[(id.clone(), entry)])?;
     }
     Ok(id)
 }

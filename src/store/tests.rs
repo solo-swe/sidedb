@@ -454,7 +454,8 @@ fn a_store_of_an_earlier_format_is_migrated() {
             )
             .unwrap();
         assert_eq!(clashes, (0, 1), "format {format}");
-        // A log made by the migration starts empty, one of format 4 or 5 keeps its write; no sync yet either way
+        // A log made by the migration starts empty, one of format 4 or 5 keeps its write and its schema's; no sync yet
+        // either way
         let (logged, attempt): (i64, Option<i64>) = conn
             .query_row(
                 "SELECT (SELECT count(*) FROM change_log), last_attempt FROM sync_state",
@@ -462,7 +463,7 @@ fn a_store_of_an_earlier_format_is_migrated() {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        let kept = i64::from(format >= 4);
+        let kept = if format >= 4 { 2 } else { 0 };
         assert_eq!((logged, attempt), (kept, None), "format {format}");
         drop(conn);
         assert_eq!(Store::open(&path, schema()).unwrap().replica(), replica);
@@ -1474,7 +1475,8 @@ fn a_database_with_a_version_this_sidedb_cant_read_is_read_and_never_written() {
         let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
         let json = r#"{"parent":null,"lens":[{"op":"split_field"}]}"#;
         let name = VersionId::of(json.as_bytes());
-        deletion::write_record(&tx, store.committer(), "later", |fields| {
+        let source = crate::changes::ChangeSource::Write;
+        deletion::write_record(&tx, store.committer(), source, "later", |fields| {
             fields.insert(&format!("schema:{name}"), json)?;
             Ok(())
         })
@@ -1536,7 +1538,8 @@ fn a_store_at_the_databases_head_follows_a_head_another_store_added() {
     let tx = Transaction::new_unchecked(&app.conn, TransactionBehavior::Immediate).unwrap();
     let json = r#"{"parent":null,"lens":[{"op":"split_field"}]}"#;
     let name = VersionId::of(json.as_bytes());
-    deletion::write_record(&tx, app.committer(), "later", |fields| {
+    let source = crate::changes::ChangeSource::Write;
+    deletion::write_record(&tx, app.committer(), source, "later", |fields| {
         fields.insert(&format!("schema:{name}"), json)?;
         Ok(())
     })

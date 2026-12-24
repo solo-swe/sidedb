@@ -3,6 +3,22 @@
 What each release of sidedb and sidedb-cli changed. Before 1.0, a release may break the API and the data an earlier one
 wrote (the design's §4.3); each break is named here under **Breaking**.
 
+## 0.7.0 (unreleased)
+
+### Breaking
+- `Database` has one more required method, `cursor`, for an application's own implementation of it.
+
+### Added
+- **`Database::cursor()`**: the cursor after the latest change, without reading any item, in microseconds whatever the
+  database holds. Compare it to tell whether an answer you served still holds, or start a feed from now with
+  `ChangesQuery::since`.
+
+### Changed
+- A schema change, and the deletion or restore of a database that holds nothing, move the change feed's cursor. The feed
+  gives no update for them.
+- A schema change is a pending write until a sync pushed it, as an item's change is: it's pushed soon after it's made, not
+  with the next periodic sync.
+
 ## 0.6.0 (2026-12-24)
 
 ### Breaking

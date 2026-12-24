@@ -5,7 +5,7 @@
     "description": "A local-first item store synced with Loro CRDTs over git refs",
     "key": "SDB",
     "format": 2,
-    "next_number": 83,
+    "next_number": 86,
     "id": "820732ab",
     "repository": "https://github.com/solo-swe/sidedb",
     "sprints": [
@@ -6608,7 +6608,7 @@
       "number": 82,
       "name": "Release 0.6.0 on crates.io",
       "type": "infra",
-      "status": "in_progress",
+      "status": "done",
       "description": "Release sidedb and sidedb-cli 0.6.0 as [RELEASING.md](RELEASING.md) says, with declared indexes, list elements, counts by value and the faster reads.\n\n## Steps\n1. Bump `[workspace.package]` in `Cargo.toml`, the `sidedb` dependency in `crates/sidedb-cli/Cargo.toml` and the lock files to 0.6.0. `CHANGELOG.md`'s *Unreleased* section becomes *0.6.0* with the date. The README's `sidedb = \"0.5\"` becomes `\"0.6\"`.\n2. `cargo make check` and `cargo publish --workspace --dry-run`. Commit.\n3. Push `main` (check first that no commit mentions an AI session). Wait for CI on Linux, macOS and Windows.\n4. Tag `v0.6.0` on `main` once CI is green, and push the tag.\n5. The maintainer approves the `release` deployment in GitHub. Never approved by an agent.\n6. Check both crates are on crates.io at 0.6.0.",
       "priority": "P1",
       "dependencies": [
@@ -6629,7 +6629,7 @@
         "tests/compose/replica/Cargo.lock"
       ],
       "created_at": "2026-12-24T10:23:30Z",
-      "updated_at": "2026-12-24T10:23:39Z",
+      "updated_at": "2026-12-24T10:43:45Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint": "anywhere",
@@ -6645,10 +6645,164 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
+      "commit": "5683519df460bc04917a574560f90e55c746e323",
+      "code_reviews": [
+        {
+          "id": "01a2a7a5-da81-7600-ac8d-dfe17f063d4f",
+          "ref": "CR-74"
+        }
+      ],
+      "review_requested_at": "2026-12-24T10:43:14Z",
+      "notes": [
+        {
+          "at": "2026-12-24T10:43:14Z",
+          "kind": "review",
+          "text": "CR-74: Release 0.6.0 on crates.io",
+          "by": "claude:b9df1f9d"
+        },
+        {
+          "at": "2026-12-24T10:43:41Z",
+          "kind": "note",
+          "text": "Approved: in CR-74 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-24T10:43:45Z",
+          "kind": "outcome",
+          "text": "sidedb and sidedb-cli 0.6.0 are on crates.io, from the tag v0.6.0. Approved in CR-74.",
+          "by": "claude:b9df1f9d"
+        }
+      ],
+      "completed_at": "2026-12-24T10:43:45Z",
+      "completed_by": "claude:b9df1f9d",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      },
+      "reviews": [
+        {
+          "from": "2026-12-24T10:43:14Z",
+          "to": "2026-12-24T10:43:41Z",
+          "outcome": "approved"
+        }
+      ]
+    },
+    {
+      "id": "01a2a96a-2baf-75ba-a21b-a5bd0e0f188f",
+      "number": 83,
+      "name": "Give a database's latest cursor without reading its items",
+      "type": "feature",
+      "status": "in_progress",
+      "description": "An application that stamps its answers with the change feed's latest cursor (a page asked again gets a 304 until the data changes) can only get it from `Database::changes` without a cursor, which reads every item. Asked by atm (SDB-IN-16).\n\n## Change\n- `Database::cursor()` returns the `Cursor` after the latest change the database holds, local writes and synced ones alike. Like every method it syncs first when a sync is due. The store has it already (`Store::cursor` in `src/store/changes.rs`), read from the end of the change log.\n- The cursor works with `ChangesQuery::since`, so a feed can start from now without reading every item.\n- **A schema change moves it too**, set here or synced: it can rename the fields an answer shows, and today it writes no change log row, as the schema is in the database's own record. The feed reports no item for it.\n- An application takes the cursor before it reads what it stamps, so a change in between makes the stamp old, never wrong. The docs say so.\n\n## Tests\nThe cursor moves for a write, a delete, a merge, a resolve, a refusal, a schema change (set and synced), a database's deletion and restore, and another handle's write; it stays the same when nothing changed; a feed from it gives only what came after, and nothing for a schema change.\n\n## Docs\nDesign §3.5 and §6, the changelog, and a benchmark at 5,000 items.",
+      "priority": "P1",
+      "labels": [
+        "api"
+      ],
+      "dependencies": [],
+      "requirements": [],
+      "use_cases": [],
+      "files": [
+        "src/repository.rs",
+        "src/repository/database.rs",
+        "src/store/changes.rs",
+        "src/store/db.rs",
+        "src/store/record.rs",
+        "docs/design.md",
+        "CHANGELOG.md",
+        "benches/index.rs"
+      ],
+      "created_at": "2026-12-24T18:57:17Z",
+      "updated_at": "2026-12-24T18:57:23Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint": "anywhere",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-24T18:57:17Z"
+        }
+      ],
+      "from": [
+        "IN-16"
+      ],
+      "started_at": "2026-12-24T18:57:23Z",
+      "started_by": "claude:b9df1f9d",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      },
       "worker": {
         "who": "claude:b9df1f9d",
-        "since": "2026-12-24T10:23:39Z"
+        "since": "2026-12-24T18:57:23Z"
       }
+    },
+    {
+      "id": "01a2a96a-2baf-75ba-a21b-a5be03cb6fd1",
+      "number": 84,
+      "name": "Open, create and sync a database: builders for options, and a handle that syncs only when asked",
+      "type": "feature",
+      "status": "todo",
+      "description": "How an application opens, creates and syncs a database, agreed with Hakan. For 0.7.0: it breaks the API.\n\n```rust\nlet db = repo.database(\"tasks\")?;\nlet db = repo.default_database()?;\nlet db = repo.database_with(\"tasks\").sync(SyncControl::Manual).build()?;\nlet db = repo.default_database_with().sync(SyncControl::Manual).build()?;\n\nlet db = repo.create(\"tasks\")?;\nlet db = repo.create_with(\"tasks\").schema(&schema).build()?;\n\ndb.sync()?;                                       // if one is due\ndb.sync_with(&SyncOptions::new().now())?;         // now, due or not\ndb.sync_with(&SyncOptions::new().message(\"…\"))?;  // if due, with a message\n```\n\n## Opening and creating\n- A name is a `&str`, never an `Option`: the default database has its own methods. What needs options is a builder, whose `build()` opens or creates the database and gives every error.\n- `SyncControl` is the handle's: `Managed` (the default) syncs by the database's settings, as today; a `Manual` handle never syncs on its own, not in its methods, not in a followed feed, not when dropped.\n- It changes no setting. Other handles, processes and the `sidedb` command may sync the same database, and the change feed gives what they bring. A manual handle still brings the database in line with its record. `Database::at_schema` on one gives a manual one.\n\n## Syncing\n- `sync()` is `sync_with(&SyncOptions::new())`: a sync if one is due. `SyncOptions::now` forces one; `SyncOptions::if_due` goes away.\n- Both return `Result<Option<SyncReport>>`: `None` when none was due. A remote that fails is an error, also when the sync was only due.\n- `Repository::sync` and `sync_with` do the same for every database.\n- The `sidedb` command doesn't change: `sidedb sync` syncs now, `--if-due` stays, `--db` stays optional.\n\n## Tests\nWith a sync due, no method of a manual handle syncs, nor its followed feed, nor its drop; `sync()` does; a managed handle on the same database syncs when due and pushes the manual one's writes; the manual handle's feed gives what that sync brought; settings are unchanged. `sync()` with nothing due, with one due, failing, with no remote; each with `now()`. Each way to open and create, and its refusals.\n\n## Docs\nDesign §3.5 and §6, an ADR for the API's shape if ADR-006 states it, the README, the guides, the examples, the crate's docs and the changelog.\n",
+      "priority": "P1",
+      "labels": [
+        "api"
+      ],
+      "dependencies": [],
+      "requirements": [],
+      "use_cases": [],
+      "files": [
+        "src/repository.rs",
+        "src/repository/database.rs",
+        "docs/design.md",
+        "README.md",
+        "CHANGELOG.md"
+      ],
+      "created_at": "2026-12-24T18:57:17Z",
+      "updated_at": "2026-12-24T19:39:48Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint": "anywhere",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-24T18:57:17Z"
+        }
+      ]
+    },
+    {
+      "id": "01a2a986-2342-7624-8403-9bcd04578950",
+      "number": 85,
+      "name": "Database::batch: several operations with no sync between them",
+      "type": "feature",
+      "status": "todo",
+      "description": "Every method syncs first when a sync is due, so a known batch of operations can pay for slow syncs between them. `db.batch(|db| { ... })` runs them with none in between. Asked by Hakan.\n\n## Change\n- `Database::batch` runs a closure with the database and returns what it returns. No method called on that handle syncs until the closure ends, then the handle syncs once if a sync is due, also when the closure returned an error.\n- On a handle opened as manual (SDB-84), nothing syncs at the end either.\n- It is not a transaction: each write is saved by itself, other processes see it at once, and an error undoes nothing. The docs say so.\n- An explicit `Database::sync` inside it syncs. A batch inside a batch syncs only when the outer one ends. A panic leaves the handle syncing as before.\n\nThe API is agreed with Hakan before this is built.\n\n## Tests\nWith a sync due, none happens in the closure and one after it; none after it when none is due; the closure's value and its error come back; a nested batch; a panic; a manual handle; another handle still syncs during the batch.\n\n## Docs\nDesign §3.5 and §6, the README's part on syncing, and the changelog.",
+      "priority": "P1",
+      "labels": [
+        "api"
+      ],
+      "dependencies": [
+        "01a2a96a-2baf-75ba-a21b-a5be03cb6fd1"
+      ],
+      "requirements": [],
+      "use_cases": [],
+      "files": [
+        "src/repository.rs",
+        "src/repository/database.rs",
+        "docs/design.md",
+        "README.md",
+        "CHANGELOG.md"
+      ],
+      "created_at": "2026-12-24T19:27:50Z",
+      "updated_at": "2026-12-24T19:27:50Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint": "anywhere",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-24T19:27:50Z"
+        }
+      ]
     }
   ]
 }

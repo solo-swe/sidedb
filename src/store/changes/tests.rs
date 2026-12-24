@@ -140,16 +140,17 @@ fn a_cursor_from_another_file_past_the_end_or_older_than_the_log_reads_as_incomp
         assert_eq!(changes.items.len(), 4, "everything the log has");
         assert_eq!(changes.cursor, current.cursor);
     }
-    // The two oldest rows dropped, as a log past its bound drops them: a cursor before them may have missed some
+    // The oldest rows dropped, the schema's and two tasks', as a log past its bound drops them: a cursor before them
+    // may have missed some
     store
         .conn
-        .execute("DELETE FROM change_log WHERE seq <= 2", [])
+        .execute("DELETE FROM change_log WHERE seq <= 3", [])
         .unwrap();
     let missed = store.changes(Since::After(start), NOW).unwrap();
     assert!(!missed.complete);
     assert_eq!(missed.items.len(), 2);
     let mut at_bound = start;
-    at_bound.seq = 2;
+    at_bound.seq = 3;
     assert!(store.changes(Since::After(at_bound), NOW).unwrap().complete);
 }
 
@@ -176,7 +177,8 @@ fn the_log_keeps_its_last_rows_and_never_reuses_a_number() {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!((count, oldest, newest), (rows, 2, rows + 1));
+    // The first write logs the schema it publishes too
+    assert_eq!((count, oldest, newest), (rows, 3, rows + 2));
 }
 
 #[test]
@@ -291,22 +293,31 @@ fn the_pending_write_is_the_first_of_the_stores_own_after_the_last_push() {
 #[test]
 fn the_pending_write_is_read_up_the_log_from_the_last_push_never_all_of_it() {
     let store = store_at(&clock());
-    let plan: Vec<String> = store
-        .conn
-        .prepare(&format!(
-            "EXPLAIN QUERY PLAN {}",
-            crate::store::db::PENDING_SINCE
-        ))
-        .unwrap()
-        .query_map([0], |row| row.get::<_, String>(3))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
     assert_eq!(
-        plan,
+        plan(&store, crate::store::db::PENDING_SINCE, [0]),
         ["SEARCH change_log USING INTEGER PRIMARY KEY (rowid>?)"],
         "no sort, no scan"
     );
+}
+
+#[test]
+fn the_logs_bounds_are_looked_up_never_scanned_for() {
+    let plan = plan(&store_at(&clock()), crate::store::db::LOG_BOUNDS, []);
+    let looked_up = plan.iter().filter(|step| step.contains("SEARCH")).count();
+    assert_eq!(looked_up, 2, "{plan:?}");
+    assert!(!plan.iter().any(|step| step.contains("SCAN change_log")));
+}
+
+/// SQLite's plan for the statement, one line per step.
+fn plan(store: &Store, sql: &str, params: impl rusqlite::Params) -> Vec<String> {
+    store
+        .conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .query_map(params, |row| row.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
 }
 
 #[test]
