@@ -1,5 +1,5 @@
 //! [`LoroSqliteDatabase`]: a database's copy in one repository, Loro documents indexed in SQLite, and the handles on
-//! its items, schema and events.
+//! its items, clashes, schema and events.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -10,7 +10,7 @@ use crate::changes::{Changes, Cursor, Since};
 
 use super::memory::DefaultName;
 use super::{
-    Database, DatabaseInfo, DatabaseStatus, EventCount, Events, Items, Schema, SyncOptions,
+    Clashes, Database, DatabaseInfo, DatabaseStatus, EventCount, Events, Items, Schema, SyncOptions,
 };
 use crate::change::ChangeTarget;
 use crate::page::page_of;
@@ -23,10 +23,10 @@ use crate::sync::{
     CommitSnapshot, MemoryRemote, MemoryTransport, PastState, RemoteHandle, SyncLimits, Transport,
 };
 use crate::{
-    Author, Change, DatabaseRevision, Direction, Edge, Error, Event, EventQuery, History,
-    HistoryQuery, Item, ItemId, Kind, LogQuery, Page, Position, Query, Result, RevertReport,
-    Revision, SchemaChange, SchemaDescription, SchemaVersion, SearchQuery, Settings, SyncMode,
-    SyncReport, SyncSchedule, VersionId, Width,
+    Author, Change, Clash, ClashId, ClashQuery, DatabaseRevision, Direction, Edge, Error, Event,
+    EventQuery, History, HistoryQuery, Item, ItemId, Kind, LogQuery, Page, Position, Query, Result,
+    RevertReport, Revision, Scalar, SchemaChange, SchemaDescription, SchemaVersion, SearchQuery,
+    Settings, SyncMode, SyncReport, SyncSchedule, VersionId, Width,
 };
 
 /// A database's copy in one repository: its items as Loro documents, indexed in SQLite with full-text search (design
@@ -189,7 +189,8 @@ impl LoroSqliteDatabase {
             Arc::new(Mutex::new(MemoryRemote::holding(&self.name, documents)));
         let location = PathBuf::from(super::memory::memory_uri());
         let mut store =
-            Store::open_named_database(&location, &self.name, KindsAtVersion::stored())?;
+            Store::open_named_database(&location, &self.name, KindsAtVersion::stored())?
+                .without_rules();
         // Every document at once, each checked (its size, its header, that it is the item it's stored as): the clone
         // holds them all already, as the past state read them before (design §5)
         let limits = SyncLimits {
@@ -337,16 +338,17 @@ impl LoroSqliteDatabase {
         })
     }
 
-    /// Every item it holds, deleted ones left out, and the cursor taken before they were read: what changes while
-    /// they are read comes after it.
-    pub(super) fn every_item(&self) -> Result<(Cursor, Vec<Item>)> {
+    /// Every item it holds, deleted ones left out, their unsettled clashes, and the cursor taken before they were read:
+    /// what changes while they are read comes after it.
+    pub(super) fn every_item(&self) -> Result<(Cursor, Vec<Item>, Vec<Clash>)> {
         let store = self.store.borrow();
         let cursor = store.cursor()?;
         let mut items = Vec::new();
         for id in store.list(&Query::all())? {
             items.extend(read_item(&store, id)?);
         }
-        Ok((cursor, items))
+        let clashes = store.clashes(&ClashQuery::new())?.entries;
+        Ok((cursor, items, clashes))
     }
 
     /// The item `id`, which must be there.
@@ -515,6 +517,23 @@ impl Database for LoroSqliteDatabase {
 
     fn events(&self) -> impl Events + '_ {
         DatabaseEvents(self)
+    }
+
+    fn clashes(&self) -> impl Clashes + '_ {
+        DatabaseClashes(self)
+    }
+}
+
+/// [`Database::clashes`].
+struct DatabaseClashes<'a>(&'a LoroSqliteDatabase);
+
+impl Clashes for DatabaseClashes<'_> {
+    fn list(&self, query: &ClashQuery) -> Result<Page<Clash>> {
+        self.0.store()?.clashes(query)
+    }
+
+    fn settle(&self, clash: &ClashId, value: Option<Scalar>) -> Result<()> {
+        self.0.store()?.settle(clash, value)
     }
 }
 

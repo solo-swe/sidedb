@@ -2,22 +2,18 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use loro::{
-    ContainerID, ContainerType, ExportMode, ID, JsonMapOp, JsonOpContent, LoroDoc, VersionVector,
-};
+use loro::{ExportMode, LoroDoc, VersionVector};
 use rusqlite::{Transaction, TransactionBehavior};
 
 use super::deletion::{self, DeletionRecord};
-use super::{Committer, Store, db, derive, put_in_all};
+use super::{Committer, Store, db, derive, index, put_in_all};
 use crate::changes::ChangeSource;
-use crate::history::revision_of;
-use crate::item::FIELDS;
+use crate::clash::{self, FoundClash, RESOLUTION};
 use crate::schema::Schema;
 use crate::sync::{
-    ConcurrentWrite, Refusal, RefusedItem, ReplicaRecord, SyncLimits, SyncReport, Transport,
-    TransportError, Version,
+    Refusal, RefusedItem, ReplicaRecord, SyncLimits, SyncReport, Transport, TransportError, Version,
 };
-use crate::{Change, FieldType, Item, ItemId, ItemRevisionId, KindSchema, Result, Scalar, Value};
+use crate::{Change, Clash, Item, ItemId, Result, Scalar};
 
 /// How many times a sync pulls and pushes again when another replica's push beats its own.
 const PUSH_ATTEMPTS: u32 = 3;
@@ -83,7 +79,7 @@ impl Store {
         for attempt in 1..=PUSH_ATTEMPTS {
             let (this, merged_all) = self.sync_once(transport, limits, forget_before)?;
             report.pulled.extend(this.pulled);
-            report.concurrent_writes.extend(this.concurrent_writes);
+            report.clashes.extend(this.clashes);
             report.refused.extend(this.refused);
             report.trimmed.extend(this.trimmed);
             let record = ReplicaRecord {
@@ -112,6 +108,15 @@ impl Store {
         report.pulled.dedup();
         report.trimmed.sort();
         report.trimmed.dedup();
+        // What a second attempt pulled may have changed a clash the first found
+        let mut standing = Vec::new();
+        for clash in std::mem::take(&mut report.clashes) {
+            let listed = index::clashes_of(&self.conn, clash.item)?;
+            if listed.iter().any(|known| known.id == clash.id) {
+                standing.push(clash);
+            }
+        }
+        report.clashes = standing;
         // The database's record is sidedb's own, never an item the application reads
         for ids in [&mut report.pulled, &mut report.pushed, &mut report.deferred] {
             ids.retain(|id| *id != ItemId::DATABASE);
@@ -201,11 +206,12 @@ impl Store {
                 continue;
             }
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-            match merge_document(&tx, &self.schema, id, &bytes, self.committer())? {
-                Ok(writes) => {
+            let by_rules = self.settles_by_rules;
+            match merge_document(&tx, &self.schema, id, &bytes, self.committer(), by_rules)? {
+                Ok(clashes) => {
                     tx.commit()?;
                     report.pulled.push(id);
-                    report.concurrent_writes.extend(writes);
+                    report.clashes.extend(clashes);
                 }
                 Err(reason) => report.refused.push(RefusedItem { item: id, reason }),
             }
@@ -252,7 +258,14 @@ impl Store {
             let mut snapshot = doc.export(ExportMode::snapshot())?;
             let trimmed = if trimmable && (requested || snapshot.len() > limits.history_bytes) {
                 self.trim_requests.remove(&id);
-                let trimmed = self.trimmed_item(transport, id, &doc, forget_before)?;
+                // Losing a clash is better than an item too large to sync
+                let keep = if snapshot.len() > limits.clash_history_bytes {
+                    None
+                } else {
+                    clash::trim_limit(&doc)?
+                };
+                let trimmed =
+                    self.trimmed_item(transport, id, &doc, forget_before, keep.as_ref())?;
                 report.trimmed.extend(trimmed.as_ref().map(|_| id));
                 trimmed
             } else {
@@ -276,20 +289,23 @@ impl Store {
         Ok(())
     }
 
-    /// The item's document trimmed as far as every replica holds, kept in place of `doc`. `None` when it can't be
-    /// trimmed further.
+    /// The item's document trimmed as far as every replica holds, and no further than `keep`, kept in place of `doc`.
+    /// `None` when it can't be trimmed further.
     fn trimmed_item(
         &self,
         transport: &mut dyn Transport,
         id: ItemId,
         doc: &LoroDoc,
         forget_before: i64,
+        keep: Option<&VersionVector>,
     ) -> Result<Option<LoroDoc>> {
-        let Some((trimmed, _)) = trimmed_document(transport, doc, id, forget_before)? else {
+        let Some((trimmed, _)) = trimmed_document(transport, doc, id, forget_before, keep)? else {
             return Ok(None);
         };
+        let item = self.schema.read(id, &trimmed)?;
+        let kind = self.schema.get(item.kind());
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        db::replace_document(&tx, id, &trimmed)?;
+        db::replace_document(&tx, &item, &trimmed, kind, self.clock.now_millis())?;
         tx.commit()?;
         Ok(Some(trimmed))
     }
@@ -311,7 +327,7 @@ impl Store {
             return Ok(None);
         };
         let Some((trimmed, at)) =
-            trimmed_document(transport, record, ItemId::DATABASE, forget_before)?
+            trimmed_document(transport, record, ItemId::DATABASE, forget_before, None)?
         else {
             return Ok(None);
         };
@@ -326,25 +342,22 @@ impl Store {
 }
 
 /// The document trimmed (design §4.2) as far as every replica the transport recorded holds: a shallow snapshot at the
-/// version they all have, which keeps the state and every change after it; with that version. `None` when the
-/// transport can't tell how far, or the document is trimmed that far already.
+/// version they all have, or the part of it `keep` has too, which keeps the state and every change after it; with that
+/// version. `None` when the transport can't tell how far, or the document is trimmed that far already.
 fn trimmed_document(
     transport: &mut dyn Transport,
     doc: &LoroDoc,
     id: ItemId,
     forget_before: i64,
+    keep: Option<&VersionVector>,
 ) -> Result<Option<(LoroDoc, VersionVector)>> {
     let Some(floor) = transport.trim_floor(id, forget_before)? else {
         return Ok(None);
     };
     // Never past this replica's own version
-    let ours = doc.oplog_vv();
-    let mut at = VersionVector::new();
-    for (peer, counter) in floor.0.iter() {
-        let held = ours.get(peer).copied().unwrap_or(0).min(*counter);
-        if held > 0 {
-            at.insert(*peer, held);
-        }
+    let mut at = clash::common(&floor.0, &doc.oplog_vv());
+    if let Some(keep) = keep {
+        at = clash::common(&at, keep);
     }
     // A trimmed document starts at its root: the floor must hold it, and a floor at it trims nothing more. Compared by
     // frontiers: `shallow_since_vv` leaves the root's own changes out
@@ -367,7 +380,8 @@ fn trimmed_document(
 mod tests;
 
 /// Merges another replica's document of item `id` into the store: checked first, then imported, written with its index
-/// rows, read at the store's schema version, and its concurrent writes found. `Ok(Err(_))` when it's refused, with
+/// rows, read at the store's schema version, and its clashes looked for: those a rule settles are settled, when
+/// `by_rules`, and the unsettled ones this replica didn't list before are returned. `Ok(Err(_))` when it's refused, with
 /// nothing written. Whatever version wrote it, nothing is written back: it's translated on read (ADR-004).
 pub(crate) fn merge_document(
     tx: &Transaction<'_>,
@@ -375,7 +389,8 @@ pub(crate) fn merge_document(
     id: ItemId,
     bytes: &[u8],
     committer: Committer,
-) -> Result<Result<Vec<ConcurrentWrite>, Refusal>> {
+    by_rules: bool,
+) -> Result<Result<Vec<Clash>, Refusal>> {
     let incoming = match crate::sync::checked_document(id, bytes) {
         Ok((incoming, _)) => incoming,
         Err(refusal) => return Ok(Err(refusal)),
@@ -405,11 +420,14 @@ pub(crate) fn merge_document(
         loaded = None;
     }
     let item = schema.read(id, &doc)?;
-    let clashes = match &before {
-        Some(before) if !before.includes_vv(&theirs) && !theirs.includes_vv(before) => {
-            concurrent_writes(&doc, &item, schema.get(item.kind()), before, &theirs)?
-        }
-        _ => Vec::new(),
+    let kind = schema.get(item.kind());
+    let listed = index::clashes_of(tx, id)?;
+    let found = clash::find(&doc, &item, kind)?;
+    let (resolutions, unsettled) = if by_rules {
+        settle(schema, &item, found)
+    } else {
+        let all = found.into_iter().map(|found| found.clash).collect();
+        (Vec::new(), all)
     };
     let former_targets = db::write(
         tx,
@@ -417,9 +435,11 @@ pub(crate) fn merge_document(
             item: &item,
             doc: &doc,
             loaded,
-            schema: schema.get(item.kind()),
+            schema: kind,
             source: ChangeSource::Pull,
             time: committer.millis,
+            // Not those settled below: nobody has to hear of them
+            clashes: Some(&unsettled),
         },
     )?;
     let changed = derive::ChangedItems {
@@ -427,153 +447,40 @@ pub(crate) fn merge_document(
         alone: former_targets.into_iter().collect(),
     };
     derive::refresh(tx, schema, &changed)?;
-    let (resolutions, unsettled) = settle(schema, &item, clashes);
     if !resolutions.is_empty() {
         put_in_all(tx, schema, (committer, ChangeSource::Resolve), resolutions)?;
     }
-    db::log_conflicts(tx, id, &unsettled)?;
-    Ok(Ok(unsettled))
+    let mut new = index::clashes_of(tx, id)?;
+    new.retain(|clash| !listed.iter().any(|known| known.id == clash.id));
+    Ok(Ok(new))
 }
 
-/// The commit message of a write that settles a concurrent write (ADR-006): a clash between two such writes is left to
-/// the merge, so two replicas whose rules differ never settle each other's choice back and forth.
-pub(crate) const RESOLUTION: &str = "sidedb: settle a concurrent write";
-
-/// A concurrent write found, before a rule settles it.
-struct Clash {
-    write: ConcurrentWrite,
-    /// Whether both values came from writes that settled an earlier clash.
-    between_resolutions: bool,
-}
-
-/// Settles the clashes the item's kind has a rule for (ADR-006): the changes that write each choice the merge didn't
-/// keep already, and the clashes left unsettled.
-fn settle(
-    schema: &Schema,
-    item: &Item,
-    clashes: Vec<Clash>,
-) -> (Vec<Change>, Vec<ConcurrentWrite>) {
+/// Settles the clashes the item's kind has a rule for (ADR-006): the changes that write each choice, also one the merge
+/// kept already, as only a write settles a clash (ADR-010); and the clashes left unsettled.
+fn settle(schema: &Schema, item: &Item, clashes: Vec<FoundClash>) -> (Vec<Change>, Vec<Clash>) {
     let rules = schema.rules(item.kind());
-    let kind = schema.get(item.kind());
     let mut resolutions = Vec::new();
     let mut unsettled = Vec::new();
-    for clash in clashes {
-        let mut values: Vec<Scalar> = [&clash.write.ours, &clash.write.theirs]
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect();
-        // One order on every replica, whichever side is its own
+    for FoundClash {
+        clash,
+        between_rules,
+    } in clashes
+    {
+        let mut values: Vec<Scalar> = clash.sides.iter().filter_map(|s| s.value.clone()).collect();
+        // One order on every replica, each value once
         values.sort_by(Scalar::order);
-        // A choice is written as a scalar: a field the version holds as another type is left to the merge
-        let scalar = kind.and_then(|k| k.field_type(&clash.write.field)) == Some(FieldType::Scalar);
+        values.dedup();
         let chosen = rules
-            .filter(|_| scalar && !clash.between_resolutions)
-            .and_then(|rules| rules.settle(&clash.write.field, item, &values));
+            .filter(|_| !between_rules)
+            .and_then(|rules| rules.settle(&clash.field, item, &values));
         match chosen {
-            Some(value) if clash.write.kept.as_ref() == Some(&value) => {}
             Some(value) => resolutions.push(
                 Change::update(item.id())
-                    .set(clash.write.field.clone(), value)
+                    .settle(clash.field, Some(value))
                     .message(RESOLUTION),
             ),
-            None => unsettled.push(clash.write),
+            None => unsettled.push(clash),
         }
     }
     (resolutions, unsettled)
-}
-
-/// The scalar fields both sides wrote since they last agreed (design §3.3), to different values: one side's changes are
-/// those in its version but not in the other's, read from the merged document's history. Both sides writing the same
-/// value is agreement, not a conflict. Fields are named as `kind` (the item's kind's schema) names their keys; an
-/// older key a converted field writes for older versions isn't one of its own (ADR-004), and isn't reported.
-fn concurrent_writes(
-    doc: &LoroDoc,
-    item: &Item,
-    kind: Option<&KindSchema>,
-    ours: &VersionVector,
-    theirs: &VersionVector,
-) -> Result<Vec<Clash>> {
-    let our_writes = field_writes(doc, theirs, ours)?;
-    let their_writes = field_writes(doc, ours, theirs)?;
-    Ok(our_writes
-        .into_iter()
-        .filter_map(|(key, ours)| {
-            let theirs = their_writes.get(&key)?.clone();
-            if theirs.value == ours.value {
-                return None;
-            }
-            let field = match kind {
-                Some(kind) => match kind.name_of_key(&key) {
-                    Some(name) => name.to_owned(),
-                    None if kind.is_lineage_key(&key) => return None,
-                    None => key,
-                },
-                None => key,
-            };
-            let kept = match item.field(&field) {
-                Some(Value::Scalar(scalar)) => Some(scalar.clone()),
-                _ => None,
-            };
-            Some(Clash {
-                between_resolutions: ours.resolution && theirs.resolution,
-                write: ConcurrentWrite {
-                    item: item.id(),
-                    field,
-                    ours: ours.value,
-                    theirs: theirs.value,
-                    kept,
-                    our_revision: ours.commit,
-                    their_revision: theirs.commit,
-                },
-            })
-        })
-        .collect())
-}
-
-/// The last write one side made to a field.
-#[derive(Debug, Clone)]
-struct FieldWrite {
-    /// `None`: unset.
-    value: Option<Scalar>,
-    commit: Option<ItemRevisionId>,
-    /// Whether it settled an earlier clash ([`RESOLUTION`]).
-    resolution: bool,
-}
-
-/// Each scalar field the changes in `end` but not in `start` wrote, with the last write.
-fn field_writes(
-    doc: &LoroDoc,
-    start: &VersionVector,
-    end: &VersionVector,
-) -> Result<BTreeMap<String, FieldWrite>> {
-    let fields = ContainerID::new_root(FIELDS, ContainerType::Map);
-    let mut writes = BTreeMap::new();
-    let json = doc.export_json_updates_without_peer_compression(start, end)?;
-    for change in json.changes {
-        let peer = change.id.peer;
-        for op in change.ops {
-            if op.container != fields {
-                continue;
-            }
-            if let JsonOpContent::Map(map_op) = op.content {
-                let (key, value) = match map_op {
-                    JsonMapOp::Insert { key, value } => (key, Scalar::from_loro(&value)),
-                    JsonMapOp::Delete { key } => (key, None),
-                };
-                let commit = revision_of(doc, ID::new(peer, op.counter));
-                writes.insert(
-                    key,
-                    FieldWrite {
-                        value,
-                        resolution: commit
-                            .as_ref()
-                            .is_some_and(|(_, message)| message.as_deref() == Some(RESOLUTION)),
-                        commit: commit.map(|(id, _)| id),
-                    },
-                );
-            }
-        }
-    }
-    Ok(writes)
 }

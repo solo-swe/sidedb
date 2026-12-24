@@ -8,8 +8,8 @@ use proptest::prelude::*;
 use crate::schema::Schema;
 use crate::store::Store;
 use crate::{
-    Aggregate, Change, Direction, FieldType, HistoryQuery, Item, ItemId, KindSchema, LinkId, Query,
-    Scalar, Value,
+    Aggregate, Change, ClashQuery, Direction, FieldType, HistoryQuery, Item, ItemId, KindSchema,
+    LinkId, Query, Scalar, Value,
 };
 
 const STATUSES: [&str; 3] = ["todo", "doing", "done"];
@@ -169,6 +169,35 @@ fn replicas(count: usize) -> (Vec<Store>, ItemId) {
     (stores, id)
 }
 
+/// The scalar fields the replicas' edits, each made apart from the others', leave clashing: worked out from the edits
+/// alone. A replica's side is its last write, and a field set to the value it has isn't written.
+fn clashing_fields(edits: &[Vec<Edit>]) -> Vec<&'static str> {
+    [("status", Some(0)), ("title", None)]
+        .into_iter()
+        .filter(|(field, start)| {
+            let sides: Vec<Option<usize>> = edits
+                .iter()
+                .filter_map(|edits| {
+                    let mut value = *start;
+                    let mut wrote = false;
+                    for edit in edits {
+                        let written = match edit {
+                            Edit::Set(f, v) if f == field => Some(*v),
+                            Edit::Unset(f) if f == field => None,
+                            _ => continue,
+                        };
+                        wrote |= written.is_none() || written != value;
+                        value = written;
+                    }
+                    wrote.then_some(value)
+                })
+                .collect();
+            sides.windows(2).any(|pair| pair[0] != pair[1])
+        })
+        .map(|(field, _)| field)
+        .collect()
+}
+
 /// Edits for three replicas, and for each replica the order it merges the others' documents in
 fn case() -> impl Strategy<Value = (Vec<Vec<Edit>>, Vec<Vec<usize>>)> {
     let edits = prop::collection::vec(prop::collection::vec(edit(), 0..8), 3);
@@ -200,6 +229,7 @@ proptest! {
             }
             assert_index_agrees(store, id, &targets);
         }
+        let clashes = clashing_fields(&edits);
         let documents: Vec<Vec<u8>> = stores.iter().map(|s| s.snapshot(id)).collect();
         for (n, (store, order)) in stores.iter_mut().zip(&orders).enumerate() {
             for &from in order.iter().filter(|&&from| from != n) {
@@ -208,8 +238,14 @@ proptest! {
             }
         }
         let first = stores[0].get(id).unwrap();
+        // The same clashes, whatever order they came in: those the edits made
+        let listed = stores[0].clashes(&ClashQuery::new()).unwrap().entries;
+        let fields: Vec<&str> = listed.iter().map(|clash| clash.field.as_str()).collect();
+        let deleted = first.as_ref().is_some_and(Item::is_deleted);
+        prop_assert_eq!(fields, if deleted { vec![] } else { clashes });
         for store in &stores[1..] {
             prop_assert_eq!(&store.get(id).unwrap(), &first);
+            prop_assert_eq!(&store.clashes(&ClashQuery::new()).unwrap().entries, &listed);
         }
 
         // A document merged again changes nothing
@@ -217,6 +253,7 @@ proptest! {
         for document in &documents {
             store.merge(id, document).unwrap().unwrap();
             prop_assert_eq!(&store.get(id).unwrap(), &first);
+            prop_assert_eq!(&store.clashes(&ClashQuery::new()).unwrap().entries, &listed);
             assert_index_agrees(store, id, &targets);
         }
     }

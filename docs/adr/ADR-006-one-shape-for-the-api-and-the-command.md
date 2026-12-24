@@ -3,7 +3,9 @@
 - **Status:** accepted, 2026-12-18 (Hakan, in CR-39, round 10); built in SDB-56. Replaces the design's §6 (what is public) and
   narrows [ADR-001](ADR-001-the-model-sync-and-storage.md)'s "kinds, rules and hooks are the application's" to nothing:
   the rules are the schema's ([ADR-004](ADR-004-the-schema-lives-in-the-database.md),
-  [ADR-005](ADR-005-derived-fields-as-expressions-in-the-schema.md)), and so is the last hook left
+  [ADR-005](ADR-005-derived-fields-as-expressions-in-the-schema.md)), and so is the last hook left.
+  [ADR-010](ADR-010-unsettled-clashes.md) changes §5: where unsettled clashes are kept, and that a rule's choice is
+  always written
 - **Design:** §2.5, §3.3, §3.6, §6
 
 ## Context

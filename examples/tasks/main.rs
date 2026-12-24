@@ -598,16 +598,16 @@ fn report_lines(report: &SyncReport) -> Vec<String> {
         report.pulled.len(),
         report.pushed.len()
     )];
-    for write in &report.concurrent_writes {
+    for clash in &report.clashes {
         let show =
             |v: &Option<sidedb::Scalar>| v.as_ref().map_or_else(|| "(unset)".to_owned(), shown);
+        let sides: Vec<String> = clash.sides.iter().map(|side| show(&side.value)).collect();
         lines.push(format!(
-            "both changed {} of {}: ours {}, theirs {}, kept {}",
-            write.field,
-            model::short_id(write.item),
-            show(&write.ours),
-            show(&write.theirs),
-            show(&write.kept)
+            "both changed {} of {}: {}, kept {}",
+            clash.field,
+            model::short_id(clash.item),
+            sides.join(" and "),
+            show(&clash.kept)
         ));
     }
     for refused in &report.refused {

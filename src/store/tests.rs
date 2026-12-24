@@ -381,24 +381,28 @@ fn a_store_keeps_its_replica_across_opens_and_each_file_has_its_own() {
 fn a_store_of_an_earlier_format_is_migrated() {
     // What each format had or lacked: 1 had no meta table, 2 no remigrate table, 3 no change log or sync schedule, 4
     // no set-aside documents; 3 to 5 had the remigrate table and 4 and 5 the change log's version, which 6 dropped;
-    // 4 to 6 had no commits in a concurrent write's row, which 7 added
+    // 4 to 6 had no commits in a concurrent write's row, which 7 added; 4 to 7 kept those rows, which 8 dropped, and
+    // had no mark in the change log for a change of an item's clashes
+    const CLASHES: &str = "ALTER TABLE change_log DROP COLUMN clashes; \
+                           CREATE TABLE change_conflicts (seq INTEGER NOT NULL, field TEXT NOT NULL, ours TEXT, \
+                           theirs TEXT, kept TEXT, our_commit TEXT, their_commit TEXT) STRICT;";
     const REMIGRATE: &str = "CREATE TABLE remigrate (item TEXT PRIMARY KEY REFERENCES items (id), \
                              from_version INTEGER NOT NULL) STRICT;";
     const VERSION: &str = "ALTER TABLE change_log ADD COLUMN version INTEGER NOT NULL DEFAULT 0;";
     const COMMITS: &str = "ALTER TABLE change_conflicts DROP COLUMN our_commit; \
                            ALTER TABLE change_conflicts DROP COLUMN their_commit;";
-    const CHANGES: &str = "DROP TABLE set_aside; DROP TABLE change_conflicts; DROP TABLE change_log; \
-                           DROP TABLE sync_state;";
+    const CHANGES: &str = "DROP TABLE set_aside; DROP TABLE change_log; DROP TABLE sync_state;";
     let earlier = [
-        (6, format!("{COMMITS} PRAGMA user_version = 6;")),
+        (7, format!("{CLASHES} PRAGMA user_version = 7;")),
+        (6, format!("{CLASHES} {COMMITS} PRAGMA user_version = 6;")),
         (
             5,
-            format!("{COMMITS} {REMIGRATE} {VERSION} PRAGMA user_version = 5;"),
+            format!("{CLASHES} {COMMITS} {REMIGRATE} {VERSION} PRAGMA user_version = 5;"),
         ),
         (
             4,
             format!(
-                "{COMMITS} {REMIGRATE} {VERSION} DROP TABLE set_aside; PRAGMA user_version = 4;"
+                "{CLASHES} {COMMITS} {REMIGRATE} {VERSION} DROP TABLE set_aside; PRAGMA user_version = 4;"
             ),
         ),
         (
@@ -441,15 +445,15 @@ fn a_store_of_an_earlier_format_is_migrated() {
             )
             .unwrap();
         assert_eq!(gone, 0, "format {format}");
-        let commits: i64 = conn
+        let clashes: (i64, i64) = conn
             .query_row(
-                "SELECT count(*) FROM pragma_table_info('change_conflicts')
-                 WHERE name IN ('our_commit', 'their_commit')",
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE name = 'change_conflicts'),
+                        (SELECT count(*) FROM pragma_table_info('change_log') WHERE name = 'clashes')",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(commits, 2, "format {format}");
+        assert_eq!(clashes, (0, 1), "format {format}");
         // A log made by the migration starts empty, one of format 4 or 5 keeps its write; no sync yet either way
         let (logged, attempt): (i64, Option<i64>) = conn
             .query_row(

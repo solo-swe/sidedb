@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use crate::schema::JsonScalar;
-use crate::{Author, Direction, Error, ItemId, LinkId, Order, Position, Result, Scalar};
+use crate::{Author, ClashId, Direction, Error, ItemId, LinkId, Order, Position, Result, Scalar};
 
 fn invalid(what: &str, text: &str) -> Error {
     Error::InvalidArgument(format!("{what}, not {text:?}"))
@@ -162,6 +162,12 @@ pub(crate) fn item_id(text: &str) -> Result<ItemId> {
 pub(crate) fn link_id(text: &str) -> Result<LinkId> {
     text.parse()
         .map_err(|_| invalid("expected a link's ID, a UUID", text))
+}
+
+/// A clash's ID, as a list of clashes prints it.
+pub(crate) fn clash_id(text: &str) -> Result<ClashId> {
+    text.parse()
+        .map_err(|_| invalid("expected a clash's ID, as clash list gives it", text))
 }
 
 /// `Name <email>`, as git writes an author, or a name alone.

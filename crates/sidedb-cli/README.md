@@ -46,6 +46,7 @@ fails, saying so: it never guesses. `--author 'Name <email>'` writes as someone 
 | `item delete <ID>...`, `item restore <ID>...` | deletes items, or brings them back |
 | `item import <file or ->` | changes as JSON lines, all in one transaction |
 | `item history <ID>`, `item revert <ID> --to <revision>`, `item trim <ID>` | an item's revisions, oldest first (or `--newest-first`); sets it back to one; drops its history |
+| `clash list [--item ID] [--kind K]`, `clash settle <CLASH> --value V` or `--unset` | the fields replicas wrote apart that no one settled yet, with each value and who wrote it; settles one |
 | `schema list`, `schema show [--version V]`, `schema update <file>` | the schema's versions; one in full; a new one |
 | `event list`, `event count --width D [--by-group]` | the events the schema derives, oldest first (`--newest-first` for `event list`) |
 | `sync [--if-due] [--message M]`, `status` | syncs now, or only when a sync is due; how syncing goes |
@@ -55,7 +56,7 @@ fails, saying so: it never guesses. `--author 'Name <email>'` writes as someone 
 Reads take `--at <sync or tag>` to read the past, and `--schema-version <V>` to read at an older schema. A value
 starting with `-` is written `--at=<value>`. `sidedb <command> --help` lists every flag.
 
-`item list`, `item ids`, `item search`, `item history`, `event list` and `log` take `--limit N`; without it they list
+`item list`, `item ids`, `item search`, `item history`, `clash list`, `event list` and `log` take `--limit N`; without it they list
 everything, and a search its first 1,000 matches. When the limit leaves some out, a last line says where the rest
 starts: `next`, a tab and a position, or `{"next": "…"}` with `--json`. `--after <position>` goes on from there.
 

@@ -839,7 +839,7 @@ fn a_kind_without_a_rule_leaves_concurrent_writes_unsettled() {
     a.sync(&mut transport.clone()).unwrap();
     let before = revisions(&b, id);
     let report = b.sync(&mut transport.clone()).unwrap();
-    assert_eq!(report.concurrent_writes.len(), 1);
+    assert_eq!(report.clashes.len(), 1);
     // Nothing written of its own: the history holds the two replicas' writes only
     assert_eq!(revisions(&b, id), before + 1);
 }
@@ -1169,8 +1169,9 @@ fn a_concurrent_write_is_settled_by_the_rule_and_pushed() {
     a.sync(&mut transport.clone()).unwrap();
     // Settled where it is found: nothing to report
     let report = b.sync(&mut transport.clone()).unwrap();
-    assert_eq!(report.concurrent_writes, []);
-    a.sync(&mut transport.clone()).unwrap();
+    assert_eq!(report.clashes, []);
+    // Nor by the other, which gets the settlement with the clash
+    assert_eq!(a.sync(&mut transport.clone()).unwrap().clashes, []);
     for store in [&a, &b] {
         let item = store.get(id).unwrap().unwrap();
         assert_eq!(status(&item), Some("done"));

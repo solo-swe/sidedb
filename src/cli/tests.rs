@@ -828,6 +828,80 @@ fn an_event_query_reads_from_its_flags() {
     );
 }
 
+const CLASH: &str = "01a29fad-95a6-762b-9f6d-9bec3ecf1b9b.title.1:2+3:4";
+
+#[test]
+fn a_clash_list_is_a_query_with_every_filter_given() {
+    let item = "01a29fad-95a6-762b-9f6d-9bec3ecf1b9b";
+    let position = format!("clash.{item}.title");
+    let query = |flags: &[&str]| {
+        let Command::Clash(ClashCommand::List(args)) =
+            command(&[&["clash", "list"], flags].concat())
+        else {
+            panic!("not clash list");
+        };
+        ClashQuery::try_from(&args)
+    };
+    for (flags, want) in [
+        (&[][..], ClashQuery::new()),
+        (
+            &["--kind", "task", "--item", item, "--limit", "2"],
+            ClashQuery::new()
+                .kind("task")
+                .item(item.parse().unwrap())
+                .limit(2),
+        ),
+        (
+            &["--after", &position],
+            ClashQuery::new().after(position.parse().unwrap()),
+        ),
+    ] {
+        assert_eq!(format!("{:?}", query(flags).unwrap()), format!("{want:?}"));
+    }
+    refused(query(&["--item", "x"]), "an item's ID");
+    refused(query(&["--after", "x"]), "expected a position");
+}
+
+#[test]
+fn a_clash_is_settled_with_a_value_or_unset_and_one_of_the_two() {
+    let settled = |clash: &str, flags: &[&str]| {
+        let Command::Clash(ClashCommand::Settle(args)) =
+            command(&[&["clash", "settle", clash], flags].concat())
+        else {
+            panic!("not clash settle");
+        };
+        <(ClashId, Option<Scalar>)>::try_from(&args)
+    };
+    let id: ClashId = CLASH.parse().unwrap();
+    for (flags, value) in [
+        (&["--value", "Sign in"][..], Some(Scalar::from("Sign in"))),
+        (&["--value", "3"], Some(Scalar::from(3))),
+        (&["--value", "-3"], Some(Scalar::from(-3))),
+        (&["--value", "null"], Some(Scalar::Null)),
+        (&["--value", ""], Some(Scalar::from(""))),
+        (&["--unset"], None),
+    ] {
+        assert_eq!(settled(CLASH, flags).unwrap(), (id.clone(), value));
+    }
+    refused(settled("title", &["--unset"]), "expected a clash's ID");
+    for flags in [&[][..], &["--value", "a", "--unset"]] {
+        let line = [&["sidedb", "clash", "settle", CLASH], flags].concat();
+        assert!(Cli::try_parse_from(line).is_err(), "{flags:?}");
+    }
+    // Built by an application, not read from a command line
+    for (value, unset) in [(None, false), (Some("a".to_owned()), true)] {
+        let args = ClashSettleArgs {
+            db: DbArgs::default(),
+            clash: CLASH.to_owned(),
+            value: SettledValueArgs { value, unset },
+        };
+        refused(
+            <(ClashId, Option<Scalar>)>::try_from(&args),
+            "one of the two",
+        );
+    }
+}
+
 #[test]
 fn an_event_list_goes_on_from_a_position_with_no_limit_unless_told() {
     let position = "event:desc.5.01a29fad-95a6-762b-9f6d-9bec3ecf1b9b.2";

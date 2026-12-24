@@ -1,6 +1,6 @@
 # ADR-010: Unsettled clashes are read from an item's history, listed, and settled by a write
 
-- **Status:** proposed, 2026-12-23 (SDB-75). To be built in SDB-76. Changes
+- **Status:** accepted, 2026-12-23 (Hakan, in CR-66; SDB-75); built in SDB-76. Changes
   [ADR-006](ADR-006-one-shape-for-the-api-and-the-command.md)'s §5 (where unsettled clashes are kept, and what a rule
   writes)
 - **Design:** §3.3, §3.5, §4.2, §5, §6
@@ -101,8 +101,9 @@ All five have one cause: a clash is kept as an event of one replica's sync, when
    the items, then the clashes of each item that has some.
 
 6. **The index keeps the clashes found,** in a table by item and field, so that a list opens no document.
-   - A pulled or merged document is searched when it's written. A local write only removes the rows of the fields it
-     wrote, since it knows every write its document holds.
+   - A pulled or merged document is searched when it's written. A local write knows every write its document holds, so
+     it can only settle a clash: its item is searched again only when the index has clashes of it. (Proposed as
+     removing the rows of the fields it wrote; as built, one search decides what a clash is, in every case.)
    - The table is worked out from the documents, like the rest of the index. `change_conflicts` goes. The index's
      format goes from 10 to 11: each index is rebuilt once, and so finds the clashes made before the upgrade.
 
@@ -128,8 +129,12 @@ Measured on this machine, a release build, the search alone, the median of up to
 | 200 | 0.2 ms | 0.5 ms | 0.7 ms |
 | 3,000 | 3.8 ms | 9.0 ms | 50 ms |
 
-- **A first pull or an index rebuild of 10,000 items** of 20 changes each gains an estimated 0.2 to 0.5 s. A first pull
-  of 10,000 items takes 0.8 s today (design §3.2). SDB-76 measures both.
+- **A first pull or an index rebuild of 10,000 items,** estimated here to gain 0.2 to 0.5 s, gains less. As built
+  (SDB-76, on this machine, before and after on the same day):
+  - a new clone's first pull of 10,000 new items: 0.84 s before, 0.98 s after;
+  - an index rebuild of 10,000 items of about 20 changes each: 1.0 s, of which the search is 0.05 s; with a clash in
+    every item 1.26 s, of which the search is 0.13 s;
+  - a pull of 20 changed items: 39 ms before, 47 ms after; a write of one item: 135 µs before, 138 µs after.
 - **A normal sync** pays for the items it pulled: under 0.1 ms for each such item. **A list** reads the index.
 - **The cost grows with the square of the changes written apart:** 5,000 of them take 0.3 s, and 10,000 take 1.1 s. So
   the search stops at 2,000 in one item, and the item then lists no clashes. The count is the document's, so every
@@ -154,6 +159,8 @@ Measured on this machine, a release build, the search alone, the median of up to
 - **Documents don't change.** A 0.4 replica syncs with a 0.5 one, and its writes settle clashes. But:
   - a clash its rule settles by the value already kept stays listed on 0.5 replicas, until a 0.5 sync pulls the item;
   - its trim can lose an unsettled clash.
+- **An application at an older schema version** also lists a clash on a field a later version converted, under the key
+  that version writes, as it reads that key as a field it doesn't know.
 - **After the upgrade, old clashes show up:** every one where the arbitrary value still stands. That's what they are, but
   a database without rules may list many at once.
 - **A history shows a settlement** as a change of the field, also when the value stayed.

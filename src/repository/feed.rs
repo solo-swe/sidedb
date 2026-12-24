@@ -1,12 +1,12 @@
 //! [`Database::changes`](super::Database::changes): one feed of what an application must not miss while sidedb syncs on
 //! its own schedule (ADR-006), each update at a cursor.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use super::LoroSqliteDatabase;
 use crate::changes::{ChangeSource, Cursor, SyncFailure};
-use crate::{ConcurrentWrite, Item, ItemId, Kind, RefusedItem, Result};
+use crate::{Clash, Item, ItemId, Kind, RefusedItem, Result};
 
 /// What [`Database::changes`](super::Database::changes) reads: from where, which kinds, and how long it goes on.
 ///
@@ -60,9 +60,13 @@ impl ChangesQuery {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(tag = "update", rename_all = "snake_case")]
 #[non_exhaustive]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "nearly every update is an item: boxing it would cost each one an allocation"
+)]
 pub enum Update {
-    /// Forget what was read: every item follows, as [`Update::Item`]. First without a cursor, and when the cursor was one
-    /// the database lost track of.
+    /// Forget what was read: every item follows, as [`Update::Item`], then the clashes there are. First without a
+    /// cursor, and when the cursor was one the database lost track of.
     Reset { cursor: Cursor },
     /// An item as it is now, new or changed; a deleted one has its tombstone ([`Item::is_deleted`]).
     Item {
@@ -73,11 +77,13 @@ pub enum Update {
     },
     /// An item the database no longer holds: set aside by the database's deletion (design §3.6).
     Removed { cursor: Cursor, id: ItemId },
-    /// A field two replicas wrote concurrently that no rule settled (ADR-006): the merge's choice stands, for the
-    /// application to raise to a person. Kept by the database from the sync that found it, whichever sync that was.
-    Clash {
+    /// An item's unsettled clashes as they are now, all of them (ADR-010), for the application to show in place of those
+    /// it had for the item, and raise to a person. It comes after the item, when they changed: with none once the last
+    /// is settled, or the item deleted. After a reset, once for each item that has some, after the items.
+    Clashes {
         cursor: Cursor,
-        clash: ConcurrentWrite,
+        item: ItemId,
+        clashes: Vec<Clash>,
     },
     /// A document a sync didn't take from the remote, and why (design §5).
     Refused {
@@ -108,7 +114,7 @@ impl Update {
             Self::Reset { cursor }
             | Self::Item { cursor, .. }
             | Self::Removed { cursor, .. }
-            | Self::Clash { cursor, .. }
+            | Self::Clashes { cursor, .. }
             | Self::Refused { cursor, .. }
             | Self::SyncFailed { cursor, .. }
             | Self::SyncRecovered { cursor, .. } => *cursor,
@@ -184,24 +190,23 @@ impl<'a> ChangeFeed<'a> {
                 if !self.wanted(&change.kind) {
                     continue;
                 }
+                let id = change.id;
+                let Some(item) = self.database.item_now(id)? else {
+                    // Its clashes went with it
+                    self.pending.push_back(Update::Removed { cursor, id });
+                    continue;
+                };
+                self.pending.push_back(Update::Item {
+                    cursor,
+                    item,
+                    sources: change.sources,
+                });
                 self.pending
-                    .push_back(match self.database.item_now(change.id)? {
-                        Some(item) => Update::Item {
-                            cursor,
-                            item,
-                            sources: change.sources,
-                        },
-                        None => Update::Removed {
-                            cursor,
-                            id: change.id,
-                        },
-                    });
-                self.pending.extend(
-                    change
-                        .concurrent_writes
-                        .into_iter()
-                        .map(|clash| Update::Clash { cursor, clash }),
-                );
+                    .extend(change.clashes.map(|clashes| Update::Clashes {
+                        cursor,
+                        item: id,
+                        clashes,
+                    }));
             }
             self.pending.extend(
                 changes
@@ -239,10 +244,22 @@ impl<'a> ChangeFeed<'a> {
     /// Every item as it is now, after a reset, from a cursor taken first: what changes while they are read comes after
     /// it, again.
     fn reset(&mut self) -> Result<()> {
-        let (cursor, items) = self.database.every_item()?;
+        let (cursor, items, clashes) = self.database.every_item()?;
         self.pending.push_back(Update::Reset { cursor });
+        let mut clashes_of: BTreeMap<ItemId, Vec<Clash>> = BTreeMap::new();
+        for clash in clashes {
+            clashes_of.entry(clash.item).or_default().push(clash);
+        }
+        let mut with_clashes = Vec::new();
         for item in items {
             if self.wanted(item.kind()) {
+                if let Some(clashes) = clashes_of.remove(&item.id()) {
+                    with_clashes.push(Update::Clashes {
+                        cursor,
+                        item: item.id(),
+                        clashes,
+                    });
+                }
                 self.pending.push_back(Update::Item {
                     cursor,
                     item,
@@ -250,6 +267,7 @@ impl<'a> ChangeFeed<'a> {
                 });
             }
         }
+        self.pending.extend(with_clashes);
         self.since = Some(cursor);
         Ok(())
     }

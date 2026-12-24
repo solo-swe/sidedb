@@ -104,8 +104,9 @@ fn folder() -> PathBuf {
 
 fn read_everything(store: &Store) {
     for id in store
-        .query(&Query::all().with_deleted())
+        .list(&Query::all().with_deleted())
         .expect("the index is queried")
+        .entries
     {
         store.get(id).expect("an item reads");
     }

@@ -11,8 +11,8 @@ use crate::store::Store;
 use crate::store::memory_transport_tests::MemoryTransport;
 use crate::sync::{SyncLimits, Version};
 use crate::{
-    Change, Error, FieldType, HistoryQuery, ItemId, KindSchema, Refusal, RefusedItem, ReplicaId,
-    Scalar, TransportError, Value,
+    Change, Clash, ClashQuery, Error, FieldType, HistoryQuery, ItemId, KindSchema, Refusal,
+    RefusedItem, ReplicaId, Scalar, TransportError, Value,
 };
 
 fn schema() -> Schema {
@@ -94,6 +94,13 @@ fn an_empty_store_and_an_empty_transport_sync_to_nothing() {
     assert!(report.pulled.is_empty() && report.pushed.is_empty());
 }
 
+/// The values a clash is between, in their own order: its sides' follows from the peers the stores drew.
+fn values(clash: &Clash) -> Vec<Option<Scalar>> {
+    let mut values: Vec<_> = clash.sides.iter().map(|side| side.value.clone()).collect();
+    values.sort_by_key(|value| format!("{value:?}"));
+    values
+}
+
 #[test]
 fn concurrent_writes_found() {
     let mut transport = MemoryTransport::default();
@@ -118,22 +125,24 @@ fn concurrent_writes_found() {
     .unwrap();
     b.sync(&mut transport).unwrap();
     let report = a.sync(&mut transport).unwrap();
+    let [clash] = &report.clashes[..] else {
+        panic!("{:?}", report.clashes);
+    };
+    assert_eq!((clash.item, clash.field.as_str()), (id, "status"));
     assert_eq!(
-        report.concurrent_writes.len(),
-        1,
-        "{:?}",
-        report.concurrent_writes
+        values(clash),
+        [Some("done".into()), Some("in_progress".into())]
     );
-    let write = &report.concurrent_writes[0];
-    assert_eq!((write.item, write.field.as_str()), (id, "status"));
-    assert_eq!(write.ours, Some("in_progress".into()));
-    assert_eq!(write.theirs, Some("done".into()));
-    assert!(write.kept == write.ours || write.kept == write.theirs);
-    assert_eq!(write.kept, scalar(&a, id, "status"));
+    assert_eq!(clash.kept, scalar(&a, id, "status"));
 
-    // b takes a's merge: nothing concurrent left, and both agree
-    let report = b.sync(&mut transport).unwrap();
-    assert_eq!(report.concurrent_writes.len(), 0);
+    // b takes a's merge: it finds the same clash, and both agree
+    let theirs = b.sync(&mut transport).unwrap();
+    assert_eq!(theirs.clashes, report.clashes);
+    // Reported once: the next pull of the item brings nothing new about it
+    a.put(Change::update(id).set("priority", "P1")).unwrap();
+    a.sync(&mut transport).unwrap();
+    let again = b.sync(&mut transport).unwrap();
+    assert_eq!((again.pulled, again.clashes), (vec![id], vec![]));
     assert_eq!(a.get(id).unwrap(), b.get(id).unwrap());
     assert_eq!(scalar(&a, id, "title"), Some("The sign-in page".into()));
     assert_eq!(scalar(&a, id, "priority"), Some("P1".into()));
@@ -151,7 +160,7 @@ fn a_same_value_write_on_both_sides_is_not_concurrent() {
     a.put(Change::update(id).set("status", "done")).unwrap();
     b.put(Change::update(id).set("status", "done")).unwrap();
     b.sync(&mut transport).unwrap();
-    assert_eq!(a.sync(&mut transport).unwrap().concurrent_writes.len(), 0);
+    assert_eq!(a.sync(&mut transport).unwrap().clashes, []);
     assert_eq!(scalar(&a, id, "status"), Some("done".into()));
 }
 
@@ -171,12 +180,12 @@ fn two_concurrent_writes(
     transport: &mut MemoryTransport,
     id: ItemId,
     key: &str,
-) -> Vec<crate::ConcurrentWrite> {
+) -> Vec<Clash> {
     let base = transport.items[&id].0.clone();
     transport.plant(id, written_by(&base, 1001, key, "one"));
-    assert_eq!(store.sync(transport).unwrap().concurrent_writes.len(), 0);
+    assert_eq!(store.sync(transport).unwrap().clashes, []);
     transport.plant(id, written_by(&base, 1002, key, "two"));
-    store.sync(transport).unwrap().concurrent_writes
+    store.sync(transport).unwrap().clashes
 }
 
 #[test]
@@ -190,8 +199,7 @@ fn a_concurrent_write_to_a_field_the_kind_doesnt_name_is_reported_by_its_key() {
     let fields: Vec<&str> = writes.iter().map(|w| w.field.as_str()).collect();
     assert_eq!(fields, ["estimate"], "{writes:?}");
     // Kept as the application doesn't know it: the merge's pick of the two
-    let write = &writes[0];
-    assert!(write.kept.is_some() && (write.kept == write.ours || write.kept == write.theirs));
+    assert_eq!(writes[0].kept, Some("two".into()));
 }
 
 #[test]
@@ -228,20 +236,12 @@ fn an_unset_against_a_write_is_concurrent() {
         .unwrap();
     b.put(Change::update(they_unset).unset("status")).unwrap();
     b.sync(&mut transport).unwrap();
-    let writes = a.sync(&mut transport).unwrap().concurrent_writes;
+    let writes = a.sync(&mut transport).unwrap().clashes;
     assert_eq!(writes.len(), 2, "{writes:?}");
-    let sides: Vec<_> = writes
-        .iter()
-        .map(|w| (w.item, w.ours.clone(), w.theirs.clone()))
-        .collect();
-    assert!(
-        sides.contains(&(we_unset, None, Some("done".into()))),
-        "{sides:?}"
-    );
-    assert!(
-        sides.contains(&(they_unset, Some("doing".into()), None)),
-        "{sides:?}"
-    );
+    for (item, value) in [(we_unset, "done"), (they_unset, "doing")] {
+        let clash = writes.iter().find(|clash| clash.item == item).unwrap();
+        assert_eq!(values(clash), [None, Some(value.into())]);
+    }
     let kept_nothing = writes.iter().filter(|w| w.kept.is_none()).count();
     assert_eq!(kept_nothing, 1, "{writes:?}");
     for write in &writes {
@@ -260,12 +260,7 @@ fn a_concurrent_write_names_the_commits_that_wrote_each_value() {
     a.put(Change::update(id).set("status", "doing")).unwrap();
     b.put(Change::update(id).set("status", "done")).unwrap();
     b.sync(&mut transport).unwrap();
-    let [write] = a
-        .sync(&mut transport)
-        .unwrap()
-        .concurrent_writes
-        .try_into()
-        .unwrap();
+    let [clash] = a.sync(&mut transport).unwrap().clashes.try_into().unwrap();
     let history = a.history(id, &HistoryQuery::new()).unwrap().unwrap();
     // The last commit of each: a's first created the item
     let ours = history
@@ -280,13 +275,15 @@ fn a_concurrent_write_names_the_commits_that_wrote_each_value() {
         .iter()
         .rfind(|c| c.peer == b.peer)
         .unwrap();
-    // Each the commit its history lists: what a revert names
-    assert_eq!(write.our_revision, Some(ours.id));
-    assert_eq!(write.their_revision, Some(theirs.id));
-
-    // The other replica takes the merge, which holds its own write: no clash there
-    let report = b.sync(&mut transport).unwrap();
-    assert_eq!(report.concurrent_writes, []);
+    // Each the commit its history lists: what a revert names. Written at one Lamport time, so in their peers' order
+    let mut want = [ours, theirs].map(|c| (c.id, c.author.clone(), c.time));
+    want.sort_by_key(|(id, ..)| id.peer);
+    let sides: Vec<_> = clash
+        .sides
+        .iter()
+        .map(|side| (side.revision, side.author.clone(), side.time))
+        .collect();
+    assert_eq!(sides, want);
 }
 
 /// The task schema, with `rule` settling a concurrent write to the status.
@@ -316,7 +313,7 @@ fn status_by(base: &[u8], peer: u64, value: &str, message: Option<&str>) -> Vec<
 /// A store with the rule pulls an item another replica wrote, then two replicas' concurrent writes of its status,
 /// "one" and "two", in commits with the messages given: the merge keeps "two", the larger peer's. The clashes the
 /// second pull reports, and the store.
-fn clash(rule: &str, messages: [Option<&str>; 2]) -> (Vec<crate::ConcurrentWrite>, Store, ItemId) {
+fn clash(rule: &str, messages: [Option<&str>; 2]) -> (Vec<Clash>, Store, ItemId) {
     let mut transport = MemoryTransport::default();
     let mut writer = store();
     let id = task(&mut writer, "T");
@@ -325,9 +322,12 @@ fn clash(rule: &str, messages: [Option<&str>; 2]) -> (Vec<crate::ConcurrentWrite
     store.sync(&mut transport).unwrap();
     let base = transport.items[&id].0.clone();
     transport.plant(id, status_by(&base, 1001, "one", messages[0]));
-    assert_eq!(store.sync(&mut transport).unwrap().concurrent_writes, []);
+    assert_eq!(store.sync(&mut transport).unwrap().clashes, []);
     transport.plant(id, status_by(&base, 1002, "two", messages[1]));
-    let unsettled = store.sync(&mut transport).unwrap().concurrent_writes;
+    let unsettled = store.sync(&mut transport).unwrap().clashes;
+    // What it reports is what it lists
+    let listed = store.clashes(&ClashQuery::new()).unwrap().entries;
+    assert_eq!(listed, unsettled);
     (unsettled, store, id)
 }
 
@@ -338,7 +338,7 @@ fn a_rule_settles_a_concurrent_write_with_one_of_its_values_or_declines() {
     let cases = [
         // The first value, in the rule's order: the store writes it, as its own change
         ("values[0]", "one", false),
-        // The value the merge kept: nothing to write
+        // The value the merge kept: written too, as only a write settles the clash for every replica
         ("values[1]", "two", false),
         ("values[size(values) - 1]", "two", false),
         // By the item's data
@@ -363,7 +363,7 @@ fn a_rule_settles_a_concurrent_write_with_one_of_its_values_or_declines() {
             .pop()
             .unwrap();
         let wrote = last.message.as_deref() == Some(super::RESOLUTION);
-        assert_eq!(wrote, status == "one", "{rule}: {last:?}");
+        assert_eq!(wrote, !reported, "{rule}: {last:?}");
         if wrote {
             assert_eq!(last.peer, store.peer, "{rule}");
         }
@@ -438,7 +438,7 @@ fn text_edited_on_both_sides_merges_without_a_concurrent_write() {
         .unwrap();
     b.sync(&mut transport).unwrap();
     let report = a.sync(&mut transport).unwrap();
-    assert_eq!(report.concurrent_writes.len(), 0);
+    assert_eq!(report.clashes, []);
     b.sync(&mut transport).unwrap();
     let merged = Some(Value::Text(
         "Design: The page signs people in. With a password.".into(),

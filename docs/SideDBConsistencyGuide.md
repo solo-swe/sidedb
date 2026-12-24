@@ -34,7 +34,7 @@ offline, then sync:
 
 | Field type | A writes | B writes | After the sync, on both |
 |---|---|---|---|
-| Scalar (`title`) | `"Sign-in page"` | `"Login page"` | One of the two, the same on both: Loro's choice, the later Lamport time then the higher peer. The changes feed reports the clash (`Update::Clash`), or a rule in the schema settles it (below) |
+| Scalar (`title`) | `"Sign-in page"` | `"Login page"` | One of the two, the same on both: Loro's choice, the later Lamport time then the higher peer. Every copy lists the clash (`Database::clashes`) until a rule in the schema or a person settles it (below) |
 | Text (`description`) | adds "Uses OAuth." at the end | fixes a typo at the start | Both edits: merged character by character |
 | List (`comments`) | pushes "LGTM" | pushes "Needs a test" | Both entries, in one order, the same on both |
 | Link (`blocks`) | links to item X | links to item Y | Both links: each has its own `LinkId` |
@@ -43,8 +43,14 @@ offline, then sync:
 
 **A scalar clash is resolved for you, arbitrarily, unless you say how.** A rule in the schema settles a field's clash
 (`KindSchema::resolve`, a CEL expression): `"'done' in values ? 'done' : null"` keeps `done` when either side wrote
-it, and leaves any other clash to the merge and the feed. The device that finds the clash writes the choice as its
+it, and leaves any other clash to a person. The device that finds the clash writes the choice as its
 own change, which syncs like any other. See the [schema guide](SideDBSchemaGuide.md#settling-concurrent-writes).
+
+**A clash no rule settles stays listed, on every device, until someone writes the field again.** `Database::clashes`
+lists each with both values and who wrote them, and the changes feed says when an item's change (`Update::Clashes`).
+Show them to someone who can decide, and write what they choose with `Clashes::settle`, which refuses a choice made
+before a third value arrived. Any other later write of the field settles it too, on a device that held both values.
+Saving a form that leaves the field as it was writes nothing, so it settles nothing.
 
 **A scalar is kept whole.** A JSON object or array stored in a scalar field merges as one value: one side's whole
 object wins. Fields that both sides change apart should be fields of their own, or a list or text.
@@ -152,7 +158,7 @@ show it shows when the device last synced (`SyncStatus::last_success`) instead.
 | Transaction | `TransactWriteItems` | A local transaction: atomic on the device only |
 | Unique constraint | Conditional write | None: [check after a sync](#no-uniqueness-across-devices) |
 | Row lock, `SELECT … FOR UPDATE` | Optimistic locking with a version attribute | None: changes merge |
-| Last write wins on an `UPDATE` | Last write wins on a `PutItem` | A scalar: one value kept, the clash reported or settled by a rule; text, lists, links and counters merge |
+| Last write wins on an `UPDATE` | Last write wins on a `PutItem` | A scalar: one value kept, the clash settled by a rule or listed until a person does; text, lists, links and counters merge |
 | Trigger, generated column, view | Stream and a Lambda | Derived fields and events, in the schema, computed on every copy ([ADR-005](adr/ADR-005-derived-fields-as-expressions-in-the-schema.md)) |
 | Binlog, change data capture | DynamoDB Streams | The changes feed (`Database::changes`) |
 | Read replica, replication lag | Eventually consistent read | Every read; a device's own writes at once |

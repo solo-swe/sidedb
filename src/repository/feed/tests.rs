@@ -8,8 +8,8 @@ use crate::clock::{Clock, FakeClock};
 use crate::sync::git::scripted::{Answer, ScriptedGit, prints};
 use crate::sync::{MemoryRemote, RemoteHandle};
 use crate::{
-    Change, ChangeSource, Database, FieldType, InMemoryRepository, ItemId, Items, Kind, KindSchema,
-    Repository, SchemaChange, SyncOptions,
+    Change, ChangeSource, ClashQuery, Clashes, Database, FieldType, InMemoryRepository, ItemId,
+    Items, Kind, KindSchema, Repository, SchemaChange, SyncOptions,
 };
 
 fn schema() -> SchemaChange {
@@ -35,7 +35,8 @@ fn shapes(updates: &[Update]) -> Vec<(&'static str, Option<ItemId>)> {
             Update::Item { item, .. } if item.is_deleted() => ("deleted", Some(item.id())),
             Update::Item { item, .. } => ("item", Some(item.id())),
             Update::Removed { id, .. } => ("removed", Some(*id)),
-            Update::Clash { clash, .. } => ("clash", Some(clash.item)),
+            Update::Clashes { item, clashes, .. } if clashes.is_empty() => ("settled", Some(*item)),
+            Update::Clashes { item, .. } => ("clashes", Some(*item)),
             Update::Refused { refused, .. } => ("refused", Some(refused.item)),
             Update::SyncFailed { .. } => ("sync failed", None),
             Update::SyncRecovered { .. } => ("sync recovered", None),
@@ -139,11 +140,12 @@ fn a_feed_carries_what_others_wrote_the_clashes_no_rule_settled_and_what_a_delet
     db.items().update(a, &titled("Ours")).unwrap();
     db.sync(&SyncOptions::new()).unwrap();
     let read = updates(&db, &ChangesQuery::new().since(start));
-    assert_eq!(shapes(&read), [("item", Some(a)), ("clash", Some(a))]);
+    assert_eq!(shapes(&read), [("item", Some(a)), ("clashes", Some(a))]);
     assert!(
         matches!(&read[0], Update::Item { sources, .. } if sources.contains(&ChangeSource::Pull))
     );
-    assert!(matches!(&read[1], Update::Clash { clash, .. } if clash.field == "title"));
+    let listed = db.clashes().list(&ClashQuery::new()).unwrap().entries;
+    assert!(matches!(&read[1], Update::Clashes { clashes, .. } if *clashes == listed));
     // Not for a kind left out
     assert_eq!(
         updates(&db, &ChangesQuery::new().since(start).kind("note")),
@@ -156,6 +158,69 @@ fn a_feed_carries_what_others_wrote_the_clashes_no_rule_settled_and_what_a_delet
     let read = updates(&db, &ChangesQuery::new().since(cursor));
     assert_eq!(shapes(&read), [("removed", Some(a))]);
     assert_ne!(read[0].cursor(), cursor);
+}
+
+#[test]
+fn a_feed_gives_an_items_clashes_whole_whenever_they_change_and_after_every_item_at_a_reset() {
+    let repo = InMemoryRepository::new();
+    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let items = db.items();
+    let plain = items.create(&Kind::new("task"), &titled("A")).unwrap();
+    let task = items.create(&Kind::new("task"), &titled("T")).unwrap();
+    let note = items.create(&Kind::new("note"), &titled("N")).unwrap();
+    db.sync(&SyncOptions::new()).unwrap();
+    let replica = repo.replica();
+    let theirs = replica.database(Some("tasks")).unwrap();
+    theirs.sync(&SyncOptions::new()).unwrap();
+    for id in [task, note] {
+        theirs.items().update(id, &titled("Theirs")).unwrap();
+        items.update(id, &titled("Ours")).unwrap();
+    }
+    theirs.sync(&SyncOptions::new()).unwrap();
+    db.sync(&SyncOptions::new()).unwrap();
+
+    // From the start: every item, then the clashes of each that has some, of the kinds asked for
+    let read = updates(&db, &ChangesQuery::new());
+    let mut kinds: Vec<_> = shapes(&read).into_iter().map(|(what, _)| what).collect();
+    assert_eq!(kinds.split_off(4), ["clashes", "clashes"]);
+    assert_eq!(kinds, ["reset", "item", "item", "item"]);
+    let tasks = shapes(&updates(&db, &ChangesQuery::new().kind("task")));
+    assert_eq!(tasks.last(), Some(&("clashes", Some(task))));
+    assert_eq!(tasks.len(), 4);
+    assert!(tasks.contains(&("item", Some(plain))));
+
+    // A change that leaves them says nothing of them; settled, there are none
+    let mut cursor = read[0].cursor();
+    items.update(plain, &titled("B")).unwrap();
+    let clash = db.clashes().list(&ClashQuery::new().item(task)).unwrap();
+    db.clashes()
+        .settle(&clash.entries[0].id, Some("Both".into()))
+        .unwrap();
+    let read = updates(&db, &ChangesQuery::new().since(cursor));
+    assert_eq!(
+        shapes(&read),
+        [
+            ("item", Some(plain)),
+            ("item", Some(task)),
+            ("settled", Some(task))
+        ]
+    );
+    cursor = read[0].cursor();
+
+    // A deleted item's go with it, and come back with it
+    items.delete(&[note], None).unwrap();
+    let read = updates(&db, &ChangesQuery::new().since(cursor));
+    assert_eq!(
+        shapes(&read),
+        [("deleted", Some(note)), ("settled", Some(note))]
+    );
+    cursor = read[0].cursor();
+    items.restore(&[note], None).unwrap();
+    let read = updates(&db, &ChangesQuery::new().since(cursor));
+    assert_eq!(
+        shapes(&read),
+        [("item", Some(note)), ("clashes", Some(note))]
+    );
 }
 
 fn memory() -> PathBuf {

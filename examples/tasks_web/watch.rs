@@ -35,11 +35,16 @@ impl WatchState {
                 self.changes += 1;
                 return;
             }
-            Update::Clash { clash, .. } => format!(
-                "both changed {} of {}: one value kept",
-                clash.field,
-                model::short_id(clash.item)
-            ),
+            // Settled: the item's own update says it changed
+            Update::Clashes { clashes, .. } if clashes.is_empty() => return,
+            Update::Clashes { item, clashes, .. } => {
+                let fields: Vec<&str> = clashes.iter().map(|c| c.field.as_str()).collect();
+                format!(
+                    "both changed {} of {}: one value kept",
+                    fields.join(", "),
+                    model::short_id(*item)
+                )
+            }
             Update::Refused { refused, .. } => format!(
                 "refused {}: {}",
                 model::short_id(refused.item),

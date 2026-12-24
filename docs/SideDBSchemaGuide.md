@@ -94,8 +94,8 @@ let db = db.at_schema(&version)?;
 - A derived field is kept in the index, where a `Query` filters on it, and read with `Item::derived_field`. A change
   can't write it.
 - **`.resolve("field", "expression")`** settles two replicas' concurrent writes of a scalar field: the expression
-  reads `item` and `values`, the values written, and gives the one to keep, or `null` to leave the clash to the
-  merge and report it. See [Settling concurrent writes](#settling-concurrent-writes).
+  reads `item` and `values`, the values written, and gives the one to keep, or `null` to leave the clash to a
+  person. See [Settling concurrent writes](#settling-concurrent-writes).
 - **`Schema::update`** adds the version to the database, or nothing when the database has it already, so an
   application ensures its schema at each start. The database's next sync shares it with every clone.
 - **`Database::at_schema`** opens the database at the application's version, whatever versions others add later.
@@ -363,14 +363,14 @@ field an expression reads, `underive` and `derive` the field again in the same l
 ## Settling concurrent writes
 
 Two replicas that write the same scalar field before they sync clash: the merge keeps one of the values, the same on
-every replica, and the changes feed reports the clash (`Update::Clash`, a `ConcurrentWrite` with the revisions that
-wrote each value). A rule in
-the schema can settle it instead, by the application's own logic, wherever the database is opened:
+every replica, and every replica lists the clash (`Database::clashes`, `sidedb clash list`) with each value and who wrote
+it, until someone settles it. A rule in the schema can settle it instead, by the application's own logic, wherever the
+database is opened:
 
 ```rust
 let task = KindSchema::new()
     .field("status", FieldType::Scalar)
-    // The status further along wins; any other clash is left to the merge
+    // The status further along wins; any other clash is left to a person
     .resolve("status", "'done' in values ? 'done' : null");
 ```
 
@@ -379,14 +379,16 @@ let task = KindSchema::new()
                     "resolve": {"status": "'done' in values ? 'done' : null"}}}}
 ```
 
-- The rule reads `item`, as a derived field's expression does, and `values`: the values the two sides wrote, set ones
-  only, in one order on every replica (by type, then a number by its value and a string by its bytes).
+- The rule reads `item`, as a derived field's expression does, and `values`: the values the sides wrote, two or more, set
+  ones only, each once, in one order on every replica (by type, then a number by its value and a string by its bytes).
+  With one side unset, or two that agree against an unset one, `values` has one entry.
 - **It chooses** by giving one of `values`; the replica that finds the clash writes that value as its own change, in
-  the sync that found it, and the sync pushes it. When the merge kept that value already, nothing is written.
-- **It declines** by giving `null`, or anything that isn't one of `values`: the clash is left to the merge, and
-  reported.
-- A clash between two such settling writes (two replicas whose rules disagree) is never settled again: it is
-  reported, so replicas never settle each other's choices back and forth.
+  the sync that found it, and the sync pushes it. It's written also when the merge kept that value already: only a
+  write settles the clash for every replica.
+- **It declines** by giving `null`, or anything that isn't one of `values`: the clash is left listed.
+- **A rule added later** settles an older clash the next time a sync pulls its item.
+- A clash between two such settling writes (two replicas whose rules disagree) is never settled by a rule: it is
+  listed for a person, so replicas never settle each other's choices back and forth.
 - `resolve` is refused for a field the kind doesn't have, or one that isn't a scalar. A lens adds one with `resolve`
   and removes it with `unresolve`. A rename takes the rule with the field (its expression isn't rewritten); dropping
   the field, or converting it to another type than a scalar, drops its rule.
@@ -468,7 +470,7 @@ Any other key is refused, and so is a file that is neither form.
 - **Give a dropped scalar a backwards default when older builds need a value.** Items created after the drop never
   have the field, and older builds read the default for them.
 - **Settle a clash by a rule only where one value is plainly right** (a status further along, a later date). Leave
-  the rest to the merge, and show the reported clashes to the people who can decide.
+  the rest listed, and show them to the people who can decide.
 - **Choose a field's type for how it merges.** It is hard to change later: text and counters can't be converted.
 - **Keep every lens in the application's code**, in order, from the first version. Never edit a lens that has shipped:
   that is another version, and the old one stays in the database.

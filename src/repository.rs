@@ -1,5 +1,5 @@
-//! The API as ADR-006 shapes it: a [`Repository`] of databases, each a [`Database`] whose items, schema and events
-//! are handles of their own ([`Items`], [`Schema`], [`Events`]). The `sidedb` command is the same tree: a group is a
+//! The API as ADR-006 shapes it: a [`Repository`] of databases, each a [`Database`] whose items, clashes, schema and
+//! events are handles of their own ([`Items`], [`Clashes`], [`Schema`], [`Events`]). The `sidedb` command is the same tree: a group is a
 //! handle, a subcommand its method.
 //!
 //! Two repositories hand out the same [`LoroSqliteDatabase`]: [`GitRepository`], a git clone, for applications and
@@ -19,10 +19,11 @@ pub use git::GitRepository;
 pub use memory::InMemoryRepository;
 
 use crate::{
-    Author, AuthorMode, Change, DatabaseRevision, DatabaseSummary, Direction, Edge, Event,
-    EventQuery, History, HistoryQuery, Item, ItemId, Kind, LogQuery, Page, Query, ReplicaId,
-    Result, RevertReport, Revision, SchemaChange, SchemaDescription, SchemaVersion, SearchQuery,
-    Settings, SyncMode, SyncPolicy, SyncReport, SyncSchedule, SyncStatus, VersionId, Width,
+    Author, AuthorMode, Change, Clash, ClashId, ClashQuery, DatabaseRevision, DatabaseSummary,
+    Direction, Edge, Event, EventQuery, History, HistoryQuery, Item, ItemId, Kind, LogQuery, Page,
+    Query, ReplicaId, Result, RevertReport, Revision, Scalar, SchemaChange, SchemaDescription,
+    SchemaVersion, SearchQuery, Settings, SyncMode, SyncPolicy, SyncReport, SyncSchedule,
+    SyncStatus, VersionId, Width,
 };
 
 /// A place databases are kept, each by its name, and synced from.
@@ -161,7 +162,7 @@ pub trait Database: Sized {
     fn log(&self, query: &LogQuery) -> Result<Page<DatabaseRevision>>;
 
     /// One feed of what an application must not miss while the database syncs on its own schedule (ADR-006): item
-    /// changes, clashes no rule settled, documents a sync refused, and syncing failing or working again, each at a cursor
+    /// changes, each item's unsettled clashes, documents a sync refused, and syncing failing or working again, each at a cursor
     /// ([`Update::cursor`]) to read on from. The iterator reads as it goes: with [`ChangesQuery::follow`] it waits for
     /// each next change, and syncs whenever one is due.
     ///
@@ -201,6 +202,9 @@ pub trait Database: Sized {
 
     /// The events its schema derives (ADR-005).
     fn events(&self) -> impl Events + '_;
+
+    /// Its items' unsettled clashes (ADR-010).
+    fn clashes(&self) -> impl Clashes + '_;
 }
 
 /// A database's items.
@@ -360,6 +364,56 @@ pub trait Items {
     /// # Errors
     /// [`Error::ItemNotFound`](crate::Error::ItemNotFound) for an item the database doesn't have.
     fn trim(&self, id: ItemId) -> Result<()>;
+}
+
+/// The unsettled clashes of a database's items (ADR-010): scalar fields written on two or more replicas apart from each
+/// other, whose value now was chosen by chance. Every replica lists the same ones. Any later write of the field settles
+/// its clash, made here or with [`Items::update`], when it changes the value.
+pub trait Clashes {
+    /// The unsettled clashes the query matches, by item, then field: as many as its limit, and where the rest starts, as
+    /// [`Items::list`] gives items. A deleted item's aren't listed; they come back when it's restored. Nor are those of
+    /// an item with more than 2,000 changes written apart from others: finding them would take too long.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0, or a position from another kind of
+    /// list; [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
+    fn list(&self, query: &ClashQuery) -> Result<Page<Clash>>;
+
+    /// Settles the clash: writes `value`, one of its sides' or another, as the field's, or unsets it with `None`. It's a
+    /// revision of the item like any other, written also when the field has that value already.
+    ///
+    /// ```
+    /// # use sidedb::{Change, FieldType, InMemoryRepository, Items, Kind, KindSchema, Repository, SchemaChange, SyncOptions};
+    /// use sidedb::{ClashQuery, Clashes, Database};
+    /// # let schema = SchemaChange::first().kind("task", KindSchema::new().field("title", FieldType::Scalar));
+    /// # let repo = InMemoryRepository::new();
+    /// # let db = repo.create("tasks", Some(&schema))?;
+    /// # let id = db.items().create(&Kind::new("task"), &Change::new().set("title", "Sign in"))?;
+    /// # db.sync(&SyncOptions::new())?;
+    /// # let theirs = repo.replica().database(Some("tasks"))?;
+    /// # theirs.sync(&SyncOptions::new())?;
+    /// # theirs.items().update(id, &Change::new().set("title", "Log in"))?;
+    /// # theirs.sync(&SyncOptions::new())?;
+    /// # db.items().update(id, &Change::new().set("title", "Sign-in page"))?;
+    /// # db.sync(&SyncOptions::new())?;
+    /// # let mut settled = 0;
+    /// for clash in db.clashes().list(&ClashQuery::new())? {
+    ///     // A person picks one of the sides: here, the first
+    ///     db.clashes().settle(&clash.id, clash.sides[0].value.clone())?;
+    /// #   settled += 1;
+    /// }
+    /// # assert_eq!(settled, 1);
+    /// assert!(db.clashes().list(&ClashQuery::new())?.entries.is_empty());
+    /// # Ok::<(), sidedb::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// [`Error::ClashChanged`](crate::Error::ClashChanged) when the clash isn't there as `clash` names it: another side
+    /// arrived, or it's settled, so list them again; [`Error::ItemNotFound`](crate::Error::ItemNotFound) for an item the
+    /// database doesn't have; as [`Items::update`] otherwise, also
+    /// [`Error::UnknownField`](crate::Error::UnknownField) for a field the database's schema version doesn't have.
+    /// Nothing is written then.
+    fn settle(&self, clash: &ClashId, value: Option<Scalar>) -> Result<()>;
 }
 
 /// A database's schema (ADR-004): every version it keeps, which sync to every replica.

@@ -203,9 +203,10 @@ history   3 revisions
 Bob's command merged Alice's change before it pushed its own; `sync` brings the merge to Alice now, without waiting
 for a sync to be due. The due date only Bob changed merges in. For the title both changed, the merge keeps one value,
 the same on every replica, chosen by the same rule from the edits themselves, so in your run it may be the other title.
-A `sync` that sees both writes reports them (`both changed title of 62c30fcb: ours …, theirs …, kept …`), so the
-application can tell its user or apply a rule of its own (a lens's `resolve`); a merge sidedb made inside another
-command, as here, reports nothing to the command line.
+A `sync` that brings both writes in reports them (`both changed title of 62c30fcb: … and …, kept …`), so the
+application can tell its user, or settle them by a rule (a lens's `resolve`). Until someone writes the title again, the
+clash stays listed on every replica: `sidedb clash list` shows it with who wrote each title, and `sidedb clash settle`
+decides.
 
 ### Who changed what
 

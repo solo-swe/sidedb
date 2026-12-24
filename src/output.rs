@@ -12,8 +12,8 @@ use std::time::Duration;
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 
 use crate::{
-    AuthorMode, ConcurrentWrite, DatabaseRevision, DatabaseSummary, Edge, Event, History, Item,
-    ItemId, ItemRevision, LinkId, RevertReport, Scalar, SchemaDescription, SchemaVersion, SyncMode,
+    AuthorMode, Clash, DatabaseRevision, DatabaseSummary, Edge, Event, History, Item, ItemId,
+    ItemRevision, LinkId, RevertReport, Scalar, SchemaDescription, SchemaVersion, SyncMode,
     SyncReport, SyncSchedule, SyncStatus, Value,
 };
 use crate::{DatabaseInfo, DatabaseStatus, EventCount, Update};
@@ -132,13 +132,10 @@ impl Display for SyncReport {
             items(self.pulled.len()),
             items(self.pushed.len())
         )?;
-        let fields = self.concurrent_writes.len();
-        if fields > 0 {
-            write!(
-                f,
-                "; {fields} field{} written on both sides, one value kept",
-                plural(fields)
-            )?;
+        match self.clashes.len() {
+            0 => {}
+            1 => f.write_str("; 1 new clash to settle (sidedb clash list)")?,
+            clashes => write!(f, "; {clashes} new clashes to settle (sidedb clash list)")?,
         }
         if !self.deferred.is_empty() {
             write!(f, "; {} left for its next sync", items(self.deferred.len()))?;
@@ -405,32 +402,37 @@ impl Display for DatabaseRevision {
     }
 }
 
-impl Display for ConcurrentWrite {
-    /// The item and the field; the value kept; each side's value, with the revision that wrote it when known.
+impl Display for Clash {
+    /// Its ID (what `clash settle` takes), the item, the field and the value kept; then each side: its value, who wrote it
+    /// and when, `-` for what the write doesn't record.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let value =
             |value: &Option<Scalar>| value.as_ref().map_or_else(|| "unset".to_owned(), json);
         write!(
             f,
-            "{}\t{}\tkept {}\tours {}",
+            "{}\t{}\t{}\tkept {}",
+            self.id,
             self.item,
             escaped(&self.field),
-            value(&self.kept),
-            value(&self.ours)
+            value(&self.kept)
         )?;
-        if let Some(revision) = self.our_revision {
-            write!(f, " ({revision})")?;
-        }
-        write!(f, "\ttheirs {}", value(&self.theirs))?;
-        if let Some(revision) = self.their_revision {
-            write!(f, " ({revision})")?;
+        for side in &self.sides {
+            let author = side.author.as_ref();
+            write!(
+                f,
+                "\t{} by {} at {}",
+                value(&side.value),
+                author.map_or_else(|| "-".to_owned(), |author| escaped(&author.to_string())),
+                side.time.map_or_else(|| "-".to_owned(), utc)
+            )?;
         }
         Ok(())
     }
 }
 
 impl Display for Update {
-    /// Its cursor, what it is, and what it says: an item's line, a clash's, a refusal's reason, a failure's message.
+    /// Its cursor, what it is, and what it says: an item's line, how many unsettled clashes it has and of which fields
+    /// (`clash list --item` lists them), a refusal's reason, a failure's message.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{}\t", self.cursor())?;
         match self {
@@ -445,7 +447,12 @@ impl Display for Update {
                 write!(f, "\t{item}")
             }
             Self::Removed { id, .. } => write!(f, "removed\t{id}"),
-            Self::Clash { clash, .. } => write!(f, "clash\t{clash}"),
+            Self::Clashes { item, clashes, .. } => {
+                write!(f, "clashes\t{item}\t{} to settle", clashes.len())?;
+                clashes
+                    .iter()
+                    .try_for_each(|clash| write!(f, "\t{}", escaped(&clash.field)))
+            }
             Self::Refused { refused, .. } => {
                 write!(f, "refused\t{}\t{}", refused.item, refused.reason)
             }

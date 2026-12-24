@@ -6,9 +6,9 @@
 //!
 //! # The shape
 //!
-//! A [`Repository`] keeps databases by name. Each is a [`Database`], whose items, schema and events are handles of
-//! their own: [`Database::items`] ([`Items`]), [`Database::schema`] ([`Schema`]) and [`Database::events`]
-//! ([`Events`]). Two repositories hand out the same [`LoroSqliteDatabase`]:
+//! A [`Repository`] keeps databases by name. Each is a [`Database`], whose items, clashes, schema and events are
+//! handles of their own: [`Database::items`] ([`Items`]), [`Database::clashes`] ([`Clashes`]), [`Database::schema`]
+//! ([`Schema`]) and [`Database::events`] ([`Events`]). Two repositories hand out the same [`LoroSqliteDatabase`]:
 //!
 //! - [`GitRepository`], a git clone: sidedb keeps each database in the clone's git folder, out of the working tree, and
 //!   syncs it through the clone's remote. Where, and in what form, is sidedb's own and changes between releases: read
@@ -78,17 +78,18 @@
 //! - Everything a remote returns is untrusted. A document is checked before its import: its size, its header, and that
 //!   it is the item it's stored as. A bad one is refused and reported in [`SyncReport::refused`], and the sync goes on.
 //! - Two replicas' changes always merge. Where both wrote the same scalar field since they last agreed, one value is
-//!   kept (Loro's choice: the later Lamport time, then the higher peer). A rule in the schema
-//!   ([`KindSchema::resolve`], a CEL expression) may settle it by choosing one of the values: the replica that finds
-//!   the clash writes the choice as its own change, which is pushed like any other. One no rule settles is a
-//!   [`ConcurrentWrite`].
+//!   kept (Loro's choice: the later Lamport time, then the higher peer), and the field has a [`Clash`]. A rule in the
+//!   schema ([`KindSchema::resolve`], a CEL expression) may settle it by choosing one of the values: the replica whose
+//!   sync finds the clash writes the choice as its own change, which is pushed like any other. One no rule settles is
+//!   for a person: every replica lists it ([`Clashes::list`]), until someone writes the field again or settles it
+//!   ([`Clashes::settle`]).
 //! - Each database writes as a new random Loro peer each time it opens. Two writers sharing a peer would corrupt a
 //!   document.
 //!
 //! # What changed
 //!
-//! [`Database::changes`] is one feed of what an application must not miss: each item as it changes, clashes no rule
-//! settled, documents a sync refused, and sync failures, each an [`Update`] at a cursor to read on from. Every write,
+//! [`Database::changes`] is one feed of what an application must not miss: each item as it changes, its unsettled
+//! clashes, documents a sync refused, and sync failures, each an [`Update`] at a cursor to read on from. Every write,
 //! merge and resolve goes in a change log in the database, so it carries another process's writes too. With
 //! [`ChangesQuery::follow`] the feed waits for each next change, syncing whenever one is due; sidedb starts no threads:
 //! the caller's thread waits.
@@ -118,7 +119,7 @@
 //! - The remote records, for each replica, the last revision of the database it merged whole.
 //! - At a push, a document larger than 1 MiB, or one [`Items::trim`] asked for, is trimmed to a shallow snapshot. The
 //!   snapshot is only at a version every replica recorded in the last 90 days holds. Its state and every change after
-//!   the trim are kept.
+//!   the trim are kept, and with them its unsettled clashes, unless the document is larger than 8 MiB.
 //! - A replica unseen for longer is dropped from the record ([`SyncReport::dropped_replicas`]). If it comes back with
 //!   edits from before a trim, they are refused as [`Refusal::TooFarBehind`] and stay on that replica, never lost
 //!   silently.
@@ -167,6 +168,7 @@
 mod author;
 mod change;
 mod changes;
+mod clash;
 pub mod cli;
 mod clock;
 mod derive;
@@ -188,17 +190,18 @@ mod value;
 pub use author::Author;
 pub use change::Change;
 pub use changes::{ChangeSource, Cursor, MalformedCursor, SyncFailure, SyncPolicy, SyncStatus};
+pub use clash::{Clash, ClashId, ClashSide, MalformedClashId};
 pub(crate) use derive::{DerivedData, Neighbor};
 pub use derive::{Event, EventQuery, Width};
 pub use error::{Error, Result};
 pub use history::{History, ItemRevision, ItemRevisionId, MalformedItemRevisionId, Revision};
 pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
 pub use page::{MalformedPosition, Page, Position};
-pub use query::{Direction, Edge, HistoryQuery, LogQuery, Order, Query, SearchQuery};
+pub use query::{ClashQuery, Direction, Edge, HistoryQuery, LogQuery, Order, Query, SearchQuery};
 pub use repository::{
-    ChangesQuery, Database, DatabaseInfo, DatabaseStatus, EventCount, Events, GitRepository,
-    InMemoryRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
-    SyncOptions, Update,
+    ChangesQuery, Clashes, Database, DatabaseInfo, DatabaseStatus, EventCount, Events,
+    GitRepository, InMemoryRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions,
+    Schema, SyncOptions, Update,
 };
 pub use schema::{
     Aggregate, EventRule, FieldType, Kind, KindSchema, Lens, MalformedVersionId, Mapping,
@@ -207,8 +210,7 @@ pub use schema::{
 pub use settings::{AuthorMode, Settings, SyncMode};
 pub use store::{DatabaseSummary, RevertReport, SyncSchedule};
 pub use sync::{
-    ConcurrentWrite, DatabaseRevision, Refusal, RefusedItem, RevisionRefusal, SyncReport,
-    TransportError,
+    DatabaseRevision, Refusal, RefusedItem, RevisionRefusal, SyncReport, TransportError,
 };
 pub use value::{Scalar, Value};
 

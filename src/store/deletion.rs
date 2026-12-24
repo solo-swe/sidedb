@@ -15,6 +15,7 @@ use rusqlite::{Connection, Transaction};
 use super::record::DatabaseRecord;
 use super::{Committer, db, derive};
 use crate::changes::ChangeSource;
+use crate::clash;
 use crate::item::{FIELDS, ITEM};
 use crate::schema::Schema;
 use crate::{Item, ItemId, Refusal, Result, Scalar, Value};
@@ -394,6 +395,7 @@ pub(crate) fn bring_back(
     for id in ids {
         if let Some(doc) = db::load_set_aside(tx, *id)? {
             let item = schema.read(*id, &doc)?;
+            let clashes = clash::unsettled(&doc, &item, schema.get(item.kind()))?;
             let row = db::ItemRow {
                 item: &item,
                 doc: &doc,
@@ -401,6 +403,7 @@ pub(crate) fn bring_back(
                 schema: schema.get(item.kind()),
                 source,
                 time,
+                clashes: Some(&clashes),
             };
             changed.alone.extend(db::write(tx, &row)?);
             db::remove_set_aside(tx, *id)?;

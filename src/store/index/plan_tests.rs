@@ -12,8 +12,8 @@ use super::{
 use crate::schema::Schema;
 use crate::store::Store;
 use crate::{
-    Direction, EventQuery, FieldType, ItemId, KindSchema, Order, Position, Query, Scalar,
-    SearchQuery,
+    ClashQuery, Direction, EventQuery, FieldType, ItemId, KindSchema, Order, Position, Query,
+    Scalar, SearchQuery,
 };
 
 /// The first statement the query runs
@@ -237,6 +237,38 @@ fn every_links_query_shape_is_answered_from_an_index() {
             "link_index_target",
         ),
     ]);
+}
+
+#[test]
+fn a_list_of_clashes_reads_them_in_order_and_looks_each_item_up() {
+    let store = store();
+    let id = ItemId::generate();
+    let after = Some((id, "status"));
+    for (query, after, seek) in [
+        (ClashQuery::new(), None, None),
+        (ClashQuery::new().kind("task"), None, None),
+        (ClashQuery::new().item(id), None, Some("(item=?")),
+        (ClashQuery::new(), after, Some("((item,field)>(?,?))")),
+        (
+            ClashQuery::new().kind("task"),
+            after,
+            Some("((item,field)>(?,?))"),
+        ),
+    ] {
+        let plan = plan(&store, super::clashes_statement(&query, after, Some(51)));
+        // Every clash, when neither an item nor a position narrows them: there are few, and a page stops early
+        let [clashes, items] = &plan[..] else {
+            panic!("{query:?}: more than the clashes and their items: {plan:?}");
+        };
+        match seek {
+            None => assert_eq!(clashes, "SCAN c", "{query:?}: {plan:?}"),
+            Some(seek) => assert!(
+                clashes.starts_with("SEARCH c USING") && clashes.contains(seek),
+                "{query:?}: {plan:?}"
+            ),
+        }
+        assert!(items.starts_with("SEARCH i USING"), "{query:?}: {plan:?}");
+    }
 }
 
 #[test]

@@ -4,10 +4,10 @@ use std::time::Duration;
 use super::{civil_from_days, duration, escaped, utc};
 use crate::changes::{ChangeSource, Cursor, SyncFailure};
 use crate::{
-    Author, AuthorMode, Change, ConcurrentWrite, DatabaseRevision, DatabaseSummary, Edge, Event,
-    FieldType, History, Item, ItemId, ItemRevision, ItemRevisionId, Kind, KindSchema, LinkId, Page,
-    Position, Refusal, RefusedItem, ReplicaId, RevertReport, Scalar, SchemaChange, SchemaVersion,
-    SyncMode, SyncPolicy, SyncReport, SyncSchedule, SyncStatus, Value, VersionId,
+    Author, AuthorMode, Change, Clash, ClashId, ClashSide, DatabaseRevision, DatabaseSummary, Edge,
+    Event, FieldType, History, Item, ItemId, ItemRevision, ItemRevisionId, Kind, KindSchema,
+    LinkId, Page, Position, Refusal, RefusedItem, ReplicaId, RevertReport, Scalar, SchemaChange,
+    SchemaVersion, SyncMode, SyncPolicy, SyncReport, SyncSchedule, SyncStatus, Value, VersionId,
 };
 use crate::{
     Database, DatabaseInfo, DatabaseStatus, EventCount, InMemoryRepository, Items, Repository,
@@ -201,24 +201,59 @@ fn a_database_shown_in_full_is_a_line_for_each_of_what_it_is_and_how_it_syncs() 
     assert!(json.starts_with(r#"{"name":"tasks","items":0,"deleted":true,"restorable":3,"kept":true,"replica":"01a28713-b2d2-73c1-a74b-5921b95c5d67","schema_version":null,"unreadable_schema_versions":0,"sync":"manual","policy":{"every_ms":60000,"after_write_ms":5000,"backoff_cap_ms":900000},"author_mode":"name_only","status":{"name":"tasks","schedule":"when_due","#), "{json}");
 }
 
+/// A clash of the item's `field`: set to "a" by Ada at noon, unset by a write that says neither who nor when.
+fn clash(item: ItemId, field: &str) -> Clash {
+    let sides = vec![
+        ClashSide {
+            value: Some(Scalar::from("a")),
+            revision: "1:2".parse().unwrap(),
+            author: Some(Author::new("Ada\u{1b}[2J").email("ada@example.com")),
+            time: Some(NOON),
+        },
+        ClashSide {
+            value: None,
+            revision: "3:4".parse().unwrap(),
+            author: None,
+            time: None,
+        },
+    ];
+    Clash {
+        id: ClashId::new(item, field, &sides),
+        item,
+        field: field.to_owned(),
+        kept: Some(Scalar::from("a")),
+        sides,
+    }
+}
+
+#[test]
+fn a_clash_is_its_id_its_field_what_is_kept_and_each_sides_value_writer_and_time() {
+    let id = ItemId::generate();
+    let shown = clash(id, "a\u{1b}[31m");
+    assert_eq!(
+        shown.to_string(),
+        format!(
+            "{id}.a%1B%5B31m.1:2+3:4\t{id}\ta\\u{{1b}}[31m\tkept \"a\"\t\"a\" by Ada\\u{{1b}}[2J <ada@example.com> at 2026-12-18 12:00:00 UTC\tunset by - at -"
+        )
+    );
+    assert_eq!(
+        json(&clash(id, "title")),
+        format!(
+            r#"{{"id":"{id}.title.1:2+3:4","item":"{id}","field":"title","kept":"a","sides":[{{"value":"a","revision":"1:2","author":{{"name":"Ada\u001b[2J","email":"ada@example.com"}},"time":{NOON}}},{{"value":null,"revision":"3:4","author":null,"time":null}}]}}"#
+        )
+    );
+}
+
 #[test]
 fn a_sync_report_counts_what_it_took_in_pushed_out_found_left_and_refused() {
     let id = ItemId::generate();
-    let clash = ConcurrentWrite {
-        item: id,
-        field: "title".to_owned(),
-        ours: None,
-        theirs: None,
-        kept: None,
-        our_revision: None,
-        their_revision: None,
-    };
+    let clash = clash(id, "title");
     let quiet = SyncReport::default();
     assert_eq!(quiet.to_string(), "0 items in, 0 items out");
     let busy = SyncReport {
         pulled: vec![id],
         pushed: vec![id, id],
-        concurrent_writes: vec![clash.clone()],
+        clashes: vec![clash.clone()],
         refused: vec![RefusedItem {
             item: id,
             reason: Refusal::Corrupt,
@@ -228,13 +263,13 @@ fn a_sync_report_counts_what_it_took_in_pushed_out_found_left_and_refused() {
     };
     assert_eq!(
         busy.to_string(),
-        "1 item in, 2 items out; 1 field written on both sides, one value kept; 1 item left for its next sync; 1 item refused"
+        "1 item in, 2 items out; 1 new clash to settle (sidedb clash list); 1 item left for its next sync; 1 item refused"
     );
     let two = SyncReport {
-        concurrent_writes: vec![clash.clone(), clash],
+        clashes: vec![clash.clone(), clash],
         ..SyncReport::default()
     };
-    assert!(two.to_string().contains("; 2 fields written"));
+    assert!(two.to_string().contains("; 2 new clashes to settle"));
     assert!(json(&busy).contains(r#""refused":[{"item":"#));
     assert!(json(&busy).contains(r#""reason":"its document is corrupt"}"#));
 }
@@ -578,30 +613,11 @@ fn each_update_is_its_cursor_what_it_is_and_what_it_says() {
     };
     let (item, ..) = rich_item();
     let id = item.id();
-    let clash = ConcurrentWrite {
+    let clashes = |clashes| Update::Clashes {
+        cursor,
         item: id,
-        field: "title".to_owned(),
-        ours: Some(Scalar::from("a")),
-        theirs: None,
-        kept: Some(Scalar::from("a")),
-        our_revision: Some(ItemRevisionId {
-            peer: 1,
-            counter: 2,
-        }),
-        their_revision: Some(ItemRevisionId {
-            peer: 3,
-            counter: 4,
-        }),
+        clashes,
     };
-    let unknown = ConcurrentWrite {
-        our_revision: None,
-        their_revision: None,
-        ..clash.clone()
-    };
-    assert_eq!(
-        unknown.to_string(),
-        format!("{id}\ttitle\tkept \"a\"\tours \"a\"\ttheirs unset")
-    );
     let cases = [
         (Update::Reset { cursor }, "reset".to_owned()),
         (
@@ -622,12 +638,10 @@ fn each_update_is_its_cursor_what_it_is_and_what_it_says() {
         ),
         (Update::Removed { cursor, id }, format!("removed\t{id}")),
         (
-            Update::Clash {
-                cursor,
-                clash: clash.clone(),
-            },
-            format!("clash\t{id}\ttitle\tkept \"a\"\tours \"a\" (1:2)\ttheirs unset (3:4)"),
+            clashes(vec![clash(id, "b\n"), clash(id, "title")]),
+            format!("clashes\t{id}\t2 to settle\tb\\n\ttitle"),
         ),
+        (clashes(vec![]), format!("clashes\t{id}\t0 to settle")),
         (
             Update::Refused {
                 cursor,
@@ -664,7 +678,10 @@ fn each_update_is_its_cursor_what_it_is_and_what_it_says() {
         json(&Update::SyncRecovered { cursor, time: NOON }),
         format!(r#"{{"update":"sync_recovered","cursor":"{cursor}","time":{NOON}}}"#)
     );
-    assert!(json(&Update::Clash { cursor, clash }).contains(r#""our_revision":"1:2""#));
+    assert_eq!(
+        json(&clashes(vec![])),
+        format!(r#"{{"update":"clashes","cursor":"{cursor}","item":"{id}","clashes":[]}}"#)
+    );
 }
 
 #[test]

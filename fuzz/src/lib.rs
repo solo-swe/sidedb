@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use loro::{LoroDoc, LoroValue};
 use sidedb::fuzzing::{RemoteItem, Schema, Store, SyncLimits, Transport, Version};
-use sidedb::{FieldType, ItemId, KindSchema, Lens, Mapping, Query, Scalar, TransportError};
+use sidedb::{ClashQuery, FieldType, ItemId, KindSchema, Lens, Mapping, Query, Scalar, TransportError};
 
 /// The fixtures written by the pinned Loro (S8): real documents a store already holds before the fuzzed ones arrive,
 /// so an import merges into history and not only into an empty store.
@@ -193,9 +193,17 @@ pub fn sync_and_read(store: &mut Store, transport: &mut MemoryTransport, limits:
             .unwrap_or_else(|| panic!("item {id} was synced and is missing"));
     }
     for id in store
-        .query(&Query::all().with_deleted())
+        .list(&Query::all().with_deleted())
         .expect("the index is queried")
+        .entries
     {
         store.get(id).expect("an indexed item reads");
+    }
+    let clashes = store
+        .clashes(&ClashQuery::new())
+        .expect("the clashes are listed")
+        .entries;
+    for clash in clashes {
+        assert!(clash.sides.len() > 1, "a clash has two sides or more");
     }
 }

@@ -437,12 +437,24 @@ fn conflicts_a_merge_found_are_seen_by_another_store_on_the_file() {
     let changes = waiting.changes(Since::After(since), NOW).unwrap();
     let change = changes.items.iter().find(|c| c.id == id).unwrap();
     assert_eq!(change.sources, [ChangeSource::Pull, ChangeSource::Write]);
-    let [write] = change.concurrent_writes.as_slice() else {
+    let Some([clash]) = change.clashes.as_deref() else {
         panic!("{change:?}")
     };
-    assert_eq!(write.field, "owner");
-    assert_eq!(write.ours, Some(Scalar::from("cy")));
-    assert_eq!(write.theirs, Some(Scalar::from("ada")));
+    assert_eq!(clash.field, "owner");
+    for owner in ["ada", "cy"] {
+        let owner = Some(Scalar::from(owner));
+        assert!(clash.sides.iter().any(|side| side.value == owner));
+    }
+    // Another change of the item says nothing of them; the one that settles them says none is left
+    let mut since = changes.cursor;
+    for (field, value, want) in [("title", "Ours", None), ("owner", "bo", Some(vec![]))] {
+        syncing
+            .put(Change::update(id).set("title", "Ours").set(field, value))
+            .unwrap();
+        let changes = waiting.changes(Since::After(since), NOW).unwrap();
+        assert_eq!(changes.items[0].clashes, want, "{field}");
+        since = changes.cursor;
+    }
     drop((syncing, waiting));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -495,7 +507,7 @@ fn a_pull_and_a_resolve_are_changes_with_their_source() {
     store.sync_if_due().unwrap();
     let resolved = store.changes(Since::After(since), NOW).unwrap();
     assert_eq!(resolved.items[0].sources[0], ChangeSource::Resolve);
-    assert_eq!(resolved.items[0].concurrent_writes, []);
+    assert_eq!(resolved.items[0].clashes, None);
     assert_eq!(
         store.get(id).unwrap().unwrap().field("owner"),
         Some(&crate::Value::Scalar("ada".into()))

@@ -837,6 +837,54 @@ fn each_clone_writes_as_its_git_user_and_history_shows_who_changed_what() {
 }
 
 #[test]
+fn a_clash_is_listed_the_same_in_every_clone_and_settled_from_any() {
+    let scratch = Scratch::new("clash");
+    let (a, b) = (scratch.clone_dir("a"), scratch.clone_dir("b"));
+    git(&b, &["config", "user.name", "Bob"]);
+    let id = add(&manual(&a, NAME), &["one"])[0].to_string();
+    ok(&a, &["sync", "--db", NAME]);
+    ok(&b, &["sync", "--db", NAME]);
+    ok(&b, &["db", "update", "--db", NAME, "--sync", "manual"]);
+    for (clone, title) in [(&a, "title=by Ada"), (&b, "title=by Bob")] {
+        ok(
+            clone,
+            &["item", "update", "--db", NAME, &id, "--set", title],
+        );
+    }
+    ok(&a, &["sync", "--db", NAME]);
+    assert_eq!(
+        ok(&b, &["sync", "--db", NAME]),
+        "synced: 1 item in, 1 item out; 1 new clash to settle (sidedb clash list)\n"
+    );
+    ok(&a, &["sync", "--db", NAME]);
+
+    let list = ["clash", "list", "--db", NAME];
+    let shown = ok(&a, &list);
+    assert_eq!(ok(&b, &list), shown);
+    for part in [
+        "\ttitle\tkept \"by ",
+        "\"by Ada\" by Ada <",
+        "\"by Bob\" by Bob <",
+    ] {
+        assert!(shown.contains(part), "{shown}");
+    }
+    let [clash] = &json_lines(&ok(&a, &[&list[..], &["--json"]].concat()))[..] else {
+        panic!("{shown}");
+    };
+    let clash = clash["id"].as_str().unwrap();
+    assert!(shown.starts_with(&format!("{clash}\t{id}\t")), "{shown}");
+
+    let settle = ["clash", "settle", "--db", NAME, clash, "--value", "by both"];
+    assert_eq!(ok(&a, &settle), "");
+    assert_eq!(ok(&a, &list), "");
+    assert!(fails(&a, &settle).contains("clash"));
+    ok(&a, &["sync", "--db", NAME]);
+    ok(&b, &["sync", "--db", NAME]);
+    assert_eq!(ok(&b, &list), "");
+    assert_eq!(titles_in(&manual(&b, NAME)), ["by both"]);
+}
+
+#[test]
 fn a_database_syncs_when_due_unless_manual_and_a_failure_shows_in_its_status() {
     let scratch = Scratch::new("due");
     let clone = scratch.clone_dir("clone");

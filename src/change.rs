@@ -30,6 +30,9 @@ pub(crate) enum ChangeTarget {
 pub(crate) enum FieldOp {
     Set(String, Scalar),
     Unset(String),
+    /// Unsets the field, then sets it when there is a value: how a clash is settled (ADR-010). A write also of the value
+    /// the field has, which a `Set` leaves out.
+    Settle(String, Option<Scalar>),
     SetText(String, String),
     InsertText(String, usize, String),
     DeleteText(String, usize, usize),
@@ -54,7 +57,7 @@ impl FieldOp {
     /// The field this operation writes, and the type it writes it as; `None` for what isn't a field.
     pub(crate) fn field(&self) -> Option<(&str, FieldType)> {
         match self {
-            Self::Set(f, _) | Self::Unset(f) => Some((f, FieldType::Scalar)),
+            Self::Set(f, _) | Self::Unset(f) | Self::Settle(f, _) => Some((f, FieldType::Scalar)),
             Self::SetText(f, _) | Self::InsertText(f, ..) | Self::DeleteText(f, ..) => {
                 Some((f, FieldType::Text))
             }
@@ -71,6 +74,7 @@ impl FieldOp {
         match &mut self {
             Self::Set(f, _)
             | Self::Unset(f)
+            | Self::Settle(f, _)
             | Self::SetText(f, _)
             | Self::InsertText(f, ..)
             | Self::DeleteText(f, ..)
@@ -142,6 +146,11 @@ impl Change {
     #[must_use]
     pub fn unset(self, field: impl Into<String>) -> Self {
         self.op(FieldOp::Unset(field.into()))
+    }
+
+    /// Settles a scalar field's clash with `value`, `None` to unset it.
+    pub(crate) fn settle(self, field: impl Into<String>, value: Option<Scalar>) -> Self {
+        self.op(FieldOp::Settle(field.into(), value))
     }
 
     /// Makes a text field read `text`, written as the smallest edit from what it reads now, so a concurrent edit

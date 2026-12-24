@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use loro::{LoroDoc, VersionVector};
 
-use crate::{Item, ItemId, ItemRevisionId, ReplicaId, Scalar};
+use crate::{Clash, Item, ItemId, ReplicaId};
 
 pub use git::DatabaseRevision;
 pub(crate) use git::PastState;
@@ -243,6 +243,8 @@ pub struct SyncLimits {
     /// A document it pushes is trimmed when its snapshot is larger than this, as far as the transport's
     /// [`Transport::trim_floor`] allows.
     pub history_bytes: usize,
+    /// A trim keeps the item's unsettled clashes (ADR-010), unless its snapshot is larger than this.
+    pub clash_history_bytes: usize,
     /// A replica the transport hasn't recorded for this long is dropped, and no longer holds trims back.
     pub replica_ttl: Duration,
 }
@@ -253,6 +255,7 @@ impl Default for SyncLimits {
             document_bytes: 16 << 20,
             pull_bytes: 256 << 20,
             history_bytes: 1 << 20,
+            clash_history_bytes: 8 << 20,
             replica_ttl: Duration::from_hours(90 * 24),
         }
     }
@@ -265,8 +268,9 @@ pub struct SyncReport {
     pub pulled: Vec<ItemId>,
     /// Items whose document was stored to the transport.
     pub pushed: Vec<ItemId>,
-    /// Scalar fields both sides wrote since they last agreed: Loro kept one value, arbitrarily (design §3.3).
-    pub concurrent_writes: Vec<ConcurrentWrite>,
+    /// The clashes it brought to this replica that no rule settled (design §3.3): those listed already aren't here.
+    /// [`Clashes::list`](crate::Clashes::list) gives all of them.
+    pub clashes: Vec<Clash>,
     /// Items the transport offered that weren't imported, and why; the rest of the sync went on.
     pub refused: Vec<RefusedItem>,
     /// Items left for the next sync: past the pull limit, or stored by another replica while this one pushed.
@@ -276,22 +280,6 @@ pub struct SyncReport {
     /// Replicas the transport dropped from its record: unseen for 90 days (design §4.2). An edit such a replica
     /// made before then may be refused as [`Refusal::TooFarBehind`] when it syncs.
     pub dropped_replicas: Vec<ReplicaId>,
-}
-
-/// A field both replicas wrote concurrently that no rule settled (ADR-006), with each side's value, the item's revision
-/// that wrote it, and the value the merge kept; `None` is a field unset. The item, the field and the two revisions name
-/// the clash on every replica: two replicas that each find it report the same ones, the sides swapped.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub struct ConcurrentWrite {
-    pub item: ItemId,
-    pub field: String,
-    pub ours: Option<Scalar>,
-    pub theirs: Option<Scalar>,
-    pub kept: Option<Scalar>,
-    /// The revision that wrote `ours`; `None` in a clash an older sidedb logged.
-    pub our_revision: Option<ItemRevisionId>,
-    /// The revision that wrote `theirs`; `None` in a clash an older sidedb logged.
-    pub their_revision: Option<ItemRevisionId>,
 }
 
 /// An item a sync didn't import.

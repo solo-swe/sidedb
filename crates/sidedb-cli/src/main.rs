@@ -14,15 +14,16 @@ use anyhow::Context;
 use clap::Parser;
 use serde::Serialize;
 use sidedb::cli::{
-    Cli, Command, DatabaseView, DbCommand, EventCommand, ItemCommand, LinkQuery, SchemaCommand,
+    ClashCommand, Cli, Command, DatabaseView, DbCommand, EventCommand, ItemCommand, LinkQuery,
+    SchemaCommand,
 };
 use sidedb::{
-    Change, Event, EventQuery, HistoryQuery, ItemId, Kind, LogQuery, Position, Query, Revision,
-    SchemaChange, SearchQuery, Settings,
+    Change, ClashId, ClashQuery, Event, EventQuery, HistoryQuery, ItemId, Kind, LogQuery, Position,
+    Query, Revision, Scalar, SchemaChange, SearchQuery, Settings,
 };
 use sidedb::{
-    ChangesQuery, Database, Events, GitRepository, Items, Repository, RepositoryOptions, Schema,
-    SyncOptions,
+    ChangesQuery, Clashes, Database, Events, GitRepository, Items, Repository, RepositoryOptions,
+    Schema, SyncOptions,
 };
 
 fn main() -> ExitCode {
@@ -123,6 +124,7 @@ fn run(cli: &Cli, print: &mut Printer<'_>) -> anyhow::Result<ExitCode> {
     match &cli.command {
         Command::Db(command) => db(&repo, command, print),
         Command::Item(command) => item(&repo, command, print),
+        Command::Clash(command) => clash(&repo, command, print),
         Command::Schema(command) => schema(&repo, command, print),
         Command::Event(command) => event(&repo, command, print),
         Command::Sync(args) => {
@@ -323,6 +325,27 @@ fn item(
         ItemCommand::Trim(args) => {
             let id = ItemId::try_from(args)?;
             DatabaseView::from(&args.db).open(repo)?.items().trim(id)?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn clash(
+    repo: &GitRepository,
+    command: &ClashCommand,
+    print: &mut Printer<'_>,
+) -> anyhow::Result<ExitCode> {
+    match command {
+        ClashCommand::List(args) => {
+            let query = ClashQuery::try_from(args)?;
+            let db = DatabaseView::try_from(&args.read)?.open(repo)?;
+            let page = db.clashes().list(&query)?;
+            print.page(page.entries, page.next.as_ref())?;
+        }
+        ClashCommand::Settle(args) => {
+            let (id, value) = <(ClashId, Option<Scalar>)>::try_from(args)?;
+            let db = DatabaseView::from(&args.db).open(repo)?;
+            db.clashes().settle(&id, value)?;
         }
     }
     Ok(ExitCode::SUCCESS)

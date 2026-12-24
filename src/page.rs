@@ -4,6 +4,7 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::str::FromStr;
 
+use crate::clash::{decoded, encoded};
 use crate::sync::git::fnv1a;
 use crate::{Error, ItemId, Order, Result, SearchQuery};
 
@@ -63,6 +64,10 @@ enum Place {
     },
     /// The ID of the last sync read.
     Sync(String),
+    Clash {
+        item: ItemId,
+        field: String,
+    },
 }
 
 /// A revision's place in its item's history, oldest first: a peer writes one revision at a Lamport time.
@@ -98,6 +103,8 @@ const HISTORY: &str = "history";
 const HISTORY_NEWEST_FIRST: &str = "history:desc";
 
 const LOG: &str = "log";
+
+const CLASH: &str = "clash";
 
 /// The first `limit` rows `read` gives, asked for one more, and whether there was one.
 ///
@@ -153,6 +160,13 @@ impl Position {
     /// After the sync `id`, the whole ID as a log gives it.
     pub(crate) fn of_sync(id: &str) -> Self {
         Self(Place::Sync(id.to_owned()))
+    }
+
+    pub(crate) fn of_clash(item: ItemId, field: &str) -> Self {
+        Self(Place::Clash {
+            item,
+            field: field.to_owned(),
+        })
     }
 
     /// The time and the ID of the item it's after, for a list of items in `order`.
@@ -227,6 +241,17 @@ impl Position {
         }
     }
 
+    /// The item and the field of the clash it's after, for a list of clashes.
+    ///
+    /// # Errors
+    /// As [`Position::in_log`].
+    pub(crate) fn in_clashes(&self) -> Result<(ItemId, &str)> {
+        match &self.0 {
+            Place::Clash { item, field } => Ok((*item, field)),
+            _ => Err(self.refused_in(CLASHES)),
+        }
+    }
+
     fn refused_in(&self, list: &str) -> Error {
         let own = match self.0 {
             Place::Item { order, .. } => items_in(order),
@@ -234,6 +259,7 @@ impl Position {
             Place::Match { .. } => MATCHES.to_owned(),
             Place::Revision { newest_first, .. } => revisions_in(newest_first).to_owned(),
             Place::Sync(_) => SYNCS.to_owned(),
+            Place::Clash { .. } => CLASHES.to_owned(),
         };
         Error::InvalidArgument(format!(
             "a position in a list of {own} can't continue a list of {list}"
@@ -252,6 +278,7 @@ fn search_hash(query: &SearchQuery) -> u64 {
 
 const MATCHES: &str = "a search's matches";
 const SYNCS: &str = "a database's syncs";
+const CLASHES: &str = "clashes";
 
 fn revisions_in(newest_first: bool) -> &'static str {
     if newest_first {
@@ -277,8 +304,8 @@ fn events_in(newest_first: bool) -> &'static str {
 const NO_TIME: &str = "none";
 
 /// `id.<ID>` or `<order>.<time>.<ID>` for an item, `event.<time>.<item's ID>.<nth>` for an event,
-/// `search.<the search's hash>.<read>` for a match, `history.<Lamport time>.<peer>.<item's ID>` for a revision and
-/// `log.<ID>` for a sync.
+/// `search.<the search's hash>.<read>` for a match, `history.<Lamport time>.<peer>.<item's ID>` for a revision,
+/// `log.<ID>` for a sync and `clash.<item's ID>.<field, encoded>` for a clash.
 impl fmt::Display for Position {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
@@ -322,6 +349,7 @@ impl fmt::Display for Position {
                 write!(f, "{list}.{lamport}.{peer}.{item}")
             }
             Place::Sync(ref id) => write!(f, "{LOG}.{id}"),
+            Place::Clash { item, ref field } => write!(f, "{CLASH}.{item}.{}", encoded(field)),
         }
     }
 }
@@ -379,6 +407,10 @@ fn read(text: &str) -> Option<Position> {
         let whole = matches!(rest.len(), 40 | 64)
             && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         return whole.then(|| Position::of_sync(rest));
+    }
+    if list == CLASH {
+        let (item, field) = rest.split_once('.')?;
+        return Some(Position::of_clash(item.parse().ok()?, &decoded(field)?));
     }
     let order = Order::named(list)?;
     let (time, id) = match order {

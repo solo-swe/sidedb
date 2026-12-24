@@ -93,8 +93,8 @@ let id = db.items().create(
 )?;
 ```
 
-A repository keeps databases by name, and a database's items, schema and events are handles of their own:
-`db.items()`, `db.schema()`, `db.events()` ([ADR-006](docs/adr/ADR-006-one-shape-for-the-api-and-the-command.md)).
+A repository keeps databases by name, and a database's items, clashes, schema and events are handles of their own:
+`db.items()`, `db.clashes()`, `db.schema()`, `db.events()` ([ADR-006](docs/adr/ADR-006-one-shape-for-the-api-and-the-command.md)).
 For unit tests, `InMemoryRepository` hands out the same database with nothing on disk.
 
 An application names a repository, never a file. Where sidedb keeps the items, and in what form, is its own business
@@ -142,7 +142,7 @@ for update in db.changes(&ChangesQuery::new().follow())? {
         Update::Reset { .. } => page.clear(), // first, and when the feed lost track: every item follows
         Update::Item { item, .. } => page.put(item), // new or changed; a deleted one has its tombstone
         Update::Removed { id, .. } => page.remove(id), // set aside by the database's deletion
-        Update::Clash { clash, .. } => page.banner(&clash), // two replicas wrote a field, no rule settled it
+        Update::Clashes { item, clashes, .. } => page.flag(item, &clashes), // its unsettled clashes now, or none
         Update::Refused { refused, .. } => page.banner(&refused), // a document a sync didn't take, and why
         Update::SyncFailed { failure, .. } => page.status(&failure), // offline, until a sync succeeds
         Update::SyncRecovered { time, .. } => page.synced_at(time), // back online
@@ -158,6 +158,9 @@ for update in db.changes(&ChangesQuery::new().follow())? {
 - **It waits, and syncs while it waits:** with `follow`, the feed waits for each next change, syncing whenever one is
   due; another process's write is seen within 100 ms. `timeout` bounds each wait; without `follow` the feed reads what
   is there and ends. sidedb starts no threads: the caller's thread waits.
+- **Two people wrote one field:** the merge keeps one value, and unless a rule in the schema settles it, every replica
+  lists the clash with both values and who wrote them (`db.clashes().list(..)`, `sidedb clash list`) until someone
+  decides (`db.clashes().settle(&clash.id, value)`) or writes the field again.
 - **A failed sync isn't an error:** it arrives as `SyncFailed`, the next try backs off, and `SyncRecovered` says when one
   works.
 

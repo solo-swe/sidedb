@@ -4,6 +4,8 @@
 #[cfg(test)]
 mod author_tests;
 mod changes;
+#[cfg(test)]
+mod clash_tests;
 mod databases;
 mod db;
 mod deletion;
@@ -42,12 +44,12 @@ use crate::item::{
     self, COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, Link, SCHEMA, TEXT_PREFIX, VERSION,
 };
 use crate::page::page_of;
-use crate::query::{Direction, Edge, HistoryQuery, Query, SearchQuery};
+use crate::query::{ClashQuery, Direction, Edge, HistoryQuery, Query, SearchQuery};
 use crate::schema::{FieldSpec, Schema, held};
 use crate::sync::PastState;
 use crate::{
-    Author, Change, Error, FieldType, Item, ItemId, Kind, KindSchema, Page, Position, Result,
-    SchemaChange, Value, VersionId,
+    Author, Change, Clash, ClashId, Error, FieldType, Item, ItemId, Kind, KindSchema, Page,
+    Position, Result, Scalar, SchemaChange, Value, VersionId,
 };
 
 /// The database in a store's folder. Its name says nothing on purpose: the folder's contents are sidedb's own.
@@ -85,6 +87,8 @@ pub struct Store {
     record: record::RecordCache,
     /// The record whose head the store last followed: the head is settled again only once the record changed.
     followed: Option<Arc<record::DatabaseRecord>>,
+    /// Whether its syncs settle clashes by the schema's rules: a copy of the past doesn't, it's read as it was.
+    settles_by_rules: bool,
 }
 
 /// Who writes a commit, and when: the store's peer, the time in seconds Loro keeps, and in milliseconds for the change
@@ -232,11 +236,7 @@ impl Store {
         }
         let schema = settled.schema;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let indexed = index::ensure(&tx, &schema, |conn, id| {
-            db::load(conn, id)?
-                .map(|doc| schema.read(id, &doc))
-                .transpose()
-        })?;
+        let indexed = index::ensure(&tx, &schema, db::load)?;
         let rebuilt = derive::ChangedItems {
             alone: indexed.into_iter().collect(),
             ..derive::ChangedItems::default()
@@ -277,11 +277,7 @@ impl Store {
             (None, unreadable) => Some(ReadOnlyCause::UnreadableSchema(unreadable)),
         };
         let schema = settled.schema;
-        let indexed = index::ensure(&tx, &schema, |conn, id| {
-            db::load(conn, id)?
-                .map(|doc| schema.read(id, &doc))
-                .transpose()
-        })?;
+        let indexed = index::ensure(&tx, &schema, db::load)?;
         let rebuilt = derive::ChangedItems {
             alone: indexed.into_iter().collect(),
             ..derive::ChangedItems::default()
@@ -301,6 +297,7 @@ impl Store {
             author: None,
             record: record::RecordCache::default(),
             followed: None,
+            settles_by_rules: true,
         };
         if store.read_only.is_none() {
             store.reconcile(ChangeSource::Write)?;
@@ -393,7 +390,14 @@ impl Store {
             author: None,
             record: record::RecordCache::default(),
             followed: None,
+            settles_by_rules: true,
         })
+    }
+
+    /// The store, its syncs leaving every clash as they find it, whatever the schema's rules say.
+    pub(crate) fn without_rules(mut self) -> Self {
+        self.settles_by_rules = false;
+        self
     }
 
     /// The store, refusing every write and sync from now on with [`Error::ReadOnly`].
@@ -711,7 +715,7 @@ impl Store {
     /// # Errors
     /// [`Error::InvalidArgument`] for a limit of 0, or a position made in another order or kind of list;
     /// [`Error::Sqlite`] when the store can't be read.
-    pub(crate) fn list(&self, query: &Query) -> Result<Page<ItemId>> {
+    pub fn list(&self, query: &Query) -> Result<Page<ItemId>> {
         let tx = self.read()?;
         let (items, more) = page_of(query.limit, |limit| index::query(&tx, query, limit))?;
         let next = items
@@ -722,6 +726,53 @@ impl Store {
             entries: items.into_iter().map(|(id, _)| id).collect(),
             next,
         })
+    }
+
+    /// The unsettled clashes the query matches, by item, then field, up to its limit, and where the next ones start.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] for a limit of 0, or a position made in another kind of list; [`Error::Sqlite`] when
+    /// the store can't be read.
+    pub fn clashes(&self, query: &ClashQuery) -> Result<Page<Clash>> {
+        let after = query.after.as_ref().map(Position::in_clashes).transpose()?;
+        let tx = self.read()?;
+        let (entries, more) = page_of(query.limit, |limit| {
+            index::clashes(&tx, query, after, limit)
+        })?;
+        let next = entries
+            .last()
+            .filter(|_| more)
+            .map(|clash| Position::of_clash(clash.item, &clash.field));
+        Ok(Page { entries, next })
+    }
+
+    /// Settles the clash with `value`, `None` to unset the field (ADR-010).
+    ///
+    /// # Errors
+    /// [`Error::ClashChanged`] when the store lists no such clash (anymore); [`Error::ItemNotFound`] when it lacks the
+    /// item; as [`Store::put`] otherwise. Nothing is written then.
+    pub(crate) fn settle(&mut self, clash: &ClashId, value: Option<Scalar>) -> Result<()> {
+        self.writable()?;
+        // Looked for and written under the write lock: another process can't change it in between
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if !db::holds(&tx, clash.item)? {
+            return Err(Error::ItemNotFound(clash.item));
+        }
+        let listed = index::clashes_of(&tx, clash.item)?;
+        if !listed.iter().any(|known| known.id == *clash) {
+            return Err(Error::ClashChanged(clash.clone()));
+        }
+        self.publish_versions(&tx)?;
+        let settlement = Change::update(clash.item).settle(clash.field.as_str(), value);
+        put_in_all(
+            &tx,
+            &self.schema,
+            (self.committer(), ChangeSource::Write),
+            [settlement],
+        )?;
+        tx.commit()?;
+        self.unpublished.clear();
+        Ok(())
     }
 
     /// How many items the query matches: [`Store::list`]'s, counted by the index.
@@ -789,9 +840,11 @@ impl Store {
         &mut self,
         id: ItemId,
         bytes: &[u8],
-    ) -> Result<std::result::Result<Vec<crate::ConcurrentWrite>, crate::Refusal>> {
+    ) -> Result<std::result::Result<Vec<Clash>, crate::Refusal>> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let merged = sync::merge_document(&tx, &self.schema, id, bytes, self.committer())?;
+        let by_rules = self.settles_by_rules;
+        let merged =
+            sync::merge_document(&tx, &self.schema, id, bytes, self.committer(), by_rules)?;
         if merged.is_ok() {
             tx.commit()?;
         }
@@ -866,7 +919,14 @@ fn put_in(
             }
         }
     }
+    // The keys of the fields it settles a clash of
+    let mut settled = BTreeSet::new();
     for op in change.ops {
+        if let FieldOp::Settle(field, _) = &op
+            && let Some(spec) = kind_schema.spec(field)
+        {
+            settled.insert(spec.key.clone());
+        }
         let op = match op.field().and_then(|(field, _)| kind_schema.spec(field)) {
             Some(spec) => op.on_key(&spec.key.clone()),
             None => op,
@@ -880,7 +940,13 @@ fn put_in(
             let value = held(raw.raw_fields(), &spec.key, spec.ty);
             for (step, older) in spec.older_values(value) {
                 let held = held(raw.raw_fields(), &step.key, step.ty);
-                if held != older {
+                if step.ty == FieldType::Scalar && settled.contains(&spec.key) {
+                    // The older key clashes too, for replicas that read it: written whatever it holds
+                    write_key(&doc, &step.key, step.ty, held.as_ref(), None)?;
+                    if older.is_some() {
+                        write_key(&doc, &step.key, step.ty, None, older.as_ref())?;
+                    }
+                } else if held != older {
                     write_key(&doc, &step.key, step.ty, held.as_ref(), older.as_ref())?;
                 }
             }
@@ -908,6 +974,7 @@ fn put_in(
             schema: Some(kind_schema),
             source,
             time: committer.millis,
+            clashes: None,
         },
     )?;
     changed.wrote(id, before);
@@ -1000,6 +1067,7 @@ fn check(
             }
             FieldOp::Set(..)
             | FieldOp::Unset(_)
+            | FieldOp::Settle(..)
             | FieldOp::Push(..)
             | FieldOp::ListInsert(..)
             | FieldOp::ListDelete(..)
@@ -1015,6 +1083,14 @@ fn apply(doc: &LoroDoc, op: FieldOp) -> Result<()> {
     match op {
         FieldOp::Set(field, value) => doc.get_map(FIELDS).insert(&field, LoroValue::from(value))?,
         FieldOp::Unset(field) => doc.get_map(FIELDS).delete(&field)?,
+        FieldOp::Settle(field, value) => {
+            let fields = doc.get_map(FIELDS);
+            // Unset first: Loro writes nothing when a map is given the value it has
+            fields.delete(&field)?;
+            if let Some(value) = value {
+                fields.insert(&field, LoroValue::from(value))?;
+            }
+        }
         FieldOp::SetText(field, text) => doc
             .get_text(text_container(&field))
             .update(&text, UpdateOptions::default())

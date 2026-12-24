@@ -5826,7 +5826,7 @@
       "description": "GitHub had no macOS runner for the 0.5.0 commit in five attempts, and the release requires a green CI run. Let the tests run on the maintainer's own Mac stand in for the macOS job, for that case alone.\n\n## Change\n- `cargo make macos-test`, started by hand on Linux, never on its own: builds the tests, the `sidedb` command and the examples for `aarch64-apple-darwin` (cargo-zigbuild), copies them to the Mac over SSH, runs them there with its own git, and deletes them. The Mac needs git and SSH, not Rust or Xcode.\n- It tests a clean checkout of one commit. When every test passes, it can record a commit status `macos-by-hand` on that commit, with the macOS version and the chip.\n- The example tests take prebuilt examples when told to, in place of building them.\n- `release.yml`'s `ci` job accepts a green CI run, as now, or all of: every other CI job passed; the macOS job never started on a runner; the latest `macos-by-hand` status on the commit is a success, posted by the maintainer's account.\n- A macOS job that ran and failed is never bypassed. The `release` environment's approval stays.\n- `RELEASING.md` says when and how, what it doesn't cover (compiling on macOS), and that the status is the word of whoever ran it, not proof.\n\n## Tests\nThe rule's decision on each case: green, running, no run, a failed Linux or Windows job, a macOS job that failed its tests, one that never started with and without a status, a status by someone else, a failed status after a passing one.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [],
       "files": [
         ".github/workflows/release.yml",
@@ -5836,7 +5836,7 @@
         "AGENTS.md"
       ],
       "created_at": "2026-12-23T22:40:08Z",
-      "updated_at": "2026-12-23T22:59:22Z",
+      "updated_at": "2026-12-23T23:53:41Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5861,15 +5861,39 @@
         }
       ],
       "review_requested_at": "2026-12-23T22:59:22Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-23T22:59:22Z",
           "kind": "review",
           "text": "CR-64: Test a release on a Mac when GitHub has no macOS runner",
           "by": "claude:b9df1f9d"
+        },
+        {
+          "at": "2026-12-23T23:51:08Z",
+          "kind": "note",
+          "text": "Approved: in CR-64 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-23T23:53:41Z",
+          "kind": "outcome",
+          "text": "A release can be tested on a Mac over SSH with cargo make macos-test, and the release accepts its recorded result when GitHub has no macOS runner. Approved in CR-64.",
+          "by": "claude:b9df1f9d"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-23T22:59:22Z",
+          "to": "2026-12-23T23:51:08Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-23T23:53:41Z",
+      "completed_by": "claude:b9df1f9d",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a2a53a-f3d8-760c-8cb6-023ef6cf9b0d",
@@ -5879,7 +5903,7 @@
       "description": "The feed gives `Update::SyncFailed` when syncing starts failing, and nothing when a sync succeeds after that, so a follower has to ask `Database::status()` on a timer.\n\n## Change\n- `Update::SyncRecovered` with its cursor and the time of the sync that succeeded, in `src/repository/feed.rs`: once, after a feed gave `SyncFailed` and a sync then succeeded. Its text and JSON for `sidedb changes`.\n- Given at once, whichever process or handle synced. Today a feed can learn of it only when its next wait ends: the feed's own `sync_due_now` may succeed just before `changes_after` starts to wait, and `changes_until` compares with the failures at the start of its own call.\n- `docs/design.md` §3.5, the consistency guide, `CHANGELOG.md` (0.5.0).\n\n## Not in it\nAn update when `pending_writes` clears: it would come after almost every write, and `status()` has it.\n\n## Tests\nFailing then recovered; recovered by the feed's own sync, by another handle, and between two reads; failed, recovered, failed again; failures with changing messages; never failed; a feed that started while syncing was failing; with a kind filter.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_review",
+      "status": "done",
       "dependencies": [],
       "files": [
         "src/repository/feed.rs",
@@ -5891,7 +5915,7 @@
         "CHANGELOG.md"
       ],
       "created_at": "2026-12-23T23:27:13Z",
-      "updated_at": "2026-12-23T23:31:46Z",
+      "updated_at": "2026-12-23T23:47:56Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5919,15 +5943,39 @@
         }
       ],
       "review_requested_at": "2026-12-23T23:31:46Z",
-      "review_state": "waiting",
       "notes": [
         {
           "at": "2026-12-23T23:31:46Z",
           "kind": "review",
           "text": "CR-65: The changes feed says when syncing works again",
           "by": "claude:b9df1f9d"
+        },
+        {
+          "at": "2026-12-23T23:47:48Z",
+          "kind": "note",
+          "text": "Approved: in CR-65 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-23T23:47:56Z",
+          "kind": "outcome",
+          "text": "The changes feed says once, and at once, when syncing works again (SyncRecovered). A followed feed also says its own failed sync at once. CR-65 approved.",
+          "by": "claude:b9df1f9d"
         }
-      ]
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-23T23:31:46Z",
+          "to": "2026-12-23T23:47:48Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-23T23:47:56Z",
+      "completed_by": "claude:b9df1f9d",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     },
     {
       "id": "01a2a53a-f3d8-760c-8cb6-023f262a6b30",
@@ -5940,13 +5988,13 @@
       "description": "An application can't list a database's unsettled clashes, nor settle one. Decide how, in an ADR reviewed before anything is built.\n\n## What is so today\n- A clash is in `change_conflicts`, tied to a `change_log` row, so it goes when the log is trimmed (`trim_log`), settled or not.\n- `ChangesQuery::new()` lists every item, and none of the clashes found before.\n- Only the replica whose sync merges the two writes records the clash. One that pulls the merged document doesn't.\n- Writing the field again marks nothing as settled.\n- `ConcurrentWrite` has each side's revision, not its author.\n\n## To decide\n- Where unsettled clashes live, so that every replica lists the same ones: worked out from the item's history, or written in a document. With what a trimmed history (§4.2) does to each.\n- What settles a clash: any later write of the field that knows both sides, a rule, a deletion, or only the new call.\n- How a person's choice of the value already kept is recorded: check whether Loro writes anything when a map's value is set to what it is.\n- Two people settling one clash at once.\n- The API and the command: a paged list (`Page<T>`) for a database and for an item, a call that settles one with a value, the feed's update when one is settled, each side's author, and what a feed read from the start gives.\n- What a sidedb 0.4 replica does with it, and the security of §5: a clash or a settlement from a remote is untrusted.\n- What it costs in a sync and in a list, for a database of 10,000 items.",
       "requirements": [],
       "use_cases": [],
-      "status": "in_progress",
+      "status": "done",
       "dependencies": [],
       "files": [
         "docs/adr/"
       ],
       "created_at": "2026-12-23T23:27:13Z",
-      "updated_at": "2026-12-23T23:31:47Z",
+      "updated_at": "2026-12-23T23:50:17Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -5965,6 +6013,47 @@
       "started_by_person": {
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
+      },
+      "commit": "5c68bbec53be03d713a4e8c7e81d702c3d33bb84",
+      "code_reviews": [
+        {
+          "id": "01a2a542-8c80-72d8-8cb9-8844f4286df2",
+          "ref": "CR-66"
+        }
+      ],
+      "review_requested_at": "2026-12-23T23:35:31Z",
+      "notes": [
+        {
+          "at": "2026-12-23T23:35:31Z",
+          "kind": "review",
+          "text": "CR-66: ADR-010: unsettled clashes, listed and settled",
+          "by": "claude:b9df1f9d"
+        },
+        {
+          "at": "2026-12-23T23:50:03Z",
+          "kind": "note",
+          "text": "Approved: in CR-66 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-23T23:50:17Z",
+          "kind": "outcome",
+          "text": "ADR-010 accepted in CR-66: clashes are read from the history, any later write that knew both sides settles one, and a call settles with the kept value too.",
+          "by": "claude:b9df1f9d"
+        }
+      ],
+      "reviews": [
+        {
+          "from": "2026-12-23T23:35:31Z",
+          "to": "2026-12-23T23:50:03Z",
+          "outcome": "approved"
+        }
+      ],
+      "completed_at": "2026-12-23T23:50:17Z",
+      "completed_by": "claude:b9df1f9d",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
       }
     },
     {
@@ -5972,10 +6061,10 @@
       "name": "List a database's unsettled clashes, and settle one",
       "type": "feature",
       "priority": "P2",
-      "description": "Build what the ADR on unsettled clashes decided: a paged list of the unsettled clashes of a database and of an item, a call that settles one with a chosen value as this replica's own change, the feed's update when one is settled, and each side's author. The same in the `sidedb` command.\n\nThe task is changed to match the ADR once it is accepted.\n\n## Also\nThe example apps where they show clashes, `docs/design.md` (§3.3, §3.5, §5, §6), the consistency guide and `CHANGELOG.md` (0.5.0).\n\n## Tests\nThe same list on every replica; a clash that outlives the change log; settled by the call, by a later write and by a rule; choosing the kept value, the other one and a new one; two people settling at once; paging; a deleted item.",
+      "description": "Build [ADR-010](docs/adr/ADR-010-unsettled-clashes.md), accepted in CR-66: its eight decisions, and its list of tests.\n\n- **Found from the history:** a field's writes no later write knew of, when their values differ. The search stops at 2,000 changes written apart.\n- **Kept in the index,** in a table by item and field; `change_conflicts` goes, and the index's format goes to 11.\n- **`Database::clashes()`:** `Clashes::list(&ClashQuery) -> Page<Clash>` and `Clashes::settle(&ClashId, Option<Scalar>)`, refused with `Error::ClashChanged` when the clash changed. The command: `sidedb clash list` and `sidedb clash settle`.\n- **`Update::Clashes { item, clashes }`** in place of `Update::Clash`; `SyncReport::clashes` in place of `concurrent_writes`; `Clash` in place of `ConcurrentWrite`.\n- **Rules:** the choice is always written, for every unsettled clash of a pulled document.\n- **Trims** stop at what every side of an unsettled clash knew, up to a document of 8 MiB.\n\n## Also\nThe example apps, `docs/design.md` (§3.3, §3.5, §4.2, §5, §6, §8), the consistency guide, the README, `CHANGELOG.md` (0.5.0), the ADR's status, and the cost of a first pull and an index rebuild of 10,000 items, measured.\n",
       "requirements": [],
       "use_cases": [],
-      "status": "todo",
+      "status": "in_progress",
       "dependencies": [
         "01a2a53a-f3d8-760c-8cb6-023f262a6b30"
       ],
@@ -5990,7 +6079,7 @@
         "CHANGELOG.md"
       ],
       "created_at": "2026-12-23T23:27:13Z",
-      "updated_at": "2026-12-23T23:27:13Z",
+      "updated_at": "2026-12-23T23:50:18Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint_history": [
@@ -6003,7 +6092,13 @@
       "number": 76,
       "from": [
         "IN-11"
-      ]
+      ],
+      "started_at": "2026-12-23T23:50:18Z",
+      "started_by": "claude:b9df1f9d",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      }
     }
   ]
 }

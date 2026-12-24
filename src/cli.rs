@@ -17,8 +17,9 @@ use std::path::PathBuf;
 pub use change::{ChangeArgs, Operation};
 
 use crate::{
-    AuthorMode, Change, Direction, Error, EventQuery, HistoryQuery, ItemId, Kind, LogQuery, Query,
-    Result, Revision, SchemaChange, SearchQuery, Settings, SyncMode, VersionId, Width,
+    AuthorMode, Change, ClashId, ClashQuery, Direction, Error, EventQuery, HistoryQuery, ItemId,
+    Kind, LogQuery, Query, Result, Revision, Scalar, SchemaChange, SearchQuery, Settings, SyncMode,
+    VersionId, Width,
 };
 use crate::{ChangesQuery, Database, Repository, RepositoryOptions, SyncOptions};
 
@@ -77,6 +78,9 @@ pub enum Command {
     /// A database's items
     #[command(subcommand)]
     Item(ItemCommand),
+    /// The unsettled clashes of a database's items: fields written on two or more replicas apart from each other
+    #[command(subcommand)]
+    Clash(ClashCommand),
     /// A database's schema: its versions and their kinds
     #[command(subcommand)]
     Schema(SchemaCommand),
@@ -153,6 +157,16 @@ pub enum ItemCommand {
     Revert(ItemRevertArgs),
     /// Ask the next sync to trim an item's history, as far as every replica holds
     Trim(ItemTrimArgs),
+}
+
+/// `sidedb clash`: the unsettled clashes of a database's items.
+#[derive(Debug, clap::Subcommand)]
+pub enum ClashCommand {
+    /// List the unsettled clashes, by item, then field: each with its ID, the value kept and who wrote each side; when
+    /// --limit leaves some out, a last line, next, has the position --after takes
+    List(ClashListArgs),
+    /// Settle a clash: write the field's value, or unset it, for every replica
+    Settle(ClashSettleArgs),
 }
 
 /// `sidedb schema`: a database's schema.
@@ -745,6 +759,91 @@ impl TryFrom<&ItemTrimArgs> for ItemId {
     /// [`Error::InvalidArgument`] for an ID that isn't one.
     fn try_from(args: &ItemTrimArgs) -> Result<Self> {
         parse::item_id(&args.id)
+    }
+}
+
+/// `clash list`.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct ClashListArgs {
+    #[command(flatten)]
+    pub read: ReadArgs,
+    /// Only the clashes of items of this kind
+    #[arg(long, value_name = "KIND")]
+    pub kind: Option<String>,
+    /// Only the clashes of this item, by ID
+    #[arg(long, value_name = "ID")]
+    pub item: Option<String>,
+    /// At most this many clashes
+    #[arg(long, value_name = "N")]
+    pub limit: Option<u32>,
+    /// Only the clashes after this position, which a list with a --limit prints as next
+    #[arg(long, value_name = "POSITION")]
+    pub after: Option<String>,
+}
+
+impl TryFrom<&ClashListArgs> for ClashQuery {
+    type Error = Error;
+
+    /// # Errors
+    /// [`Error::InvalidArgument`] for an ID or a position that isn't one.
+    fn try_from(args: &ClashListArgs) -> Result<Self> {
+        let mut query = ClashQuery::new();
+        if let Some(kind) = &args.kind {
+            query = query.kind(kind.as_str());
+        }
+        if let Some(item) = &args.item {
+            query = query.item(parse::item_id(item)?);
+        }
+        if let Some(limit) = args.limit {
+            query = query.limit(limit);
+        }
+        if let Some(position) = &args.after {
+            query = query.after(parse::position(position)?);
+        }
+        Ok(query)
+    }
+}
+
+/// `clash settle`.
+#[derive(Debug, Clone, clap::Args)]
+pub struct ClashSettleArgs {
+    #[command(flatten)]
+    pub db: DbArgs,
+    /// The clash, by ID, as clash list lists it
+    pub clash: String,
+    #[command(flatten)]
+    pub value: SettledValueArgs,
+}
+
+/// The value `clash settle` writes: one of the two flags.
+#[derive(Debug, Clone, clap::Args)]
+#[group(required = true, multiple = false)]
+pub struct SettledValueArgs {
+    /// The field's value from now on, a side's or another: read as JSON when it reads as JSON, else as a string
+    #[arg(long, value_name = "VALUE", allow_hyphen_values = true)]
+    pub value: Option<String>,
+    /// Leave the field with no value
+    #[arg(long)]
+    pub unset: bool,
+}
+
+/// The clash, and the value to settle it with.
+impl TryFrom<&ClashSettleArgs> for (ClashId, Option<Scalar>) {
+    type Error = Error;
+
+    /// # Errors
+    /// [`Error::InvalidArgument`] for a clash's ID that isn't one, or both a value and none.
+    fn try_from(args: &ClashSettleArgs) -> Result<Self> {
+        let value = match (&args.value.value, args.value.unset) {
+            (Some(value), false) => Some(parse::scalar(value)),
+            (None, true) => None,
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "a clash is settled with a value or unset: one of the two".into(),
+                ));
+            }
+        };
+        Ok((parse::clash_id(&args.clash)?, value))
     }
 }
 

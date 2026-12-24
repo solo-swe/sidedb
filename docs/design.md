@@ -181,8 +181,8 @@ of 5,000 events of a kind takes 47 µs, and all of them 1.9 ms. An event's posit
 the item's events at that time it is, never its row's number, which changes when the item is derived again.
 
 A merge's **concurrent writes** (§3.3) are settled by the schema's rules (`KindSchema::resolve`), each choice written as
-a normal change; one no rule settles comes out of the changes feed (`Update::Clash`, §3.5) for a person to resolve
-(atm's `conflicts`).
+a normal change; one no rule settles is listed (`Database::clashes`) and comes out of the changes feed
+(`Update::Clashes`, §3.5) for a person to settle (atm's `conflicts`).
 
 **As built (S6):**
 - Deriving runs in the write's or merge's transaction for each item it changed and every item one link away, before
@@ -436,6 +436,7 @@ fetch and a push otherwise.
 | First push, one `hash-object` of temporary files (before) | 1.05 s | 39 to 64 s |
 | First push, one `fast-import` from memory | 0.38 s | 0.9 to 1.1 s |
 | A new clone's first pull | 0.79 s | 3.1 to 3.4 s |
+| The same, with clashes looked for (SDB-76, §3.3; 0.84 s without, the same day) | 0.98 s | not measured |
 
 The pull's git work is about 90 ms on Linux (fetch 54 ms, one `cat-file --batch` 31 ms); the rest is the store, which
 merges each pulled document in a SQLite transaction of its own, 10,000 of them, slower on Windows's file locking and
@@ -454,21 +455,31 @@ need.
 ### 3.3 Concurrent writes, found
 
 Loro's map keeps one value when two replicas wrote the same key concurrently, and says nothing about it. It does expose
-the history: each change's peer, Lamport clock and dependencies, and the version before and after an import. After a
-pull, for each imported item:
-- take the version this replica had (`before`) and the remote's (`theirs`);
-- the changes in `theirs` but not in `before`, and those in `before` but not in `theirs`, are the two concurrent sides;
-- a field written on both sides is a concurrent write: `(item, field, our value, their value, the kept value, who)`.
+the history: each change's peer, Lamport clock and dependencies. A **clash** is read from it
+([ADR-010](adr/ADR-010-unsettled-clashes.md), `src/clash.rs`), whenever a document is pulled or indexed:
+- walk the item's changes, each after those it knew;
+- keep, per scalar field, the writes no later write of it knew: its **sides**;
+- a field whose sides hold different values has a clash: `(item, field, the kept value, each side's value, revision,
+  author and time)`.
 
-The spike proved it (its report, *What held*): `export_json_updates_without_peer_compression(&theirs, &before)` gives
-one side's changes, swapping the two the other's, and each change's map ops name their container and key. A same-value
-write on both sides is no write (Loro records none). Nor, from SDB-29, is a field both sides set to the same value
-concurrently: two people making the same correction aren't a conflict for the application to resolve.
+So a clash is a state of the item, not an event of one sync: every replica that holds the same changes lists the same
+one, with the same `ClashId`, and one that only pulled a merged document too. Nothing about it is stored in the document.
+- **Any later write of the field settles it,** made by a replica that held its sides. `Clashes::settle` writes the value
+  even when the field has it already (it unsets the field, then sets it, in one revision), and is refused
+  (`Error::ClashChanged`) when the clash isn't as the caller saw it.
+- **Sides that agree are no clash:** two people making the same correction leave nothing to resolve (SDB-29).
+- **The index keeps the clashes found,** in `clash_index` and `clash_sides` (index format 11), so a list opens no
+  document. A deleted item's are hidden until it's restored. A replica's own write searches the document again only when
+  the index has clashes of the item: its writer knew every change the document holds, so it can only settle one.
+- **The search is bounded:** its cost grows with the square of the changes written apart from others, so an item with
+  more than 2,000 of them has none listed, on any replica (§5).
+- **A document whose changes were all made in a row ends the search early,** from its changes' metadata alone.
 
 **The kept value is arbitrary:** Loro keeps the higher Lamport time, then the higher peer ID, and peers are random
-(§3.4). So the schema's rules decide (`KindSchema::resolve`, ADR-006: the replica that finds the clash writes the
-choice as its own change), or a person does (`Update::Clash`, §3.5), never the kept value. Text and lists have none of
-these: they merge.
+(§3.4). So the schema's rules decide (`KindSchema::resolve`, ADR-006), or a person does (`Database::clashes`,
+`Update::Clashes`, §3.5), never the kept value. A sync asks the rules about every clash of a document it pulls, and
+writes each choice as this replica's own change, also when the merge kept that value: only a write settles a clash for
+every replica. Text and lists have none of these: they merge.
 
 **Every blob is checked before its import:** `LoroDoc::decode_import_blob_meta(bytes, true)` reads a blob's header and
 checksum without a document, and refused every bad blob the spike gave it; an import that fails leaves the document as
@@ -495,7 +506,7 @@ for update in db.changes(&ChangesQuery::new().follow())? { // waits for each nex
         Update::Reset { .. } => page.clear(), // every item follows, as Update::Item
         Update::Item { item, .. } => page.put(&item),
         Update::Removed { id, .. } => page.remove(id),
-        Update::Clash { clash, .. } => page.flag(clash.item, &clash.field), // no rule settled it: let a person look
+        Update::Clashes { item, clashes, .. } => page.flag(item, &clashes), // all it has now: let a person look
         Update::Refused { refused, .. } => page.refused(&refused),
         Update::SyncFailed { failure, .. } => page.status(&failure.message),
         Update::SyncRecovered { time, .. } => page.synced_at(time),
@@ -523,16 +534,16 @@ for update in db.changes(&ChangesQuery::new().follow())? { // waits for each nex
 - **Its query:** `ChangesQuery::new()` reads every item as it is now, then ends; `.since(cursor)` reads what changed
   after a cursor instead; `.kind(k)` only items of `k` and their clashes (refusals, and how syncing goes, come
   whatever their kind); `.follow()` goes on, waiting for each next change; `.timeout(d)` is the longest it waits.
-- **`Update::Reset`:** forget what was read; every item follows as `Update::Item`. First without a cursor, and for a
+- **`Update::Reset`:** forget what was read; every item follows as `Update::Item`, then the clashes there are. First without a cursor, and for a
   cursor the database lost track of (from another copy, or older than its log keeps). So an application never writes
   its own initial load.
 - **`Update::Item { item, sources }`:** an item as it is now, new or changed, read at the database's schema version
   (§2.6); a deleted one has its tombstone. `sources` says where its changes came from (`ChangeSource`: a write, a
   pull, a resolve), each once, latest first, so a page can mark what came from elsewhere.
 - **`Update::Removed { id }`:** an item the database no longer holds, set aside by its deletion (§3.6).
-- **`Update::Clash { clash }`:** a `ConcurrentWrite` no rule settled (§3.3), kept by the database from the sync that
-  found it, whichever sync and whichever process that was. It names its item, its field and the revisions that wrote
-  each value, so two replicas reporting one clash give the same key.
+- **`Update::Clashes { item, clashes }`** (ADR-010): the item's unsettled clashes as they are now, all of them (§3.3),
+  after the item's own update, when they changed; none once the last is settled or the item is deleted. An application
+  replaces what it shows for the item. After a reset, once for each item that has some.
 - **`Update::Refused { refused }`:** a document a sync didn't take from the remote, and why (§5).
 - **`Update::SyncFailed { failure }`:** syncing fails: said when it starts failing, and again when it fails otherwise;
   a retry that fails as the last did says nothing.
@@ -548,11 +559,11 @@ for update in db.changes(&ChangesQuery::new().follow())? { // waits for each nex
 - `SyncStatus::last_revision` is in the status, not the cursor: a page can show it, and link it to `sidedb log` or
   `Database::at` (§4.5).
 
-**The change log.** Two tables in the store file, written in the same transaction as the change they record:
-- `change_log(seq INTEGER PRIMARY KEY AUTOINCREMENT, item, kind, deleted, source, reason, time)`: a row per item a
-  write, a merge or a resolve wrote, and a row per refusal (`source` refused, `reason` the refusal). `AUTOINCREMENT`,
-  so a number is never used twice, also after rows are trimmed.
-- `change_conflicts(seq, field, ours, theirs, kept)`: the concurrent writes a merge found, against the merge's row.
+**The change log.** A table in the store file, written in the same transaction as the change it records:
+- `change_log(seq INTEGER PRIMARY KEY AUTOINCREMENT, item, kind, deleted, source, reason, time, clashes)`: a row per item
+  a write, a merge or a resolve wrote, and a row per refusal (`source` refused, `reason` the refusal). `AUTOINCREMENT`,
+  so a number is never used twice, also after rows are trimmed. `clashes` (store format 8) says whether the change
+  changed the item's unsettled clashes; what they are is the index's, so a clash outlives its row.
 - Written where the documents are (`db::write` gets the source): nothing writes an item without its row.
 - **Bounded:** past 10,000 rows, a write drops the oldest. A cursor older than the oldest row kept may have missed
   changes, so the feed starts with an `Update::Reset`, and the application reads everything again. A row is small (an
@@ -753,6 +764,9 @@ most on Windows. D makes every command pay for git processes, and applications l
   Both copies are kept, so nothing is lost silently. It happens only to a replica dropped from the record, or one that
   edited before its first record.
 - `SyncReport::trimmed` names the items trimmed and `SyncReport::dropped_replicas` the replicas dropped.
+- **An unsettled clash is kept** (ADR-010): a trim past its sides would lose it, so one stops at what every side knew,
+  until the clash is settled. A document whose snapshot is over 8 MiB, half of what a sync accepts, is trimmed all the
+  same: losing the clash is better than an item that no longer syncs.
 
 ### 4.3 Encoding
 
@@ -816,7 +830,7 @@ JSON with `--json`, a line per item or entry. A list whose `--limit` leaves some
 and the position `--after` takes (ADR-009). A user works with a database and its sync, never with remotes or refs.
 - **Its commands:** `sidedb db list|show|create|update|delete|restore|revert|set-default|show-default|clear-default`;
   `sidedb item list|ids|count|search|show|links|create|update|delete|restore|import|history|revert|trim`;
-  `sidedb schema list|show|update`; `sidedb event list|count`; and `sidedb sync`, `status`, `log` and `changes`. Reads
+  `sidedb clash list|settle`; `sidedb schema list|show|update`; `sidedb event list|count`; and `sidedb sync`, `status`, `log` and `changes`. Reads
   take `--at <sync or tag>` (`Database::at`) and `--schema-version <V>` (`Database::at_schema`).
 - **A database by name:** a command about one database takes `--db <name>`, or uses the clone's default
   (`sidedb db set-default`, kept by sidedb in the clone and never synced). Without either it fails, saying to name
@@ -1148,12 +1162,17 @@ on real git: a revert synced to a second replica that edited concurrently, both 
 - **The rules that settle concurrent writes** (ADR-006, §3.3) are such expressions too, with the same checks and
   limits; a rule reads `item` and `values`, never `neighbors`. A rule is set only for a scalar field the kind has
   (`Schema::update`, `Repository::create` and every lens check it). What it may do: choose one of
-  the two values the replicas wrote, which the replica that found the clash writes as its own change, at its version
+  the values the replicas wrote, which the replica that found the clash writes as its own change, at its version
   and as its author. It can't write any other value or field: a result that isn't one of the values declines. A
   forged version's rule on a field that isn't a scalar is skipped. A settling write is marked by its commit's message
   (`sidedb: settle a concurrent write`), which anyone who can push can write: a write so marked is never settled
   against another so marked, so a forger gains only a clash that is reported instead of settled. Two replicas whose
   rules disagree settle once each at most, then report.
+- **The search for clashes** (ADR-010, §3.3) is work done on a document a remote gave, and its cost grows with the square
+  of the changes written apart from others: it stops at 2,000 in one item, which then lists none. A forger who writes
+  that many into an item hides its clashes, and could have written the field itself. A clash's values and a side's
+  author are data, as its writer claimed. A `ClashId` may come from outside, as a command's argument: its text is parsed
+  strictly, one text for each clash, and `Clashes::settle` looks it up among the clashes there are.
 - **Aggregates' expressions** (ADR-008, §2.5) are such expressions too, with the same checks and limits; each reads
   `item`, the linking item, never `neighbors`, and `Schema::update` refuses one naming its kind, relation or name
   wrongly. Each item gives at most one part per aggregate and per item it links to, so the parts table grows with the
@@ -1188,12 +1207,13 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `show_default`, `clear_default`, `create(name, Option<&SchemaChange>)`, `sync(&SyncOptions)`, `status`);
     `Database` (`show`, `update(&Settings)`, `delete`, `restore`, `revert(&Revision)`, `at(&Revision)`,
     `at_schema(&VersionId)`, `log(&LogQuery)`, `changes(&ChangesQuery)`, `with_author`, `sync(&SyncOptions)`, `status`, and its
-    handles `items()`, `schema()` and `events()`); `Items` (`list(&Query)`; `ids(&Query)` and
+    handles `items()`, `clashes()`, `schema()` and `events()`); `Items` (`list(&Query)`; `ids(&Query)` and
     `count(&Query)`, answered from the index without loading an item; `search(&SearchQuery)`, `show(&[ItemId])`, `links`,
     `history(id, &HistoryQuery)`, `create(&Kind, &Change)`, `update(id, &Change)`, `delete`, `restore`, `import`,
-    `revert(ids, &Revision)`, `trim`); `Schema`, the schema handle (`list`, `show(Option<&VersionId>)`,
+    `revert(ids, &Revision)`, `trim`); `Clashes` (`list(&ClashQuery)`, `settle(&ClashId, Option<Scalar>)`; ADR-010);
+    `Schema`, the schema handle (`list`, `show(Option<&VersionId>)`,
     `update(&SchemaChange)`); `Events` (`list(&EventQuery)`, `count(&EventQuery, Width)`). A list of
-    items, IDs or events, a search, a history and a log come as a `Page` (ADR-009); the others as an iterator, each
+    items, IDs, events or clashes, a search, a history and a log come as a `Page` (ADR-009); the others as an iterator, each
     entry loading as it's reached.
   - **The implementations:** `GitRepository::open(&RepositoryOptions::new(path))`, a git clone (§4.1, ADR-002), and
     `InMemoryRepository::new()`, for unit tests (`.replica()` gives another replica syncing in memory), both handing
@@ -1206,13 +1226,13 @@ on real git: a revert synced to a second replica that edited concurrently, both 
   - **Writes and reads:** `Change::new().set(..).set_text(..)` and the other operations, given to `Items::create` or
     `Items::update`; `Query`, `SearchQuery`, `Order`, `Page`, `Position`, `Direction`, `Edge`; `Item`, `ItemId`, `Kind`, `Link`, `LinkId`, `Scalar`,
     `Value`, `Author`; `History`, `HistoryQuery`, `LogQuery`, `ItemRevision`, `ItemRevisionId` and `Revision` (§2.1, §2.4, §4.5).
-  - **The changes feed:** `Database::changes(&ChangesQuery)` yields `Update`s (`Reset`, `Item`, `Removed`, `Clash`,
+  - **The changes feed:** `Database::changes(&ChangesQuery)` yields `Update`s (`Reset`, `Item`, `Removed`, `Clashes`,
     `Refused`, `SyncFailed`, `SyncRecovered`), each with a `Cursor`; `ChangesQuery::new().since(cursor).kind(k).follow().timeout(d)`
     (§3.5).
   - **Settings and sync:** `Settings` (the sync mode, `SyncMode`, manual or scheduled; the `SyncPolicy` schedule;
     `AuthorMode`, full or name-only), changed with `Database::update`, each replica's own and never synced; `SyncOptions`,
     `SyncReport`, `SyncStatus`, `SyncFailure`, `SyncSchedule`, `DatabaseStatus`, `DatabaseInfo`, `DatabaseSummary`,
-    `ConcurrentWrite`, `RefusedItem`, `Refusal`, `DatabaseRevision`, `RevertReport` and `EventCount` (§3.5, §3.6, §4.5).
+    `Clash`, `ClashSide`, `RefusedItem`, `Refusal`, `DatabaseRevision`, `RevertReport` and `EventCount` (§3.5, §3.6, §4.5).
   - **The command's arguments:** the `cli` module, one argument type per subcommand converted into the domain types
     the methods take.
   - **Errors:** `Error` and `TransportError`, among them `DatabaseNotFound`, `NoDefaultDatabase`, `DatabaseExists`,
@@ -1309,6 +1329,9 @@ flowchart LR
     [ADR-008](adr/ADR-008-aggregates-over-linking-items.md)): a count or a sum on the linked kind, over one kind's
     items linking by one relation, each one's part read from it alone and kept in the index, the total summed from
     the parts and read and queried as a derived field; never synced.
+12. **Unsettled clashes are read from an item's history** (§3.3, §3.5, §4.2; Hakan, in CR-66 on 2026-12-23;
+    [ADR-010](adr/ADR-010-unsettled-clashes.md)): every replica lists the same ones (`Database::clashes`), any later
+    write of the field settles one, and a trim keeps them. Replaces the concurrent writes one replica's sync logged.
 
 What sidedb's first ADR ([ADR-001](adr/ADR-001-the-model-sync-and-storage.md)) records:
 - sidedb's model (§2) and its sync (§3), with Loro as the merge.

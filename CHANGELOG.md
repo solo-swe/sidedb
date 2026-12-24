@@ -5,7 +5,28 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
 
 ## 0.5.0 (2026-12-23)
 
+### Breaking
+- **A clash is a `Clash`, no longer a `ConcurrentWrite`** (below). It has `sides`, two or more, each with its value, its
+  revision, its author and its time, in place of `ours`, `theirs`, `our_revision` and `their_revision`.
+  - `SyncReport::concurrent_writes` is `SyncReport::clashes`: the clashes the sync brought to this replica, whichever
+    replica merged them, that no rule settled.
+  - `Update::Clash { clash }` is `Update::Clashes { item, clashes }`: all of the item's unsettled clashes as they are now,
+    none once the last is settled. Replace what you show for the item. A feed read from the start gives them after
+    the items. `sidedb changes` prints `clashes`, and with `--json` `"update": "clashes"`.
+  - `Database` has one more required method, `clashes`.
+- **The store's file is in format 8.** A file in an earlier format is upgraded when the database is first opened; an
+  earlier sidedb refuses it (`Error::NewerStoreFormat`). Documents are unchanged, and replicas of 0.4 and 0.5 sync.
+
 ### Added
+- **Unsettled clashes are listed and settled** (ADR-010). When two replicas write one scalar field apart and no rule
+  settles it, every replica lists the clash, with each value and who wrote it, until someone settles it:
+  `db.clashes().list(&ClashQuery::new())?`, and `db.clashes().settle(&clash.id, Some(value))?`. In the command,
+  `sidedb clash list` and `sidedb clash settle <CLASH> --value <VALUE>` or `--unset`.
+  - Any later write of the field settles it too, by a replica that held both values. A field saved with the value it has
+    writes nothing, and settles nothing.
+  - A settlement is refused (`Error::ClashChanged`) when another value arrived since, or someone settled the clash.
+  - A clash is no longer forgotten with the change log, or by a trim, unless its document is over 8 MiB.
+  - Clashes made before the upgrade are listed too: a database without rules may list many at first.
 - **A search of one kind:** `SearchQuery::kind`, and `--kind` on `sidedb item search`. The filter is part of the
   search, so a page holds as many of that kind as its limit. A position is good for the text and the kind it was made
   with; one from a search without a kind is as before.
@@ -25,6 +46,9 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
   later, or at the next change.
 
 ### Changed
+- **A rule's choice is always written,** also when the merge kept that value already, since only a write settles a clash
+  for every replica. `values` holds each value once, and more than two when more than two replicas wrote the field.
+- A rule added later settles an older clash the next time a sync pulls its item.
 - Each database's index is rebuilt once, the first time it's opened. Documents are unchanged.
 
 ## 0.4.0 (2026-12-23)

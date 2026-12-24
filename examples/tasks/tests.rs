@@ -649,10 +649,11 @@ fn two_replicas_sync_and_report_what_both_changed() {
     lines(&a, &["sync"]);
     let report = lines(&b, &["sync"]);
     assert_eq!(report[0], "pulled 1, pushed 1");
+    // The sides in the order every replica has them in, which depends on the replicas' own IDs
+    let both = [r#""From a" and "From b""#, r#""From b" and "From a""#]
+        .map(|sides| format!("both changed title of {short}: {sides}, kept \"From "));
     assert!(
-        report[1].starts_with(&format!(
-            "both changed title of {short}: ours \"From b\", theirs \"From a\", kept"
-        )),
+        both.iter().any(|line| report[1].starts_with(line)),
         "{report:?}"
     );
 }

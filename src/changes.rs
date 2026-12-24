@@ -5,7 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
-use crate::{ConcurrentWrite, ItemId, Kind, RefusedItem, ReplicaId};
+use crate::{Clash, ItemId, Kind, RefusedItem, ReplicaId};
 
 /// Where a store's changes start from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,8 +98,9 @@ pub struct ItemChange {
     pub deleted: bool,
     /// Where its changes came from, each once, latest first.
     pub sources: Vec<ChangeSource>,
-    /// What the merges since `since` found both sides wrote (design §3.3).
-    pub concurrent_writes: Vec<ConcurrentWrite>,
+    /// Its unsettled clashes as they are now (ADR-010), when a change since `since` changed them: none left when the
+    /// last was settled, or the item was deleted.
+    pub clashes: Option<Vec<Clash>>,
 }
 
 /// Where a change came from.

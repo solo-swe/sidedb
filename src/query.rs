@@ -318,6 +318,56 @@ impl LogQuery {
     }
 }
 
+/// Which unsettled clashes to list, by item, then field: every one, unless it says otherwise.
+///
+/// ```
+/// use sidedb::ClashQuery;
+/// let first_twenty_of_tasks = ClashQuery::new().kind("task").limit(20);
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct ClashQuery {
+    pub(crate) kind: Option<Kind>,
+    pub(crate) item: Option<ItemId>,
+    pub(crate) limit: Option<u32>,
+    pub(crate) after: Option<Position>,
+}
+
+impl ClashQuery {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Only the clashes of items of `kind`.
+    #[must_use]
+    pub fn kind(mut self, kind: impl Into<Kind>) -> Self {
+        self.kind = Some(kind.into());
+        self
+    }
+
+    /// Only the clashes of the item `id`.
+    #[must_use]
+    pub fn item(mut self, id: ItemId) -> Self {
+        self.item = Some(id);
+        self
+    }
+
+    /// At most `limit` clashes; the [`Page`](crate::Page) they come in says where the rest starts. A list refuses 0.
+    #[must_use]
+    pub fn limit(mut self, limit: u32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Only the clashes after `position`, which a page of clashes gave ([`Page::next`](crate::Page::next)). Another kind
+    /// of list's is refused when the query runs ([`Error::InvalidArgument`](crate::Error::InvalidArgument)).
+    #[must_use]
+    pub fn after(mut self, position: Position) -> Self {
+        self.after = Some(position);
+        self
+    }
+}
+
 /// Which end of its links an item is at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {

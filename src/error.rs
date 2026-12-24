@@ -27,6 +27,10 @@ pub enum Error {
     UnknownLink { item: ItemId, link: LinkId },
     #[error("no item {0}")]
     ItemNotFound(ItemId),
+    /// A clash to settle that isn't there as it was listed ([`Clashes::settle`](crate::Clashes::settle)): another side
+    /// arrived, or it's settled. Nothing was written: the clash as it is now is for the person to look at.
+    #[error("the clash {0} changed or is settled since it was listed: list the clashes again")]
+    ClashChanged(crate::ClashId),
     /// A revision of the item it doesn't hold: never there, or dropped by a trim (design §4.2).
     #[error("item {item} has no revision {revision} (a trim may have dropped it)")]
     UnknownRevision {

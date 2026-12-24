@@ -7,29 +7,36 @@
 //! - `link_index`: each link, looked up from either end;
 //! - `search`: FTS5, contentless: it keeps the words' index but not the text, which the documents hold. Measured on
 //!   10,000 items like the spike's: 15.3 MB against 21.2 MB with FTS5's own copy, and a search as fast once its
-//!   segments are merged (0.34 ms), which a rebuild does. `search_rows` maps its rows to items and fields.
+//!   segments are merged (0.34 ms), which a rebuild does. `search_rows` maps its rows to items and fields;
+//! - `clash_index` and `clash_sides`: each unsettled clash found in a document's history (ADR-010), and the writes it is
+//!   between. A deleted item keeps its rows, which no list gives.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::num::NonZeroU32;
 
+use loro::LoroDoc;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 
+use crate::clash;
 use crate::expression::PartValue;
 use crate::page::EventPlace;
-use crate::query::{Condition, Direction, Edge, Order, Query, SearchQuery, Write, WriteCondition};
+use crate::query::{
+    ClashQuery, Condition, Direction, Edge, Order, Query, SearchQuery, Write, WriteCondition,
+};
 use crate::schema::{Combination, Schema};
 use crate::{
-    DerivedData, Event, EventQuery, Item, ItemId, Kind, KindSchema, Result, Scalar, Value,
+    Author, Clash, ClashId, ClashSide, DerivedData, Event, EventQuery, Item, ItemId, Kind,
+    KindSchema, Result, Scalar, Value,
 };
 
 /// The index's own format: a change to its tables or to what it stores bumps it, and every index is rebuilt.
 /// 5 added `item_index.version`; 6, who created each item and who last updated it, and when (SDB-39); 7, an event's
 /// group, and `what` renamed `subject` (SDB-47); 8, aggregates' parts (ADR-008); 9, a kind's items by time (ADR-009);
-/// 10, the text of searched lists (SDB-71).
-const INDEX_FORMAT: u32 = 10;
+/// 10, the text of searched lists (SDB-71); 11, the unsettled clashes (ADR-010).
+const INDEX_FORMAT: u32 = 11;
 
 const TABLES: &str = "
     CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -95,9 +102,28 @@ const TABLES: &str = "
         PRIMARY KEY (target, kind, aggregate, item)
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX aggregate_parts_item ON aggregate_parts (item);
+    CREATE TABLE clash_index (
+        item TEXT NOT NULL REFERENCES items (id),
+        field TEXT NOT NULL,
+        kept BLOB,
+        PRIMARY KEY (item, field)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE clash_sides (
+        item TEXT NOT NULL REFERENCES items (id),
+        field TEXT NOT NULL,
+        nth INTEGER NOT NULL,
+        value BLOB,
+        revision TEXT NOT NULL,
+        author_name TEXT,
+        author_email TEXT,
+        time INTEGER,
+        PRIMARY KEY (item, field, nth)
+    ) STRICT, WITHOUT ROWID;
 ";
 
 const DROP: &str = "
+    DROP TABLE IF EXISTS clash_sides;
+    DROP TABLE IF EXISTS clash_index;
     DROP TABLE IF EXISTS aggregate_parts;
     DROP TABLE IF EXISTS events;
     DROP TABLE IF EXISTS search;
@@ -112,12 +138,12 @@ fn version(schema: &Schema) -> String {
     format!("{INDEX_FORMAT}\n{}", schema.index_signature())
 }
 
-/// Rebuilds the index from the documents when it's missing or was built for another schema; `load` reads an item.
+/// Rebuilds the index from the documents when it's missing or was built for another schema; `load` reads an item's.
 /// Returns the items it indexed again, whose derived data is to be derived again: none when the index was current.
 pub(crate) fn ensure(
     tx: &Transaction<'_>,
     schema: &Schema,
-    load: impl Fn(&Connection, ItemId) -> Result<Option<Item>>,
+    load: impl Fn(&Connection, ItemId) -> Result<Option<LoroDoc>>,
 ) -> Result<Vec<ItemId>> {
     let built: Option<String> = tx
         .query_row(
@@ -141,8 +167,11 @@ pub(crate) fn ensure(
         let Ok(id) = key.parse::<ItemId>() else {
             continue;
         };
-        if let Some(item) = load(tx, id)? {
-            write(tx, &item, schema.get(item.kind()), &version)?;
+        if let Some(doc) = load(tx, id)? {
+            let item = schema.read(id, &doc)?;
+            let kind = schema.get(item.kind());
+            write(tx, &item, kind, &version)?;
+            write_clashes(tx, id, &clash::unsettled(&doc, &item, kind)?)?;
             indexed.push(id);
         }
     }
@@ -251,8 +280,147 @@ pub(crate) fn write(
     Ok(former_targets)
 }
 
-/// Removes every row of the item, its derived fields, events and aggregates' parts included: for an item set aside
-/// (design §3.6), which a deletion does to every item of the database at once.
+/// Replaces the item's clashes with `clashes`.
+pub(crate) fn write_clashes(tx: &Transaction<'_>, id: ItemId, clashes: &[Clash]) -> Result<()> {
+    let key = id.to_string();
+    for table in ["clash_sides", "clash_index"] {
+        tx.prepare_cached(&format!("DELETE FROM {table} WHERE item = ?1"))?
+            .execute([&key])?;
+    }
+    let encoded = |value: &Option<Scalar>| value.as_ref().map(Scalar::encode);
+    for clash in clashes {
+        tx.prepare_cached("INSERT INTO clash_index (item, field, kept) VALUES (?1, ?2, ?3)")?
+            .execute(params![key, clash.field, encoded(&clash.kept)])?;
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO clash_sides (item, field, nth, value, revision, author_name, author_email, time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?;
+        for (nth, side) in (0_i64..).zip(&clash.sides) {
+            insert.execute(params![
+                key,
+                clash.field,
+                nth,
+                encoded(&side.value),
+                side.revision.to_string(),
+                side.author.as_ref().map(|author| &author.name),
+                side.author.as_ref().and_then(|a| a.email.as_ref()),
+                side.time
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the index holds a clash of the item, also a deleted one.
+pub(crate) fn has_clashes(conn: &Connection, id: ItemId) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM clash_index WHERE item = ?1)")?
+        .query_row([id.to_string()], |r| r.get(0))?)
+}
+
+/// The item's clashes as a list gives them: none when it's deleted.
+pub(crate) fn clashes_of(conn: &Connection, id: ItemId) -> Result<Vec<Clash>> {
+    clashes(conn, &ClashQuery::new().item(id), None, None)
+}
+
+fn clashes_statement(
+    query: &ClashQuery,
+    after: Option<(ItemId, &str)>,
+    limit: Option<u64>,
+) -> (String, Vec<SqlValue>) {
+    // CROSS JOIN: the few clashes are read first, in the list's order, and each one's item looked up. Driven from the
+    // kind instead, a list would read every item of it, then sort
+    let mut sql =
+        "SELECT c.item, c.field, c.kept FROM clash_index c CROSS JOIN item_index i ON i.id = c.item
+         WHERE i.deleted = 0"
+            .to_owned();
+    let mut args = Vec::new();
+    if let Some(kind) = &query.kind {
+        sql.push_str(" AND i.kind = ?");
+        args.push(SqlValue::Text(kind.as_str().to_owned()));
+    }
+    if let Some(item) = query.item {
+        sql.push_str(" AND c.item = ?");
+        args.push(SqlValue::Text(item.to_string()));
+    }
+    if let Some((item, field)) = after {
+        sql.push_str(" AND (c.item, c.field) > (?, ?)");
+        args.push(SqlValue::Text(item.to_string()));
+        args.push(SqlValue::Text(field.to_owned()));
+    }
+    sql.push_str(" ORDER BY c.item, c.field");
+    if let Some(limit) = limit {
+        sql.push_str(" LIMIT ?");
+        args.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+    }
+    (sql, args)
+}
+
+/// The first `limit` unsettled clashes the query matches after the one of that item and field, or all of them. The
+/// query's own limit and position aren't read.
+pub(crate) fn clashes(
+    conn: &Connection,
+    query: &ClashQuery,
+    after: Option<(ItemId, &str)>,
+    limit: Option<u64>,
+) -> Result<Vec<Clash>> {
+    let (sql, args) = clashes_statement(query, after, limit);
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<Vec<u8>>>(2)?,
+        ))
+    })?;
+    let mut clashes = Vec::new();
+    for row in rows {
+        let (key, field, kept) = row?;
+        if let Ok(item) = key.parse() {
+            let sides = clash_sides(conn, &key, &field)?;
+            clashes.push(Clash {
+                id: ClashId::new(item, &field, &sides),
+                item,
+                field,
+                kept: kept.and_then(|bytes| Scalar::decode(&bytes)),
+                sides,
+            });
+        }
+    }
+    Ok(clashes)
+}
+
+fn clash_sides(conn: &Connection, item: &str, field: &str) -> Result<Vec<ClashSide>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT value, revision, author_name, author_email, time FROM clash_sides
+         WHERE item = ?1 AND field = ?2 ORDER BY nth",
+    )?;
+    let rows = stmt.query_map([item, field], |r| {
+        Ok((
+            r.get::<_, Option<Vec<u8>>>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<i64>>(4)?,
+        ))
+    })?;
+    let mut sides = Vec::new();
+    for row in rows {
+        let (value, revision, name, email, time) = row?;
+        if let Ok(revision) = revision.parse() {
+            sides.push(ClashSide {
+                value: value.and_then(|bytes| Scalar::decode(&bytes)),
+                revision,
+                author: name.map(|name| Author { name, email }),
+                time,
+            });
+        }
+    }
+    Ok(sides)
+}
+
+/// Removes every row of the item, its derived fields, events, aggregates' parts and clashes included: for an item set
+/// aside (design §3.6), which a deletion does to every item of the database at once.
 pub(crate) fn remove(tx: &Transaction<'_>, id: ItemId) -> Result<()> {
     let key = id.to_string();
     tx.execute(
@@ -265,6 +433,8 @@ pub(crate) fn remove(tx: &Transaction<'_>, id: ItemId) -> Result<()> {
         "field_index",
         "events",
         "aggregate_parts",
+        "clash_sides",
+        "clash_index",
     ] {
         tx.execute(&format!("DELETE FROM {table} WHERE item = ?1"), [&key])?;
     }

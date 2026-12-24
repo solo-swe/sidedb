@@ -306,6 +306,37 @@ fn a_syncs_position_is_its_whole_id_and_nothing_git_could_read_otherwise() {
 }
 
 #[test]
+fn a_clashs_position_is_its_item_and_field_good_for_a_list_of_clashes_alone() {
+    let item: ItemId = ID.parse().unwrap();
+    for (field, written) in [("title", "title"), ("a.b ", "a%2Eb%20"), ("", "")] {
+        let position = Position::of_clash(item, field);
+        assert_eq!(position.to_string(), format!("clash.{ID}.{written}"));
+        assert_eq!(position.to_string().parse(), Ok(position.clone()));
+        assert_eq!(position.in_clashes().unwrap(), (item, field));
+    }
+    let clash = Position::of_clash(item, "title");
+    assert!(matches!(clash.in_log(), Err(Error::InvalidArgument(why))
+        if why == "a position in a list of clashes can't continue a list of a database's syncs"));
+    let by_id = Position::new(Order::Id, None, item);
+    assert!(
+        matches!(by_id.in_clashes(), Err(Error::InvalidArgument(why))
+        if why == "a position in a list of items in the order id can't continue a list of clashes")
+    );
+    for text in [
+        "clash".to_owned(),
+        format!("clash.{ID}"),
+        "clash.x.title".to_owned(),
+        format!("clash.{ID}.a.b"),
+        format!("clash.{ID}.a b"),
+        format!("clash.{ID}.%2e"),
+        format!("clash.{ID}.%"),
+        format!("clash:desc.{ID}.title"),
+    ] {
+        assert_eq!(text.parse::<Position>(), Err(MalformedPosition), "{text:?}");
+    }
+}
+
+#[test]
 fn a_page_is_json_with_its_next_position_as_text_or_null() {
     let next = Position::new(Order::Creation, Some(5), ID.parse().unwrap());
     let page = |next| Page {

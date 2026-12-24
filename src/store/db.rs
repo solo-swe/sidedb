@@ -6,8 +6,8 @@
 //!   snapshot, and every `FOLD_AT` of them are folded into a new snapshot;
 //! - `meta`: what the store keeps about itself (its replica's ID, the Loro that last wrote it, the name its application
 //!   opens it by, the deletions it applied);
-//! - `change_log`, `change_conflicts` and `sync_state`: what changed, by whom, and the sync schedule every process on
-//!   the file shares (design §3.5);
+//! - `change_log` and `sync_state`: what changed, by whom, and the sync schedule every process on the file shares (design
+//!   §3.5);
 //! - `set_aside`: the database's record, and the items a deletion in force set aside (design §3.6);
 //! - the index's tables ([`index`](super::index)), derived from the documents and rebuilt from them at will.
 
@@ -18,18 +18,17 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
 use super::index;
 use crate::changes::{ChangeSource, Schedule};
+use crate::clash;
 use crate::encoding::{LORO_VERSION, is_newer_loro};
-use crate::{
-    ConcurrentWrite, Error, Item, ItemId, ItemRevisionId, Kind, KindSchema, Refusal, ReplicaId,
-    Result, Scalar,
-};
+use crate::{Clash, Error, Item, ItemId, Kind, KindSchema, Refusal, ReplicaId, Result};
 
 /// The file's format, in SQLite's `user_version`; a later sidedb that changes it migrates from every earlier one.
 /// 2 added `meta`, with the replica's ID; 3 added `remigrate`; 4 added the change log and the sync schedule; 5 added
 /// `set_aside`, for deleting a database (design §3.6); 6 dropped `remigrate` and the change log's `version`, which
 /// only the code migrations ADR-004 replaced used; 7 added the commits that wrote each value of a concurrent write
-/// (ADR-006).
-pub(crate) const FORMAT: i64 = 7;
+/// (ADR-006); 8 dropped the concurrent writes, which the index now finds in the documents, and marks the changes that
+/// changed an item's clashes (ADR-010).
+pub(crate) const FORMAT: i64 = 8;
 
 /// The most rows the change log keeps: a write past it drops the oldest.
 pub(crate) const LOG_ROWS: i64 = 10_000;
@@ -67,7 +66,7 @@ const REMIGRATE: &str = "
 ";
 
 /// Format 4's addition (design §3.5): a row per item a write, a merge or a resolve wrote, and per item a
-/// sync refused (its `reason`); the concurrent writes a merge found, against its row; and the sync schedule, one row.
+/// sync refused (its `reason`); the concurrent writes a merge found, which format 8 drops; and the sync schedule, one row.
 /// `AUTOINCREMENT`, so a number is never used twice, also after rows are dropped.
 const CHANGES: &str = "
     CREATE TABLE change_log (
@@ -125,6 +124,12 @@ const CONFLICT_COMMITS: &str = "
     ALTER TABLE change_conflicts ADD COLUMN their_commit TEXT;
 ";
 
+/// Format 8's change (ADR-010): an item's clashes are the index's, and a log row says whether its change changed them.
+const CLASH_CHANGES: &str = "
+    DROP TABLE change_conflicts;
+    ALTER TABLE change_log ADD COLUMN clashes INTEGER NOT NULL DEFAULT 0;
+";
+
 /// Opens the connection's database, creating the tables in an empty one.
 pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -136,7 +141,7 @@ pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let found: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     match found {
-        0..=6 => {
+        0..=7 => {
             // Each format's changes, from the file's on
             let additions = [
                 SCHEMA,
@@ -146,6 +151,7 @@ pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
                 SET_ASIDE,
                 NO_MIGRATIONS,
                 CONFLICT_COMMITS,
+                CLASH_CHANGES,
             ];
             let from = usize::try_from(found).unwrap_or(0);
             for sql in &additions[from..] {
@@ -221,9 +227,17 @@ pub(crate) fn newer_loro(conn: &Connection) -> Result<Option<String>> {
 }
 
 /// Replaces the item's stored document with `doc` whole, its pending updates folded in: how a trimmed document
-/// replaces the full one (design §4.2). The index is unchanged, the item's state being the same: it records that its
-/// rows hold for the new version too.
-pub(crate) fn replace_document(tx: &Transaction<'_>, id: ItemId, doc: &LoroDoc) -> Result<()> {
+/// replaces the full one (design §4.2). `item` is what it holds, the same as before, so its index rows stay, and record
+/// that they hold for the new version too; but its clashes are read from its history, and looked for again: a trim of a
+/// very large document can lose one, or leave few enough changes to look through (ADR-010).
+pub(crate) fn replace_document(
+    tx: &Transaction<'_>,
+    item: &Item,
+    doc: &LoroDoc,
+    schema: Option<&KindSchema>,
+    time: i64,
+) -> Result<()> {
+    let id = item.id();
     let key = id.to_string();
     let before: Vec<u8> = tx.query_row("SELECT version FROM items WHERE id = ?1", [&key], |r| {
         r.get(0)
@@ -235,7 +249,13 @@ pub(crate) fn replace_document(tx: &Transaction<'_>, id: ItemId, doc: &LoroDoc) 
         "UPDATE items SET version = ?2, snapshot = ?3 WHERE id = ?1",
         params![key, version, snapshot],
     )?;
-    index::carry_version(tx, id, &before, &version)
+    index::carry_version(tx, id, &before, &version)?;
+    let listed = index::clashes_of(tx, id)?;
+    index::write_clashes(tx, id, &clash::unsettled(doc, item, schema)?)?;
+    if !clash::same_clashes(&index::clashes_of(tx, id)?, &listed) {
+        log_change(tx, item, ChangeSource::Pull, time, true)?;
+    }
+    Ok(())
 }
 
 /// The item's document as it stands: its snapshot with its pending updates imported. `None` when there's no such item.
@@ -441,14 +461,24 @@ pub(crate) struct ItemRow<'a> {
     pub source: ChangeSource,
     /// When it was written, in milliseconds since the epoch, by the store's clock.
     pub time: i64,
+    /// The document's unsettled clashes, when it holds changes new to this replica; `None` for this replica's own
+    /// write, which knew every other one, so it can only settle a clash the index has already (ADR-010).
+    pub clashes: Option<&'a [Clash]>,
 }
 
 /// Writes the item's document, its index rows and its change log row: the changes since it was loaded as one pending
 /// update, or a new snapshot when the item is new or has `FOLD_AT` pending updates. Returns the items it linked to
 /// before the write.
 pub(crate) fn write(tx: &Transaction<'_>, row: &ItemRow<'_>) -> Result<Vec<ItemId>> {
-    log_change(tx, row.item, row.source, row.time)?;
-    let key = row.item.id().to_string();
+    let id = row.item.id();
+    let key = id.to_string();
+    let had_clashes = index::has_clashes(tx, id)?;
+    // As they were listed, before the index has the item's tombstone as it is now
+    let listed = if had_clashes {
+        index::clashes_of(tx, id)?
+    } else {
+        Vec::new()
+    };
     let version = row.doc.oplog_vv().encode();
     let pending: i64 = tx.query_row(
         "SELECT count(*) FROM updates WHERE item = ?1",
@@ -477,30 +507,43 @@ pub(crate) fn write(tx: &Transaction<'_>, row: &ItemRow<'_>) -> Result<Vec<ItemI
             )?;
         }
     }
-    index::write(tx, row.item, row.schema, &version)
+    let former_targets = index::write(tx, row.item, row.schema, &version)?;
+    match row.clashes {
+        Some(clashes) => index::write_clashes(tx, id, clashes)?,
+        None if had_clashes => {
+            index::write_clashes(tx, id, &clash::unsettled(row.doc, row.item, row.schema)?)?;
+        }
+        None => {}
+    }
+    let clashes_changed = (had_clashes || row.clashes.is_some_and(|found| !found.is_empty()))
+        && !clash::same_clashes(&index::clashes_of(tx, id)?, &listed);
+    log_change(tx, row.item, row.source, row.time, clashes_changed)?;
+    Ok(former_targets)
 }
 
-/// Adds a change log row for the item as it now is, dropping the oldest past [`LOG_ROWS`]; its sequence number.
-pub(crate) fn log_change(
+/// Adds a change log row for the item as it now is, and whether its clashes changed, dropping the oldest rows past
+/// [`LOG_ROWS`].
+fn log_change(
     tx: &Transaction<'_>,
     item: &Item,
     source: ChangeSource,
     time: i64,
-) -> Result<i64> {
+    clashes_changed: bool,
+) -> Result<()> {
     // Cached: every write runs it
     let seq = tx
         .prepare_cached(
-            "INSERT INTO change_log (item, kind, deleted, source, time) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO change_log (item, kind, deleted, source, time, clashes) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?
         .insert(params![
             item.id().to_string(),
             item.kind().as_str(),
             item.is_deleted(),
             source.as_str(),
-            time
+            time,
+            clashes_changed
         ])?;
-    trim_log(tx, seq)?;
-    Ok(seq)
+    trim_log(tx, seq)
 }
 
 /// Adds a row for an item a sync refused, with why; `kind` is the store's own copy's, or empty for an item it lacks.
@@ -527,41 +570,6 @@ pub(crate) fn log_refusal(
 fn trim_log(tx: &Transaction<'_>, newest: i64) -> Result<()> {
     tx.prepare_cached("DELETE FROM change_log WHERE seq <= ?1")?
         .execute([newest - LOG_ROWS])?;
-    Ok(())
-}
-
-/// Records the concurrent writes a merge found, against the item's latest log row: the merge's own.
-pub(crate) fn log_conflicts(
-    tx: &Transaction<'_>,
-    id: ItemId,
-    writes: &[ConcurrentWrite],
-) -> Result<()> {
-    if writes.is_empty() {
-        return Ok(());
-    }
-    let seq: i64 = one(
-        tx,
-        "SELECT max(seq) FROM change_log WHERE item = ?1",
-        [id.to_string()],
-        |r| r.get(0),
-    )?;
-    let encode = |value: &Option<Scalar>| value.as_ref().map(Scalar::encode);
-    let commit = |commit: &Option<ItemRevisionId>| commit.map(|c| c.to_string());
-    for write in writes {
-        tx.execute(
-            "INSERT INTO change_conflicts (seq, field, ours, theirs, kept, our_commit, their_commit)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                seq,
-                write.field,
-                encode(&write.ours),
-                encode(&write.theirs),
-                encode(&write.kept),
-                commit(&write.our_revision),
-                commit(&write.their_revision)
-            ],
-        )?;
-    }
     Ok(())
 }
 
@@ -606,13 +614,15 @@ pub(crate) struct LogRow {
     pub deleted: bool,
     /// What changed it; `Err` with the refusal for a row of an item a sync refused.
     pub source: std::result::Result<ChangeSource, Refusal>,
+    /// Whether it changed which unsettled clashes the item has.
+    pub clashes_changed: bool,
 }
 
 /// The log's rows after `after`, oldest first. A row sidedb can't read back (an item ID that doesn't parse, a source
 /// or a reason it doesn't know) is left out.
 pub(crate) fn log_after(conn: &Connection, after: i64) -> Result<Vec<LogRow>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT seq, item, kind, deleted, source, reason FROM change_log WHERE seq > ?1 ORDER BY seq",
+        "SELECT seq, item, kind, deleted, source, reason, clashes FROM change_log WHERE seq > ?1 ORDER BY seq",
     )?;
     let rows = stmt.query_map([after], |r| {
         Ok((
@@ -622,11 +632,12 @@ pub(crate) fn log_after(conn: &Connection, after: i64) -> Result<Vec<LogRow>> {
             r.get::<_, bool>(3)?,
             r.get::<_, String>(4)?,
             r.get::<_, Option<String>>(5)?,
+            r.get::<_, bool>(6)?,
         ))
     })?;
     let mut found = Vec::new();
     for row in rows {
-        let (seq, item, kind, deleted, source, reason) = row?;
+        let (seq, item, kind, deleted, source, reason, clashes_changed) = row?;
         let source = if source == REFUSED {
             reason.as_deref().and_then(Refusal::decode).map(Err)
         } else {
@@ -639,57 +650,8 @@ pub(crate) fn log_after(conn: &Connection, after: i64) -> Result<Vec<LogRow>> {
                 kind: Kind::new(kind),
                 deleted,
                 source,
+                clashes_changed,
             });
-        }
-    }
-    Ok(found)
-}
-
-/// The concurrent writes recorded against rows after `after`: each with its row's sequence number.
-pub(crate) fn conflicts_after(
-    conn: &Connection,
-    after: i64,
-) -> Result<Vec<(i64, ConcurrentWrite)>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT c.seq, l.item, c.field, c.ours, c.theirs, c.kept, c.our_commit, c.their_commit
-         FROM change_conflicts c JOIN change_log l ON l.seq = c.seq WHERE c.seq > ?1 ORDER BY c.rowid",
-    )?;
-    let rows = stmt.query_map([after], |r| {
-        Ok((
-            (
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ),
-            (
-                r.get::<_, Option<Vec<u8>>>(3)?,
-                r.get::<_, Option<Vec<u8>>>(4)?,
-                r.get::<_, Option<Vec<u8>>>(5)?,
-            ),
-            (
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<String>>(7)?,
-            ),
-        ))
-    })?;
-    let decode = |bytes: Option<Vec<u8>>| bytes.and_then(|b| Scalar::decode(&b));
-    let commit = |text: Option<String>| text.and_then(|t| t.parse().ok());
-    let mut found = Vec::new();
-    for row in rows {
-        let ((seq, item, field), (ours, theirs, kept), (our_commit, their_commit)) = row?;
-        if let Ok(item) = item.parse() {
-            found.push((
-                seq,
-                ConcurrentWrite {
-                    item,
-                    field,
-                    ours: decode(ours),
-                    theirs: decode(theirs),
-                    kept: decode(kept),
-                    our_revision: commit(our_commit),
-                    their_revision: commit(their_commit),
-                },
-            ));
         }
     }
     Ok(found)

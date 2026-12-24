@@ -119,7 +119,8 @@ pub(super) fn revert(
         let Some(doc) = db::load(tx, id)? else {
             if let Some(past) = past {
                 let bytes = past.export(ExportMode::snapshot())?;
-                match sync::merge_document(tx, schema, id, &bytes, committer)? {
+                // As it was: a clash it had then isn't settled by a rule now
+                match sync::merge_document(tx, schema, id, &bytes, committer, false)? {
                     Ok(_) => report.imported.push(id),
                     Err(reason) => report.refused.push(RefusedItem { item: id, reason }),
                 }

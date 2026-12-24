@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use rusqlite::{Transaction, TransactionBehavior};
 
-use super::{Store, db};
+use super::{Store, db, index};
 use crate::changes::{
     self, Changes, Cursor, ItemChange, Since, SyncFailure, SyncPolicy, SyncStatus,
 };
@@ -257,11 +257,9 @@ impl Store {
         };
         let mut items: HashMap<ItemId, (i64, ItemChange)> = HashMap::new();
         let mut refused = Vec::new();
-        let mut item_of = HashMap::new();
         for row in db::log_after(&self.conn, after)? {
             match row.source {
                 Ok(source) => {
-                    item_of.insert(row.seq, row.item);
                     let entry = items.entry(row.item).or_insert_with(|| {
                         (
                             row.seq,
@@ -270,10 +268,13 @@ impl Store {
                                 kind: row.kind.clone(),
                                 deleted: row.deleted,
                                 sources: Vec::new(),
-                                concurrent_writes: Vec::new(),
+                                clashes: None,
                             },
                         )
                     });
+                    if row.clashes_changed && entry.1.clashes.is_none() {
+                        entry.1.clashes = Some(index::clashes_of(&self.conn, row.item)?);
+                    }
                     entry.0 = row.seq;
                     entry.1.kind = row.kind;
                     entry.1.deleted = row.deleted;
@@ -285,11 +286,6 @@ impl Store {
                     item: row.item,
                     reason,
                 }),
-            }
-        }
-        for (seq, write) in db::conflicts_after(&self.conn, after)? {
-            if let Some((_, change)) = item_of.get(&seq).and_then(|id| items.get_mut(id)) {
-                change.concurrent_writes.push(write);
             }
         }
         let mut items: Vec<(i64, ItemChange)> = items.into_values().collect();

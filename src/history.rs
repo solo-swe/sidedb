@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use std::collections::BTreeSet;
 
-use loro::{ContainerID, Frontiers, ID, IdSpan, JsonMapOp, JsonOpContent, LoroDoc};
+use loro::{ChangeMeta, ContainerID, Frontiers, ID, IdSpan, JsonMapOp, JsonOpContent, LoroDoc};
 
 use crate::author::Stamp;
 use crate::item::{COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, TEXT_PREFIX};
@@ -150,6 +150,29 @@ impl FromStr for Revision {
 pub struct MalformedItemRevisionId;
 
 impl ItemRevision {
+    /// The revision `change` is, without what it changed.
+    fn of(change: &ChangeMeta) -> Self {
+        let (stamp, message) = match change.message.as_deref() {
+            Some(message) => Stamp::of_message(message),
+            None => (None, None),
+        };
+        let len = i32::try_from(change.len).unwrap_or(i32::MAX);
+        let loro_time = (change.timestamp != 0).then(|| change.timestamp.saturating_mul(1000));
+        Self {
+            id: ItemRevisionId {
+                peer: change.id.peer,
+                counter: change.id.counter.saturating_add(len.saturating_sub(1)),
+            },
+            peer: change.id.peer,
+            lamport: change.lamport,
+            time: stamp.as_ref().map(|s| s.at).or(loro_time),
+            author: stamp.and_then(|s| s.author),
+            message: unstamped(message).map(str::to_owned),
+            operations: u32::try_from(change.len).unwrap_or(u32::MAX),
+            changed: None,
+        }
+    }
+
     fn place(&self) -> RevisionPlace {
         RevisionPlace {
             lamport: self.lamport,
@@ -206,26 +229,8 @@ pub(crate) fn revisions_of(doc: &LoroDoc) -> Vec<ItemRevision> {
             let Some(change) = doc.get_change(ID::new(*peer, counter)) else {
                 break;
             };
-            let (stamp, message) = match change.message.as_deref() {
-                Some(message) => Stamp::of_message(message),
-                None => (None, None),
-            };
-            let message = unstamped(message);
+            revisions.push(ItemRevision::of(&change));
             let len = i32::try_from(change.len).unwrap_or(i32::MAX);
-            let loro_time = (change.timestamp != 0).then(|| change.timestamp.saturating_mul(1000));
-            revisions.push(ItemRevision {
-                id: ItemRevisionId {
-                    peer: *peer,
-                    counter: change.id.counter.saturating_add(len.saturating_sub(1)),
-                },
-                peer: *peer,
-                lamport: change.lamport,
-                time: stamp.as_ref().map(|s| s.at).or(loro_time),
-                author: stamp.and_then(|s| s.author),
-                message: message.map(str::to_owned),
-                operations: u32::try_from(change.len).unwrap_or(u32::MAX),
-                changed: None,
-            });
             let next = change.id.counter.saturating_add(len);
             if next <= counter {
                 break;
@@ -308,20 +313,9 @@ fn is_trimmed_away(doc: &LoroDoc, version: &Frontiers) -> bool {
         || (version != &trimmed_at && version.iter().any(|id| trimmed_at.contains(&id)))
 }
 
-/// The revision that holds the operation `op` of `doc`, and its message as the application wrote it; `None` when the
-/// document lacks it.
-pub(crate) fn revision_of(doc: &LoroDoc, op: ID) -> Option<(ItemRevisionId, Option<String>)> {
-    let change = doc.get_change(op)?;
-    let len = i32::try_from(change.len).unwrap_or(i32::MAX);
-    let id = ItemRevisionId {
-        peer: op.peer,
-        counter: change.id.counter.saturating_add(len.saturating_sub(1)),
-    };
-    let message = change.message.as_deref().and_then(|message| {
-        let (_, own) = crate::author::Stamp::of_message(message);
-        unstamped(own).map(str::to_owned)
-    });
-    Some((id, message))
+/// The revision that holds the operation `op` of `doc`, without what it changed; `None` when the document lacks it.
+pub(crate) fn revision_of(doc: &LoroDoc, op: ID) -> Option<ItemRevision> {
+    doc.get_change(op).map(|change| ItemRevision::of(&change))
 }
 
 /// The first line sidedb wrote in a commit's message before ADR-004, followed by the writer's kind version.
