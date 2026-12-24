@@ -3,7 +3,7 @@
 What each release of sidedb and sidedb-cli changed. Before 1.0, a release may break the API and the data an earlier one
 wrote (the design's §4.3); each break is named here under **Breaking**.
 
-## 0.7.0 (unreleased)
+## 0.7.0 (2026-12-24)
 
 ### Breaking
 - **Databases are opened and created by name** (ADR-012). An option goes through a builder:
