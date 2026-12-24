@@ -79,7 +79,7 @@ fn schema() -> SchemaChange {
         .kind("project", KindSchema::new().field("name", FieldType::Scalar).index("name"))
 }
 
-let db = repo.database(Some("tasks"))?;
+let db = repo.database("tasks")?;
 let version = db.schema().update(&schema())?; // nothing added when the database has it already
 let db = db.at_schema(&version)?;
 ```
@@ -120,7 +120,7 @@ let db = db.at_schema(&version)?;
 - **`Schema::update`** adds the version to the database, or nothing when the database has it already, so an
   application ensures its schema at each start. The database's next sync shares it with every clone.
 - **`Database::at_schema`** opens the database at the application's version, whatever versions others add later.
-- **A new database** takes its first version when it is made: `repo.create("tasks", Some(&schema()))`.
+- **A new database** takes its first version when it is made: `repo.create_with("tasks").schema(&schema()).build()`.
 
 Without an application, `sidedb db create tasks --schema first.json` makes a database with its first version, and
 `sidedb schema update --db tasks first.json` sets the first version of a database that has none. The file holds the

@@ -87,8 +87,8 @@ pub const NAME: &str = "tasks";
 pub fn open(repo: &Path) -> anyhow::Result<LoroSqliteDatabase> {
     let opened = || {
         let repository = GitRepository::open(&RepositoryOptions::new(repo))?;
-        let db = match repository.database(Some(NAME)) {
-            Err(Error::DatabaseNotFound(_)) => repository.create(NAME, None)?,
+        let db = match repository.database(NAME) {
+            Err(Error::DatabaseNotFound(_)) => repository.create(NAME)?,
             db => db?,
         };
         at_own_version(&db)

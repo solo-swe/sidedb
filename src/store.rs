@@ -445,7 +445,7 @@ impl Store {
 
     /// Refuses a write to a store opened read-only, or one a later Loro wrote: its documents may be in an encoding
     /// this one can't write back.
-    fn writable(&self) -> Result<()> {
+    pub(crate) fn writable(&self) -> Result<()> {
         match &self.read_only {
             Some(ReadOnlyCause::NewerLoro(found)) => Err(Error::NewerLoro {
                 found: found.clone(),

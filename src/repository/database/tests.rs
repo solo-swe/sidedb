@@ -63,7 +63,7 @@ fn listed_titles(page: &crate::Page<Item>) -> Vec<String> {
 #[test]
 fn items_are_written_read_listed_searched_and_linked() {
     let repo = InMemoryRepository::new();
-    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let items = db.items();
     let page = items.create(&task(), &titled("Sign-in page")).unwrap();
     let form = items
@@ -149,7 +149,7 @@ fn items_are_written_read_listed_searched_and_linked() {
 #[test]
 fn ids_and_a_count_are_of_what_the_list_lists_answered_from_the_index() {
     let repo = InMemoryRepository::new();
-    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let items = db.items();
     let listed = |query: &Query| -> Vec<ItemId> {
         items
@@ -200,7 +200,7 @@ fn ids_and_a_count_are_of_what_the_list_lists_answered_from_the_index() {
     assert_eq!(items.count(&Query::all()).unwrap(), 4);
     assert_eq!(items.count(&Query::all().with_deleted()).unwrap(), 5);
     // Each syncs first, as every method does: an item another store of the database wrote is counted
-    let other = repo.database(Some("tasks")).unwrap();
+    let other = repo.database("tasks").unwrap();
     other.items().create(&task(), &titled("f")).unwrap();
     assert_eq!(items.count(&Query::all()).unwrap(), 5);
     assert_eq!(items.ids(&Query::all()).unwrap().entries.len(), 5);
@@ -218,12 +218,12 @@ fn ids_and_a_count_are_of_what_the_list_lists_answered_from_the_index() {
 #[test]
 fn a_list_goes_on_from_a_position_now_in_the_past_and_at_an_older_version() {
     let repo = InMemoryRepository::new();
-    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let first = db.schema().show(None).unwrap().version.unwrap();
     for title in ["A", "B", "C"] {
         db.items().create(&task(), &titled(title)).unwrap();
     }
-    db.sync(&SyncOptions::new()).unwrap();
+    db.sync_with(&SyncOptions::new().now()).unwrap();
     let synced = crate::Revision::Database(last_sync(&db));
     db.schema()
         .update(
@@ -271,7 +271,7 @@ fn every_read_gives_an_item_its_derived_fields_from_the_index() {
                 "has(item.fields.title) ? item.fields.title + '!' : null",
             ),
     );
-    let db = repo.create("tasks", Some(&schema)).unwrap();
+    let db = repo.create_with("tasks").schema(&schema).build().unwrap();
     let items = db.items();
     let id = items.create(&task(), &titled("Sign-in")).unwrap();
     let bare = items.create(&task(), &Change::new()).unwrap();
@@ -321,7 +321,7 @@ fn every_read_gives_an_item_its_derived_fields_from_the_index() {
 #[test]
 fn an_item_the_database_lacks_is_refused_where_it_is_named() {
     let repo = InMemoryRepository::new();
-    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let items = db.items();
     let missing = ItemId::generate();
     let shown: Vec<_> = items.show(&[missing]).unwrap().collect();
@@ -348,7 +348,7 @@ fn an_item_the_database_lacks_is_refused_where_it_is_named() {
 #[test]
 fn items_are_deleted_and_restored_together_with_a_message() {
     let repo = InMemoryRepository::new();
-    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let items = db.items();
     let a = items.create(&task(), &titled("A")).unwrap();
     let b = items.create(&task(), &titled("B")).unwrap();
@@ -391,7 +391,7 @@ fn items_are_deleted_and_restored_together_with_a_message() {
 #[test]
 fn events_are_listed_and_counted_in_buckets_whole_or_by_group() {
     let repo = InMemoryRepository::new();
-    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     for (title, sprint) in [("A", Some("s1")), ("B", Some("s1")), ("C", None)] {
         let change = titled(title).set("status", "done");
         let change = match sprint {
@@ -452,7 +452,7 @@ fn events_are_listed_and_counted_in_buckets_whole_or_by_group() {
 #[test]
 fn an_import_writes_every_line_in_one_transaction_or_none() {
     let repo = InMemoryRepository::new();
-    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let items = db.items();
     let page = items.create(&task(), &titled("Sign-in page")).unwrap();
     let lines = format!(
@@ -501,17 +501,18 @@ impl std::io::Read for Unreadable {
 #[test]
 fn the_log_lists_each_sync_newest_first_with_who_why_and_which_items() {
     let repo = InMemoryRepository::new().with_author(Author::new("Ada"));
-    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     // Nothing synced yet
     let whole = LogQuery::new();
     let empty = db.log(&whole).unwrap();
     assert_eq!((empty.entries.len(), empty.next), (0, None));
     let page = db.items().create(&task(), &titled("Page")).unwrap();
-    db.sync(&SyncOptions::new().message("first\n")).unwrap();
+    db.sync_with(&SyncOptions::new().now().message("first\n"))
+        .unwrap();
     // A sync with nothing to push makes no commit
-    db.sync(&SyncOptions::new()).unwrap();
+    db.sync_with(&SyncOptions::new().now()).unwrap();
     let form = db.items().create(&task(), &titled("Form")).unwrap();
-    db.sync(&SyncOptions::new()).unwrap();
+    db.sync_with(&SyncOptions::new().now()).unwrap();
 
     let log = db.log(&whole).unwrap();
     assert_eq!(log.next, None);
@@ -530,17 +531,18 @@ fn the_log_lists_each_sync_newest_first_with_who_why_and_which_items() {
     );
     assert_ne!(log[0].id[..8], log[1].id[..8]);
     // Another replica reads the same history
-    let other = repo.replica().database(Some("tasks")).unwrap();
+    let other = repo.replica().database("tasks").unwrap();
     assert_eq!(other.log(&whole).unwrap().entries, log);
 }
 
 #[test]
 fn a_logs_pages_are_the_whole_of_it_whatever_their_size_and_syncs_between_them() {
     let repo = InMemoryRepository::new();
-    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let sync_one = |title: &str| {
         db.items().create(&task(), &titled(title)).unwrap();
-        db.sync(&SyncOptions::new().message(title)).unwrap();
+        db.sync_with(&SyncOptions::new().now().message(title))
+            .unwrap();
     };
     for title in ["1", "2", "3", "4"] {
         sync_one(title);
@@ -582,16 +584,16 @@ fn a_logs_pages_are_the_whole_of_it_whatever_their_size_and_syncs_between_them()
 #[test]
 fn the_past_is_read_as_a_sync_left_it_and_never_written() {
     let repo = InMemoryRepository::new();
-    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let page = db
         .items()
         .create(&task(), &titled("Page").set("status", "done"))
         .unwrap();
-    db.sync(&SyncOptions::new()).unwrap();
+    db.sync_with(&SyncOptions::new().now()).unwrap();
     let first: crate::Revision = last_sync(&db)[..8].parse().unwrap();
     db.items().update(page, &titled("Page, again")).unwrap();
     db.items().create(&task(), &titled("Form")).unwrap();
-    db.sync(&SyncOptions::new()).unwrap();
+    db.sync_with(&SyncOptions::new().now()).unwrap();
 
     let past = db.at(&first).unwrap();
     assert_eq!(
@@ -621,9 +623,10 @@ fn the_past_is_read_as_a_sync_left_it_and_never_written() {
         Err(Error::ReadOnly)
     ));
     assert!(matches!(
-        past.sync(&SyncOptions::new()),
+        past.sync_with(&SyncOptions::new().now()),
         Err(Error::ReadOnly)
     ));
+    assert!(matches!(past.sync(), Err(Error::ReadOnly)));
     assert!(matches!(
         past.update(&Settings::new()),
         Err(Error::ReadOnly)
@@ -652,14 +655,14 @@ fn the_past_is_read_as_a_sync_left_it_and_never_written() {
 #[test]
 fn a_revert_sets_every_item_or_some_back_to_a_sync_or_an_items_commit() {
     let repo = InMemoryRepository::new();
-    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let items = db.items();
     let page = items.create(&task(), &titled("Page")).unwrap();
-    db.sync(&SyncOptions::new()).unwrap();
+    db.sync_with(&SyncOptions::new().now()).unwrap();
     let first = crate::Revision::Database(last_sync(&db));
     items.update(page, &titled("Page, again")).unwrap();
     let form = items.create(&task(), &titled("Form")).unwrap();
-    db.sync(&SyncOptions::new()).unwrap();
+    db.sync_with(&SyncOptions::new().now()).unwrap();
     let second = crate::Revision::Database(last_sync(&db));
 
     // Every item: the one created since gets the tombstone
@@ -699,7 +702,7 @@ fn a_revert_sets_every_item_or_some_back_to_a_sync_or_an_items_commit() {
 #[test]
 fn a_database_opens_at_a_schema_version_it_keeps_and_reads_and_writes_through_the_lenses() {
     let repo = InMemoryRepository::new();
-    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let first = db.schema().show(None).unwrap().version.unwrap();
     let page = db.items().create(&task(), &titled("Page")).unwrap();
     let second = db
@@ -731,7 +734,7 @@ fn a_database_opens_at_a_schema_version_it_keeps_and_reads_and_writes_through_th
         Err(Error::UnknownSchemaVersion(found)) if found == unknown
     ));
     // The past stays read-only at any version
-    db.sync(&SyncOptions::new()).unwrap();
+    db.sync_with(&SyncOptions::new().now()).unwrap();
     let synced = crate::Revision::Database(last_sync(&db));
     let past = db.at(&synced).unwrap().at_schema(&first).unwrap();
     assert_eq!(
@@ -776,7 +779,7 @@ fn a_revision_is_read_from_text() {
 #[test]
 fn a_schema_version_the_database_keeps_adds_nothing() {
     let repo = InMemoryRepository::new();
-    let db = repo.create("tasks", None).unwrap();
+    let db = repo.create("tasks").unwrap();
     let first = db.schema().update(&schema()).unwrap();
     assert_eq!(db.schema().update(&schema()).unwrap(), first);
 }
@@ -784,7 +787,7 @@ fn a_schema_version_the_database_keeps_adds_nothing() {
 #[test]
 fn a_schemas_versions_are_listed_each_after_its_parent_and_each_shown_in_full() {
     let repo = InMemoryRepository::new();
-    let db = repo.create("tasks", None).unwrap();
+    let db = repo.create("tasks").unwrap();
     // No schema yet: no versions, no kinds
     assert_eq!(db.schema().list().unwrap().count(), 0);
     let none = db.schema().show(None).unwrap();
@@ -831,7 +834,11 @@ fn a_schemas_versions_are_listed_each_after_its_parent_and_each_shown_in_full() 
             .contains("\"due\"")
     );
     // A new database made with it starts where the version is
-    let copy = repo.create("copy", Some(&head.first_schema())).unwrap();
+    let copy = repo
+        .create_with("copy")
+        .schema(&head.first_schema())
+        .build()
+        .unwrap();
     assert_eq!(
         copy.schema().show(None).unwrap().first_schema(),
         head.first_schema()
@@ -844,12 +851,13 @@ fn a_schemas_versions_are_listed_each_after_its_parent_and_each_shown_in_full() 
 }
 
 #[test]
-fn a_sync_runs_now_or_only_when_due_and_a_dropped_database_pushes_its_writes() {
+fn a_sync_runs_when_due_or_now_and_a_dropped_database_pushes_its_writes() {
     let ours = InMemoryRepository::new();
-    let db = ours.create("tasks", Some(&schema())).unwrap();
-    // Its first method synced: nothing is due until a write
-    let report = db.sync(&SyncOptions::new().if_due()).unwrap();
+    let db = ours.create_with("tasks").schema(&schema()).build().unwrap();
+    // Its schema is a write no sync pushed; then nothing is due until another
+    let report = db.sync().unwrap().unwrap();
     assert!(report.pulled.is_empty() && report.pushed.is_empty());
+    assert!(db.sync().unwrap().is_none());
 
     let id = db.items().create(&task(), &titled("A")).unwrap();
     let status = db.status().unwrap();
@@ -857,18 +865,27 @@ fn a_sync_runs_now_or_only_when_due_and_a_dropped_database_pushes_its_writes() {
     assert_eq!(status.schedule, SyncSchedule::WhenDue);
     assert!(status.status.pending_writes);
     // A write no sync pushed is due at once
-    let report = db.sync(&SyncOptions::new().if_due()).unwrap();
+    let report = db.sync().unwrap().unwrap();
     assert_eq!(report.pushed, [id]);
     assert!(!db.status().unwrap().status.pending_writes);
 
     // Now: whatever the schedule
-    let report = db.sync(&SyncOptions::new().message("by hand")).unwrap();
+    let by_hand = SyncOptions::new().now().message("by hand");
+    let report = db.sync_with(&by_hand).unwrap().unwrap();
     assert_eq!(report.pushed, []);
+
+    // Asked, a database whose setting is manual syncs when due as any does
+    db.update(&Settings::new().sync(SyncMode::Manual)).unwrap();
+    assert!(db.sync().unwrap().is_none());
+    let asked = db.items().create(&task(), &titled("Asked")).unwrap();
+    assert_eq!(db.sync().unwrap().unwrap().pushed, [asked]);
+    db.update(&Settings::new().sync(SyncMode::Scheduled))
+        .unwrap();
 
     let other = db.items().create(&task(), &titled("B")).unwrap();
     drop(db);
     let theirs = ours.replica();
-    let db = theirs.database(Some("tasks")).unwrap();
+    let db = theirs.database("tasks").unwrap();
     assert_eq!(db.items().show(&[other]).unwrap().count(), 1);
 }
 
@@ -995,7 +1012,9 @@ fn a_clones_database_reads_its_past_from_the_last_sync() {
 fn a_database_writes_as_its_author() {
     let repo = InMemoryRepository::new();
     let db = repo
-        .create("tasks", Some(&schema()))
+        .create_with("tasks")
+        .schema(&schema())
+        .build()
         .unwrap()
         .with_author(Author::new("Ada").email("ada@example.com"));
     let id = db.items().create(&task(), &titled("A")).unwrap();
@@ -1024,7 +1043,7 @@ fn a_database_writes_as_its_author() {
 #[test]
 fn a_database_shows_its_items_replica_schema_settings_and_syncing() {
     let repo = InMemoryRepository::new();
-    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     db.items().create(&task(), &titled("A")).unwrap();
     let info = db.show().unwrap();
     assert_eq!(
@@ -1041,15 +1060,14 @@ fn a_database_shows_its_items_replica_schema_settings_and_syncing() {
     // Each replica its own
     drop(db);
     let theirs = repo.replica();
-    theirs.sync(&SyncOptions::new()).unwrap().for_each(drop);
-    let their_db = theirs.database(Some("tasks")).unwrap();
+    theirs
+        .sync_with(&SyncOptions::new().now())
+        .unwrap()
+        .for_each(drop);
+    let their_db = theirs.database("tasks").unwrap();
     assert_ne!(their_db.show().unwrap().replica, info.replica);
     assert_eq!(
-        repo.database(Some("tasks"))
-            .unwrap()
-            .show()
-            .unwrap()
-            .replica,
+        repo.database("tasks").unwrap().show().unwrap().replica,
         info.replica
     );
 }
@@ -1057,7 +1075,7 @@ fn a_database_shows_its_items_replica_schema_settings_and_syncing() {
 #[test]
 fn settings_change_what_they_name_and_stay_with_this_replica() {
     let ours = InMemoryRepository::new();
-    let db = ours.create("tasks", None).unwrap();
+    let db = ours.create("tasks").unwrap();
     let policy = SyncPolicy::default()
         .every(Duration::from_secs(300))
         .after_write(Duration::from_secs(2))
@@ -1084,7 +1102,7 @@ fn settings_change_what_they_name_and_stay_with_this_replica() {
     assert_eq!(names(&theirs), Vec::<String>::new());
 
     // What isn't named stays; a schedule that doesn't hold changes nothing
-    let db = ours.database(Some("tasks")).unwrap();
+    let db = ours.database("tasks").unwrap();
     let info = db
         .update(&Settings::new().sync(SyncMode::Scheduled))
         .unwrap();
@@ -1097,7 +1115,7 @@ fn settings_change_what_they_name_and_stay_with_this_replica() {
     // Scheduled again: what it wrote is pushed when it is dropped
     drop(db);
     assert_eq!(names(&theirs), ["tasks"]);
-    let their_db = theirs.database(Some("tasks")).unwrap();
+    let their_db = theirs.database("tasks").unwrap();
     assert_eq!(their_db.items().show(&[id]).unwrap().count(), 1);
     // Their settings are their own
     assert_eq!(their_db.show().unwrap().sync, SyncMode::Scheduled);

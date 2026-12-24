@@ -18,8 +18,8 @@ use sidedb::cli::{
     LinkQuery, SchemaCommand,
 };
 use sidedb::{
-    Change, ClashId, ClashQuery, Event, EventQuery, HistoryQuery, ItemId, Kind, LogQuery, Position,
-    Query, Revision, Scalar, SchemaChange, SearchQuery, Settings,
+    Change, ClashId, ClashQuery, Error, Event, EventQuery, HistoryQuery, ItemId, Kind, LogQuery,
+    Position, Query, Revision, Scalar, SchemaChange, SearchQuery, Settings, SyncReport,
 };
 use sidedb::{
     ChangesQuery, Clashes, Database, Events, GitRepository, Items, Repository, RepositoryOptions,
@@ -130,13 +130,14 @@ fn run(cli: &Cli, print: &mut Printer<'_>) -> anyhow::Result<ExitCode> {
         Command::Sync(args) => {
             let options = SyncOptions::from(args);
             if args.db.db.is_some() {
-                let report = DatabaseView::from(&args.db).open(&repo)?.sync(&options)?;
+                let db = DatabaseView::from(&args.db).open(&repo)?;
+                let report = synced(db.name(), db.sync_with(&options), args.if_due)?;
                 print.either(format_args!("synced: {report}"), &report)?;
                 return Ok(refused(&report.refused));
             }
             let mut code = ExitCode::SUCCESS;
-            for (name, report) in repo.sync(&options)? {
-                match report {
+            for (name, report) in repo.sync_with(&options)? {
+                match synced(&name, report, args.if_due) {
                     Ok(report) => {
                         print.either(
                             format_args!("synced {name}: {report}"),
@@ -181,6 +182,25 @@ fn run(cli: &Cli, print: &mut Printer<'_>) -> anyhow::Result<ExitCode> {
     }
 }
 
+/// What a sync of the database `name` did, an empty report when none was due. With `--if-due`, for a script's every run,
+/// a sync the remote fails or the database refuses is said on stderr and doesn't fail the command: the next run tries
+/// again.
+fn synced(
+    name: &str,
+    report: sidedb::Result<Option<SyncReport>>,
+    if_due: bool,
+) -> sidedb::Result<SyncReport> {
+    match report {
+        Err(
+            error @ (Error::Transport(_) | Error::NewerLoro { .. } | Error::UnreadableSchema(_)),
+        ) if if_due => {
+            eprintln!("not synced: {name}: {error}");
+            Ok(SyncReport::default())
+        }
+        report => Ok(report?.unwrap_or_default()),
+    }
+}
+
 /// Says on stderr why each item a sync refused was: the command then fails.
 fn refused(refused: &[sidedb::RefusedItem]) -> ExitCode {
     for item in refused {
@@ -209,7 +229,11 @@ fn db(
         DbCommand::ClearDefault => repo.clear_default()?,
         DbCommand::Create(args) => {
             let schema = Option::<SchemaChange>::try_from(args)?;
-            repo.create(&args.name, schema.as_ref())?;
+            let mut database = repo.create_with(&args.name);
+            if let Some(schema) = &schema {
+                database = database.schema(schema);
+            }
+            database.build()?;
         }
         DbCommand::Update(args) => {
             let settings = Settings::try_from(args)?;

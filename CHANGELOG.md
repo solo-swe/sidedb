@@ -6,9 +6,34 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
 ## 0.7.0 (unreleased)
 
 ### Breaking
-- `Database` has one more required method, `cursor`, for an application's own implementation of it.
+- **Databases are opened and created by name** (ADR-012). An option goes through a builder:
+
+  | 0.6 | 0.7 |
+  |---|---|
+  | `repo.database(Some("tasks"))` | `repo.database("tasks")` |
+  | `repo.database(None)` | `repo.default_database()` |
+  | `repo.create("tasks", None)` | `repo.create("tasks")` |
+  | `repo.create("tasks", Some(&schema))` | `repo.create_with("tasks").schema(&schema).build()` |
+
+- **`Database::sync` takes no options, and syncs only if a sync is due.** `sync_with` takes them, and `SyncOptions::now`
+  replaces the default that `SyncOptions::if_due` turned off. `Repository::sync` has changed the same way.
+
+  | 0.6 | 0.7 |
+  |---|---|
+  | `db.sync(&SyncOptions::new())` | `db.sync_with(&SyncOptions::new().now())` |
+  | `db.sync(&SyncOptions::new().if_due())` | `db.sync()` |
+
+- **A sync returns `Option<SyncReport>`,** `None` when none was due. One that was due and that the remote failed is an
+  error; `if_due` gave an empty report for both.
+- `SyncMode::Manual` databases are synced by `Database::sync` and `Repository::sync` when a sync is due, and so by
+  `sidedb sync --if-due`, which left them out.
+- For an application's own implementations: `Repository` requires `open_database`, `create_database` and `sync_with`, in
+  place of `database`, `create` and `sync`; `Database` requires `cursor`, and `sync_with` in place of `sync`.
 
 ### Added
+- **A handle that syncs only when asked** (ADR-012): `repo.database_with("tasks").sync(SyncControl::Manual).build()`. None
+  of its methods syncs, nor a feed it follows, nor dropping it; `db.sync()` does. The database's settings stay as they
+  are, and other handles and processes sync it as before.
 - **`Database::cursor()`**: the cursor after the latest change, without reading any item, in microseconds whatever the
   database holds. Compare it to tell whether an answer you served still holds, or start a feed from now with
   `ChangesQuery::since`.
@@ -18,6 +43,7 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
   gives no update for them.
 - A schema change is a pending write until a sync pushed it, as an item's change is: it's pushed soon after it's made, not
   with the next periodic sync.
+- `sidedb sync --if-due` says on stderr when the remote failed. It still succeeds then, as before.
 
 ## 0.6.0 (2026-12-24)
 

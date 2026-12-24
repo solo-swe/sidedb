@@ -25,9 +25,9 @@ const NAME: &str = "notes";
 /// The database `notes` of the clone, made by the first open, with its schema; it has nothing to sync with.
 fn open(clone: &Path) -> LoroSqliteDatabase {
     let repo = GitRepository::open(&RepositoryOptions::new(clone)).unwrap();
-    let db = match repo.create(NAME, None) {
+    let db = match repo.create(NAME) {
         Ok(db) => db,
-        Err(Error::DatabaseExists(_)) => repo.database(Some(NAME)).unwrap(),
+        Err(Error::DatabaseExists(_)) => repo.database(NAME).unwrap(),
         Err(error) => panic!("{error}"),
     };
     db.update(&Settings::new().sync(SyncMode::Manual)).unwrap();

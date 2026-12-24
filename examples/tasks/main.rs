@@ -280,7 +280,10 @@ fn run(db: &LoroSqliteDatabase, command: Command) -> anyhow::Result<Vec<String>>
             revert_lines(&db.revert(&Revision::Database(args.to.clone()))?, &args.to)
         }
         Command::Log(args) => log_lines(db, args)?,
-        Command::Sync => report_lines(&db.sync(&SyncOptions::new().message("tasks: sync"))?),
+        Command::Sync => {
+            let now = SyncOptions::new().now().message("tasks: sync");
+            report_lines(&db.sync_with(&now)?.unwrap_or_default())
+        }
     })
 }
 

@@ -5,7 +5,8 @@
   the rules are the schema's ([ADR-004](ADR-004-the-schema-lives-in-the-database.md),
   [ADR-005](ADR-005-derived-fields-as-expressions-in-the-schema.md)), and so is the last hook left.
   [ADR-010](ADR-010-unsettled-clashes.md) changes §5: where unsettled clashes are kept, and that a rule's choice is
-  always written
+  always written. [ADR-012](ADR-012-opening-creating-and-syncing-a-database.md) changes how a database is opened, created
+  and synced
 - **Design:** §2.5, §3.3, §3.6, §6
 
 ## Context

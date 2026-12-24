@@ -55,7 +55,7 @@ fn two_clones_converge_offline_edits_included() {
     );
     let offline_new = create(&a, &Change::new().set("title", "made offline"));
     assert!(matches!(
-        a.sync(&SyncOptions::new()),
+        a.sync_with(&SyncOptions::new().now()),
         Err(Error::Transport(_))
     ));
     // b edits online meanwhile
@@ -341,7 +341,7 @@ fn a_remote_asking_for_credentials_fails_the_sync_without_prompting() {
     let a = open(&clone);
     create(&a, &Change::new().set("title", "T"));
     // It fails at once, saying why, instead of waiting at the terminal or in a dialog for a user name
-    match a.sync(&SyncOptions::new()) {
+    match a.sync_with(&SyncOptions::new().now()) {
         Err(Error::Transport(TransportError::Git { stderr, .. })) => {
             assert!(stderr.contains("terminal prompts disabled"), "{stderr}");
         }
@@ -672,7 +672,7 @@ fn a_store_of_a_later_format_is_neither_read_nor_written() {
     let commit = rewrite_store_json(&scratch, &clone_a, &bare, br#"{"format":2,"fan_out":2}"#);
 
     create(&a, &Change::new().set("title", "not pushed"));
-    let error = a.sync(&SyncOptions::new()).unwrap_err();
+    let error = a.sync_with(&SyncOptions::new().now()).unwrap_err();
     assert!(
         matches!(
             error,
@@ -704,7 +704,7 @@ fn a_remote_store_a_later_loro_wrote_is_pulled_from_and_never_pushed_to() {
     assert_eq!(remote_head(&bare), commit);
     // Never written: a change is refused at the push, and stays here
     update(&b, id, &Change::new().set("status", "kept here"));
-    let error = b.sync(&SyncOptions::new()).unwrap_err();
+    let error = b.sync_with(&SyncOptions::new().now()).unwrap_err();
     assert!(
         matches!(&error, Error::Transport(TransportError::NewerLoro { found, .. }) if found == "99.0.0"),
         "{error}"
@@ -722,11 +722,11 @@ fn a_database_name_no_ref_can_hold_is_refused() {
     let clone = scratch.clone_dir("a");
     let repo = GitRepository::open(&RepositoryOptions::new(&clone)).unwrap();
     for bad in ["bad..name", "with space", "ends.lock", "a/../b"] {
-        assert!(repo.create(bad, None).is_err(), "{bad:?}");
+        assert!(repo.create(bad).is_err(), "{bad:?}");
     }
     // A database's ref is under sidedb's own namespace, whatever its name: never a branch or a tag
-    repo.create("main", None).unwrap();
-    assert_eq!(repo.database(Some("main")).unwrap().name(), "main");
+    repo.create("main").unwrap();
+    assert_eq!(repo.database("main").unwrap().name(), "main");
 }
 
 #[test]

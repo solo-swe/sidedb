@@ -45,9 +45,9 @@ fn version_2(from: VersionId) -> SchemaChange {
 /// The database `tasks` of the clone, made by the first open, syncing only when asked
 fn database(clone: &Path) -> LoroSqliteDatabase {
     let repo = GitRepository::open(&RepositoryOptions::new(clone)).unwrap();
-    let db = match repo.create(NAME, None) {
+    let db = match repo.create(NAME) {
         Ok(db) => db,
-        Err(Error::DatabaseExists(_)) => repo.database(Some(NAME)).unwrap(),
+        Err(Error::DatabaseExists(_)) => repo.database(NAME).unwrap(),
         Err(error) => panic!("{error}"),
     };
     db.update(&Settings::new().sync(SyncMode::Manual)).unwrap();

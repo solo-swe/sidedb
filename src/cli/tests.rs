@@ -704,13 +704,13 @@ fn each_other_subcommands_arguments_convert_into_what_its_method_takes() {
         panic!()
     };
     let options = SyncOptions::from(&args);
-    assert!(options.if_due);
+    assert!(!options.now);
     assert_eq!(options.message.as_deref(), Some("nightly"));
     let Command::Sync(args) = command(&["sync"]) else {
         panic!()
     };
     let options = SyncOptions::from(&args);
-    assert!(!options.if_due && options.message.is_none());
+    assert!(options.now && options.message.is_none());
 
     for line in [
         &["db", "list", "--include-deleted"][..],
@@ -1078,12 +1078,12 @@ fn a_view_opens_the_database_named_or_the_default_at_a_revision_and_a_schema_ver
     let repo = InMemoryRepository::new();
     let first =
         SchemaChange::first().kind("task", KindSchema::new().field("title", FieldType::Scalar));
-    let db = repo.create("tasks", Some(&first)).unwrap();
+    let db = repo.create_with("tasks").schema(&first).build().unwrap();
     let id = db
         .items()
         .create(&Kind::new("task"), &Change::new().set("title", "a"))
         .unwrap();
-    db.sync(&SyncOptions::new()).unwrap();
+    db.sync_with(&SyncOptions::new().now()).unwrap();
     let synced = db.log(&LogQuery::new()).unwrap().entries.remove(0).id;
     db.items()
         .update(id, &Change::new().set("title", "b"))

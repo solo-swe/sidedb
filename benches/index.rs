@@ -34,7 +34,9 @@ const WORDS: [&str; 12] = [
 /// A database in memory with `schema`
 fn database(schema: &SchemaChange) -> LoroSqliteDatabase {
     InMemoryRepository::new()
-        .create("bench", Some(schema))
+        .create_with("bench")
+        .schema(schema)
+        .build()
         .unwrap()
 }
 

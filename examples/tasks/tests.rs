@@ -10,7 +10,7 @@ use sidedb::{InMemoryRepository, Repository};
 /// The tasks of `repo`, made there, at the example's schema version. They sync only when a test says `sync`, so what
 /// each command pulls and pushes is the test's to say.
 fn tasks_of(repo: &InMemoryRepository) -> LoroSqliteDatabase {
-    let db = repo.create(model::NAME, None).unwrap();
+    let db = repo.create(model::NAME).unwrap();
     db.update(&Settings::new().sync(SyncMode::Manual)).unwrap();
     model::at_own_version(&db).unwrap()
 }

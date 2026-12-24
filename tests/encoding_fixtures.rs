@@ -127,9 +127,9 @@ impl Drop for Work {
 /// The clone's database `fixture`, made by the first open, syncing only when asked, at the fixtures' schema
 fn open(clone: &Path) -> LoroSqliteDatabase {
     let repo = GitRepository::open(&RepositoryOptions::new(clone)).unwrap();
-    let db = match repo.create(NAME, None) {
+    let db = match repo.create(NAME) {
         Ok(db) => db,
-        Err(Error::DatabaseExists(_)) => repo.database(Some(NAME)).unwrap(),
+        Err(Error::DatabaseExists(_)) => repo.database(NAME).unwrap(),
         Err(error) => panic!("{error}"),
     };
     db.update(&Settings::new().sync(SyncMode::Manual)).unwrap();
@@ -138,7 +138,7 @@ fn open(clone: &Path) -> LoroSqliteDatabase {
 }
 
 fn sync(db: &LoroSqliteDatabase) -> sidedb::SyncReport {
-    db.sync(&SyncOptions::new()).unwrap()
+    db.sync_with(&SyncOptions::new().now()).unwrap().unwrap()
 }
 
 fn create(db: &LoroSqliteDatabase, change: &Change) -> ItemId {
@@ -497,7 +497,7 @@ fn write_versioned_fixture(dir: &Path) {
     let work = Work::new("versioned");
     let bare = work.repository("remote.git", true);
     let repo = GitRepository::open(&RepositoryOptions::new(work.clone("a", Some(&bare)))).unwrap();
-    let db = repo.create(NAME, None).unwrap();
+    let db = repo.create(NAME).unwrap();
     db.update(&Settings::new().sync(SyncMode::Manual)).unwrap();
     db.schema()
         .update(

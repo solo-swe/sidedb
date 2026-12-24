@@ -20,8 +20,8 @@ only names the repository and the database, through sidedb's `Repository` (`mode
 
 ```rust
 let repository = GitRepository::open(&RepositoryOptions::new(repo))?;
-let db = match repository.database(Some(NAME)) {
-    Err(Error::DatabaseNotFound(_)) => repository.create(NAME, None)?,
+let db = match repository.database(NAME) {
+    Err(Error::DatabaseNotFound(_)) => repository.create(NAME)?,
     db => db?,
 };
 let version = db.schema().update(&schema())?; // nothing new when the database holds it already

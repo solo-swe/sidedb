@@ -86,7 +86,7 @@ let schema = SchemaChange::first().kind(
 );
 // The databases of this git repository: sidedb keeps them, out of the working tree, and syncs them through its remote
 let repo = GitRepository::open(&RepositoryOptions::new("."))?;
-let db = repo.create("tasks", Some(&schema))?; // later: repo.database(Some("tasks"))?
+let db = repo.create_with("tasks").schema(&schema).build()?; // later: repo.database("tasks")?
 let id = db.items().create(
     &Kind::new("task"),
     &Change::new().set("title", "Sign-in page").message("add the sign-in task"),
@@ -127,9 +127,19 @@ undone; nothing in sidedb purges data, which only rewriting the git history of e
 ## Syncing, and knowing what changed
 
 Sync is sidedb's. Every method syncs first when a sync is due by the database's schedule (every minute, soon after a
-write, backing off while offline), so an application never syncs, and a short command's write is pushed before it
-exits. `db.update(&Settings::new().sync(SyncMode::Manual))` makes a database sync only when asked, and
-`db.sync(&SyncOptions::new())` syncs now, for a "sync" button.
+write, backing off while offline), so an application needn't, and a short command's write is pushed before it exits. To
+decide yourself when a sync runs, open the database so:
+
+```rust
+use sidedb::{SyncControl, SyncOptions};
+
+let db = repo.database_with("tasks").sync(SyncControl::Manual).build()?; // this handle syncs only when asked
+db.sync()?;                                                             // if a sync is due
+db.sync_with(&SyncOptions::new().now())?;                               // due or not, for a "sync" button
+```
+
+Other handles and processes sync the same database as before. `db.update(&Settings::new().sync(SyncMode::Manual))` makes
+the database itself sync only when asked, for all of them.
 
 What changed, whoever changed it (a write here, one another process made, one a sync pulled), comes from one feed:
 
@@ -241,7 +251,7 @@ let schema = SchemaChange::first().kind(
                 .subject("item.fields.title"),
         ),
 );
-let db = repo.create("tasks", Some(&schema))?;
+let db = repo.create_with("tasks").schema(&schema).build()?;
 
 let open = parent.derived_field("open_subtasks");                       // Some(Int(1)), on an item read
 let finished = db.items().list(&Query::kind("task").eq("open_subtasks", 0))?;

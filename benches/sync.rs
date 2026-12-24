@@ -41,7 +41,7 @@ fn replica(dir: &Path, name: &str, bare: &Path) -> LoroSqliteDatabase {
     git(&clone, &["init", "--quiet"]);
     git(&clone, &["remote", "add", "origin", bare.to_str().unwrap()]);
     let repo = GitRepository::open(&RepositoryOptions::new(&clone)).unwrap();
-    let db = repo.create("bench", None).unwrap();
+    let db = repo.create("bench").unwrap();
     db.update(&Settings::new().sync(SyncMode::Manual)).unwrap();
     db.schema()
         .update(
@@ -57,7 +57,7 @@ fn replica(dir: &Path, name: &str, bare: &Path) -> LoroSqliteDatabase {
 }
 
 fn sync(db: &LoroSqliteDatabase) {
-    db.sync(&SyncOptions::new()).unwrap();
+    db.sync_with(&SyncOptions::new().now()).unwrap();
 }
 
 /// Creates `count` tasks in one transaction; their IDs

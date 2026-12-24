@@ -36,7 +36,7 @@ fn repository(git: &ScriptedGit, dir: &Path) -> GitRepository {
 fn created_and_dropped(git: &ScriptedGit, repo: &GitRepository, dir: &Path) {
     expect_git_dir(git, dir, 1);
     git.expect(&CONFIG, prints(""));
-    repo.create("tasks", None).unwrap();
+    repo.create("tasks").unwrap();
 }
 
 fn schema() -> SchemaChange {
@@ -63,7 +63,7 @@ fn a_database_is_created_in_the_clones_git_folder_once_and_named_its_default() {
     // Created: its folder, then the due sync its schema's write makes first, which finds no remote
     expect_git_dir(&git, &dir, 1);
     git.expect(&CONFIG, prints(""));
-    let db = repo.create("tasks", Some(&schema())).unwrap();
+    let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let id = db
         .items()
         .create(&Kind::new("task"), &Change::new().set("title", "T"))
@@ -71,7 +71,7 @@ fn a_database_is_created_in_the_clones_git_folder_once_and_named_its_default() {
     // No remote, as it found: a sync names the one it lacks
     git.expect(&CONFIG, prints(""));
     assert!(matches!(
-        db.sync(&SyncOptions::new()),
+        db.sync_with(&SyncOptions::new().now()),
         Err(Error::NoRemote { database, remote }) if database == "tasks" && remote == "origin"
     ));
     drop(db);
@@ -80,7 +80,7 @@ fn a_database_is_created_in_the_clones_git_folder_once_and_named_its_default() {
 
     expect_git_dir(&git, &dir, 1);
     assert!(matches!(
-        repo.create("tasks", None),
+        repo.create("tasks"),
         Err(Error::DatabaseExists(name)) if name == "tasks"
     ));
 
@@ -100,7 +100,7 @@ fn a_database_is_created_in_the_clones_git_folder_once_and_named_its_default() {
     // Opened by default: its folder, then its first method's due sync
     expect_git_dir(&git, &dir, 2);
     git.expect(&CONFIG, prints(""));
-    let db = repo.database(None).unwrap();
+    let db = repo.default_database().unwrap();
     let item = db.items().show(&[id]).unwrap().next().unwrap().unwrap();
     assert_eq!(item.created_by().map(|a| a.name.as_str()), Some("Ada"));
     drop(db);
@@ -110,7 +110,10 @@ fn a_database_is_created_in_the_clones_git_folder_once_and_named_its_default() {
     // Cleared twice is cleared
     repo.clear_default().unwrap();
     expect_git_dir(&git, &dir, 1);
-    assert!(matches!(repo.database(None), Err(Error::NoDefaultDatabase)));
+    assert!(matches!(
+        repo.default_database(),
+        Err(Error::NoDefaultDatabase)
+    ));
     git.assert_done();
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -126,7 +129,7 @@ fn a_repository_with_no_author_of_its_own_writes_as_the_clones_git_user_or_as_no
         expect_git_dir(&git, &dir, 1);
         git.expect(&CONFIG, prints(config));
         git.expect(&CONFIG, prints(config));
-        let db = repo.create("tasks", Some(&schema())).unwrap();
+        let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
         let id = db
             .items()
             .create(&Kind::new("task"), &Change::new().set("title", "T"))
@@ -147,7 +150,7 @@ fn deleting_the_default_database_clears_the_clones_default_and_another_leaves_it
     for name in ["tasks", "notes"] {
         expect_git_dir(&git, &dir, 1);
         git.expect(&CONFIG, prints(""));
-        drop(repo.create(name, None).unwrap());
+        drop(repo.create(name).unwrap());
     }
     expect_git_dir(&git, &dir, 2);
     repo.set_default("tasks").unwrap();
@@ -155,7 +158,7 @@ fn deleting_the_default_database_clears_the_clones_default_and_another_leaves_it
         // Opened, deleted (the default read, and cleared when it names it), then dropped: its push finds no remote
         expect_git_dir(&git, &dir, 1);
         git.expect(&CONFIG, prints(""));
-        let db = repo.database(Some(name)).unwrap();
+        let db = repo.database(name).unwrap();
         expect_git_dir(&git, &dir, if default.is_some() { 1 } else { 2 });
         db.delete().unwrap();
         drop(db);
@@ -188,7 +191,7 @@ fn a_refused_schema_creates_nothing() {
     git.expect(&CONFIG, prints(""));
     let lens = SchemaChange::new(Lens::new().add_field("task", "notes", FieldType::Text, None));
     assert!(matches!(
-        repo.create("tasks", Some(&lens)),
+        repo.create_with("tasks").schema(&lens).build(),
         Err(Error::SchemaChangeRefused(_))
     ));
     expect_git_dir(&git, &dir, 1);
@@ -233,7 +236,7 @@ fn a_database_is_listed_kept_or_shared_and_opened_only_when_one_or_the_other() {
     expect_git_dir(&git, &dir, 1);
     git.expect(&CONFIG, prints(""));
     assert!(matches!(
-        repo.database(Some("bugs")),
+        repo.database("bugs"),
         Err(Error::DatabaseNotFound(name)) if name == "bugs"
     ));
     git.assert_done();
@@ -260,10 +263,18 @@ fn a_clones_status_and_sync_take_each_database_and_say_when_there_is_no_remote()
     git.expect(&CONFIG, prints(""));
     expect_git_dir(&git, &dir, 1);
     git.expect(&CONFIG, prints(""));
-    let synced: Vec<(String, Result<SyncReport>)> =
-        repo.sync(&SyncOptions::new()).unwrap().collect();
+    let synced: Vec<(String, Result<Option<SyncReport>>)> =
+        repo.sync_with(&SyncOptions::new().now()).unwrap().collect();
     assert_eq!(synced.len(), 1);
     assert!(matches!(&synced[0], (name, Err(Error::NoRemote { .. })) if name == "tasks"));
+
+    // Only when due: with nothing to sync with, none is, and dropped, the database doesn't ask again
+    expect_git_dir(&git, &dir, 1);
+    git.expect(&CONFIG, prints(""));
+    expect_git_dir(&git, &dir, 1);
+    git.expect(&CONFIG, prints(""));
+    let synced: Vec<_> = repo.sync().unwrap().collect();
+    assert!(matches!(&synced[..], [(name, Ok(None))] if name == "tasks"));
     git.assert_done();
     std::fs::remove_dir_all(&dir).unwrap();
 }

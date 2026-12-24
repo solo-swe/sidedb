@@ -11,7 +11,7 @@ use crate::changes::{Changes, Cursor, Since};
 use super::memory::DefaultName;
 use super::{
     Clashes, Database, DatabaseInfo, DatabaseStatus, EventCount, Events, Items, Schema,
-    SyncOptions, ValueCount,
+    SyncControl, SyncOptions, ValueCount,
 };
 use crate::change::ChangeTarget;
 use crate::page::page_of;
@@ -34,8 +34,8 @@ use crate::{
 /// §2.4). Both repositories hand it out; only where it is kept and how it syncs differ.
 ///
 /// Every method takes `&self`, and syncs first when a sync is due by the database's schedule; one with writes no sync
-/// pushed yet pushes them when the database is dropped. Several processes may open the same database: a write is one
-/// transaction, and waits up to 5 seconds for another process's.
+/// pushed yet pushes them when the database is dropped. One opened with [`SyncControl::Manual`] does neither. Several
+/// processes may open the same database: a write is one transaction, and waits up to 5 seconds for another process's.
 #[derive(Debug)]
 pub struct LoroSqliteDatabase {
     name: String,
@@ -48,6 +48,8 @@ pub struct LoroSqliteDatabase {
     /// Whether it found nothing to sync with (a clone without the remote): a due sync doesn't ask again while the
     /// handle lives, so a call costs no git.
     no_remote: Cell<bool>,
+    /// Who decides when this handle syncs.
+    control: SyncControl,
 }
 
 /// The refusal of a revision no sync brought in.
@@ -180,7 +182,14 @@ impl LoroSqliteDatabase {
             origin,
             author,
             no_remote: Cell::new(false),
+            control: SyncControl::Managed,
         }
+    }
+
+    /// The database, its handle syncing as `control` says.
+    pub(crate) fn controlled_by(mut self, control: SyncControl) -> Self {
+        self.control = control;
+        self
     }
 
     /// The database as the documents `documents` hold it, synced into a store of its own in memory, read-only: each
@@ -243,27 +252,34 @@ impl LoroSqliteDatabase {
         self.store.borrow().summary()
     }
 
-    /// The sync its schedule says is due, made first by every method; `immediate` for a write no sync pushed yet.
-    fn sync_due(&self, immediate: bool) -> Result<Option<SyncReport>> {
-        self.sync_due_with(immediate, None)
-    }
-
-    /// [`LoroSqliteDatabase::sync_due`], what it pushes with `message`. Its settings are read first, as another process
-    /// may have changed them: a manual database is only brought in line with its record.
-    fn sync_due_with(&self, immediate: bool, message: Option<&str>) -> Result<Option<SyncReport>> {
+    /// The sync its schedule says is due, made first by every method; `immediate` for a write no sync pushed yet. One
+    /// that fails is recorded in the schedule, not returned. Its settings are read first, as another process may have
+    /// changed them: a manual database, or handle, is only brought in line with its record.
+    fn sync_due(&self, immediate: bool) -> Result<()> {
         let mut store = self.store.borrow_mut();
         let settings = self.settle(&mut store)?;
         // Nothing to sync with, or synced only when asked: the schedule isn't read at all
-        let syncs = !self.no_remote.get() && settings.sync != SyncMode::Manual;
-        store.sync_due_through(
-            &settings.policy,
-            immediate,
-            syncs.then_some(|store: &Store| {
-                let transport = self.origin.transport(&self.name, store.author(), message)?;
-                self.no_remote.set(transport.is_err());
-                Ok(transport.ok())
-            }),
-        )
+        let syncs =
+            self.syncs_itself() && !self.no_remote.get() && settings.sync != SyncMode::Manual;
+        let transport = syncs.then_some(|store: &Store| self.transport(store, None));
+        store.sync_due_through(&settings.policy, immediate, transport)?;
+        Ok(())
+    }
+
+    /// Whether its methods sync when a sync is due, as far as the handle has a say.
+    fn syncs_itself(&self) -> bool {
+        self.control == SyncControl::Managed
+    }
+
+    /// What it syncs through, its commits with `message`; `None` when there is nothing to sync with.
+    fn transport(
+        &self,
+        store: &Store,
+        message: Option<&str>,
+    ) -> Result<Option<Box<dyn Transport + Send>>> {
+        let transport = self.origin.transport(&self.name, store.author(), message)?;
+        self.no_remote.set(transport.is_err());
+        Ok(transport.ok())
     }
 
     /// The database's settings, its writes from now on recording as much of its author as they say.
@@ -287,9 +303,12 @@ impl LoroSqliteDatabase {
         Ok(())
     }
 
-    /// When its next sync is due, by its schedule: `None` for a database that syncs only when asked, or has nothing
-    /// to sync with.
+    /// When its next sync is due, by its schedule: `None` for a database, or a handle, that syncs only when asked, or
+    /// that has nothing to sync with.
     pub(super) fn next_due(&self) -> Result<Option<i64>> {
+        if !self.syncs_itself() {
+            return Ok(None);
+        }
         let status = self.status()?;
         Ok(status
             .status
@@ -442,7 +461,8 @@ impl Database for LoroSqliteDatabase {
             store,
             self.origin.clone(),
             self.author.clone(),
-        ))
+        )
+        .controlled_by(self.control))
     }
 
     fn changes(
@@ -475,13 +495,15 @@ impl Database for LoroSqliteDatabase {
         self
     }
 
-    fn sync(&self, options: &SyncOptions) -> Result<SyncReport> {
-        if options.if_due {
-            return Ok(self
-                .sync_due_with(true, options.message.as_deref())?
-                .unwrap_or_default());
-        }
+    fn sync_with(&self, options: &SyncOptions) -> Result<Option<SyncReport>> {
         let mut store = self.store.borrow_mut();
+        if !options.now {
+            store.writable()?;
+            let settings = self.settle(&mut store)?;
+            let transport = |store: &Store| self.transport(store, options.message.as_deref());
+            let synced = store.sync_due_through(&settings.policy, true, Some(transport))?;
+            return Ok(synced.transpose()?);
+        }
         let transport =
             self.origin
                 .transport(&self.name, store.author(), options.message.as_deref())?;
@@ -490,7 +512,7 @@ impl Database for LoroSqliteDatabase {
             database: self.name.clone(),
             remote,
         })?;
-        store.sync(&mut *transport)
+        Ok(Some(store.sync(&mut *transport)?))
     }
 
     fn status(&self) -> Result<DatabaseStatus> {

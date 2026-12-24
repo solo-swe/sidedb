@@ -104,9 +104,9 @@ pub fn open_named(clone: &Path, name: &str) -> LoroSqliteDatabase {
 pub fn open_without_schema(clone: &Path, name: &str) -> LoroSqliteDatabase {
     let repo = GitRepository::open(&RepositoryOptions::new(clone)).unwrap();
     // Made here unless the clone has it: opening one it hasn't asks the remote whether it shares it
-    let db = match repo.create(name, None) {
+    let db = match repo.create(name) {
         Ok(db) => db,
-        Err(Error::DatabaseExists(_)) => repo.database(Some(name)).unwrap(),
+        Err(Error::DatabaseExists(_)) => repo.database(name).unwrap(),
         Err(error) => panic!("{error}"),
     };
     db.update(&Settings::new().sync(SyncMode::Manual)).unwrap();
@@ -119,7 +119,7 @@ pub fn open(clone: &Path) -> LoroSqliteDatabase {
 }
 
 pub fn sync(db: &LoroSqliteDatabase) -> SyncReport {
-    db.sync(&SyncOptions::new()).unwrap()
+    db.sync_with(&SyncOptions::new().now()).unwrap().unwrap()
 }
 
 pub fn create(db: &LoroSqliteDatabase, change: &Change) -> ItemId {

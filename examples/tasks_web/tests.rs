@@ -13,7 +13,7 @@ const NOW: i64 = 1_765_000_000_000;
 /// A repository in memory, kept while its tasks are used, and its tasks at the example's schema version.
 fn store() -> (InMemoryRepository, LoroSqliteDatabase) {
     let repo = InMemoryRepository::new();
-    let db = repo.create(model::NAME, None).unwrap();
+    let db = repo.create(model::NAME).unwrap();
     let db = model::at_own_version(&db).unwrap();
     (repo, db)
 }

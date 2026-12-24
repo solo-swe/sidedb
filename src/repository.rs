@@ -6,6 +6,7 @@
 //! integration tests; and [`InMemoryRepository`], nothing on disk, for unit tests. What differs is where a database is
 //! kept and how it syncs, never the database.
 
+mod builder;
 mod database;
 mod feed;
 mod git;
@@ -13,6 +14,7 @@ mod memory;
 
 use std::path::PathBuf;
 
+pub use builder::{DatabaseBuilder, NewDatabaseBuilder, SyncControl};
 pub use database::LoroSqliteDatabase;
 pub use feed::{ChangesQuery, Update};
 pub use git::GitRepository;
@@ -40,18 +42,61 @@ pub trait Repository {
         include_deleted: bool,
     ) -> Result<impl Iterator<Item = Result<DatabaseSummary>>>;
 
-    /// The database `name`, or the default one ([`Repository::set_default`]) for `None`: one it keeps, or one its
-    /// remote shares that it hasn't synced yet, which its first sync takes in.
+    /// The database `name`: one it keeps, or one its remote shares that it hasn't synced yet, which its first sync takes
+    /// in.
     ///
     /// # Errors
-    /// [`Error::NoDefaultDatabase`](crate::Error::NoDefaultDatabase) for `None` with no default set;
     /// [`Error::DatabaseNotFound`](crate::Error::DatabaseNotFound) for a name neither it nor its remote has;
     /// otherwise what opening the database refuses ([`Error::NewerStoreFormat`](crate::Error::NewerStoreFormat),
     /// [`Error::Sqlite`](crate::Error::Sqlite)).
-    fn database(&self, name: Option<&str>) -> Result<Self::Database>;
+    fn database(&self, name: &str) -> Result<Self::Database> {
+        self.database_with(name).build()
+    }
 
-    /// Makes `name` the database [`Repository::database`] opens for `None`. The default is this repository's own:
-    /// never synced.
+    /// The default database ([`Repository::set_default`]).
+    ///
+    /// # Errors
+    /// [`Error::NoDefaultDatabase`](crate::Error::NoDefaultDatabase) with none set; as [`Repository::database`]
+    /// otherwise.
+    fn default_database(&self) -> Result<Self::Database> {
+        self.default_database_with().build()
+    }
+
+    /// The database `name`, opened with options:
+    ///
+    /// ```
+    /// use sidedb::{Database, InMemoryRepository, Repository, SyncControl};
+    ///
+    /// let repo = InMemoryRepository::new();
+    /// repo.create("tasks")?;
+    /// // This handle syncs when the application says so, whatever the database's settings
+    /// let db = repo.database_with("tasks").sync(SyncControl::Manual).build()?;
+    /// db.sync()?;
+    /// # Ok::<(), sidedb::Error>(())
+    /// ```
+    fn database_with(&self, name: &str) -> DatabaseBuilder<'_, Self> {
+        DatabaseBuilder::new(self, Some(name))
+    }
+
+    /// The default database, opened with options, as [`Repository::database_with`].
+    fn default_database_with(&self) -> DatabaseBuilder<'_, Self> {
+        DatabaseBuilder::new(self, None)
+    }
+
+    // What the builders call: the one way to open a database, and the one way to make one, a repository implements
+    #[doc(hidden)]
+    fn open_database(&self, name: &str, sync: SyncControl) -> Result<Self::Database>;
+
+    #[doc(hidden)]
+    fn create_database(
+        &self,
+        name: &str,
+        schema: Option<&SchemaChange>,
+        sync: SyncControl,
+    ) -> Result<Self::Database>;
+
+    /// Makes `name` the database [`Repository::default_database`] opens. The default is this repository's own: never
+    /// synced.
     ///
     /// # Errors
     /// [`Error::DatabaseNotFound`](crate::Error::DatabaseNotFound) for a database it doesn't keep.
@@ -63,29 +108,54 @@ pub trait Repository {
     /// What the repository can't read.
     fn show_default(&self) -> Result<Option<String>>;
 
-    /// Takes the default away: [`Repository::database`] then needs a name.
+    /// Takes the default away: [`Repository::default_database`] then finds none.
     ///
     /// # Errors
     /// What the repository can't write.
     fn clear_default(&self) -> Result<()>;
 
-    /// A new database `name`, with `schema` as its first schema version when one is given.
+    /// A new database `name`, without a schema.
     ///
     /// # Errors
     /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a name no git ref can hold (the ref a database
     /// syncs through is named after it); [`Error::DatabaseExists`](crate::Error::DatabaseExists) for a name it keeps
-    /// already; as [`Schema::update`] for the schema.
-    fn create(&self, name: &str, schema: Option<&SchemaChange>) -> Result<Self::Database>;
+    /// already.
+    fn create(&self, name: &str) -> Result<Self::Database> {
+        self.create_with(name).build()
+    }
+
+    /// A new database `name`, made with options: its first schema version, and who decides when its handle syncs.
+    ///
+    /// ```
+    /// use sidedb::{FieldType, InMemoryRepository, KindSchema, Repository, SchemaChange};
+    ///
+    /// let schema = SchemaChange::first().kind("task", KindSchema::new().field("title", FieldType::Scalar));
+    /// let db = InMemoryRepository::new().create_with("tasks").schema(&schema).build()?;
+    /// # Ok::<(), sidedb::Error>(())
+    /// ```
+    fn create_with(&self, name: &str) -> NewDatabaseBuilder<'_, Self> {
+        NewDatabaseBuilder::new(self, name)
+    }
+
+    /// Syncs each database that is due, as [`Repository::sync_with`] does with [`SyncOptions::new`].
+    ///
+    /// # Errors
+    /// As [`Repository::sync_with`].
+    fn sync(
+        &self,
+    ) -> Result<impl Iterator<Item = (String, Result<Option<SyncReport>>)> + use<'_, Self>> {
+        self.sync_with(&SyncOptions::new())
+    }
 
     /// Syncs every database it keeps, and those its remote shares that it doesn't keep yet: each by name, with its
-    /// outcome, synced as the iterator reaches it.
+    /// outcome as [`Database::sync_with`] gives it, synced as the iterator reaches it.
     ///
     /// # Errors
     /// What listing the databases refuses, as [`Repository::databases`]; asking its remote what it shares too.
-    fn sync(
+    fn sync_with(
         &self,
         options: &SyncOptions,
-    ) -> Result<impl Iterator<Item = (String, Result<SyncReport>)> + use<'_, Self>>;
+    ) -> Result<impl Iterator<Item = (String, Result<Option<SyncReport>>)> + use<'_, Self>>;
 
     /// How each database it keeps syncs, and how syncing has gone.
     ///
@@ -95,7 +165,7 @@ pub trait Repository {
 }
 
 /// One database of a repository. Each method syncs first when a sync is due, by the database's schedule: the
-/// application never syncs it itself (ADR-006).
+/// application needn't sync it itself (ADR-006), unless it opened it to ([`SyncControl::Manual`]).
 pub trait Database: Sized {
     /// The database as this replica holds it: its items, replica, schema version, settings and syncing.
     ///
@@ -184,7 +254,7 @@ pub trait Database: Sized {
     /// ```
     /// # use sidedb::{Change, Database, FieldType, InMemoryRepository, Items, Kind, KindSchema, Query, Repository, SchemaChange};
     /// # let schema = SchemaChange::first().kind("task", KindSchema::new().field("title", FieldType::Scalar));
-    /// # let db = InMemoryRepository::new().create("tasks", Some(&schema))?;
+    /// # let db = InMemoryRepository::new().create_with("tasks").schema(&schema).build()?;
     /// let stamp = db.cursor()?;
     /// let answer = db.items().list(&Query::kind("task").limit(50))?;
     /// // Asked again: the answer still holds
@@ -202,15 +272,28 @@ pub trait Database: Sized {
     #[must_use]
     fn with_author(self, author: Author) -> Self;
 
-    /// Syncs now, or with [`SyncOptions::if_due`] only when a sync is due. Documents are checked before they are
-    /// merged (design §5), and what came in is indexed and derived in the same transaction.
+    /// Syncs if a sync is due, as [`Database::sync_with`] does with [`SyncOptions::new`].
     ///
     /// # Errors
-    /// [`Error::NoRemote`](crate::Error::NoRemote) when the repository has nothing to sync it with;
+    /// As [`Database::sync_with`].
+    fn sync(&self) -> Result<Option<SyncReport>> {
+        self.sync_with(&SyncOptions::new())
+    }
+
+    /// Syncs if a sync is due, or with [`SyncOptions::now`] whether one is or not. A sync is due by the database's
+    /// policy ([`SyncPolicy`]), and at once for a write no sync pushed yet, unless it backs off after a failure. `None`
+    /// when none was due, as in a repository with nothing to sync with. It works on every handle, and whatever the
+    /// database's settings: a manual one is synced by being asked.
+    ///
+    /// Documents are checked before they are merged (design §5), and what came in is indexed and derived in the same
+    /// transaction.
+    ///
+    /// # Errors
     /// [`Error::Transport`](crate::Error::Transport) when the remote fails; [`Error::ReadOnly`](crate::Error::ReadOnly),
     /// [`Error::NewerLoro`](crate::Error::NewerLoro) or [`Error::UnreadableSchema`](crate::Error::UnreadableSchema) for a database
-    /// this sidedb may not write.
-    fn sync(&self, options: &SyncOptions) -> Result<SyncReport>;
+    /// this sidedb may not write; with [`SyncOptions::now`], [`Error::NoRemote`](crate::Error::NoRemote) when the
+    /// repository has nothing to sync it with.
+    fn sync_with(&self, options: &SyncOptions) -> Result<Option<SyncReport>>;
 
     /// How it syncs, and how syncing has gone, as its file records it; nothing is synced.
     ///
@@ -241,7 +324,7 @@ pub trait Items {
     /// # use sidedb::{Change, Database, FieldType, InMemoryRepository, Items, Kind, KindSchema, Repository, SchemaChange};
     /// use sidedb::{Order, Query};
     /// # let schema = SchemaChange::first().kind("task", KindSchema::new().field("title", FieldType::Scalar));
-    /// # let db = InMemoryRepository::new().create("tasks", Some(&schema))?;
+    /// # let db = InMemoryRepository::new().create_with("tasks").schema(&schema).build()?;
     /// # for n in 0..5 { db.items().create(&Kind::new("task"), &Change::new().set("title", n))?; }
     /// # let mut pages = 0;
     /// let query = Query::kind("task").order(Order::LastUpdateNewestFirst).limit(2);
@@ -301,7 +384,7 @@ pub trait Items {
     /// # use sidedb::{Change, Database, FieldType, InMemoryRepository, Items, Kind, KindSchema, Repository, SchemaChange};
     /// use sidedb::{CountQuery, Query, Scalar};
     /// # let kind = KindSchema::new().field("labels", FieldType::List).index("labels");
-    /// # let db = InMemoryRepository::new().create("tasks", Some(&SchemaChange::first().kind("task", kind)))?;
+    /// # let db = InMemoryRepository::new().create_with("tasks").schema(&SchemaChange::first().kind("task", kind)).build()?;
     /// # let task = Kind::new("task");
     /// # db.items().create(&task, &Change::new().push("labels", "ui").push("labels", "bug"))?;
     /// # db.items().create(&task, &Change::new().push("labels", "ui"))?;
@@ -441,15 +524,15 @@ pub trait Clashes {
     /// use sidedb::{ClashQuery, Clashes, Database};
     /// # let schema = SchemaChange::first().kind("task", KindSchema::new().field("title", FieldType::Scalar));
     /// # let repo = InMemoryRepository::new();
-    /// # let db = repo.create("tasks", Some(&schema))?;
+    /// # let db = repo.create_with("tasks").schema(&schema).build()?;
     /// # let id = db.items().create(&Kind::new("task"), &Change::new().set("title", "Sign in"))?;
-    /// # db.sync(&SyncOptions::new())?;
-    /// # let theirs = repo.replica().database(Some("tasks"))?;
-    /// # theirs.sync(&SyncOptions::new())?;
+    /// # db.sync_with(&SyncOptions::new().now())?;
+    /// # let theirs = repo.replica().database("tasks")?;
+    /// # theirs.sync_with(&SyncOptions::new().now())?;
     /// # theirs.items().update(id, &Change::new().set("title", "Log in"))?;
-    /// # theirs.sync(&SyncOptions::new())?;
+    /// # theirs.sync_with(&SyncOptions::new().now())?;
     /// # db.items().update(id, &Change::new().set("title", "Sign-in page"))?;
-    /// # db.sync(&SyncOptions::new())?;
+    /// # db.sync_with(&SyncOptions::new().now())?;
     /// # let mut settled = 0;
     /// for clash in db.clashes().list(&ClashQuery::new())? {
     ///     // A person picks one of the sides: here, the first
@@ -559,12 +642,12 @@ impl RepositoryOptions {
     }
 }
 
-/// How a sync runs.
+/// How a sync runs: only when one is due, unless told otherwise.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct SyncOptions {
-    /// Only when a sync is due by the database's schedule (a write no sync pushed is due at once): nothing otherwise.
-    pub if_due: bool,
+    /// Whether one is due or not.
+    pub now: bool,
     /// The message of what it pushes, in the remote's history; never item text (design §3.2).
     pub message: Option<String>,
 }
@@ -575,10 +658,10 @@ impl SyncOptions {
         Self::default()
     }
 
-    /// Only when a sync is due.
+    /// Whether a sync is due or not: for a "sync" button, or to get others' changes at once.
     #[must_use]
-    pub fn if_due(mut self) -> Self {
-        self.if_due = true;
+    pub fn now(mut self) -> Self {
+        self.now = true;
         self
     }
 

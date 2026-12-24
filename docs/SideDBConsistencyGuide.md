@@ -131,11 +131,13 @@ Every read is of the device's own copy, so a read never waits and works offline.
 **When a sync happens.** sidedb syncs inside your calls, never on a thread of its own:
 - every method syncs first when a sync is due by the database's schedule (`SyncPolicy`): every minute by default, 5
   seconds after a write, and backing off up to 15 minutes while the remote fails;
-- a write no sync has pushed is due at once for `Database::sync` with `SyncOptions::if_due`, so a short command pushes
-  its own write before it exits;
-- `Database::sync` syncs now, and `Database::changes` with `ChangesQuery::follow` waits for changes and syncs whenever
-  one is due;
-- a failed sync never fails your call: it is in `Database::status`, and in the feed as `Update::SyncFailed`. Writes
+- a write no sync has pushed is due at once when the database is dropped, and for `Database::sync`, so a short command
+  pushes its own write before it exits;
+- `Database::sync` syncs if a sync is due, and `Database::sync_with` with `SyncOptions::now` whether one is or not;
+  `Database::changes` with `ChangesQuery::follow` waits for changes and syncs whenever one is due;
+- a handle opened with `SyncControl::Manual` syncs only through those two: no other method of it does, nor its feed, nor
+  its drop;
+- a sync you didn't ask for never fails your call: it is in `Database::status`, and in the feed as `Update::SyncFailed`. Writes
   stay on the device and go with the next sync that works, which the feed says too (`Update::SyncRecovered`).
 
 So two devices that both use the database see each other's writes within about a minute, or as soon as either syncs.

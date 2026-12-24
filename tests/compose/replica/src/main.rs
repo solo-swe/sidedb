@@ -125,9 +125,9 @@ fn clone(case: &str, remote: &str) -> anyhow::Result<PathBuf> {
 /// and pulls is the driver's to say
 fn open(clone: &Path, case: &str) -> anyhow::Result<LoroSqliteDatabase> {
     let repo = GitRepository::open(&RepositoryOptions::new(clone)).context("opening the clone")?;
-    let db = match repo.create(case, None) {
+    let db = match repo.create(case) {
         Ok(db) => db,
-        Err(Error::DatabaseExists(_)) => repo.database(Some(case))?,
+        Err(Error::DatabaseExists(_)) => repo.database(case)?,
         Err(error) => return Err(error).context("creating the database"),
     };
     db.update(&Settings::new().sync(SyncMode::Manual))?;
@@ -169,7 +169,8 @@ fn main() -> anyhow::Result<()> {
             }
         }
         Action::Sync => {
-            let report = db.sync(&SyncOptions::new()).context("syncing")?;
+            let now = SyncOptions::new().now();
+            let report = db.sync_with(&now).context("syncing")?.unwrap_or_default();
             println!("pushed {}", report.pushed.len());
             println!("pulled {}", report.pulled.len());
             println!("deferred {}", report.deferred.len());

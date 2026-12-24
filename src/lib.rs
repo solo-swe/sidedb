@@ -29,7 +29,7 @@
 //!     KindSchema::new().field("title", FieldType::Scalar).field("description", FieldType::Text),
 //! );
 //! let repo = InMemoryRepository::new(); // or GitRepository::open(&RepositoryOptions::new("."))
-//! let db = repo.create("tasks", Some(&schema))?;
+//! let db = repo.create_with("tasks").schema(&schema).build()?; // later: repo.database("tasks")?
 //! let id = db.items().create(
 //!     &Kind::new("task"),
 //!     &Change::new().set("title", "Sign-in page").set_text("description", "Signs people in."),
@@ -68,10 +68,14 @@
 //!
 //! # Sync
 //!
-//! Sync is sidedb's: an application never syncs a database itself. Each method syncs first when a sync is due by the
+//! Sync is sidedb's: an application needn't sync a database itself. Each method syncs first when a sync is due by the
 //! database's schedule ([`SyncPolicy`]: every minute, soon after a write, backing off up to 15 minutes while the remote
-//! fails), and [`Database::sync`] syncs now. [`Database::update`] changes the schedule, or makes the database sync only
-//! when asked ([`Settings`]). A failed sync doesn't fail the call: [`Database::status`] says what the remote said.
+//! fails). A failed one doesn't fail the call: [`Database::status`] says what the remote said.
+//!
+//! An application that would rather decide opens the database with [`SyncControl::Manual`]
+//! ([`Repository::database_with`]): that handle syncs only when asked, by [`Database::sync`] (if a sync is due) or
+//! [`Database::sync_with`] (now, with [`SyncOptions::now`]). [`Database::update`] changes the schedule for every handle
+//! and process, or makes the database itself sync only when asked ([`Settings`]).
 //!
 //! - A sync pulls what the remote has that the database lacks, merges it, and pushes what the database has that the
 //!   remote lacks, by version vectors.
@@ -101,7 +105,7 @@
 //! };
 //!
 //! let schema = SchemaChange::first().kind("task", KindSchema::new().field("title", FieldType::Scalar));
-//! let db = InMemoryRepository::new().create("tasks", Some(&schema))?;
+//! let db = InMemoryRepository::new().create_with("tasks").schema(&schema).build()?;
 //! let id = db.items().create(&Kind::new("task"), &Change::new().set("title", "Sign-in page"))?;
 //! let updates = db.changes(&ChangesQuery::new())?.collect::<Result<Vec<_>, _>>()?;
 //! assert!(matches!(&updates[0], Update::Reset { .. }));
@@ -202,9 +206,9 @@ pub use query::{
     SortKey,
 };
 pub use repository::{
-    ChangesQuery, Clashes, Database, DatabaseInfo, DatabaseStatus, EventCount, Events,
-    GitRepository, InMemoryRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions,
-    Schema, SyncOptions, Update, ValueCount,
+    ChangesQuery, Clashes, Database, DatabaseBuilder, DatabaseInfo, DatabaseStatus, EventCount,
+    Events, GitRepository, InMemoryRepository, Items, LoroSqliteDatabase, NewDatabaseBuilder,
+    Repository, RepositoryOptions, Schema, SyncControl, SyncOptions, Update, ValueCount,
 };
 pub use schema::{
     Aggregate, EventRule, FieldType, Kind, KindSchema, Lens, MalformedVersionId, Mapping,

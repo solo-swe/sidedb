@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 
 use super::database::Origin;
-use super::{Database, DatabaseStatus, LoroSqliteDatabase, Repository, Schema, SyncOptions};
+use super::{
+    Database, DatabaseStatus, LoroSqliteDatabase, Repository, Schema, SyncControl, SyncOptions,
+};
 use crate::schema::Schema as KindsAtVersion;
 use crate::store::{Store, summaries_in};
 use crate::sync::git::{
@@ -122,16 +124,13 @@ impl Repository for GitRepository {
         Ok(found.into_iter())
     }
 
-    fn database(&self, name: Option<&str>) -> Result<LoroSqliteDatabase> {
-        let name = match name {
-            Some(name) => name.to_owned(),
-            None => self.show_default()?.ok_or(Error::NoDefaultDatabase)?,
-        };
-        let (folder, kept) = self.folder(&name)?;
-        if !kept && !shared_databases(&*self.git)?.contains(&name) {
-            return Err(Error::DatabaseNotFound(name));
+    fn open_database(&self, name: &str, sync: SyncControl) -> Result<LoroSqliteDatabase> {
+        let (folder, kept) = self.folder(name)?;
+        let name_owned = name.to_owned();
+        if !kept && !shared_databases(&*self.git)?.contains(&name_owned) {
+            return Err(Error::DatabaseNotFound(name_owned));
         }
-        self.open_at(&folder, &name)
+        Ok(self.open_at(&folder, name)?.controlled_by(sync))
     }
 
     fn set_default(&self, name: &str) -> Result<()> {
@@ -152,13 +151,18 @@ impl Repository for GitRepository {
         clear_default_of(&*self.git)
     }
 
-    fn create(&self, name: &str, schema: Option<&SchemaChange>) -> Result<LoroSqliteDatabase> {
+    fn create_database(
+        &self,
+        name: &str,
+        schema: Option<&SchemaChange>,
+        sync: SyncControl,
+    ) -> Result<LoroSqliteDatabase> {
         super::check_database_name(name)?;
         let (folder, kept) = self.folder(name)?;
         if kept {
             return Err(Error::DatabaseExists(name.to_owned()));
         }
-        let database = self.open_at(&folder, name)?;
+        let database = self.open_at(&folder, name)?.controlled_by(sync);
         let refused = schema.and_then(|change| database.schema().update(change).err());
         if let Some(refused) = refused {
             // Nothing is created then: the folder made for it goes, once its file is closed
@@ -169,10 +173,10 @@ impl Repository for GitRepository {
         Ok(database)
     }
 
-    fn sync(
+    fn sync_with(
         &self,
         options: &SyncOptions,
-    ) -> Result<impl Iterator<Item = (String, Result<SyncReport>)> + use<'_>> {
+    ) -> Result<impl Iterator<Item = (String, Result<Option<SyncReport>>)> + use<'_>> {
         let mut names = self.kept_names()?;
         names.extend(shared_databases(&*self.git)?);
         names.sort();
@@ -182,7 +186,7 @@ impl Repository for GitRepository {
             let report = self
                 .folder(&name)
                 .and_then(|(folder, _)| self.open_at(&folder, &name))
-                .and_then(|db| db.sync(&options));
+                .and_then(|db| db.sync_with(&options));
             (name, report)
         }))
     }

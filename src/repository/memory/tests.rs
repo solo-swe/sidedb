@@ -34,33 +34,39 @@ fn a_new_repository_has_no_database_and_guesses_none() {
     let repo = InMemoryRepository::new();
     assert_eq!(names(&repo, true), []);
     assert!(matches!(
-        repo.database(Some("tasks")),
+        repo.database("tasks"),
         Err(Error::DatabaseNotFound(name)) if name == "tasks"
     ));
-    assert!(matches!(repo.database(None), Err(Error::NoDefaultDatabase)));
+    assert!(matches!(
+        repo.default_database(),
+        Err(Error::NoDefaultDatabase)
+    ));
     assert_eq!(repo.status().unwrap().count(), 0);
-    assert_eq!(repo.sync(&SyncOptions::new()).unwrap().count(), 0);
+    assert_eq!(
+        repo.sync_with(&SyncOptions::new().now()).unwrap().count(),
+        0
+    );
 }
 
 #[test]
 fn a_database_is_created_once_and_a_refused_schema_creates_none() {
     let repo = InMemoryRepository::new();
-    let db = repo.create("tasks", Some(&tasks())).unwrap();
+    let db = repo.create_with("tasks").schema(&tasks()).build().unwrap();
     assert_eq!(db.name(), "tasks");
     drop(db);
     assert!(matches!(
-        repo.create("tasks", None),
+        repo.create("tasks"),
         Err(Error::DatabaseExists(name)) if name == "tasks"
     ));
 
     // A lens on a database with no schema is refused, and leaves nothing behind
     let lens = SchemaChange::new(Lens::new().add_field("task", "notes", FieldType::Text, None));
     assert!(matches!(
-        repo.create("notes", Some(&lens)),
+        repo.create_with("notes").schema(&lens).build(),
         Err(Error::SchemaChangeRefused(_))
     ));
     // Without a schema, a database is created empty
-    repo.create("empty", None).unwrap();
+    repo.create("empty").unwrap();
     assert_eq!(
         names(&repo, false),
         [("empty".to_owned(), true), ("tasks".to_owned(), true)]
@@ -74,20 +80,57 @@ fn the_default_database_is_one_it_keeps_until_cleared() {
         repo.set_default("tasks"),
         Err(Error::DatabaseNotFound(_))
     ));
-    repo.create("tasks", Some(&tasks())).unwrap();
+    repo.create_with("tasks").schema(&tasks()).build().unwrap();
     repo.set_default("tasks").unwrap();
     assert_eq!(repo.show_default().unwrap().as_deref(), Some("tasks"));
-    assert_eq!(repo.database(None).unwrap().name(), "tasks");
+    assert_eq!(repo.default_database().unwrap().name(), "tasks");
+    let with_options = repo.default_database_with().sync(SyncControl::Manual);
+    assert_eq!(with_options.build().unwrap().name(), "tasks");
 
     repo.clear_default().unwrap();
     assert_eq!(repo.show_default().unwrap(), None);
-    assert!(matches!(repo.database(None), Err(Error::NoDefaultDatabase)));
+    assert!(matches!(
+        repo.default_database(),
+        Err(Error::NoDefaultDatabase)
+    ));
+    assert!(matches!(
+        repo.default_database_with().build(),
+        Err(Error::NoDefaultDatabase)
+    ));
+}
+
+#[test]
+fn a_database_made_or_opened_as_manual_is_never_synced_by_its_handle() {
+    let repo = InMemoryRepository::new();
+    let made = repo
+        .create_with("tasks")
+        .schema(&tasks())
+        .sync(SyncControl::Manual)
+        .build()
+        .unwrap();
+    // Never synced, which makes a sync due, and with its schema to push: nor when it is dropped
+    assert_eq!(made.items().count(&Query::all()).unwrap(), 0);
+    drop(made);
+    let opened = repo
+        .database_with("tasks")
+        .sync(SyncControl::Manual)
+        .build()
+        .unwrap();
+    let status = opened.status().unwrap();
+    assert_eq!(status.status.last_success, None);
+    assert!(status.status.pending_writes);
+    // The database's own schedule is as it was
+    assert_eq!(status.schedule, SyncSchedule::WhenDue);
+    assert!(matches!(
+        repo.database_with("notes").build(),
+        Err(Error::DatabaseNotFound(name)) if name == "notes"
+    ));
 }
 
 #[test]
 fn a_replica_lists_what_the_other_shared_and_takes_it_in_at_first_use() {
     let ours = InMemoryRepository::new();
-    let db = ours.create("tasks", Some(&tasks())).unwrap();
+    let db = ours.create_with("tasks").schema(&tasks()).build().unwrap();
     let id = db
         .items()
         .create(
@@ -100,7 +143,7 @@ fn a_replica_lists_what_the_other_shared_and_takes_it_in_at_first_use() {
 
     let theirs = ours.replica();
     assert_eq!(names(&theirs, false), [("tasks".to_owned(), false)]);
-    let db = theirs.database(Some("tasks")).unwrap();
+    let db = theirs.database("tasks").unwrap();
     let items: Vec<_> = db.items().list(&Query::all()).unwrap().entries;
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].id(), id);
@@ -112,25 +155,33 @@ fn a_replica_lists_what_the_other_shared_and_takes_it_in_at_first_use() {
 fn a_repositorys_sync_takes_every_database_it_keeps_or_its_remote_shares() {
     let ours = InMemoryRepository::new();
     let theirs = ours.replica();
-    ours.create("tasks", Some(&tasks())).unwrap();
+    ours.create_with("tasks").schema(&tasks()).build().unwrap();
     theirs
-        .create("notes", Some(&tasks()))
+        .create_with("notes")
+        .schema(&tasks())
+        .build()
         .unwrap()
         .items()
         .create(&Kind::new("task"), &Change::new().set("title", "A note"))
         .unwrap();
 
     let synced: Vec<(String, SyncReport)> = ours
-        .sync(&SyncOptions::new())
+        .sync_with(&SyncOptions::new().now())
         .unwrap()
-        .map(|(name, report)| (name, report.unwrap()))
+        .map(|(name, report)| (name, report.unwrap().unwrap()))
         .collect();
+    // Synced just now: none is due
+    let due = ours.sync().unwrap();
+    assert_eq!(
+        due.filter(|(_, report)| matches!(report, Ok(None))).count(),
+        2
+    );
     assert_eq!(synced.len(), 2);
     assert_eq!(synced[0].0, "notes");
     assert_eq!(synced[0].1.pulled.len(), 1, "the note");
     assert_eq!(synced[1].0, "tasks");
     assert_eq!(names(&ours, false).len(), 2);
-    let notes = ours.database(Some("notes")).unwrap();
+    let notes = ours.database("notes").unwrap();
     assert_eq!(notes.items().count(&Query::all()).unwrap(), 1);
     drop(notes);
 
@@ -143,7 +194,7 @@ fn a_repositorys_sync_takes_every_database_it_keeps_or_its_remote_shares() {
 #[test]
 fn a_deleted_database_is_listed_only_when_asked_for_until_restored() {
     let repo = InMemoryRepository::new();
-    let db = repo.create("tasks", Some(&tasks())).unwrap();
+    let db = repo.create_with("tasks").schema(&tasks()).build().unwrap();
     db.items()
         .create(&Kind::new("task"), &Change::new().set("title", "T"))
         .unwrap();
@@ -162,8 +213,8 @@ fn a_deleted_database_is_listed_only_when_asked_for_until_restored() {
 #[test]
 fn deleting_the_default_database_clears_the_default_and_another_leaves_it() {
     let repo = InMemoryRepository::new();
-    let tasks = repo.create("tasks", None).unwrap();
-    let notes = repo.create("notes", None).unwrap();
+    let tasks = repo.create("tasks").unwrap();
+    let notes = repo.create("notes").unwrap();
     repo.set_default("tasks").unwrap();
     notes.delete().unwrap();
     assert_eq!(repo.show_default().unwrap().as_deref(), Some("tasks"));
@@ -177,7 +228,7 @@ fn deleting_the_default_database_clears_the_default_and_another_leaves_it() {
 #[test]
 fn a_repositorys_author_writes_its_databases_items() {
     let repo = InMemoryRepository::new().with_author(Author::new("Ada"));
-    let db = repo.create("tasks", Some(&tasks())).unwrap();
+    let db = repo.create_with("tasks").schema(&tasks()).build().unwrap();
     let id = db
         .items()
         .create(&Kind::new("task"), &Change::new().set("title", "T"))

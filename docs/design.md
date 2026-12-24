@@ -525,12 +525,19 @@ for update in db.changes(&ChangesQuery::new().follow())? { // waits for each nex
 ```
 
 - **Every method syncs first when a sync is due** by the database's schedule (`SyncPolicy`), so an application never
-  syncs a database itself. `Database::sync` syncs now (with `SyncOptions::if_due`, only when one is due), with the
-  full `SyncReport`; `Repository::sync` syncs every database the repository keeps and every one its remote shares. A
-  database set to sync only when asked (`SyncMode::Manual`, in its `Settings`) syncs only through those.
-- **A write no sync pushed is due at once** for `SyncOptions::if_due`: a short-lived command pushes its own write
-  before it exits, one push per writing command, what a person running it expects. A command that ran in the last
-  minute and wrote nothing costs nothing.
+  needs to sync a database itself.
+- **Asked to sync** ([ADR-012](adr/ADR-012-opening-creating-and-syncing-a-database.md)): `Database::sync` syncs if a
+  sync is due, and `Database::sync_with` with `SyncOptions::now` whether one is or not. They return the full
+  `SyncReport`, `None` when none was due, and an error when the remote fails. `Repository::sync` and `sync_with` do it
+  for every database the repository keeps and every one its remote shares. A database set to sync only when asked
+  (`SyncMode::Manual`, in its `Settings`) syncs only through those.
+- **A handle that syncs only when asked** (ADR-012): `repo.database_with("tasks").sync(SyncControl::Manual).build()`. It
+  is the handle's own choice, so no setting changes, and other handles and processes sync the database as they would. No
+  method of it syncs, nor a feed it follows, nor its drop; its writes are pending until it is asked or another handle
+  syncs. It still brings the database in line with its record (§3.6).
+- **A write no sync pushed is due at once** for `Database::sync`, and when a managed handle is dropped: a short-lived
+  command pushes its own write before it exits, one push per writing command, what a person running it expects. A command
+  that ran in the last minute and wrote nothing costs nothing.
 - **A long-running application** follows the feed (`ChangesQuery::follow`), on a thread of its choosing. **sidedb
   starts no threads:** no `spawn`, no `stop`, no channel lifetimes; the caller's thread waits. Writes made through
   another handle or another process on the same database come through the feed like its own (below).
@@ -600,7 +607,7 @@ db.update(&Settings::new()
 ```
 
 - **Due when:** no sync has run; or the interval has passed since the last attempt; or a write is pending and its delay
-  has passed (at once for `SyncOptions::if_due`, above). After failures in a row, the interval doubles per failure up to the cap,
+  has passed (at once for `Database::sync`, above). After failures in a row, the interval doubles per failure up to the cap,
   and a pending write waits for it too: an offline command doesn't try at every run.
 - **Jitter** spreads replicas that started together: each wait is lengthened by up to 10%, by a fraction derived from
   the replica ID and the attempt number, not drawn at random, so tests know it and no RNG is needed.
@@ -611,7 +618,7 @@ db.update(&Settings::new()
 - **Pending writes come from the log:** the oldest row of this file's own (a write, a resolve) after the
   last one a sync pushed. A sync that succeeds with nothing deferred has pushed every row before it started; a write
   another process made while it ran may not be in it, so it records the row before that write's.
-- **`Database::sync` counts too:** a sync by hand records its attempt and its outcome as a scheduled one does.
+- **A sync asked for counts too:** a sync by hand records its attempt and its outcome as a scheduled one does.
 - An invalid policy (an interval under 5 s, a write delay over the interval, a cap under it) is refused by
   `Database::update`, with `Error::InvalidPolicy`, nothing changed.
 
@@ -711,7 +718,7 @@ bare remote.
 
 Where a replica keeps its documents between commands. **sidedb chooses the place, and what is there is its own**
 ([ADR-002](adr/ADR-002-sidedb-keeps-the-store.md)): an application names a git repository and a database
-(`GitRepository::open(&RepositoryOptions::new(repo))`, then `repo.database(Some("tasks"))`), never a file.
+(`GitRepository::open(&RepositoryOptions::new(repo))`, then `repo.database("tasks")`), never a file.
 - **For a git repository,** in the clone's common dir (shared by every worktree), never in the working tree and never
   committed: `.git/sidedb/<16 hex digits>/`, the digits a hash of the database's name. Nothing in the path names the
   database or the format, so nothing invites a person or a tool to open it.
@@ -1231,10 +1238,11 @@ on real git: a revert synced to a second replica that edited concurrently, both 
   kinds.
 - **Its API** ([ADR-006](adr/ADR-006-one-shape-for-the-api-and-the-command.md)), all at the crate root (`sidedb::X`),
   one tree with the `sidedb` command's (§4.4):
-  - **The traits:** `Repository`, databases by name (`databases`, `database(Option<&str>)`, `set_default`,
-    `show_default`, `clear_default`, `create(name, Option<&SchemaChange>)`, `sync(&SyncOptions)`, `status`);
+  - **The traits:** `Repository`, databases by name (`databases`, `database(name)`, `default_database`, `set_default`,
+    `show_default`, `clear_default`, `create(name)`, `sync`, `sync_with(&SyncOptions)`, `status`; and `database_with(name)`,
+    `default_database_with` and `create_with(name)`, builders for `SyncControl` and the first `SchemaChange`; ADR-012);
     `Database` (`show`, `update(&Settings)`, `delete`, `restore`, `revert(&Revision)`, `at(&Revision)`,
-    `at_schema(&VersionId)`, `log(&LogQuery)`, `changes(&ChangesQuery)`, `cursor()`, `with_author`, `sync(&SyncOptions)`, `status`, and its
+    `at_schema(&VersionId)`, `log(&LogQuery)`, `changes(&ChangesQuery)`, `cursor()`, `with_author`, `sync`, `sync_with(&SyncOptions)`, `status`, and its
     handles `items()`, `clashes()`, `schema()` and `events()`); `Items` (`list(&Query)`; `ids(&Query)` and
     `count(&Query)`, answered from the index without loading an item; `search(&SearchQuery)`, `show(&[ItemId])`, `links`,
     `history(id, &HistoryQuery)`, `create(&Kind, &Change)`, `update(id, &Change)`, `delete`, `restore`, `import`,
@@ -1267,9 +1275,8 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `DatabaseDeleted`, `DatabaseNotDeleted`, `NoRemote`, `ReadOnly`, `UnreadableSchema`, `NewerLoro`, `LensRefused`,
     `ExpressionRefused` and the others a schema change is refused with (§2.6).
   - **Not public:** the store, the transport and the sync limits are the engine's, visible only to sidedb's tests and
-    to the fuzzer (§5). An application never syncs a database itself: every method syncs first when one is due by
-    the schedule; `Database::sync` syncs now, and `Repository::sync` syncs every database kept and every one the
-    remote shares.
+    to the fuzzer (§5). An application needn't sync a database itself: every method syncs first when one is due by
+    the schedule, unless its handle was opened to sync only when asked (§3.5).
 - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
 
 ## 7. Implementation, in order

@@ -11,7 +11,7 @@ use super::{Store, db, index};
 use crate::changes::{
     self, Changes, Cursor, ItemChange, Since, SyncFailure, SyncPolicy, SyncStatus,
 };
-use crate::sync::{SyncLimits, Transport};
+use crate::sync::{SyncLimits, Transport, TransportError};
 use crate::{Error, ItemId, RefusedItem, Result, SyncReport};
 
 /// How often a waiting store looks for another connection's commit and for its stop flag (design §3.5).
@@ -168,20 +168,20 @@ impl Store {
             Some(move |_: &Self| Ok(Some(Box::new(transport) as Box<dyn Transport + Send>))),
         );
         self.remote = Some(remote);
-        result
+        Ok(result?.and_then(std::result::Result::ok))
     }
 
     /// Syncs through the transport `transport` makes when a sync is due by `policy` (at once for a write no sync
     /// pushed, with `immediate`), after bringing the store in line with its database's record: the transport is made
     /// only then, so a call with nothing due starts no git. `transport` gives `None` when there is nothing to sync with;
-    /// with no `transport` at all (a database synced only when asked), the schedule isn't read either. Reported as
-    /// [`Store::sync_due`] reports.
+    /// with no `transport` at all (a database synced only when asked), the schedule isn't read either. `None` when no
+    /// sync ran; for one that did, its report or the transport's failure, which the schedule records too.
     pub(crate) fn sync_due_through<'t>(
         &mut self,
         policy: &SyncPolicy,
         immediate: bool,
         transport: Option<impl FnOnce(&Self) -> Result<Option<Box<dyn Transport + Send + 't>>>>,
-    ) -> Result<Option<SyncReport>> {
+    ) -> Result<Option<std::result::Result<SyncReport, TransportError>>> {
         if self.read_only.is_some() {
             return Ok(None);
         }
@@ -206,8 +206,8 @@ impl Store {
         db::record_attempt(&tx, now)?;
         tx.commit()?;
         match self.recorded_sync(&mut *transport, SyncLimits::default()) {
-            Ok(report) => Ok(Some(report)),
-            Err(Error::Transport(_)) => Ok(None),
+            Ok(report) => Ok(Some(Ok(report))),
+            Err(Error::Transport(failure)) => Ok(Some(Err(failure))),
             Err(e) => Err(e),
         }
     }

@@ -252,13 +252,16 @@ impl From<&DbArgs> for DatabaseView {
 }
 
 impl DatabaseView {
-    /// The database in `repository`: [`Repository::database`], then [`Database::at`] and [`Database::at_schema`] as
-    /// given.
+    /// The database in `repository`: [`Repository::database`], or [`Repository::default_database`] without a name, then
+    /// [`Database::at`] and [`Database::at_schema`] as given.
     ///
     /// # Errors
     /// What each of them refuses.
     pub fn open<R: Repository>(&self, repository: &R) -> Result<R::Database> {
-        let mut database = repository.database(self.name.as_deref())?;
+        let mut database = match &self.name {
+            Some(name) => repository.database(name)?,
+            None => repository.default_database()?,
+        };
         if let Some(revision) = &self.at {
             database = database.at(revision)?;
         }
@@ -1079,10 +1082,11 @@ pub struct SyncArgs {
 
 impl From<&SyncArgs> for SyncOptions {
     fn from(args: &SyncArgs) -> Self {
+        // A person who types `sync` means now
         let options = if args.if_due {
-            SyncOptions::new().if_due()
-        } else {
             SyncOptions::new()
+        } else {
+            SyncOptions::new().now()
         };
         match &args.message {
             Some(message) => options.message(message),

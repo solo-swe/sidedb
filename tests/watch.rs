@@ -29,9 +29,9 @@ const GUARD: Duration = Duration::from_secs(60);
 /// The database `tasks` of the clone, made by the first open, syncing only when asked: it has nothing to sync with
 fn open(clone: &Path) -> LoroSqliteDatabase {
     let repo = GitRepository::open(&RepositoryOptions::new(clone)).unwrap();
-    let db = match repo.create("tasks", None) {
+    let db = match repo.create("tasks") {
         Ok(db) => db,
-        Err(Error::DatabaseExists(_)) => repo.database(Some("tasks")).unwrap(),
+        Err(Error::DatabaseExists(_)) => repo.database("tasks").unwrap(),
         Err(error) => panic!("{error}"),
     };
     db.update(&Settings::new().sync(SyncMode::Manual)).unwrap();

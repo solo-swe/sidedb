@@ -15,13 +15,13 @@ fn a_repositorys_options_default_to_this_folder_and_its_git_user() {
 }
 
 #[test]
-fn a_sync_runs_now_unless_only_when_due_with_sidedbs_message_unless_another() {
+fn a_sync_runs_when_due_unless_told_now_with_sidedbs_message_unless_another() {
     let options = SyncOptions::new();
-    assert!(!options.if_due);
+    assert!(!options.now);
     assert_eq!(options.message, None);
 
-    let options = SyncOptions::new().if_due().message("nightly");
-    assert!(options.if_due);
+    let options = SyncOptions::new().now().message("nightly");
+    assert!(options.now);
     assert_eq!(options.message.as_deref(), Some("nightly"));
 }
 
@@ -41,7 +41,7 @@ fn a_database_is_named_by_one_git_ref_component_in_every_repository() {
     ] {
         assert_eq!(check_database_name(name).ok(), Some(()), "{name:?}");
         let repo = InMemoryRepository::new();
-        assert_eq!(repo.create(name, None).unwrap().name(), name);
+        assert_eq!(repo.create(name).unwrap().name(), name);
     }
     let refusals = [
         ("", "at least one character"),
@@ -66,7 +66,7 @@ fn a_database_is_named_by_one_git_ref_component_in_every_repository() {
         ("a@{1}", "nor hold @{"),
     ];
     for (name, why) in refusals {
-        let Err(Error::InvalidArgument(said)) = InMemoryRepository::new().create(name, None) else {
+        let Err(Error::InvalidArgument(said)) = InMemoryRepository::new().create(name) else {
             panic!("{name:?} was taken");
         };
         assert!(said.contains("can't name a database: "), "{said}");

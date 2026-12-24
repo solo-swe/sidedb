@@ -311,7 +311,7 @@ fn rich_item() -> (Item, ItemId, LinkId) {
             .link("blocks", ["task"])
             .derived("open", "true"),
     );
-    let db = repo.create("tasks", Some(&schema)).unwrap();
+    let db = repo.create_with("tasks").schema(&schema).build().unwrap();
     let items = db.items();
     let other = items.create(&Kind::new("task"), &Change::new()).unwrap();
     let mut attrs = BTreeMap::new();
@@ -361,10 +361,9 @@ fn an_item_is_a_line_of_its_scalars_or_in_full_every_field_link_and_derived_fiel
 fn a_bare_item_shows_who_wrote_it_and_that_it_is_deleted() {
     let repo = InMemoryRepository::new();
     let db = repo
-        .create(
-            "tasks",
-            Some(&SchemaChange::first().kind("task", KindSchema::new())),
-        )
+        .create_with("tasks")
+        .schema(&SchemaChange::first().kind("task", KindSchema::new()))
+        .build()
         .unwrap()
         .with_author(Author::new("Ada").email("ada@example.com"));
     let items = db.items();
@@ -530,12 +529,12 @@ fn a_schema_version_says_where_it_comes_from_and_a_description_is_a_schema_file(
     assert_eq!(head.to_string(), format!("{second}\tfrom {first}\thead"));
 
     let repo = InMemoryRepository::new();
-    let empty = repo.create("empty", None).unwrap();
+    let empty = repo.create("empty").unwrap();
     assert_eq!(empty.schema().show(None).unwrap().to_string(), "none\t");
     let schema = SchemaChange::first()
         .kind("task", KindSchema::new().field("title", FieldType::Scalar))
         .kind("note", KindSchema::new());
-    let db = repo.create("tasks", Some(&schema)).unwrap();
+    let db = repo.create_with("tasks").schema(&schema).build().unwrap();
     let description = db.schema().show(None).unwrap();
     let version = description.version.clone().unwrap();
     assert_eq!(description.to_string(), format!("{version}\tnote, task"));

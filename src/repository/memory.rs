@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rusqlite::Connection;
 
 use super::database::Origin;
-use super::{Database, DatabaseStatus, LoroSqliteDatabase, Repository, Schema, SyncOptions};
+use super::{
+    Database, DatabaseStatus, LoroSqliteDatabase, Repository, Schema, SyncControl, SyncOptions,
+};
 use crate::schema::Schema as KindsAtVersion;
 use crate::store::Store;
 use crate::sync::RemoteHandle;
@@ -152,18 +154,11 @@ impl Repository for InMemoryRepository {
         Ok(found.into_iter())
     }
 
-    fn database(&self, name: Option<&str>) -> Result<LoroSqliteDatabase> {
-        let name = match name {
-            Some(name) => name.to_owned(),
-            None => self
-                .default_name()
-                .clone()
-                .ok_or(Error::NoDefaultDatabase)?,
-        };
-        if !self.kept(&name) && !self.shared(&name) {
-            return Err(Error::DatabaseNotFound(name));
+    fn open_database(&self, name: &str, sync: SyncControl) -> Result<LoroSqliteDatabase> {
+        if !self.kept(name) && !self.shared(name) {
+            return Err(Error::DatabaseNotFound(name.to_owned()));
         }
-        self.open(&name)
+        Ok(self.open(name)?.controlled_by(sync))
     }
 
     fn set_default(&self, name: &str) -> Result<()> {
@@ -183,12 +178,17 @@ impl Repository for InMemoryRepository {
         Ok(())
     }
 
-    fn create(&self, name: &str, schema: Option<&SchemaChange>) -> Result<LoroSqliteDatabase> {
+    fn create_database(
+        &self,
+        name: &str,
+        schema: Option<&SchemaChange>,
+        sync: SyncControl,
+    ) -> Result<LoroSqliteDatabase> {
         super::check_database_name(name)?;
         if self.kept(name) {
             return Err(Error::DatabaseExists(name.to_owned()));
         }
-        let database = self.open(name)?;
+        let database = self.open(name)?.controlled_by(sync);
         let refused = schema.and_then(|change| database.schema().update(change).err());
         if let Some(refused) = refused {
             // Nothing is created then
@@ -199,17 +199,17 @@ impl Repository for InMemoryRepository {
         Ok(database)
     }
 
-    fn sync(
+    fn sync_with(
         &self,
         options: &SyncOptions,
-    ) -> Result<impl Iterator<Item = (String, Result<SyncReport>)> + use<'_>> {
+    ) -> Result<impl Iterator<Item = (String, Result<Option<SyncReport>>)> + use<'_>> {
         let mut names: Vec<String> = self.databases.borrow().keys().cloned().collect();
         names.extend(self.shared_names());
         names.sort();
         names.dedup();
         let options = options.clone();
         Ok(names.into_iter().map(move |name| {
-            let report = self.open(&name).and_then(|db| db.sync(&options));
+            let report = self.open(&name).and_then(|db| db.sync_with(&options));
             (name, report)
         }))
     }

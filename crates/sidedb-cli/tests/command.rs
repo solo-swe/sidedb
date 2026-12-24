@@ -138,9 +138,9 @@ fn task_schema() -> SchemaChange {
 /// The database `name` of a clone, made when the clone has none.
 fn open(clone: &Path, name: &str) -> LoroSqliteDatabase {
     let repo = GitRepository::open(&RepositoryOptions::new(clone)).unwrap();
-    match repo.database(Some(name)) {
+    match repo.database(name) {
         Ok(db) => db,
-        Err(Error::DatabaseNotFound(_)) => repo.create(name, None).unwrap(),
+        Err(Error::DatabaseNotFound(_)) => repo.create(name).unwrap(),
         Err(error) => panic!("{error}"),
     }
 }
@@ -176,7 +176,8 @@ fn add(db: &LoroSqliteDatabase, titles: &[&str]) -> Vec<ItemId> {
 /// The application's sync of the database `name`, through the clone's `origin`, with `message`.
 fn sync(clone: &Path, name: &str, message: &str) -> LoroSqliteDatabase {
     let db = app(clone, name);
-    db.sync(&SyncOptions::new().message(message)).unwrap();
+    db.sync_with(&SyncOptions::new().now().message(message))
+        .unwrap();
     db
 }
 
@@ -342,16 +343,19 @@ fn synced_history(name: &str) -> SyncedHistory {
     let writer = scratch.clone_dir("writer");
     let db = manual(&writer, NAME);
     let a = add(&db, &["A1"])[0];
-    db.sync(&SyncOptions::new().message("first sync")).unwrap();
+    db.sync_with(&SyncOptions::new().now().message("first sync"))
+        .unwrap();
     let b = add(&db, &["B1"])[0];
     db.items()
         .update(a, &Change::new().set("title", "A2"))
         .unwrap();
-    db.sync(&SyncOptions::new().message("second sync")).unwrap();
+    db.sync_with(&SyncOptions::new().now().message("second sync"))
+        .unwrap();
     db.items()
         .update(b, &Change::new().set("title", "B2"))
         .unwrap();
-    db.sync(&SyncOptions::new().message("third sync")).unwrap();
+    db.sync_with(&SyncOptions::new().now().message("third sync"))
+        .unwrap();
     drop(db);
     let commits: Vec<String> = git(&scratch.remote(), &["rev-list", DATA_REF])
         .lines()
@@ -906,11 +910,7 @@ fn a_database_syncs_when_due_unless_manual_and_a_failure_shows_in_its_status() {
     );
     assert_ne!(remote_head(&scratch), head);
 
-    // A remote that fails: the command goes on with the clone's copy, and status says why
-    ok(
-        &clone,
-        &["db", "update", "--db", NAME, "--sync", "scheduled"],
-    );
+    // A remote that fails
     let gone = scratch.0.join("gone.git");
     git(
         &clone,
@@ -919,6 +919,22 @@ fn a_database_syncs_when_due_unless_manual_and_a_failure_shows_in_its_status() {
             &format!("sidedb.{NAME}.remote"),
             gone.to_str().unwrap(),
         ],
+    );
+    // A sync only when due says so and doesn't fail; then none is due for a while
+    ok(&clone, &["item", "create", "task", "--db", NAME]);
+    let when_due = ["sync", "--if-due", "--db", NAME];
+    let output = sidedb(&clone, &when_due);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).starts_with("not synced: tasks: git ls-remote: "),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(ok(&clone, &when_due), "synced: 0 items in, 0 items out\n");
+    // Any other command goes on with the clone's copy, and status says why
+    ok(
+        &clone,
+        &["db", "update", "--db", NAME, "--sync", "scheduled"],
     );
     let output = sidedb(&clone, &["item", "create", "task", "--db", NAME]);
     assert!(output.status.success(), "{}", stderr(&output));

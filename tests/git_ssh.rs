@@ -25,7 +25,7 @@ fn ssh_sync() {
     let db = open(Path::new(&clone));
     create(&db, &Change::new().set("title", "T"));
     assert!(matches!(
-        db.sync(&SyncOptions::new()),
+        db.sync_with(&SyncOptions::new().now()),
         Err(sidedb::Error::Transport(_))
     ));
 }
