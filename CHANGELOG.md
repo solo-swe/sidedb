@@ -28,12 +28,14 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
 - `SyncMode::Manual` databases are synced by `Database::sync` and `Repository::sync` when a sync is due, and so by
   `sidedb sync --if-due`, which left them out.
 - For an application's own implementations: `Repository` requires `open_database`, `create_database` and `sync_with`, in
-  place of `database`, `create` and `sync`; `Database` requires `cursor`, and `sync_with` in place of `sync`.
+  place of `database`, `create` and `sync`; `Database` requires `cursor` and `batch`, and `sync_with` in place of `sync`.
 
 ### Added
 - **A handle that syncs only when asked** (ADR-012): `repo.database_with("tasks").sync(SyncControl::Manual).build()`. None
   of its methods syncs, nor a feed it follows, nor dropping it; `db.sync()` does. The database's settings stay as they
   are, and other handles and processes sync it as before.
+- **`Database::batch(|db| { … })`** (ADR-012): several operations with no sync between them, then one sync if one is due.
+  It isn't a transaction: an error undoes no write.
 - **`Database::cursor()`**: the cursor after the latest change, without reading any item, in microseconds whatever the
   database holds. Compare it to tell whether an answer you served still holds, or start a feed from now with
   `ChangesQuery::since`.

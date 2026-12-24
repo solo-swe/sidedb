@@ -272,6 +272,36 @@ pub trait Database: Sized {
     #[must_use]
     fn with_author(self, author: Author) -> Self;
 
+    /// Runs `work`, several operations with no sync between them, and returns what it returns; then syncs once, if a sync
+    /// is due by the database's schedule, also when `work` failed. A handle opened with [`SyncControl::Manual`] doesn't
+    /// sync then either. In a batch inside another, the outer one's end is when it syncs.
+    ///
+    /// It isn't a transaction: each write is saved by itself, other processes see it at once, and an error undoes none
+    /// ([`Items::import`] writes all its changes or none). Only this handle holds back: another one syncs as it would,
+    /// and [`Database::sync`] called in `work` syncs.
+    ///
+    /// ```
+    /// # use sidedb::{Change, Database, FieldType, InMemoryRepository, Items, Kind, KindSchema, Query, Repository, SchemaChange};
+    /// # let schema = SchemaChange::first().kind("task", KindSchema::new().field("title", FieldType::Scalar));
+    /// # let db = InMemoryRepository::new().create_with("tasks").schema(&schema).build()?;
+    /// let count = db.batch(|db| {
+    ///     for title in ["Design", "Build", "Test"] {
+    ///         db.items().create(&Kind::new("task"), &Change::new().set("title", title))?;
+    ///     }
+    ///     db.items().count(&Query::kind("task"))
+    /// })?;
+    /// assert_eq!(count, 3);
+    /// # Ok::<(), sidedb::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// What `work` fails with; otherwise [`Error::Sqlite`](crate::Error::Sqlite) and the like when the database can't be
+    /// read after it. A sync that fails is in [`Database::status`], as any that wasn't asked for.
+    fn batch<T, E: From<crate::Error>>(
+        &self,
+        work: impl FnOnce(&Self) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E>;
+
     /// Syncs if a sync is due, as [`Database::sync_with`] does with [`SyncOptions::new`].
     ///
     /// # Errors

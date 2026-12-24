@@ -535,6 +535,9 @@ for update in db.changes(&ChangesQuery::new().follow())? { // waits for each nex
   is the handle's own choice, so no setting changes, and other handles and processes sync the database as they would. No
   method of it syncs, nor a feed it follows, nor its drop; its writes are pending until it is asked or another handle
   syncs. It still brings the database in line with its record (§3.6).
+- **A batch** (ADR-012): `Database::batch` runs a closure during which no method of the handle syncs, then syncs once
+  if a sync is due, also when the closure failed. Other handles aren't held back, and it isn't a transaction: each write
+  is saved by itself.
 - **A write no sync pushed is due at once** for `Database::sync`, and when a managed handle is dropped: a short-lived
   command pushes its own write before it exits, one push per writing command, what a person running it expects. A command
   that ran in the last minute and wrote nothing costs nothing.
@@ -1242,7 +1245,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `show_default`, `clear_default`, `create(name)`, `sync`, `sync_with(&SyncOptions)`, `status`; and `database_with(name)`,
     `default_database_with` and `create_with(name)`, builders for `SyncControl` and the first `SchemaChange`; ADR-012);
     `Database` (`show`, `update(&Settings)`, `delete`, `restore`, `revert(&Revision)`, `at(&Revision)`,
-    `at_schema(&VersionId)`, `log(&LogQuery)`, `changes(&ChangesQuery)`, `cursor()`, `with_author`, `sync`, `sync_with(&SyncOptions)`, `status`, and its
+    `at_schema(&VersionId)`, `log(&LogQuery)`, `changes(&ChangesQuery)`, `cursor()`, `with_author`, `batch(work)`, `sync`, `sync_with(&SyncOptions)`, `status`, and its
     handles `items()`, `clashes()`, `schema()` and `events()`); `Items` (`list(&Query)`; `ids(&Query)` and
     `count(&Query)`, answered from the index without loading an item; `search(&SearchQuery)`, `show(&[ItemId])`, `links`,
     `history(id, &HistoryQuery)`, `create(&Kind, &Change)`, `update(id, &Change)`, `delete`, `restore`, `import`,

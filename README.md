@@ -127,8 +127,21 @@ undone; nothing in sidedb purges data, which only rewriting the git history of e
 ## Syncing, and knowing what changed
 
 Sync is sidedb's. Every method syncs first when a sync is due by the database's schedule (every minute, soon after a
-write, backing off while offline), so an application needn't, and a short command's write is pushed before it exits. To
-decide yourself when a sync runs, open the database so:
+write, backing off while offline), so an application needn't, and a short command's write is pushed before it exits.
+
+A batch runs several operations with no sync between them, then syncs once if one is due. It isn't a transaction: each
+write is saved by itself.
+
+```rust
+let left = db.batch(|db| {
+    for id in &ids {
+        db.items().update(*id, &Change::new().set("status", "done"))?;
+    }
+    db.items().count(&Query::kind("task").eq("status", "todo"))
+})?;
+```
+
+To decide yourself when a sync runs, open the database so:
 
 ```rust
 use sidedb::{SyncControl, SyncOptions};

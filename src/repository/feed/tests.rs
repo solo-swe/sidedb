@@ -566,6 +566,131 @@ fn a_manual_handle_syncs_only_when_asked_and_hears_of_what_another_synced() {
     assert_eq!(db.show().unwrap().sync, crate::SyncMode::Scheduled);
 }
 
+/// A database synced already, by a clock an hour later: a sync is long due. Also when it synced last.
+fn overdue(
+    repo: &InMemoryRepository,
+    control: SyncControl,
+) -> (LoroSqliteDatabase, Arc<FakeClock>) {
+    let name = format!("{control:?}");
+    let new = repo.create_with(&name).schema(&schema()).sync(control);
+    let db = new.build().unwrap();
+    db.sync_with(&SyncOptions::new().now()).unwrap();
+    let clock = Arc::new(FakeClock::at_millis(now() + 3_600_000));
+    db.set_clock(clock.clone());
+    (db, clock)
+}
+
+fn synced_at(db: &LoroSqliteDatabase) -> Option<i64> {
+    db.status().unwrap().status.last_success
+}
+
+#[test]
+fn a_batch_syncs_once_after_it_when_a_sync_is_due_and_never_in_it() {
+    let repo = InMemoryRepository::new();
+    let (db, clock) = overdue(&repo, SyncControl::Managed);
+    let last = synced_at(&db);
+    let add = |db: &LoroSqliteDatabase| db.items().create(&Kind::new("task"), &titled("A"));
+    let start = db.cursor();
+    // The cursor's own due sync came first
+    assert_ne!(synced_at(&db), last);
+    clock.sleep(Duration::from_secs(3_600));
+    let last = synced_at(&db);
+    let made = db.batch(|db| {
+        let a = add(db)?;
+        // A batch inside it leaves the sync to it, and a feed it follows doesn't sync either
+        let b = db.batch(|db| add(db))?;
+        assert_eq!(synced_at(db), last);
+        let followed = ChangesQuery::new()
+            .since(start?)
+            .follow()
+            .timeout(Duration::from_secs(600));
+        assert_eq!(
+            shapes(&updates(db, &followed)),
+            [("item", Some(a)), ("item", Some(b))]
+        );
+        assert_eq!(synced_at(db), last);
+        Ok::<_, crate::Error>([a, b])
+    });
+    // What it wrote went out in the one sync after it
+    assert_eq!(made.unwrap().len(), 2);
+    let once = synced_at(&db);
+    assert_ne!(once, last);
+    assert!(!db.status().unwrap().status.pending_writes);
+
+    // None due after it: none
+    clock.sleep(Duration::from_secs(1));
+    db.batch(|db| add(db)).unwrap();
+    assert_eq!(synced_at(&db), once);
+    assert!(db.status().unwrap().status.pending_writes);
+    // Asked in it, it syncs
+    db.batch(Database::sync).unwrap().unwrap();
+    assert_ne!(synced_at(&db), once);
+
+    // Another handle isn't held back
+    let last = synced_at(&db);
+    let other = repo.database("Managed").unwrap();
+    clock.sleep(Duration::from_secs(3_600));
+    other.set_clock(clock);
+    db.batch(|_| {
+        other.items().count(&crate::Query::all())?;
+        assert_ne!(synced_at(&other), last);
+        Ok::<_, crate::Error>(())
+    })
+    .unwrap();
+}
+
+/// An application's own error.
+#[derive(Debug)]
+struct Failure(String);
+
+impl From<crate::Error> for Failure {
+    fn from(error: crate::Error) -> Self {
+        Self(error.to_string())
+    }
+}
+
+#[test]
+fn a_batch_that_fails_or_panics_leaves_its_writes_and_a_database_that_syncs() {
+    let repo = InMemoryRepository::new();
+    let (db, clock) = overdue(&repo, SyncControl::Managed);
+    let last = synced_at(&db);
+    // Its error, of the application's own type, and the sync after it all the same
+    let failed = db.batch(|db| {
+        db.items().create(&Kind::new("task"), &titled("Kept"))?;
+        Err::<(), _>(Failure("no more".into()))
+    });
+    assert_eq!(failed.unwrap_err().0, "no more");
+    let missing = db.batch(|db| {
+        db.items().update(ItemId::generate(), &titled("None"))?;
+        Ok::<_, Failure>(())
+    });
+    assert!(missing.unwrap_err().0.contains("no item"));
+    assert_eq!(db.items().count(&crate::Query::all()).unwrap(), 1);
+    let after = synced_at(&db);
+    assert_ne!(after, last);
+
+    clock.sleep(Duration::from_secs(3_600));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        db.batch(|_| -> crate::Result<()> { panic!("in the batch") })
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(synced_at(&db), after);
+    // Its next method syncs, as before the batch
+    db.items().count(&crate::Query::all()).unwrap();
+    assert_ne!(synced_at(&db), after);
+}
+
+#[test]
+fn a_batch_on_a_manual_handle_syncs_nothing_after_it() {
+    let repo = InMemoryRepository::new();
+    let (db, _) = overdue(&repo, SyncControl::Manual);
+    let last = synced_at(&db);
+    db.batch(|db| db.items().create(&Kind::new("task"), &titled("A")))
+        .unwrap();
+    assert_eq!(synced_at(&db), last);
+    assert!(db.status().unwrap().status.pending_writes);
+}
+
 #[test]
 fn a_followed_feed_says_its_own_sync_failed_without_waiting_for_the_next() {
     let git = ScriptedGit::default();

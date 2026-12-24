@@ -50,6 +50,24 @@ pub struct LoroSqliteDatabase {
     no_remote: Cell<bool>,
     /// Who decides when this handle syncs.
     control: SyncControl,
+    /// How many batches run on it, each inside the one before: it doesn't sync by itself during one.
+    batches: Cell<usize>,
+}
+
+/// One batch running on a database, over when it is dropped, also by a panic.
+struct RunningBatch<'a>(&'a Cell<usize>);
+
+impl<'a> RunningBatch<'a> {
+    fn start(batches: &'a Cell<usize>) -> Self {
+        batches.set(batches.get() + 1);
+        Self(batches)
+    }
+}
+
+impl Drop for RunningBatch<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
 }
 
 /// The refusal of a revision no sync brought in.
@@ -183,6 +201,7 @@ impl LoroSqliteDatabase {
             author,
             no_remote: Cell::new(false),
             control: SyncControl::Managed,
+            batches: Cell::new(0),
         }
     }
 
@@ -266,9 +285,10 @@ impl LoroSqliteDatabase {
         Ok(())
     }
 
-    /// Whether its methods sync when a sync is due, as far as the handle has a say.
+    /// Whether its methods sync when a sync is due, as far as the handle has a say: not a manual one, nor any in a
+    /// batch.
     fn syncs_itself(&self) -> bool {
-        self.control == SyncControl::Managed
+        self.control == SyncControl::Managed && self.batches.get() == 0
     }
 
     /// What it syncs through, its commits with `message`; `None` when there is nothing to sync with.
@@ -493,6 +513,20 @@ impl Database for LoroSqliteDatabase {
         // Its store writes as it from the next call, which reads the author mode first
         self.author = Some(author);
         self
+    }
+
+    fn batch<T, E: From<Error>>(
+        &self,
+        work: impl FnOnce(&Self) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let running = RunningBatch::start(&self.batches);
+        let done = work(self);
+        drop(running);
+        let synced = self.sync_due(false);
+        // What the work failed with says more than what came after it
+        let value = done?;
+        synced?;
+        Ok(value)
     }
 
     fn sync_with(&self, options: &SyncOptions) -> Result<Option<SyncReport>> {
