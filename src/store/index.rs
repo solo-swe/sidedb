@@ -30,9 +30,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_i
 use self::table_list::KeyColumn;
 use crate::clash;
 use crate::expression::PartValue;
-use crate::page::{EventPlace, SortPlace};
+use crate::page::{EventPlace, SortPlace, SortValue};
 use crate::query::{
-    ClashQuery, Condition, Direction, Edge, Order, Query, SearchQuery, Write, WriteCondition,
+    ClashQuery, Condition, CountQuery, Direction, Edge, Order, Query, SearchQuery, Write,
+    WriteCondition,
 };
 use crate::schema::{Combination, Schema};
 use crate::{
@@ -1217,6 +1218,16 @@ pub(crate) fn count(conn: &Transaction<'_>, query: &Query) -> Result<usize> {
         count += counted.unsigned_abs();
     }
     Ok(usize::try_from(count).unwrap_or(usize::MAX))
+}
+
+/// The first `limit` values of the count's field, or all of them, each with how many items have it, as
+/// [`table_list::value_counts::read`] gives them.
+pub(crate) fn count_by(
+    conn: &Transaction<'_>,
+    query: &CountQuery,
+    limit: Option<u64>,
+) -> Result<Vec<(SortValue, u64)>> {
+    table_list::value_counts::read(conn, query, limit)
 }
 
 /// Whether a condition matches a field with no value, and the values it matches: a list or a map is none.

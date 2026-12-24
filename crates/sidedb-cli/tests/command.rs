@@ -1057,6 +1057,28 @@ fn item_ids_and_item_count_are_of_what_item_list_lists_a_line_each_or_json() {
         ok(&solo, &["item", "count", "--eq", "status=blocked"]),
         "0\n"
     );
+
+    // By status, with one that has none
+    create(&solo, &[]);
+    let by = |flags: &[&str]| {
+        let count = ["item", "count", "--kind", "task", "--by", "status"];
+        ok(&solo, &[&count[..], flags].concat())
+    };
+    assert_eq!(by(&[]), "\"done\"\t1\n\"open\"\t1\nnone\t1\n");
+    let first = by(&["--limit", "1"]);
+    let next = first
+        .strip_prefix("\"done\"\t1\nnext\t")
+        .unwrap()
+        .trim_end();
+    assert_eq!(
+        json_lines(&by(&["--json", "--after", next])),
+        [
+            serde_json::json!({"value": "open", "count": 1}),
+            serde_json::json!({"value": null, "count": 1}),
+        ]
+    );
+    let refused = fails(&solo, &["item", "count", "--kind", "task", "--by", "title"]);
+    assert!(refused.contains("no count by title"), "{refused}");
 }
 
 #[test]

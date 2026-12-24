@@ -90,6 +90,9 @@ let db = db.at_schema(&version)?;
   A scalar field whose value is a list is indexed the same way. Use one when entries are taken out, as a `list` field
   only grows.
 - **`empty("status")`** is, for any indexed field, the items with no value, null or an empty list.
+- **Counts by value:** `Items::count_by(&CountQuery::new(Query::kind("task"), "labels"))` gives how many tasks have each
+  label, and how many have none, with any filters the query has. It takes any indexed or derived field. In the command,
+  `sidedb item count --kind task --by labels`.
 - **A list in the order of your own fields:** `Query::kind("task").order(Order::by([SortKey::descending("ready"),
   "rank".into(), "number".into()]))` lists the ready tasks first, then by rank, then by number. The fields are indexed or
   derived ones: scalars, counters, derived fields and aggregates, and not lists. An item without a value for one comes

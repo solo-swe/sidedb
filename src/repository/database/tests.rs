@@ -1,6 +1,6 @@
 use crate::{
-    Author, Change, Database, Direction, Error, EventQuery, EventRule, Events, FieldType,
-    HistoryQuery, InMemoryRepository, Item, ItemId, Items, Kind, KindSchema, LogQuery,
+    Author, Change, CountQuery, Database, Direction, Error, EventQuery, EventRule, Events,
+    FieldType, HistoryQuery, InMemoryRepository, Item, ItemId, Items, Kind, KindSchema, LogQuery,
     LoroSqliteDatabase, Order, Query, Repository, Scalar, Schema, SchemaChange, SearchQuery,
     SyncOptions, SyncSchedule, Value, Width,
 };
@@ -204,6 +204,15 @@ fn ids_and_a_count_are_of_what_the_list_lists_answered_from_the_index() {
     other.items().create(&task(), &titled("f")).unwrap();
     assert_eq!(items.count(&Query::all()).unwrap(), 5);
     assert_eq!(items.ids(&Query::all()).unwrap().entries.len(), 5);
+    let by_status = CountQuery::new(Query::kind("task"), "status");
+    let counts: Vec<_> = items
+        .count_by(&by_status)
+        .unwrap()
+        .into_iter()
+        .map(|status| (status.value, status.count))
+        .collect();
+    let (done, open) = (Some(Scalar::from("done")), Some(Scalar::from("open")));
+    assert_eq!(counts, [(done, 1), (open, 3), (None, 1)]);
 }
 
 #[test]

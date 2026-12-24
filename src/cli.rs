@@ -17,9 +17,9 @@ use std::path::PathBuf;
 pub use change::{ChangeArgs, Operation};
 
 use crate::{
-    AuthorMode, Change, ClashId, ClashQuery, Direction, Error, EventQuery, HistoryQuery, ItemId,
-    Kind, LogQuery, Query, Result, Revision, Scalar, SchemaChange, SearchQuery, Settings, SyncMode,
-    VersionId, Width,
+    AuthorMode, Change, ClashId, ClashQuery, CountQuery, Direction, Error, EventQuery,
+    HistoryQuery, ItemId, Kind, LogQuery, Query, Result, Revision, Scalar, SchemaChange,
+    SearchQuery, Settings, SyncMode, VersionId, Width,
 };
 use crate::{ChangesQuery, Database, Repository, RepositoryOptions, SyncOptions};
 
@@ -132,7 +132,7 @@ pub enum ItemCommand {
     /// The IDs of the items `item list` lists, without reading the items
     Ids(ItemListArgs),
     /// How many items `item list` lists, without reading them
-    Count(ItemListArgs),
+    Count(ItemCountArgs),
     /// Search the items' searched fields: an FTS5 query, best match first; when the limit leaves some out, a last line,
     /// next, has the position --after takes
     Search(ItemSearchArgs),
@@ -493,6 +493,45 @@ impl TryFrom<&ItemListArgs> for Query {
             query = query.with_deleted();
         }
         Ok(query)
+    }
+}
+
+/// `item count`: the items `item list` lists, or how many of them have each value of a field.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct ItemCountArgs {
+    #[command(flatten)]
+    pub items: ItemListArgs,
+    /// Count the items of the --kind by each value of this indexed or derived field, a line each: a list's by each of its
+    /// elements, and the items with nothing in it last, as none. --limit is then the most values, and --after a position
+    /// among them
+    #[arg(long, value_name = "FIELD")]
+    pub by: Option<String>,
+}
+
+/// What `item count` counts.
+#[derive(Debug, Clone)]
+pub enum ItemCount {
+    /// The items the query lists: [`Items::count`](crate::Items::count).
+    Listed(Query),
+    /// With `--by`: [`Items::count_by`](crate::Items::count_by).
+    ByValue(CountQuery),
+}
+
+impl TryFrom<&ItemCountArgs> for ItemCount {
+    type Error = Error;
+
+    /// # Errors
+    /// As [`Query::try_from`].
+    fn try_from(args: &ItemCountArgs) -> Result<Self> {
+        let mut items = Query::try_from(&args.items)?;
+        let Some(field) = &args.by else {
+            return Ok(Self::Listed(items));
+        };
+        let (limit, after) = (items.limit.take(), items.after.take());
+        let mut query = CountQuery::new(items, field);
+        query.limit = limit;
+        query.after = after;
+        Ok(Self::ByValue(query))
     }
 }
 

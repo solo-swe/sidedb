@@ -11,6 +11,8 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
 - **A filter on an indexed scalar field finds the items whose value is a list holding the value asked for.** It found none
   of them.
 - **`Order` is no longer `Copy`,** as one may hold fields: clone it to use it twice.
+- `Items` has one more required method, `count_by`, for an application's own implementation of it. In `sidedb::cli`,
+  `ItemCommand::Count` holds an `ItemCountArgs`, whose `items` are the `ItemListArgs` it held.
 - A schema change that gives a kind more than 500 indexed and derived fields is refused (`Error::SchemaChangeRefused`).
 
 ### Added
@@ -21,6 +23,9 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
     schema's JSON it's `"index_by": [["ready:desc", "rank"]]`, and in a lens `Lens::index_by` and `unindex_by`.
   - Once a database's schema has `index_by`, an earlier sidedb reads the database and doesn't write to it
     (`Error::UnreadableSchema`): upgrade every replica first.
+- **Counts by value** (ADR-011): `Items::count_by(&CountQuery::new(query, "labels"))` gives how many of the query's items
+  have each label, or each value of any indexed or derived field, and last how many have none: a `Page<ValueCount>`. In
+  the command, `sidedb item count --kind task --by labels`.
 - **Lists are indexed by their elements** (ADR-011): with a list in `KindSchema::index`, `Query::eq("labels", "ui")` finds
   the items labeled `ui`, and `is_in` those with any of several labels. It works for a list field, and for a scalar
   holding a list. A list that a schema already named in `index`, which did nothing, is indexed from now on.

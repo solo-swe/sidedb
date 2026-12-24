@@ -10,8 +10,8 @@ use std::num::NonZeroU64;
 use criterion::{Criterion, criterion_group, criterion_main};
 use serde_json::{Value, json};
 use sidedb::{
-    Aggregate, Change, Direction, EventQuery, EventRule, FieldType, HistoryQuery, ItemId, Kind,
-    KindSchema, Order, Query, Scalar, SchemaChange, SearchQuery, SortKey, Width,
+    Aggregate, Change, CountQuery, Direction, EventQuery, EventRule, FieldType, HistoryQuery,
+    ItemId, Kind, KindSchema, Order, Query, Scalar, SchemaChange, SearchQuery, SortKey, Width,
 };
 use sidedb::{Database, Events, InMemoryRepository, Items, LoroSqliteDatabase, Repository};
 
@@ -105,6 +105,10 @@ fn queries(c: &mut Criterion) {
     c.bench_function("query: 5,000 of 10,000, counted", |b| {
         b.iter(|| black_box(items.count(&done).unwrap()));
     });
+    let by_status = CountQuery::new(Query::kind("task"), "status");
+    c.bench_function("counts: each of 5 statuses, of 10,000 tasks", |b| {
+        b.iter(|| black_box(items.count_by(&by_status).unwrap().entries.len()));
+    });
     let latest = Query::kind("task").order(Order::LastUpdateNewestFirst);
     c.bench_function("query: 10,000 by latest change, their IDs", |b| {
         b.iter(|| black_box(items.ids(&latest).unwrap().entries.len()));
@@ -175,6 +179,14 @@ fn labels(c: &mut Criterion) {
             b.iter(|| black_box(items.count(&none).unwrap()));
         },
     );
+    let by_label = CountQuery::new(Query::kind("task"), "labels");
+    c.bench_function("counts: each of 50 labels, of 10,000 tasks", |b| {
+        b.iter(|| black_box(items.count_by(&by_label).unwrap().entries.len()));
+    });
+    let beside_one = CountQuery::new(one, "labels");
+    c.bench_function("counts: each label, of the 500 tasks with one", |b| {
+        b.iter(|| black_box(items.count_by(&beside_one).unwrap().entries.len()));
+    });
 }
 
 /// 10,000 tasks by whether they're ready, their priority's rank and their number (ADR-011), with an index declared for it

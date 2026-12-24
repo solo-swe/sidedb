@@ -10,7 +10,8 @@ use crate::changes::{Changes, Cursor, Since};
 
 use super::memory::DefaultName;
 use super::{
-    Clashes, Database, DatabaseInfo, DatabaseStatus, EventCount, Events, Items, Schema, SyncOptions,
+    Clashes, Database, DatabaseInfo, DatabaseStatus, EventCount, Events, Items, Schema,
+    SyncOptions, ValueCount,
 };
 use crate::change::ChangeTarget;
 use crate::page::page_of;
@@ -23,10 +24,10 @@ use crate::sync::{
     CommitSnapshot, MemoryRemote, MemoryTransport, PastState, RemoteHandle, SyncLimits, Transport,
 };
 use crate::{
-    Author, Change, Clash, ClashId, ClashQuery, DatabaseRevision, Direction, Edge, Error, Event,
-    EventQuery, History, HistoryQuery, Item, ItemId, Kind, LogQuery, Page, Position, Query, Result,
-    RevertReport, Revision, Scalar, SchemaChange, SchemaDescription, SchemaVersion, SearchQuery,
-    Settings, SyncMode, SyncReport, SyncSchedule, VersionId, Width,
+    Author, Change, Clash, ClashId, ClashQuery, CountQuery, DatabaseRevision, Direction, Edge,
+    Error, Event, EventQuery, History, HistoryQuery, Item, ItemId, Kind, LogQuery, Page, Position,
+    Query, Result, RevertReport, Revision, Scalar, SchemaChange, SchemaDescription, SchemaVersion,
+    SearchQuery, Settings, SyncMode, SyncReport, SyncSchedule, VersionId, Width,
 };
 
 /// A database's copy in one repository: its items as Loro documents, indexed in SQLite with full-text search (design
@@ -552,6 +553,10 @@ impl<'a> Items for DatabaseItems<'a> {
 
     fn count(&self, query: &Query) -> Result<usize> {
         self.0.store()?.count(query)
+    }
+
+    fn count_by(&self, query: &CountQuery) -> Result<Page<ValueCount>> {
+        self.0.store()?.count_by(query)
     }
 
     fn search(&self, query: &SearchQuery) -> Result<Page<Item>> {

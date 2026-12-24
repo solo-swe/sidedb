@@ -11,7 +11,7 @@ use crate::{
 };
 use crate::{
     Database, DatabaseInfo, DatabaseStatus, EventCount, InMemoryRepository, Items, Repository,
-    Schema, Update,
+    Schema, Update, ValueCount,
 };
 
 const NOON: i64 = 1_797_595_200_000; // 2026-12-18 12:00:00 UTC
@@ -576,6 +576,23 @@ fn events_and_their_counts_are_a_line_each() {
         json(&count("S1")),
         r#"{"bucket":1797595200000,"group":"S1","count":4}"#
     );
+}
+
+#[test]
+fn a_values_count_is_the_value_as_json_and_the_count() {
+    for (value, line, as_json) in [
+        (
+            Some(Scalar::from("a\tb")),
+            "\"a\\tb\"\t4",
+            r#"{"value":"a\tb","count":4}"#,
+        ),
+        (Some(Scalar::Int(2)), "2\t4", r#"{"value":2,"count":4}"#),
+        (None, "none\t4", r#"{"value":null,"count":4}"#),
+    ] {
+        let count = ValueCount { value, count: 4 };
+        assert_eq!(count.to_string(), line);
+        assert_eq!(json(&count), as_json);
+    }
 }
 
 #[test]

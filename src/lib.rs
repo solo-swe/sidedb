@@ -198,12 +198,13 @@ pub use history::{History, ItemRevision, ItemRevisionId, MalformedItemRevisionId
 pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
 pub use page::{MalformedPosition, Page, Position};
 pub use query::{
-    ClashQuery, Direction, Edge, HistoryQuery, LogQuery, Order, Query, SearchQuery, SortKey,
+    ClashQuery, CountQuery, Direction, Edge, HistoryQuery, LogQuery, Order, Query, SearchQuery,
+    SortKey,
 };
 pub use repository::{
     ChangesQuery, Clashes, Database, DatabaseInfo, DatabaseStatus, EventCount, Events,
     GitRepository, InMemoryRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions,
-    Schema, SyncOptions, Update,
+    Schema, SyncOptions, Update, ValueCount,
 };
 pub use schema::{
     Aggregate, EventRule, FieldType, Kind, KindSchema, Lens, MalformedVersionId, Mapping,

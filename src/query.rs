@@ -314,6 +314,49 @@ impl Query {
     }
 }
 
+/// How many of a query's items have each value of a field ([`Items::count_by`](crate::Items::count_by)).
+///
+/// ```
+/// use sidedb::{CountQuery, Query};
+/// let labels_of_s3 = CountQuery::new(Query::kind("task").eq("sprint", "S3"), "labels");
+/// ```
+#[derive(Debug, Clone)]
+pub struct CountQuery {
+    pub(crate) items: Query,
+    pub(crate) field: String,
+    pub(crate) limit: Option<u32>,
+    pub(crate) after: Option<Position>,
+}
+
+impl CountQuery {
+    /// Of every item `items` matches, by `field`, one its kind indexes or derives. `items` names a kind and has no limit
+    /// or position; its order makes no difference.
+    #[must_use]
+    pub fn new(items: Query, field: impl Into<String>) -> Self {
+        Self {
+            items,
+            field: field.into(),
+            limit: None,
+            after: None,
+        }
+    }
+
+    /// At most `limit` values; the [`Page`](crate::Page) they come in says where the rest starts. A count refuses 0.
+    #[must_use]
+    pub fn limit(mut self, limit: u32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Only the values after `position`, which a page of this field's gave ([`Page::next`](crate::Page::next)). Another
+    /// field's is refused when the query runs ([`Error::InvalidArgument`](crate::Error::InvalidArgument)).
+    #[must_use]
+    pub fn after(mut self, position: Position) -> Self {
+        self.after = Some(position);
+        self
+    }
+}
+
 /// A full-text search of the items' searched fields, best match first; items with the tombstone are left out.
 ///
 /// ```

@@ -16,7 +16,7 @@ use crate::{
     ItemRevision, LinkId, RevertReport, Scalar, SchemaDescription, SchemaVersion, SyncMode,
     SyncReport, SyncSchedule, SyncStatus, Value,
 };
-use crate::{DatabaseInfo, DatabaseStatus, EventCount, Update};
+use crate::{DatabaseInfo, DatabaseStatus, EventCount, Update, ValueCount};
 
 impl Display for DatabaseSummary {
     /// `name`, then its items; for a deleted database, that it is and how many items a restore brings back; for one
@@ -380,6 +380,14 @@ impl Display for EventCount {
             write!(f, "{}\t", escaped(&self.group))?;
         }
         write!(f, "{}", self.count)
+    }
+}
+
+impl Display for ValueCount {
+    /// The value as JSON, so a string is told from a number, `none` for nothing; then the count.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let value = self.value.as_ref().map_or_else(|| "none".to_owned(), json);
+        write!(f, "{value}\t{}", self.count)
     }
 }
 

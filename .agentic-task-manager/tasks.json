@@ -6356,7 +6356,7 @@
       "number": 79,
       "name": "Order a query by a declared multi-column index",
       "type": "feature",
-      "status": "in_progress",
+      "status": "in_review",
       "description": "Build the ordering part of the accepted design: the schema declares indexes over several fields and derived fields, and `Query::order` lists in their order, each field ascending or descending, with `after` and `limit` working as in the orders there are.\n\nIncludes the lens and the `sidedb` command, the guides and changelog, unit tests of every case (ties, missing values in both directions, mixed directions, a position in each part, a derived value changed by another item) and query-plan tests showing a page is read from the index, and the index benchmark.",
       "priority": "P1",
       "labels": [
@@ -6376,7 +6376,7 @@
         "benches/index.rs"
       ],
       "created_at": "2026-12-24T08:44:07Z",
-      "updated_at": "2026-12-24T09:23:17Z",
+      "updated_at": "2026-12-24T09:38:59Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint": "anywhere",
@@ -6398,14 +6398,31 @@
       "worker": {
         "who": "claude:b9df1f9d",
         "since": "2026-12-24T09:23:17Z"
-      }
+      },
+      "commit": "9570fb8b0aad4908c0cf060a289c66465913da2d",
+      "code_reviews": [
+        {
+          "id": "01a2a76b-0ab2-727a-a4f9-8fa41276cb4d",
+          "ref": "CR-71"
+        }
+      ],
+      "review_requested_at": "2026-12-24T09:38:59Z",
+      "notes": [
+        {
+          "at": "2026-12-24T09:38:59Z",
+          "kind": "review",
+          "text": "CR-71: Lists in the order of a kind's fields, with declared indexes (ADR-011)",
+          "by": "claude:b9df1f9d"
+        }
+      ],
+      "review_state": "waiting"
     },
     {
       "id": "01a2a738-ce67-7614-ac7e-28c07791c2a3",
       "number": 80,
       "name": "Count a query's items by a field's values",
       "type": "feature",
-      "status": "todo",
+      "status": "in_progress",
       "description": "Build the grouping part of the accepted design: how many of a query's items have each value of an indexed field, a derived field or a list's elements, with the query's filters, answered from the index in one query.\n\nIncludes the `sidedb` command, the guides and changelog, unit tests of every case (no items, items without a value, an item counted once in each of its elements' groups, filters, deleted items) and query-plan tests, and the index benchmark.",
       "priority": "P1",
       "labels": [
@@ -6425,7 +6442,7 @@
         "benches/index.rs"
       ],
       "created_at": "2026-12-24T08:44:07Z",
-      "updated_at": "2026-12-24T08:44:07Z",
+      "updated_at": "2026-12-24T09:39:00Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint": "anywhere",
@@ -6437,7 +6454,17 @@
       ],
       "from": [
         "IN-15"
-      ]
+      ],
+      "started_at": "2026-12-24T09:39:00Z",
+      "started_by": "claude:b9df1f9d",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      },
+      "worker": {
+        "who": "claude:b9df1f9d",
+        "since": "2026-12-24T09:39:00Z"
+      }
     },
     {
       "id": "01a2a73b-8cd1-7138-8d31-7b45ba981121",

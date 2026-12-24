@@ -6,6 +6,8 @@ mod author_tests;
 mod changes;
 #[cfg(test)]
 mod clash_tests;
+#[cfg(test)]
+mod count_tests;
 mod databases;
 mod db;
 mod deletion;
@@ -46,12 +48,12 @@ use crate::item::{
     self, COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, Link, SCHEMA, TEXT_PREFIX, VERSION,
 };
 use crate::page::page_of;
-use crate::query::{ClashQuery, Direction, Edge, HistoryQuery, Query, SearchQuery};
+use crate::query::{ClashQuery, CountQuery, Direction, Edge, HistoryQuery, Query, SearchQuery};
 use crate::schema::{FieldSpec, Schema, held};
 use crate::sync::PastState;
 use crate::{
     Author, Change, Clash, ClashId, Error, FieldType, Item, ItemId, Kind, KindSchema, Page,
-    Position, Result, Scalar, SchemaChange, Value, VersionId,
+    Position, Result, Scalar, SchemaChange, Value, ValueCount, VersionId,
 };
 
 /// The database in a store's folder. Its name says nothing on purpose: the folder's contents are sidedb's own.
@@ -785,6 +787,24 @@ impl Store {
     /// How many items the query matches: [`Store::list`]'s, counted by the index.
     pub(crate) fn count(&self, query: &Query) -> Result<usize> {
         index::count(&self.read()?, query)
+    }
+
+    /// How many of the query's items have each value of its field, up to its limit, and where the next ones start.
+    pub(crate) fn count_by(&self, query: &CountQuery) -> Result<Page<ValueCount>> {
+        let tx = self.read()?;
+        let (counts, more) = page_of(query.limit, |limit| index::count_by(&tx, query, limit))?;
+        let next = counts
+            .last()
+            .filter(|_| more)
+            .map(|(value, _)| Position::of_value(&query.field, value.clone()));
+        let entries = counts
+            .into_iter()
+            .map(|(value, count)| ValueCount {
+                value: value.into_scalar(),
+                count,
+            })
+            .collect();
+        Ok(Page { entries, next })
     }
 
     /// A transaction that only reads: its statements see the store at one moment.

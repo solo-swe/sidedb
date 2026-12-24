@@ -41,6 +41,7 @@ fails, saying so: it never guesses. `--author 'Name <email>'` writes as someone 
 | `db set-default <name>`, `db show-default`, `db clear-default` | the database commands use without `--db` |
 | `item list`, `item search <text>` | the items a query or a search finds, of one kind with `--kind` |
 | `item ids`, `item count` | what `item list` lists, as IDs or a number, without reading the items |
+| `item count --kind <KIND> --by <FIELD>` | how many of them have each value of an indexed or derived field, or each element of a list |
 | `item show <ID>...`, `item links <ID>` | items in full; the links to and from one |
 | `item create <kind>`, `item update <ID>` | writes, with `--set`, `--unset`, `--set-text`, `--insert-text`, `--delete-text`, `--push`, `--increment`, `--link`, `--unlink`, `--message`, applied in order |
 | `item delete <ID>...`, `item restore <ID>...` | deletes items, or brings them back |

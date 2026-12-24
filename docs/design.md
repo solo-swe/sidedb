@@ -143,8 +143,8 @@ element in a table beside them, so `Query::eq` finds an element whole, and `Quer
 a field. **A list goes by an application's own fields** too (`Order::by`, SDB-79): the schema declares indexes over several
 of them (`KindSchema::index_by`), which SQLite keeps, and a page is read from one in steps, each a seek. An order no index
 fits sorts. SQLite has no statistics on a store, so `src/store/index/table_list.rs` chooses what a list is read from: a
-filter few items match, or else the order's index. Accepted and not built yet: counts of a query's items by a field's
-values (SDB-80).
+filter few items match, or else the order's index. **`Items::count_by`** (SDB-80) groups a query's items by a field's
+values, or a list's elements, in one statement, and counts those with nothing in it in another.
 
 **SQLite with FTS5** (settled, CR-422), through `rusqlite` with its bundled SQLite: one file, with queries. The spike
 measured queries under a millisecond at 10,000 items, and full-text in 2 ms at 50,000.
@@ -1233,7 +1233,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `Aggregate` (`count`, `sum`, `when`; ADR-008), `VersionId`,
     `SchemaVersion`, `SchemaDescription` (§2.3, §2.5, §2.6).
   - **Writes and reads:** `Change::new().set(..).set_text(..)` and the other operations, given to `Items::create` or
-    `Items::update`; `Query`, `SearchQuery`, `Order`, `SortKey`, `Page`, `Position`, `Direction`, `Edge`; `Item`, `ItemId`, `Kind`, `Link`, `LinkId`, `Scalar`,
+    `Items::update`; `Query`, `CountQuery`, `ValueCount`, `SearchQuery`, `Order`, `SortKey`, `Page`, `Position`, `Direction`, `Edge`; `Item`, `ItemId`, `Kind`, `Link`, `LinkId`, `Scalar`,
     `Value`, `Author`; `History`, `HistoryQuery`, `LogQuery`, `ItemRevision`, `ItemRevisionId` and `Revision` (§2.1, §2.4, §4.5).
   - **The changes feed:** `Database::changes(&ChangesQuery)` yields `Update`s (`Reset`, `Item`, `Removed`, `Clashes`,
     `Refused`, `SyncFailed`, `SyncRecovered`), each with a `Cursor`; `ChangesQuery::new().since(cursor).kind(k).follow().timeout(d)`

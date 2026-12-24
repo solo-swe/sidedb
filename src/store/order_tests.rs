@@ -29,7 +29,7 @@ fn keys(names: &[&str]) -> Vec<SortKey> {
     names.iter().map(|name| SortKey::read(name)).collect()
 }
 
-fn declared() -> Schema {
+pub(super) fn declared() -> Schema {
     let kind = [
         &["ready:desc", "rank", "number"][..],
         &["rank", "number:desc"],
@@ -48,7 +48,7 @@ fn undeclared() -> Schema {
 }
 
 /// Twenty tasks: ranks and numbers with ties, of every type, null and never set; one deleted.
-fn store_of(schema: Schema) -> (Store, Vec<ItemId>) {
+pub(super) fn store_of(schema: Schema) -> (Store, Vec<ItemId>) {
     let mut store = Store::in_memory(schema).unwrap();
     let ranks = [
         Some(Scalar::Int(2)),
@@ -82,7 +82,7 @@ fn store_of(schema: Schema) -> (Store, Vec<ItemId>) {
     (store, ids)
 }
 
-fn value(store: &Store, id: ItemId, field: &str) -> Option<Scalar> {
+pub(super) fn value(store: &Store, id: ItemId, field: &str) -> Option<Scalar> {
     let item = store.get(id).unwrap().unwrap();
     let value = match item.field(field) {
         Some(Value::Scalar(scalar)) => Some(scalar.clone()),
@@ -92,7 +92,7 @@ fn value(store: &Store, id: ItemId, field: &str) -> Option<Scalar> {
     value.filter(|value| *value != Scalar::Null)
 }
 
-fn compared(a: &Scalar, b: &Scalar) -> Ordering {
+pub(super) fn compared(a: &Scalar, b: &Scalar) -> Ordering {
     #[allow(clippy::cast_precision_loss, reason = "the tests' numbers are small")]
     let number = |value: &Scalar| match value {
         Scalar::Int(n) => Some(*n as f64),

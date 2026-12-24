@@ -19,11 +19,11 @@ pub use git::GitRepository;
 pub use memory::InMemoryRepository;
 
 use crate::{
-    Author, AuthorMode, Change, Clash, ClashId, ClashQuery, DatabaseRevision, DatabaseSummary,
-    Direction, Edge, Event, EventQuery, History, HistoryQuery, Item, ItemId, Kind, LogQuery, Page,
-    Query, ReplicaId, Result, RevertReport, Revision, Scalar, SchemaChange, SchemaDescription,
-    SchemaVersion, SearchQuery, Settings, SyncMode, SyncPolicy, SyncReport, SyncSchedule,
-    SyncStatus, VersionId, Width,
+    Author, AuthorMode, Change, Clash, ClashId, ClashQuery, CountQuery, DatabaseRevision,
+    DatabaseSummary, Direction, Edge, Event, EventQuery, History, HistoryQuery, Item, ItemId, Kind,
+    LogQuery, Page, Query, ReplicaId, Result, RevertReport, Revision, Scalar, SchemaChange,
+    SchemaDescription, SchemaVersion, SearchQuery, Settings, SyncMode, SyncPolicy, SyncReport,
+    SyncSchedule, SyncStatus, VersionId, Width,
 };
 
 /// A place databases are kept, each by its name, and synced from.
@@ -269,6 +269,36 @@ pub trait Items {
     /// # Errors
     /// As [`Items::ids`]; a limit of 0 counts 0.
     fn count(&self, query: &Query) -> Result<usize>;
+
+    /// How many of a query's items have each value of a field, counted by the index in one go: the items with each
+    /// label, or in each status, with the query's filters.
+    ///
+    /// ```
+    /// # use sidedb::{Change, Database, FieldType, InMemoryRepository, Items, Kind, KindSchema, Repository, SchemaChange};
+    /// use sidedb::{CountQuery, Query, Scalar};
+    /// # let kind = KindSchema::new().field("labels", FieldType::List).index("labels");
+    /// # let db = InMemoryRepository::new().create("tasks", Some(&SchemaChange::first().kind("task", kind)))?;
+    /// # let task = Kind::new("task");
+    /// # db.items().create(&task, &Change::new().push("labels", "ui").push("labels", "bug"))?;
+    /// # db.items().create(&task, &Change::new().push("labels", "ui"))?;
+    /// # db.items().create(&task, &Change::new())?;
+    /// let labels = db.items().count_by(&CountQuery::new(Query::kind("task"), "labels"))?;
+    /// let counts: Vec<_> = labels.into_iter().map(|label| (label.value, label.count)).collect();
+    /// // The last are the tasks with no label
+    /// assert_eq!(counts, [(Some(Scalar::from("bug")), 1), (Some(Scalar::from("ui")), 2), (None, 1)]);
+    /// # Ok::<(), sidedb::Error>(())
+    /// ```
+    ///
+    /// - The values come in the order of [`Order::by`](crate::Order::by), then the items with nothing in the field. A
+    ///   value no item has isn't there.
+    /// - An item counts once for each different element of its list, so the counts can add up to more than the items. One
+    ///   whose value is a map, or a list of nothing but lists and maps, counts nowhere.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a field that isn't indexed or derived; for a query
+    /// without a kind, or with a limit or a position of its own; for a limit of 0, or a position in another field's values.
+    /// [`Error::Sqlite`](crate::Error::Sqlite) when the index can't be read.
+    fn count_by(&self, query: &CountQuery) -> Result<Page<ValueCount>>;
 
     /// The items whose searched fields match the query's text, of its kind when it has one, best match first, deleted
     /// items left out: as many as its limit, 1,000 unless it sets one, and where the rest starts, as [`Items::list`]
@@ -567,6 +597,15 @@ pub struct DatabaseInfo {
     pub policy: SyncPolicy,
     pub author_mode: AuthorMode,
     pub status: DatabaseStatus,
+}
+
+/// How many items have a value ([`Items::count_by`]).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[non_exhaustive]
+pub struct ValueCount {
+    /// `None` for the items with nothing in the field, as [`Query::empty`] finds them. A boolean is 0 or 1.
+    pub value: Option<Scalar>,
+    pub count: u64,
 }
 
 /// How many events one bucket holds.

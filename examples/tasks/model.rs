@@ -17,8 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use sidedb::{
-    Change, Direction, Error, EventQuery, EventRule, FieldType, Item, ItemId, Kind, KindSchema,
-    Order, Position, Query, Scalar, SchemaChange, SearchQuery, Value,
+    Change, CountQuery, Direction, Error, EventQuery, EventRule, FieldType, Item, ItemId, Kind,
+    KindSchema, Order, Position, Query, Scalar, SchemaChange, SearchQuery, Value,
 };
 use sidedb::{
     Database, Events as _, GitRepository, Items as _, LoroSqliteDatabase, Repository,
@@ -681,14 +681,21 @@ pub fn add_project(db: &LoroSqliteDatabase, name: &str, color: &str) -> anyhow::
 
 /// How many open tasks each project holds; the inbox is `None`.
 pub fn open_counts(db: &LoroSqliteDatabase) -> anyhow::Result<BTreeMap<Option<ItemId>, usize>> {
+    let open = Query::kind(TASK).eq("done", false);
     let mut counts = BTreeMap::new();
-    for task in tasks(db, &TaskFilter::default())? {
-        *counts.entry(task.project).or_insert(0) += 1;
+    // Counted by the index, with no task read
+    for project in db.items().count_by(&CountQuery::new(open, "project"))? {
+        let id = match &project.value {
+            Some(Scalar::String(id)) => id.parse().ok(),
+            _ => None,
+        };
+        *counts.entry(id).or_insert(0) += usize::try_from(project.count)?;
     }
     Ok(counts)
 }
 
-/// Every label on an open task, with how many carry it.
+/// Every label on an open task, with how many carry it. The schema doesn't index labels, so each task is read; one that
+/// did (`.index("labels")`) would have them counted as [`open_counts`]' projects are.
 pub fn labels(db: &LoroSqliteDatabase) -> anyhow::Result<BTreeMap<String, usize>> {
     let mut counts = BTreeMap::new();
     for task in tasks(db, &TaskFilter::default())? {

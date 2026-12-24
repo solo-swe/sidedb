@@ -14,8 +14,8 @@ use anyhow::Context;
 use clap::Parser;
 use serde::Serialize;
 use sidedb::cli::{
-    ClashCommand, Cli, Command, DatabaseView, DbCommand, EventCommand, ItemCommand, LinkQuery,
-    SchemaCommand,
+    ClashCommand, Cli, Command, DatabaseView, DbCommand, EventCommand, ItemCommand, ItemCount,
+    LinkQuery, SchemaCommand,
 };
 use sidedb::{
     Change, ClashId, ClashQuery, Event, EventQuery, HistoryQuery, ItemId, Kind, LogQuery, Position,
@@ -253,9 +253,15 @@ fn item(
             print.page(page.entries, page.next.as_ref())?;
         }
         ItemCommand::Count(args) => {
-            let query = Query::try_from(args)?;
-            let db = DatabaseView::try_from(&args.read)?.open(repo)?;
-            print.line(&db.items().count(&query)?)?;
+            let count = ItemCount::try_from(args)?;
+            let db = DatabaseView::try_from(&args.items.read)?.open(repo)?;
+            match count {
+                ItemCount::Listed(query) => print.line(&db.items().count(&query)?)?,
+                ItemCount::ByValue(query) => {
+                    let page = db.items().count_by(&query)?;
+                    print.page(page.entries, page.next.as_ref())?;
+                }
+            }
         }
         ItemCommand::Search(args) => {
             let query = SearchQuery::try_from(args)?;

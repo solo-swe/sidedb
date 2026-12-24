@@ -13,8 +13,8 @@ use crate::page::{SortPlace, SortValue};
 use crate::schema::Schema;
 use crate::store::Store;
 use crate::{
-    ClashQuery, Direction, EventQuery, FieldType, ItemId, KindSchema, Order, Position, Query,
-    Scalar, SearchQuery, SortKey,
+    ClashQuery, CountQuery, Direction, EventQuery, FieldType, ItemId, KindSchema, Order, Position,
+    Query, Scalar, SearchQuery, SortKey,
 };
 
 /// The first statement the query runs
@@ -379,6 +379,55 @@ fn a_filter_few_items_match_is_read_first_and_a_list_by_id_sorts_nothing() {
         steps[0].contains("SEARCH f USING PRIMARY KEY (item=?)") && !sorts(&steps),
         "{steps:?}"
     );
+}
+
+#[test]
+fn a_count_by_value_reads_the_columns_index_or_starts_from_a_filter() {
+    let store = store();
+    let all = Query::kind("task");
+    let todo = all.clone().eq("status", "todo");
+    for (items, field, step, groups_sorted) in [
+        // Value by value, along the index
+        (
+            &all,
+            "sprint",
+            "COVERING INDEX fields_0_c1 (deleted=? AND c1<?)",
+            false,
+        ),
+        (
+            &all,
+            "labels",
+            "SEARCH e USING PRIMARY KEY (table_number=? AND column_number=? AND deleted=?)",
+            false,
+        ),
+        (
+            &todo,
+            "sprint",
+            "INDEX fields_0_c2 (deleted=? AND c2=?)",
+            true,
+        ),
+        // Few items: each one's elements
+        (
+            &todo,
+            "labels",
+            "SEARCH e USING COVERING INDEX element_index_item (item=?",
+            true,
+        ),
+    ] {
+        let query = CountQuery::new(items.clone(), field);
+        let statements = super::table_list::value_counts::statements(&store.conn, &query);
+        let (values, nothing) = statements.unwrap().unwrap();
+        let steps = plan(&store, values);
+        assert!(
+            steps.iter().any(|s| s.contains(step)),
+            "{query:?}: {steps:?}"
+        );
+        let sorted = steps.iter().any(|s| s.contains("B-TREE FOR GROUP BY"));
+        assert_eq!(sorted, groups_sorted, "{query:?}: {steps:?}");
+        assert_eq!(full_scans(&steps), Vec::<&String>::new(), "{steps:?}");
+        let steps = plan(&store, nothing);
+        assert!(steps[0].starts_with("SEARCH f USING"), "{steps:?}");
+    }
 }
 
 #[test]

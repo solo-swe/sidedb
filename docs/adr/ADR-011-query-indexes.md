@@ -1,7 +1,7 @@
 # ADR-011: Indexes the schema declares, list elements, and counts by value
 
 - **Status:** accepted, 2026-12-24 (SDB-77, CR-69). Built: the tables and list elements (SDB-78), order
-  (SDB-79). To build: counts (SDB-80)
+  (SDB-79), counts (SDB-80)
 - **Design:** §2.4, §4.3, §6. Extends [ADR-009](ADR-009-pagination.md): a new order, paged as the others are
 
 ## Context
@@ -136,7 +136,7 @@ The row per item is better at everything measured, declared indexes or not. A wh
    - The field is any indexed or derived one. An item counts once for each of its list's different elements, so a list's
      counts can add up to more than the items.
    - `None` is the items `empty` finds, and is last. The others are in the values' order (decision 3). A value no item has
-     isn't there.
+     isn't there. An item whose value is a map, or a list of nothing but maps and lists, counts nowhere.
    - It returns a `Page`, and `CountQuery` has `limit` and `after`: a field may have a value for every item.
    - The query's filters all apply. Its order does nothing. A limit or a position in the query itself is refused, as is a
      query without a kind.

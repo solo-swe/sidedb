@@ -353,15 +353,35 @@ fn the_global_flags_name_the_clone_and_its_author() {
 fn item_ids_and_item_count_take_item_lists_filters() {
     let filters = ["--kind", "task", "--eq", "status=open", "--limit", "5"];
     let want = format!("{:?}", Query::kind("task").eq("status", "open").limit(5));
-    for subcommand in ["ids", "count"] {
-        let parsed = command(&[&["item", subcommand][..], &filters[..]].concat());
-        let (("ids", Command::Item(ItemCommand::Ids(args)))
-        | ("count", Command::Item(ItemCommand::Count(args)))) = (subcommand, parsed)
+    let Command::Item(ItemCommand::Ids(args)) =
+        command(&[&["item", "ids"][..], &filters[..]].concat())
+    else {
+        panic!("not item ids");
+    };
+    assert_eq!(format!("{:?}", Query::try_from(&args).unwrap()), want);
+    let count = |flags: &[&str]| {
+        let Command::Item(ItemCommand::Count(args)) =
+            command(&[&["item", "count"][..], &filters[..], flags].concat())
         else {
-            panic!("not item {subcommand}");
+            panic!("not item count");
         };
-        assert_eq!(format!("{:?}", Query::try_from(&args).unwrap()), want);
-    }
+        ItemCount::try_from(&args)
+    };
+    assert!(matches!(count(&[]), Ok(ItemCount::Listed(query)) if format!("{query:?}") == want));
+    // By a field, the limit and the position are of its values
+    let position = "value.labels.sui";
+    let by_label = CountQuery::new(Query::kind("task").eq("status", "open"), "labels")
+        .limit(5)
+        .after(position.parse().unwrap());
+    let want = format!("{by_label:?}");
+    assert!(
+        matches!(count(&["--by", "labels", "--after", position]), Ok(ItemCount::ByValue(query))
+            if format!("{query:?}") == want)
+    );
+    refused(
+        count(&["--by", "labels", "--after", "x"]),
+        "expected a position",
+    );
 }
 
 #[test]

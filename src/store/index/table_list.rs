@@ -4,6 +4,8 @@
 //! read in steps, nearest first, each a seek: one condition for "after this item" in keys of mixed directions would read
 //! every row before it.
 
+pub(super) mod value_counts;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -431,7 +433,12 @@ pub(super) fn statements(conn: &Connection, query: &Query) -> Result<Vec<Stateme
         return Ok(Vec::new());
     };
     let access = Access::choose(conn, query, &table, (&keys, &filters))?;
-    let (base, args) = base_statement(query, &table, (&keys, &filters), &access);
+    let (from, args) = from_statement(query, &table, (&keys, &filters), &access);
+    let columns = keys.iter().fold(String::new(), |mut columns, key| {
+        let _ = write!(columns, ", f.c{}", key.column);
+        columns
+    });
+    let base = format!("SELECT f.item{columns} {from}");
     let steps = Step::all(after.map(|(values, _)| values), &access);
     let declared = matches!(access, Access::Declared(_));
     if declared || matches!(access, Access::Column) {
@@ -469,8 +476,8 @@ fn with_condition(base: &str, condition: &str, order: &str) -> String {
     format!("{base}{and}{condition} ORDER BY {order}")
 }
 
-/// What every step reads: the items and their keys, from the access, with every filter's condition.
-fn base_statement(
+/// Where the query's items are read from, with every filter's condition: `FROM … WHERE …`, their rows as `f`.
+fn from_statement(
     query: &Query,
     table: &KindTable,
     (keys, filters): (&[KeyColumn], &[Filter]),
@@ -530,15 +537,7 @@ fn base_statement(
             writes.join(" AND ")
         ));
     }
-    let columns = keys.iter().fold(String::new(), |mut columns, key| {
-        let _ = write!(columns, ", f.c{}", key.column);
-        columns
-    });
-    let sql = format!(
-        "SELECT f.item{columns} FROM {from} WHERE {}",
-        wheres.join(" AND ")
-    );
-    (sql, args)
+    (format!("FROM {from} WHERE {}", wheres.join(" AND ")), args)
 }
 
 /// The first `limit` items of the statements, or all of them, each with its place in the order.

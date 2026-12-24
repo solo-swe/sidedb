@@ -99,6 +99,36 @@ fn a_position_by_fields_is_written_and_read_back_with_its_values() {
 }
 
 #[test]
+fn a_position_among_a_fields_values_is_written_and_read_back() {
+    for (value, written) in [
+        (SortValue::Text("ui.kit".into()), "sui%2Ekit"),
+        (SortValue::Integer(3), "i3"),
+        (SortValue::Nothing, "-"),
+    ] {
+        let position = Position::of_value("a.label", value.clone());
+        let text = position.to_string();
+        assert_eq!(text, format!("value.a%2Elabel.{written}"));
+        assert_eq!(text.parse(), Ok(position.clone()));
+        assert_eq!(position.in_values("a.label").unwrap(), &value);
+        let refused = position.in_values("label").unwrap_err();
+        assert!(matches!(&refused, Error::InvalidArgument(why)
+            if why == "a position in a list of the values of a.label can't continue a list of the values of label"));
+    }
+    let by_id = Position::new(Order::Id, None, ID.parse().unwrap());
+    assert!(by_id.in_values("label").is_err());
+    for text in [
+        "value",
+        "value.label",
+        "value.label.",
+        "value.label.x",
+        "value.a b.i1",
+        "value.%zz.i1",
+    ] {
+        assert_eq!(text.parse::<Position>(), Err(MalformedPosition), "{text:?}");
+    }
+}
+
+#[test]
 fn text_that_isnt_a_position_is_refused() {
     for text in [
         String::new(),
