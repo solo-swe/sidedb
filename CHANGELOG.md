@@ -3,7 +3,7 @@
 What each release of sidedb and sidedb-cli changed. Before 1.0, a release may break the API and the data an earlier one
 wrote (the design's §4.3); each break is named here under **Breaking**.
 
-## Unreleased
+## 0.6.0 (2026-12-24)
 
 ### Breaking
 - **`Query::eq` with null, and `is_in` with null among its values, also find the items where the field was never set.**
