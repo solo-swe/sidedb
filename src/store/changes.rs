@@ -306,7 +306,7 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests;
+mod database_tests;
 
 impl Store {
     fn sync_status(&self) -> Result<SyncStatus> {

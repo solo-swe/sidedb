@@ -223,4 +223,27 @@ impl Repository for InMemoryRepository {
 }
 
 #[cfg(test)]
-mod tests;
+mod database_tests;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_repository_has_no_database_and_guesses_none() {
+        let repo = InMemoryRepository::new();
+        assert_eq!(repo.databases(true).unwrap().count(), 0);
+        assert!(matches!(
+            repo.database("tasks"),
+            Err(Error::DatabaseNotFound(name)) if name == "tasks"
+        ));
+        assert!(matches!(
+            repo.default_database(),
+            Err(Error::NoDefaultDatabase)
+        ));
+        assert_eq!(repo.status().unwrap().count(), 0);
+        assert_eq!(
+            repo.sync_with(&SyncOptions::new().now()).unwrap().count(),
+            0
+        );
+    }
+}

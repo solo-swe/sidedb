@@ -234,7 +234,7 @@ pub mod fuzzing {
 }
 
 #[cfg(test)]
-mod tests {
+mod database_tests {
     #[test]
     fn bundled_sqlite_has_fts5() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
@@ -250,7 +250,10 @@ mod tests {
             .unwrap();
         assert_eq!(hits, 1);
     }
+}
 
+#[cfg(test)]
+mod tests {
     #[test]
     fn loro_is_pinned_at_an_exact_version() {
         let manifest = include_str!("../Cargo.toml");

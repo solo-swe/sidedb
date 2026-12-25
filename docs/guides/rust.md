@@ -80,9 +80,11 @@ The rules in [AGENTS.md](../../AGENTS.md) (Naming and types), as they apply in R
 - **Unit tests stay with the code they test,** in a `#[cfg(test)] mod tests` at the bottom of its file, while the file
   reads well as a whole; when they hurt its readability, they move to `foo/tests.rs`, declared with
   `#[cfg(test)] mod tests;`.
-- **Integration tests** are in `tests/`, one file per area (`tests/sync.rs`, `tests/git_transport.rs`).
-- **Unit tests mock what their unit works with** (`mockall`, or a hand-written fake when simpler), and they alone
-  count for coverage. All of them run in about 1 s; the integration tests in 10 s at most (AGENTS.md, Testing
+- **Integration tests** are in `tests/`, one file per area (`tests/sync.rs`, `tests/git_transport.rs`). One that
+  opens a database and uses what isn't public stays next to the code, in `foo/database_tests.rs`, declared as
+  `mod database_tests`: `cargo make` runs those with the integration suite.
+- **Unit tests mock what their unit works with** (`mockall`, or a hand-written fake when simpler), and AGENTS.md
+  says what counts for coverage. All of them run in about 1 s; the integration tests in 10 s at most (AGENTS.md, Testing
   conventions, has the budgets and the tasks that time them).
 - **About 400 lines is a guideline for when a file reads badly, not a threshold.**
 - **Property tests** with `proptest` for the merge and anything algebraic.

@@ -1,6 +1,6 @@
 //! Queries over 10,000 items, as the spike measured them (design §7.1, S4): `cargo bench --bench index`. The numbers
 //! are for the design; no test asserts on them. That every query is answered from an index is tested on SQLite's
-//! query plan (`src/store/index/plan_tests.rs`), which no machine's speed changes.
+//! query plan (`src/store/index/database_tests/plan_tests.rs`), which no machine's speed changes.
 //!
 //! Each database is an [`InMemoryRepository`]'s: the same engine as a clone's, without a file.
 

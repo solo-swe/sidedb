@@ -49,8 +49,8 @@ From the repository root:
   container runs, and removes its containers after
 - `cargo bench --bench index` and `--bench sync`: criterion benchmarks for the design's numbers (§3.2), by hand; no
   test asserts on time
-- `cargo make proptest` runs the merge's property tests with 4,096 cases each (the unit suite runs 16, to stay within
-  its second; `PROPTEST_CASES` sets it). A regression file proptest writes, in `proptest-regressions/`, is committed
+- `cargo make proptest` runs the merge's property tests with 4,096 cases each (the integration suite runs 16;
+  `PROPTEST_CASES` sets it). A regression file proptest writes, in `proptest-regressions/`, is committed
 - `cargo publish --workspace --dry-run` before a release; publishing is the maintainer's to approve, from CI only
   ([RELEASING.md](RELEASING.md))
 - `cargo make macos-test <host> [--record]`: builds the last commit's tests on Linux and runs them on a Mac by SSH, for a
@@ -64,18 +64,20 @@ From the repository root:
 - Tests that delete a file close what holds it open first: Windows doesn't delete an open file
 
 ## Testing conventions
-- **Unit or integration.** A unit test tests its unit alone: what it integrates with (git, the clock, the file system
-  beyond a folder of its own, a process, the network) is replaced by a fake behind a trait that names something real.
-  A test through real git, a real SQLite file shared by processes, or timing is an integration test, in `tests/`.
+- **Unit or integration.** A unit test tests its unit alone: what it integrates with (SQLite, git, the clock, the file
+  system beyond a folder of its own, a process, the network) is replaced by a fake behind a trait that names something
+  real. A test through real git or timing is an integration test, in `tests/`. So is one that opens a database, also in
+  memory: it is in `tests/`, or, when it uses what isn't public, next to the code in a module named `database_tests`.
+  A unit test that opens a store fails.
 - **A clean machine, wherever the tests run:** `cargo make` runs every test with no system or global git config
   (`GIT_CONFIG_NOSYSTEM`, and `GIT_CONFIG_GLOBAL` set to the empty `tests/global.gitconfig`): no git user, no
   credential helper, no line-ending conversion. What a test needs (a git user for its own commit, a hostile setting)
   it sets in its own repository, so a test never passes only on the developer's machine. The suites run with
   `--no-fail-fast`, so one failure doesn't hide another.
-- **Coverage counts unit tests only:** a line only an integration test, a doctest, a property test or the fuzzer runs
-  is uncovered. Unit coverage stays close
-  to 100%: `cargo make coverage` (cargo-llvm-cov, and the toolchain's `llvm-tools`) lists the lines no unit test runs
-  and fails below `COVERAGE_MIN_LINES` (99) percent; `check` runs it on Linux. Left out: the tests, and
+- **Coverage counts unit tests only,** and until SDB-91 the `database_tests` too, while the store's rules can't be
+  tested without a database: a line only a test in `tests/`, a doctest, a property test or the fuzzer runs is
+  uncovered. Coverage stays close to 100%: `cargo make coverage` (cargo-llvm-cov, and the toolchain's `llvm-tools`)
+  lists the lines none of them runs and fails below `COVERAGE_MIN_LINES` (99) percent; `check` runs it on Linux. Left out: the tests, and
   `src/sync/git/command_line.rs`, the one place the git transport starts a process. A line left uncovered is one no
   unit test can reach without injecting a fault (a failed SQLite write in a transaction) or breaking an invariant
   sidedb keeps; anything else gets a test.
@@ -84,7 +86,8 @@ From the repository root:
   and warn past `UNIT_BUDGET_MS` (1,500: cargo's own start counts) or `INTEGRATION_BUDGET_MS` (10,000); `cargo make
   test` and `check` run both. A time depends on the machine, so it never fails a check: a check passes or fails by what
   the tests assert. `BUDGET_STRICT=1` makes a warning a failure, by hand on a known machine. A warning is acted on: a
-  slow case gets smaller data or a mock, never a longer budget.
+  slow case gets smaller data or a mock, never a longer budget. `.cargo/config.toml` builds this repository's SQLite
+  without memory statistics, whose one lock tests running side by side would wait for.
 - **Every case, not a coverage number:** happy paths, each failure and refusal, each class of input (empty, one, many;
   missing, malformed, too large; at and past each limit), each state, and where two meet. Tables of cases for one rule
   over many inputs.

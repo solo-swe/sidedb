@@ -788,4 +788,17 @@ pub(crate) fn check_database_name(name: &str) -> Result<()> {
 }
 
 #[cfg(test)]
+mod database_tests {
+    use super::tests::NAMES;
+    use super::*;
+
+    #[test]
+    fn a_database_is_created_under_each_name_it_can_have() {
+        for name in NAMES {
+            let repo = InMemoryRepository::new();
+            assert_eq!(repo.create(name).unwrap().name(), name);
+        }
+    }
+}
+#[cfg(test)]
 mod tests;

@@ -347,27 +347,6 @@ fn each_commit_names_what_it_changed() {
     assert_eq!(last.changed, Some(vec!["extra".to_owned()]));
 }
 
-#[test]
-fn only_the_items_own_containers_name_what_a_commit_changed() {
-    // A document no store wrote: a child container, and a root named as the fields' but a list
-    let doc = LoroDoc::new();
-    let child = doc
-        .get_map("other")
-        .insert_container("nested", loro::LoroMap::new())
-        .unwrap();
-    child.insert("x", 1).unwrap();
-    doc.get_list(crate::item::FIELDS).push(1).unwrap();
-    doc.get_map(crate::item::FIELDS)
-        .insert("title", "t")
-        .unwrap();
-    doc.commit();
-    let commit = crate::history::revisions_of(&doc)[0].id;
-    assert_eq!(
-        crate::history::changed_in(&doc, commit, str::to_owned),
-        Some(vec!["title".to_owned()])
-    );
-}
-
 /// What a commit changed by comparing the states around it, as sidedb read it before SDB-65: right, and slow
 fn changed_by_diff(doc: &LoroDoc, commit: crate::ItemRevisionId) -> Option<Vec<String>> {
     let deps = doc.get_change(commit.id())?.deps.clone();
@@ -479,37 +458,6 @@ fn a_commits_changes_are_those_of_the_states_around_it_merged_and_trimmed() {
         assert!(kept.iter().any(Option::is_none), "{kept:?}");
         assert!(kept.iter().any(Option::is_some), "{kept:?}");
     }
-}
-
-#[test]
-fn a_field_a_commit_wrote_and_set_back_is_among_its_changes() {
-    let doc = LoroDoc::new();
-    let fields = doc.get_map(crate::item::FIELDS);
-    fields.insert("title", "a").unwrap();
-    doc.set_next_commit_message("first");
-    doc.commit();
-    fields.insert("title", "b").unwrap();
-    fields.insert("title", "a").unwrap();
-    doc.set_next_commit_message("there and back");
-    doc.commit();
-    let last = crate::history::revisions_of(&doc)[1].id;
-    assert_eq!(
-        crate::history::changed_in(&doc, last, str::to_owned),
-        Some(vec!["title".to_owned()])
-    );
-}
-
-#[test]
-fn a_commit_the_document_doesnt_hold_changed_nothing_known() {
-    let doc = LoroDoc::new();
-    let missing = crate::ItemRevisionId {
-        peer: 9,
-        counter: 3,
-    };
-    assert_eq!(
-        crate::history::changed_in(&doc, missing, str::to_owned),
-        None
-    );
 }
 
 #[test]

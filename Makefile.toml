@@ -35,8 +35,9 @@ description = "Run clippy on every target, warnings as errors"
 command = "cargo"
 args = ["clippy", "--all-targets", "--", "-D", "warnings"]
 
-# The tests, in two suites with a time budget each (AGENTS.md, Testing conventions): the unit tests (`--lib --bins
-# --examples`, in src/ and examples/) and the integration tests (tests/, and the doctests). Each is built first, untimed, then run and timed.
+# The tests, in two suites with a time budget each (AGENTS.md, Testing conventions): the unit tests (`--lib --bins`,
+# in src/) and the integration tests (tests/, the doctests, the example applications' tests, and the tests in src/ that
+# open a database: those in modules named `database_tests`). Each is built first, untimed, then run and timed.
 # The time depends on the machine, so a suite past its budget is reported, never a failure: a check passes or fails
 # by what the tests assert alone. BUDGET_STRICT=1 makes it a failure, for a run by hand on a known machine. The
 # budgets, in milliseconds, are UNIT_BUDGET_MS and INTEGRATION_BUDGET_MS.
@@ -60,12 +61,12 @@ command = "cargo"
 args = ["test", "--workspace", "--lib", "--bins", "--tests", "--examples", "--no-run"]
 
 [tasks.unit]
-description = "The unit tests (src/), within UNIT_BUDGET_MS"
+description = "The unit tests (src/, but for those that open a database), within UNIT_BUDGET_MS"
 dependencies = ["build-tests"]
 script_runner = "@duckscript"
 script = '''
 start = current_time
-exec --fail-on-error cargo test --workspace --lib --bins --examples --quiet --no-fail-fast
+exec --fail-on-error cargo test --workspace --lib --bins --quiet --no-fail-fast -- --skip database_tests::
 end = current_time
 took = calc ${end} - ${start}
 echo "unit tests: ${took} ms of ${UNIT_BUDGET_MS}"
@@ -79,12 +80,13 @@ end
 '''
 
 [tasks.integration]
-description = "The integration tests (tests/) and the doctests, within INTEGRATION_BUDGET_MS"
+description = "The integration tests (tests/, src/'s database tests, examples/) and the doctests, within INTEGRATION_BUDGET_MS"
 dependencies = ["build-tests"]
 script_runner = "@duckscript"
 script = '''
 start = current_time
-exec --fail-on-error cargo test --workspace --test * --quiet --no-fail-fast
+exec --fail-on-error cargo test --package sidedb --lib --quiet --no-fail-fast -- database_tests::
+exec --fail-on-error cargo test --workspace --examples --test * --quiet --no-fail-fast
 exec --fail-on-error cargo test --workspace --doc --quiet --no-fail-fast
 end = current_time
 took = calc ${end} - ${start}
@@ -98,8 +100,8 @@ if greater_than ${took} ${INTEGRATION_BUDGET_MS}
 end
 '''
 
-# Unit-test coverage (AGENTS.md, Testing conventions): the unit tests only, so a line only an integration test, a
-# doctest, a property test or the fuzzer runs is uncovered. `--lib` builds and runs the library's own test binary
+# Test coverage (AGENTS.md, Testing conventions): the tests in src/, those that open a database too until SDB-91, so a
+# line only a test in `tests/`, a doctest, a property test or the fuzzer runs is uncovered. `--lib` builds and runs the library's own test binary
 # alone: no `tests/`, no doctests (llvm-cov counts them only with `--doctests`), and `fuzz/` is another workspace. Left out: the tests themselves, and `sync/git/command_line.rs`, where the git transport starts git (no
 # unit test starts a process; the git integration tests run it). Fails below COVERAGE_MIN_LINES percent of lines.
 # Needs cargo-llvm-cov, a tool, not a crate dependency.
@@ -118,7 +120,7 @@ args = [
     "--fail-under-lines",
     "${COVERAGE_MIN_LINES}",
     "--",
-    # The property tests run in the unit suite, but don't count: a line only they reach is uncovered
+    # The property tests don't count: a line only they reach is uncovered
     "--skip",
     "merge_props",
 ]
@@ -208,7 +210,7 @@ description = "Git push, pull and merge between replica containers through a git
 command = "tests/compose/run.sh"
 
 [tasks.proptest]
-description = "The merge's property tests with 4,096 cases each, where the unit suite runs 16 (PROPTEST_CASES sets it)"
+description = "The merge's property tests with 4,096 cases each, where the integration suite runs 16 (PROPTEST_CASES sets it)"
 env = { PROPTEST_CASES = { value = "4096", condition = { env_not_set = ["PROPTEST_CASES"] } } }
 command = "cargo"
 args = ["test", "--release", "--lib", "merge_props"]

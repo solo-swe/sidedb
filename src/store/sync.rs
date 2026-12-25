@@ -377,7 +377,7 @@ fn trimmed_document(
 }
 
 #[cfg(test)]
-mod tests;
+mod database_tests;
 
 /// Merges another replica's document of item `id` into the store: checked first, then imported, written with its index
 /// rows, read at the store's schema version, and its clashes looked for: those a rule settles are settled, when

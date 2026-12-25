@@ -4,9 +4,8 @@ use std::fmt::Write as _;
 
 use super::super::scripted::{Answer, ScriptedGit, prints, tree};
 use super::*;
-use crate::schema::Schema;
-use crate::store::Store;
-use crate::{Change, FieldType, KindSchema};
+use crate::Change;
+use crate::store::document_of;
 
 const C1: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
 const C2: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
@@ -63,14 +62,12 @@ fn one_database(git: &ScriptedGit) -> GitDatabase {
 
 /// Items as sidedb writes them: each a task with a title, its document and ID, in ID order.
 fn items(count: usize) -> Vec<(ItemId, Vec<u8>)> {
-    let schema = Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar));
-    let mut store = Store::in_memory(schema).unwrap();
     (0..count)
         .map(|n| {
-            let id = store
-                .put(Change::create("task").set("title", format!("Task {n}").as_str()))
-                .unwrap();
-            (id, store.snapshot(id))
+            let id = ItemId::generate();
+            let title = format!("Task {n}");
+            let doc = document_of(id, Change::create("task").set("title", title.as_str()));
+            (id, doc.export(loro::ExportMode::snapshot()).unwrap())
         })
         .collect()
 }

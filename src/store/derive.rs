@@ -204,10 +204,9 @@ fn derive(schema: &Schema, item: &Item, neighbors: &[Neighbor]) -> DerivedData {
 }
 
 #[cfg(test)]
-mod tests;
-
+mod database_tests;
 #[cfg(test)]
-mod aggregate_tests;
+mod tests;
 
 /// The item, read at `schema`'s version.
 fn read(conn: &Connection, schema: &Schema, id: ItemId) -> Result<Option<Item>> {

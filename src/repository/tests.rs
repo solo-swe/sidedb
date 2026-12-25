@@ -3,6 +3,20 @@ use std::path::Path;
 use super::*;
 use crate::Error;
 
+/// Names a database can have.
+pub(super) const NAMES: [&str; 10] = [
+    "tasks",
+    "main",
+    "HEAD",
+    "my-tasks_2",
+    "v1.0",
+    "@",
+    "a@b",
+    "ünïcode",
+    "lock",
+    "a.locks",
+];
+
 #[test]
 fn a_repositorys_options_default_to_this_folder_and_its_git_user() {
     let options = RepositoryOptions::default();
@@ -27,21 +41,8 @@ fn a_sync_runs_when_due_unless_told_now_with_sidedbs_message_unless_another() {
 
 #[test]
 fn a_database_is_named_by_one_git_ref_component_in_every_repository() {
-    for name in [
-        "tasks",
-        "main",
-        "HEAD",
-        "my-tasks_2",
-        "v1.0",
-        "@",
-        "a@b",
-        "ünïcode",
-        "lock",
-        "a.locks",
-    ] {
+    for name in NAMES {
         assert_eq!(check_database_name(name).ok(), Some(()), "{name:?}");
-        let repo = InMemoryRepository::new();
-        assert_eq!(repo.create(name).unwrap().name(), name);
     }
     let refusals = [
         ("", "at least one character"),

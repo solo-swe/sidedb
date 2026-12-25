@@ -202,4 +202,6 @@ impl Repository for GitRepository {
 }
 
 #[cfg(test)]
+mod database_tests;
+#[cfg(test)]
 mod tests;

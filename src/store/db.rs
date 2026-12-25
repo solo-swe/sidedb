@@ -140,6 +140,8 @@ const PREPARED_STATEMENTS: usize = 128;
 
 /// Opens the connection's database, creating the tables in an empty one.
 pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
+    #[cfg(test)]
+    assert_in_a_database_test();
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     // A write runs more different statements than the 16 rusqlite keeps: each would be compiled again every time
     conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENTS);
@@ -818,6 +820,18 @@ pub(crate) fn first_write_between(conn: &Connection, start: i64, end: i64) -> Re
         [start, end],
         |r| r.get(0),
     )?)
+}
+
+/// Fails a unit test that opens a database: that is an integration test, in a module named `database_tests` (AGENTS.md,
+/// Testing conventions). The test's name is its thread's; one run on the main thread, or a thread a test starts, has none.
+#[cfg(test)]
+fn assert_in_a_database_test() {
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or_default();
+    assert!(
+        !name.contains("::") || name.contains("database_tests::"),
+        "{name} opens a database: it belongs in a `database_tests` module"
+    );
 }
 
 #[cfg(test)]

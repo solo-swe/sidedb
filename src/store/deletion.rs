@@ -492,4 +492,6 @@ fn merged_set_aside(
 }
 
 #[cfg(test)]
+mod database_tests;
+#[cfg(test)]
 mod tests;

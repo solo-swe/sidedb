@@ -61,4 +61,4 @@ impl RecordCache {
 }
 
 #[cfg(test)]
-mod tests;
+mod database_tests;

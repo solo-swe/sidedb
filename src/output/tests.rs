@@ -2,17 +2,19 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::{civil_from_days, duration, escaped, utc};
+use crate::author::{CREATED, Stamp, UPDATED};
 use crate::changes::{ChangeSource, Cursor, SyncFailure};
+use crate::item::{ITEM, SCHEMA, VERSION};
+use crate::schema::{SchemaChain, VersionEntry};
+use crate::store::document_of;
 use crate::{
     Author, AuthorMode, Change, Clash, ClashId, ClashSide, DatabaseRevision, DatabaseSummary, Edge,
-    Event, FieldType, History, Item, ItemId, ItemRevision, ItemRevisionId, Kind, KindSchema,
-    LinkId, Page, Position, Refusal, RefusedItem, ReplicaId, RevertReport, Scalar, SchemaChange,
-    SchemaVersion, SyncMode, SyncPolicy, SyncReport, SyncSchedule, SyncStatus, Value, VersionId,
+    Event, FieldType, History, Item, ItemId, ItemRevision, ItemRevisionId, KindSchema, LinkId,
+    Page, Position, Refusal, RefusedItem, ReplicaId, RevertReport, Scalar, SchemaChange,
+    SchemaDescription, SchemaVersion, SyncMode, SyncPolicy, SyncReport, SyncSchedule, SyncStatus,
+    Value, VersionId,
 };
-use crate::{
-    Database, DatabaseInfo, DatabaseStatus, EventCount, InMemoryRepository, Items, Repository,
-    Schema, Update, ValueCount,
-};
+use crate::{DatabaseInfo, DatabaseStatus, EventCount, Update, ValueCount};
 
 const NOON: i64 = 1_797_595_200_000; // 2026-12-18 12:00:00 UTC
 
@@ -299,38 +301,25 @@ fn a_revert_report_counts_each_outcome_it_had() {
 
 /// An item of every shape: a scalar, a text, a list, a counter and a link with attributes, and a derived field.
 fn rich_item() -> (Item, ItemId, LinkId) {
-    let repo = InMemoryRepository::new();
-    let schema = SchemaChange::first().kind(
-        "task",
-        KindSchema::new()
-            .field("title", FieldType::Scalar)
-            .field("status", FieldType::Scalar)
-            .field("note\u{7}", FieldType::Text)
-            .field("tags", FieldType::List)
-            .field("votes", FieldType::Counter)
-            .link("blocks", ["task"])
-            .derived("open", "true"),
+    let (id, other) = (ItemId::generate(), ItemId::generate());
+    let attrs = BTreeMap::from([("weight".to_owned(), Scalar::Int(2))]);
+    let doc = document_of(
+        id,
+        Change::create("task")
+            .set("title", "Tab\there")
+            .set("status", 3)
+            .set_text("note\u{7}", "line\nbreak")
+            .push("tags", "a")
+            .increment("votes", 1.5)
+            .link_with("blocks", other, attrs),
     );
-    let db = repo.create_with("tasks").schema(&schema).build().unwrap();
-    let items = db.items();
-    let other = items.create(&Kind::new("task"), &Change::new()).unwrap();
-    let mut attrs = BTreeMap::new();
-    attrs.insert("weight".to_owned(), Scalar::Int(2));
-    let id = items
-        .create(
-            &Kind::new("task"),
-            &Change::new()
-                .set("title", "Tab\there")
-                .set("status", 3)
-                .set_text("note\u{7}", "line\nbreak")
-                .push("tags", "a")
-                .increment("votes", 1.5)
-                .link_with("blocks", other, attrs),
-        )
+    doc.get_map(SCHEMA)
+        .insert(VERSION, VersionId::of(b"schema").as_str())
         .unwrap();
-    let item = items.show(&[id]).unwrap().next().unwrap().unwrap();
+    let derived = BTreeMap::from([("open".to_owned(), Scalar::Int(1))]);
+    let item = Item::read(id, &doc).unwrap().with_derived(derived);
     let link = item.links().next().unwrap().0;
-    (item.without_stamps(), other, link)
+    (item, other, link)
 }
 
 #[test]
@@ -359,42 +348,24 @@ fn an_item_is_a_line_of_its_scalars_or_in_full_every_field_link_and_derived_fiel
 
 #[test]
 fn a_bare_item_shows_who_wrote_it_and_that_it_is_deleted() {
-    let repo = InMemoryRepository::new();
-    let db = repo
-        .create_with("tasks")
-        .schema(&SchemaChange::first().kind("task", KindSchema::new()))
-        .build()
-        .unwrap()
-        .with_author(Author::new("Ada").email("ada@example.com"));
-    let items = db.items();
-    let id = items.create(&Kind::new("task"), &Change::new()).unwrap();
-    items.delete(&[id], None).unwrap();
-    let shown = items.list(&crate::Query::all().with_deleted()).unwrap();
-    let item = &shown.entries[0];
+    let id = ItemId::generate();
+    let doc = document_of(id, Change::create("task").delete());
+    let by_ada = |at| Stamp {
+        author: Some(Author::new("Ada").email("ada@example.com")),
+        at,
+    };
+    let meta = doc.get_map(ITEM);
+    meta.insert(CREATED, by_ada(NOON).value()).unwrap();
+    meta.insert(UPDATED, by_ada(NOON + 1000).value()).unwrap();
+    let item = Item::read(id, &doc).unwrap();
     assert_eq!(item.to_string(), format!("{id}\ttask (deleted)\t"));
-    let full = format!("{item:#}");
-    assert!(
-        full.starts_with(&format!(
-            "id: {id}\nkind: task\ndeleted: yes\nschema version: "
-        )),
-        "{full}"
+    // No schema version recorded; no fields, links or derived fields to show
+    assert_eq!(
+        format!("{item:#}"),
+        format!(
+            "id: {id}\nkind: task\ndeleted: yes\nschema version: none recorded\ncreated: 2026-12-18 12:00:00 UTC by Ada <ada@example.com>\nlast updated: 2026-12-18 12:00:01 UTC by Ada <ada@example.com>"
+        )
     );
-    assert!(
-        full.contains(" UTC by Ada <ada@example.com>\nlast updated: "),
-        "{full}"
-    );
-    assert!(!full.contains("fields:") && !full.contains("links:") && !full.contains("derived:"));
-    let unversioned = Item::read(id, &loro_item(id)).unwrap();
-    assert!(format!("{unversioned:#}").contains("schema version: none recorded"));
-}
-
-/// A document holding only the item's ID and kind: no schema version, no stamps.
-fn loro_item(id: ItemId) -> loro::LoroDoc {
-    let doc = loro::LoroDoc::new();
-    let meta = doc.get_map(crate::item::ITEM);
-    meta.insert("id", id.to_string()).unwrap();
-    meta.insert("kind", "task").unwrap();
-    doc
 }
 
 #[test]
@@ -528,15 +499,19 @@ fn a_schema_version_says_where_it_comes_from_and_a_description_is_a_schema_file(
     assert_eq!(root.to_string(), format!("{first}\tfirst"));
     assert_eq!(head.to_string(), format!("{second}\tfrom {first}\thead"));
 
-    let repo = InMemoryRepository::new();
-    let empty = repo.create("empty").unwrap();
-    assert_eq!(empty.schema().show(None).unwrap().to_string(), "none\t");
+    let none = SchemaDescription::of(&SchemaChain::default(), None).unwrap();
+    assert_eq!(none.to_string(), "none\t");
     let schema = SchemaChange::first()
         .kind("task", KindSchema::new().field("title", FieldType::Scalar))
         .kind("note", KindSchema::new());
-    let db = repo.create_with("tasks").schema(&schema).build().unwrap();
-    let description = db.schema().show(None).unwrap();
-    let version = description.version.clone().unwrap();
+    let entry = VersionEntry {
+        parent: None,
+        kinds: schema.kinds,
+        lens: None,
+    };
+    let version = entry.id();
+    let chain = SchemaChain::of_entries(BTreeMap::from([(version.clone(), entry)]));
+    let description = SchemaDescription::of(&chain, Some(&version)).unwrap();
     assert_eq!(description.to_string(), format!("{version}\tnote, task"));
     let file = format!("{description:#}");
     assert_eq!(

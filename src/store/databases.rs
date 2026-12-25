@@ -131,4 +131,4 @@ pub enum SyncSchedule {
 }
 
 #[cfg(test)]
-mod tests;
+mod database_tests;

@@ -1,13 +1,9 @@
 //! The store: items read and written through their documents, every write checked against the schema and written in
 //! one SQLite transaction with the index ([`db`], [`index`]).
 
-#[cfg(test)]
-mod author_tests;
 mod changes;
 #[cfg(test)]
-mod clash_tests;
-#[cfg(test)]
-mod count_tests;
+mod database_tests;
 mod databases;
 mod db;
 mod deletion;
@@ -15,12 +11,6 @@ mod derive;
 mod index;
 #[cfg(test)]
 mod memory_transport_tests;
-#[cfg(test)]
-mod merge_props;
-#[cfg(test)]
-mod order_tests;
-#[cfg(test)]
-mod page_tests;
 mod record;
 mod revert;
 mod settings;
@@ -1205,5 +1195,20 @@ fn out_of_range(field: &str, position: usize, len: usize) -> Error {
     }
 }
 
+/// The document of an item `id` as `change` creates it, written as a store writes it but unchecked, with no store: for
+/// tests of what reads an item.
 #[cfg(test)]
-mod tests;
+pub(crate) fn document_of(id: ItemId, change: Change) -> LoroDoc {
+    let ChangeTarget::Create(kind) = change.target else {
+        panic!("a change that creates its item");
+    };
+    let doc = LoroDoc::new();
+    let meta = doc.get_map(ITEM);
+    meta.insert("id", id.to_string()).unwrap();
+    meta.insert("kind", kind.as_str()).unwrap();
+    for op in change.ops {
+        apply(&doc, op).unwrap();
+    }
+    doc.commit();
+    doc
+}

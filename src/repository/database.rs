@@ -776,4 +776,6 @@ impl Events for DatabaseEvents<'_> {
 }
 
 #[cfg(test)]
+mod database_tests;
+#[cfg(test)]
 mod tests;

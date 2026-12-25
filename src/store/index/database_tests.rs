@@ -1,3 +1,5 @@
+mod plan_tests;
+
 use std::collections::BTreeMap;
 
 use crate::schema::Schema;

@@ -5,13 +5,13 @@
 use rusqlite::params_from_iter;
 use rusqlite::types::Value as SqlValue;
 
-use super::{
-    Section, event_counts_by_group_statement, event_counts_statement, links_statement,
-    search_statement, sections,
-};
 use crate::page::{SortPlace, SortValue};
 use crate::schema::Schema;
 use crate::store::Store;
+use crate::store::index::{
+    self, Section, event_counts_by_group_statement, event_counts_statement, links_statement,
+    search_statement, sections,
+};
 use crate::{
     ClashQuery, CountQuery, Direction, EventQuery, FieldType, ItemId, KindSchema, Order, Position,
     Query, Scalar, SearchQuery, SortKey,
@@ -19,19 +19,19 @@ use crate::{
 
 /// The first statement the query runs
 fn query_statement(query: &Query) -> Option<Statement> {
-    if super::table_list::answers(query) {
-        let statements = super::table_list::statements(&store().conn, query);
+    if index::table_list::answers(query) {
+        let statements = index::table_list::statements(&store().conn, query);
         return statements.unwrap().into_iter().next();
     }
     section_statement(&store(), query, sections(query).unwrap()[0])
 }
 
 fn section_statement(store: &Store, query: &Query, section: Section) -> Option<Statement> {
-    super::query_statement(&store.conn, query, section, query.limit.map(u64::from)).unwrap()
+    index::query_statement(&store.conn, query, section, query.limit.map(u64::from)).unwrap()
 }
 
 fn events_statement(query: &EventQuery) -> Statement {
-    super::events_statement(query, None, None)
+    index::events_statement(query, None, None)
 }
 
 fn store() -> Store {
@@ -324,7 +324,7 @@ fn a_page_by_fields_seeks_in_the_index_that_fits_and_sorts_nothing() {
         if let Some(values) = after {
             query = query.after(Position::of_item(&order, &place(values), id));
         }
-        let steps = super::table_list::statements(&store.conn, &query).unwrap();
+        let steps = index::table_list::statements(&store.conn, &query).unwrap();
         assert_eq!(steps.len(), statements, "{query:?}");
         for step in steps {
             let plan = plan(&store, step);
@@ -345,7 +345,7 @@ fn a_filter_few_items_match_is_read_first_and_a_list_by_id_sorts_nothing() {
     let store = ordered_store(1);
     let todo = Query::kind("task").eq("status", "todo");
     let one = |query: &Query| {
-        let mut steps = super::table_list::statements(&store.conn, query).unwrap();
+        let mut steps = index::table_list::statements(&store.conn, query).unwrap();
         assert_eq!(steps.len(), 1, "{query:?}");
         plan(&store, steps.remove(0))
     };
@@ -371,10 +371,7 @@ fn a_filter_few_items_match_is_read_first_and_a_list_by_id_sorts_nothing() {
     );
     // A label's items, looked up by ID: not every item of the kind
     let labeled = Query::kind("task").eq("labels", "ui").eq("status", "todo");
-    let steps = plan(
-        &super::plan_tests::store(),
-        query_statement(&labeled).unwrap(),
-    );
+    let steps = plan(&self::store(), query_statement(&labeled).unwrap());
     assert!(
         steps[0].contains("SEARCH f USING PRIMARY KEY (item=?)") && !sorts(&steps),
         "{steps:?}"
@@ -415,7 +412,7 @@ fn a_count_by_value_reads_the_columns_index_or_starts_from_a_filter() {
         ),
     ] {
         let query = CountQuery::new(items.clone(), field);
-        let statements = super::table_list::value_counts::statements(&store.conn, &query);
+        let statements = index::table_list::value_counts::statements(&store.conn, &query);
         let (values, nothing) = statements.unwrap().unwrap();
         let steps = plan(&store, values);
         assert!(
@@ -484,7 +481,7 @@ fn a_list_of_clashes_reads_them_in_order_and_looks_each_item_up() {
             Some("((item,field)>(?,?))"),
         ),
     ] {
-        let plan = plan(&store, super::clashes_statement(&query, after, Some(51)));
+        let plan = plan(&store, index::clashes_statement(&query, after, Some(51)));
         // Every clash, when neither an item nor a position narrows them: there are few, and a page stops early
         let [clashes, items] = &plan[..] else {
             panic!("{query:?}: more than the clashes and their items: {plan:?}");
@@ -592,7 +589,7 @@ fn a_page_of_events_seeks_its_position_in_an_index_and_sorts_only_those_of_one_t
         ),
     ] {
         for (query, past) in [(query.clone(), "time>?"), (query.newest_first(), "time<?")] {
-            let statement = super::events_statement(&query, Some((50, id, 7)), Some(51));
+            let statement = index::events_statement(&query, Some((50, id, 7)), Some(51));
             assert_eq!(
                 statement.0.matches("time <").count() + statement.0.matches("time >").count(),
                 usize::from(query.from.is_some()),

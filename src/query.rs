@@ -557,3 +557,27 @@ pub struct Edge {
     pub from: ItemId,
     pub to: ItemId,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sort_key_is_written_and_read_back_whatever_its_name_ends_with() {
+        for (key, text) in [
+            (SortKey::ascending("rank"), "rank"),
+            (SortKey::descending("rank"), "rank:desc"),
+            (SortKey::ascending("a:desc"), "a:desc:asc"),
+            (SortKey::descending("a:asc"), "a:asc:desc"),
+            (SortKey::from("a:asc".to_owned()), "a:asc:asc"),
+        ] {
+            assert_eq!(key.to_string(), text);
+            assert_eq!(SortKey::read(text), key);
+            let json = serde_json::to_string(&key).unwrap();
+            assert_eq!(json, format!("\"{text}\""));
+            assert_eq!(serde_json::from_str::<SortKey>(&json).unwrap(), key);
+        }
+        assert_eq!(SortKey::read("rank:asc"), SortKey::ascending("rank"));
+        assert!(serde_json::from_str::<SortKey>("5").is_err());
+    }
+}

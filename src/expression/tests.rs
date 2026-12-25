@@ -1,9 +1,25 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::schema::Schema;
-use crate::store::Store;
-use crate::{Change, FieldType, ItemId, Query};
+use crate::store::document_of;
+use crate::{Change, Edge, ItemId};
+
+/// The item `change` creates, as its document reads, with no store.
+fn item_of(change: Change) -> Item {
+    let id = ItemId::generate();
+    Item::read(id, &document_of(id, change)).unwrap()
+}
+
+/// The edge of the one link `from` holds.
+fn edge_of(from: &Item) -> Edge {
+    let (link, held) = from.links().next().unwrap();
+    Edge {
+        link,
+        rel: held.rel.clone(),
+        from: from.id(),
+        to: held.target,
+    }
+}
 
 /// `source` evaluated for `item` and `neighbors`, as the index keeps it.
 fn eval(source: &str, item: &Item, neighbors: &[Neighbor]) -> Option<Scalar> {
@@ -14,62 +30,41 @@ fn eval(source: &str, item: &Item, neighbors: &[Neighbor]) -> Option<Scalar> {
         .and_then(scalar_of)
 }
 
-/// A store with a `task` of every field type, and the task: a title, notes (text), tags (list), a count (counter),
-/// a done flag, a nested map, and a link to a second task, which is done.
-fn task() -> (Store, Item, Vec<Neighbor>) {
-    let schema = Schema::new().kind(
-        "task",
-        KindSchema::new()
-            .field("title", FieldType::Scalar)
-            .field("notes", FieldType::Text)
-            .field("tags", FieldType::List)
-            .field("count", FieldType::Counter)
-            .field("done", FieldType::Scalar)
-            .field("meta", FieldType::Scalar)
-            .link("blocks", ["task"]),
+/// A task with a field of every type: a title, notes (text), tags (list), a count (counter), a done flag, a nested map,
+/// and a link to a second task, which is done.
+fn task() -> (Item, Vec<Neighbor>) {
+    let other = item_of(
+        Change::create("task")
+            .set("title", "Other")
+            .set("done", true),
     );
-    let mut store = Store::in_memory(schema).unwrap();
-    let other = store
-        .put(
-            Change::create("task")
-                .set("title", "Other")
-                .set("done", true),
-        )
-        .unwrap();
     let meta = Scalar::Map(BTreeMap::from([
         ("n".to_owned(), Scalar::Int(2)),
         ("f".to_owned(), Scalar::Float(0.5)),
         ("none".to_owned(), Scalar::Null),
         ("list".to_owned(), Scalar::List(vec!["x".into()])),
     ]));
-    let id = store
-        .put(
-            Change::create("task")
-                .set("title", "Plan the trip")
-                .set_text("notes", "by train")
-                .push("tags", "home")
-                .push("tags", "travel")
-                .increment("count", 3.0)
-                .set("done", false)
-                .set("meta", meta)
-                .link("blocks", other),
-        )
-        .unwrap();
-    let item = store.get(id).unwrap().unwrap();
-    let edge = store
-        .links_of(id, None, crate::Direction::Outgoing)
-        .unwrap()
-        .remove(0);
+    let item = item_of(
+        Change::create("task")
+            .set("title", "Plan the trip")
+            .set_text("notes", "by train")
+            .push("tags", "home")
+            .push("tags", "travel")
+            .increment("count", 3.0)
+            .set("done", false)
+            .set("meta", meta)
+            .link("blocks", other.id()),
+    );
     let neighbors = vec![Neighbor {
-        edge,
-        item: store.get(other).unwrap().unwrap(),
+        edge: edge_of(&item),
+        item: other,
     }];
-    (store, item, neighbors)
+    (item, neighbors)
 }
 
 #[test]
 fn an_item_reads_as_its_id_kind_deletion_and_fields_by_type() {
-    let (_store, item, neighbors) = task();
+    let (item, neighbors) = task();
     let cases: [(&str, Scalar); 14] = [
         ("item.id", Scalar::String(item.id().to_string())),
         ("item.kind", "task".into()),
@@ -97,7 +92,7 @@ fn an_item_reads_as_its_id_kind_deletion_and_fields_by_type() {
 
 #[test]
 fn a_neighbor_reads_as_its_link_and_its_item() {
-    let (_store, item, neighbors) = task();
+    let (item, neighbors) = task();
     let cases: [(&str, Scalar); 5] = [
         ("neighbors[0].edge.rel", "blocks".into()),
         ("neighbors[0].edge.from == item.id", true.into()),
@@ -118,7 +113,7 @@ fn a_neighbor_reads_as_its_link_and_its_item() {
 
 #[test]
 fn a_result_the_index_cant_keep_is_no_value() {
-    let (_store, item, neighbors) = task();
+    let (item, neighbors) = task();
     for source in [
         "null",
         "[1, 2]",
@@ -140,10 +135,7 @@ fn a_value_nested_past_the_limit_reads_as_null() {
         deep = Scalar::List(vec![deep]);
     }
     let path = "[0]".repeat(MAX_VALUE_DEPTH + 1);
-    let schema = Schema::new().kind("task", KindSchema::new().field("deep", FieldType::Scalar));
-    let mut store = Store::in_memory(schema).unwrap();
-    let id = store.put(Change::create("task").set("deep", deep)).unwrap();
-    let item = store.get(id).unwrap().unwrap();
+    let item = item_of(Change::create("task").set("deep", deep));
     assert_eq!(
         eval(&format!("item.fields.deep{path} == null"), &item, &[]),
         Some(Scalar::Bool(true))
@@ -157,7 +149,7 @@ fn a_value_nested_past_the_limit_reads_as_null() {
 
 #[test]
 fn evaluation_stops_at_its_iteration_budget() {
-    let (_store, item, _) = task();
+    let (item, _) = task();
     // 100 × 100 × 10 = 100,000 steps of the innermost, past the budget with the outer ones
     let list = |n: usize| format!("[{}]", vec!["0"; n].join(","));
     let past = format!(
@@ -325,7 +317,7 @@ fn a_rule_that_settles_reads_item_and_values_and_cels_functions() {
 
 #[test]
 fn a_kinds_rules_leave_out_what_doesnt_compile_and_derive_the_rest() {
-    let (store, item, neighbors) = task();
+    let (item, neighbors) = task();
     let kind = KindSchema::new()
         .derived("good", "size(item.fields.tags)")
         .derived("broken", "(")
@@ -374,7 +366,6 @@ fn a_kinds_rules_leave_out_what_doesnt_compile_and_derive_the_rest() {
                 .actor("ann"),
         ]
     );
-    drop(store);
 }
 
 #[test]
@@ -433,80 +424,39 @@ fn a_kinds_rules_read_neighbors_when_any_of_its_expressions_does() {
     assert!(!reads(KindSchema::new().derived("n", "size(neighbors")));
 }
 
-#[test]
-fn a_store_with_expressions_queries_their_fields_like_indexed_ones() {
-    let schema = Schema::new().kind(
-        "task",
-        KindSchema::new()
-            .field("tags", FieldType::List)
-            .derived("tag_count", "size(item.fields.tags)"),
-    );
-    let mut store = Store::in_memory(schema).unwrap();
-    let id = store
-        .put(Change::create("task").push("tags", "a").push("tags", "b"))
-        .unwrap();
-    assert_eq!(
-        store
-            .query(&Query::kind("task").eq("tag_count", 2))
-            .unwrap(),
-        [id]
-    );
-    assert_eq!(store.derived(ItemId::generate()).unwrap(), BTreeMap::new());
-}
-
 /// The derived data guide (`docs/SideDBDerivedDataGuide.md`): every example in it must give what it says
 const GUIDE: &str = include_str!("../../docs/SideDBDerivedDataGuide.md");
 
 /// The guide's sample: a task with a field of every type, and two subtasks linking to it, one done.
-fn guide_sample() -> (Store, Item, Vec<Neighbor>) {
-    let schema = Schema::new().kind(
-        "task",
-        KindSchema::new()
-            .field("title", FieldType::Scalar)
-            .field("notes", FieldType::Text)
-            .field("tags", FieldType::List)
-            .field("estimate", FieldType::Scalar)
-            .field("spent", FieldType::Counter)
-            .field("done", FieldType::Scalar)
-            .field("priority", FieldType::Scalar)
-            .link("subtask_of", ["task"]),
+fn guide_sample() -> (Item, Vec<Neighbor>) {
+    let item = item_of(
+        Change::create("task")
+            .set("title", "Plan the trip")
+            .set_text("notes", "Book trains, then hotels")
+            .push("tags", "travel")
+            .push("tags", "home")
+            .set("estimate", 3_i64)
+            .increment("spent", 1.5)
+            .set("done", false)
+            .set("priority", 2_i64),
     );
-    let mut store = Store::in_memory(schema).unwrap();
-    let id = store
-        .put(
-            Change::create("task")
-                .set("title", "Plan the trip")
-                .set_text("notes", "Book trains, then hotels")
-                .push("tags", "travel")
-                .push("tags", "home")
-                .set("estimate", 3_i64)
-                .increment("spent", 1.5)
-                .set("done", false)
-                .set("priority", 2_i64),
-        )
-        .unwrap();
-    for (title, estimate, done) in [("Book the train", 1_i64, true), ("Pack", 2, false)] {
-        store
-            .put(
+    let neighbors = [("Book the train", 1_i64, true), ("Pack", 2, false)]
+        .into_iter()
+        .map(|(title, estimate, done)| {
+            let subtask = item_of(
                 Change::create("task")
                     .set("title", title)
                     .set("estimate", estimate)
                     .set("done", done)
-                    .link("subtask_of", id),
-            )
-            .unwrap();
-    }
-    let item = store.get(id).unwrap().unwrap();
-    let neighbors = store
-        .links_of(id, None, crate::Direction::Incoming)
-        .unwrap()
-        .into_iter()
-        .map(|edge| Neighbor {
-            item: store.get(edge.from).unwrap().unwrap(),
-            edge,
+                    .link("subtask_of", item.id()),
+            );
+            Neighbor {
+                edge: edge_of(&subtask),
+                item: subtask,
+            }
         })
         .collect();
-    (store, item, neighbors)
+    (item, neighbors)
 }
 
 /// What the guide says an example gives.
@@ -855,7 +805,7 @@ fn a_neighbors_change_is_seen_when_it_changes_what_is_read() {
 fn no_guide_example_derives_differently_when_a_neighbors_field_it_doesnt_read_changes() {
     // The analysis is checked against evaluation: a field it says no example reads is changed, removed, or added, on
     // every neighbor, and what the example derives stays the same
-    let (_store, item, neighbors) = guide_sample();
+    let (item, neighbors) = guide_sample();
     let outcome = |source: &str, neighbors: &[Neighbor]| {
         Expression::compile(source)
             .unwrap()
@@ -915,7 +865,7 @@ fn no_guide_example_derives_differently_when_a_neighbors_field_it_doesnt_read_ch
 
 #[test]
 fn every_example_in_the_derived_data_guide_gives_what_it_says_for_its_sample() {
-    let (_store, item, neighbors) = guide_sample();
+    let (item, neighbors) = guide_sample();
     let input = Input::new(&item, &neighbors);
     let examples = guide_examples();
     assert!(examples.len() > 100, "{} examples", examples.len());

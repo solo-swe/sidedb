@@ -1,3 +1,10 @@
+mod author_tests;
+mod clash_tests;
+mod count_tests;
+mod merge_props;
+mod order_tests;
+mod page_tests;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 

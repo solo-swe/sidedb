@@ -354,6 +354,85 @@ mod tests {
     }
 
     #[test]
+    fn a_revision_is_read_from_text() {
+        assert_eq!(
+            "abc123".parse::<Revision>().unwrap(),
+            Revision::Database("abc123".into())
+        );
+        assert_eq!(
+            "v1.0".parse::<Revision>().unwrap(),
+            Revision::Database("v1.0".into())
+        );
+        let item: Revision = "12:3".parse().unwrap();
+        assert_eq!(
+            item,
+            Revision::Item(ItemRevisionId {
+                peer: 12,
+                counter: 3
+            })
+        );
+        assert_eq!(item.to_string(), "12:3");
+        assert_eq!(Revision::Database("v1".into()).to_string(), "v1");
+        for text in ["", "a:b", "1:", ":1"] {
+            assert!(
+                matches!(
+                    text.parse::<Revision>(),
+                    Err(crate::Error::InvalidArgument(_))
+                ),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_items_own_containers_name_what_a_commit_changed() {
+        // A document no store wrote: a child container, and a root named as the fields' but a list
+        let doc = LoroDoc::new();
+        let child = doc
+            .get_map("other")
+            .insert_container("nested", loro::LoroMap::new())
+            .unwrap();
+        child.insert("x", 1).unwrap();
+        doc.get_list(crate::item::FIELDS).push(1).unwrap();
+        doc.get_map(crate::item::FIELDS)
+            .insert("title", "t")
+            .unwrap();
+        doc.commit();
+        let commit = revisions_of(&doc)[0].id;
+        assert_eq!(
+            changed_in(&doc, commit, str::to_owned),
+            Some(vec!["title".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_field_a_commit_wrote_and_set_back_is_among_its_changes() {
+        let doc = LoroDoc::new();
+        let fields = doc.get_map(crate::item::FIELDS);
+        fields.insert("title", "a").unwrap();
+        doc.set_next_commit_message("first");
+        doc.commit();
+        fields.insert("title", "b").unwrap();
+        fields.insert("title", "a").unwrap();
+        doc.set_next_commit_message("there and back");
+        doc.commit();
+        let last = revisions_of(&doc)[1].id;
+        assert_eq!(
+            changed_in(&doc, last, str::to_owned),
+            Some(vec!["title".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_commit_the_document_doesnt_hold_changed_nothing_known() {
+        let missing = ItemRevisionId {
+            peer: 9,
+            counter: 3,
+        };
+        assert_eq!(changed_in(&LoroDoc::new(), missing, str::to_owned), None);
+    }
+
+    #[test]
     fn an_empty_document_has_no_revisions() {
         for query in [HistoryQuery::new(), HistoryQuery::new().limit(1)] {
             assert_eq!(

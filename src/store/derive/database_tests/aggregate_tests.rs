@@ -526,35 +526,3 @@ fn a_schema_update_checks_aggregates_and_keeps_them_in_json() {
         ])
     );
 }
-
-#[test]
-fn an_aggregate_reads_and_writes_as_json() {
-    let cases = [
-        (
-            Aggregate::count("task", "in"),
-            r#"{"count":{"kind":"task","rel":"in"}}"#,
-        ),
-        (
-            Aggregate::count("task", "in").when("true"),
-            r#"{"count":{"kind":"task","rel":"in","when":"true"}}"#,
-        ),
-        (
-            Aggregate::sum("task", "in", "1").when("true"),
-            r#"{"sum":{"kind":"task","rel":"in","value":"1","when":"true"}}"#,
-        ),
-    ];
-    for (aggregate, json) in cases {
-        assert_eq!(serde_json::to_string(&aggregate).unwrap(), json);
-        assert_eq!(serde_json::from_str::<Aggregate>(json).unwrap(), aggregate);
-    }
-    for refused in [
-        r#"{"count":{"kind":"task","rel":"in","value":"1"}}"#,
-        r#"{"sum":{"kind":"task","rel":"in"}}"#,
-        r#"{"max":{"kind":"task","rel":"in"}}"#,
-    ] {
-        assert!(
-            serde_json::from_str::<Aggregate>(refused).is_err(),
-            "{refused}"
-        );
-    }
-}

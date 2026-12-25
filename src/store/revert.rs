@@ -355,4 +355,6 @@ fn align<'a>(past: &'a [Scalar], current: &[Scalar]) -> Vec<Step<'a>> {
 }
 
 #[cfg(test)]
+mod database_tests;
+#[cfg(test)]
 mod tests;

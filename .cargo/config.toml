@@ -1,0 +1,7 @@
+# For builds in this repository only: an application using sidedb builds its own SQLite.
+#
+# SQLite keeps statistics of its memory unless told not to, and takes one lock for the whole process at each allocation
+# to do so: tests running side by side spent most of their time waiting for it (3.6 s against 0.4 s). sidedb never reads
+# them.
+[env]
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"

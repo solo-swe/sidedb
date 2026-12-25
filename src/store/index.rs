@@ -1503,9 +1503,7 @@ fn search_statement(
 }
 
 #[cfg(test)]
-mod plan_tests;
-#[cfg(test)]
-mod tests;
+mod database_tests;
 
 fn ids(conn: &Connection, sql: &str, args: Vec<SqlValue>) -> Result<Vec<ItemId>> {
     let mut stmt = conn.prepare_cached(sql)?;
