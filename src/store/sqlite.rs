@@ -23,11 +23,12 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 
+use super::loro_document::{LoroSnapshot, LoroUpdate, LoroVersion, StoredDocument};
 use super::storage::{
-    EventRow, ItemState, LOG_ROWS, LogEntry, LogRow, PartKey, Storage, StorageTransaction,
-    StorageView, StoredDocument, SyncRecord,
+    AggregateKey, EventRow, ItemState, LOG_ROWS, LogBounds, LogEntry, LogRow, Storage,
+    StorageTransaction, StorageView, SyncRecord,
 };
-use crate::changes::{ChangeSource, Schedule};
+use crate::changes::{ChangeSource, Schedule, SyncFailure};
 use crate::expression::PartValue;
 use crate::page::{EventPlace, SortPlace, SortValue};
 use crate::query::{ClashQuery, CountQuery, Direction, Edge, Query, SearchQuery};
@@ -270,10 +271,13 @@ fn run(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<()
 }
 
 /// The IDs and versions a query lists, in its order; one whose ID doesn't parse is left out.
-fn versions_in(conn: &Connection, query: &str) -> Result<Vec<(ItemId, Vec<u8>)>> {
+fn versions_in(conn: &Connection, query: &str) -> Result<Vec<(ItemId, LoroVersion)>> {
     let mut stmt = conn.prepare_cached(query)?;
     let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            LoroVersion::from_bytes(row.get(1)?),
+        ))
     })?;
     let mut versions = Vec::new();
     for row in rows {
@@ -308,13 +312,16 @@ impl<C: Deref<Target = Connection>> StorageView for C {
         };
         let mut stmt =
             self.prepare_cached("SELECT bytes FROM updates WHERE item = ?1 ORDER BY seq")?;
-        let updates = stmt
-            .query_map([&key], |row| row.get(0))?
+        let updates_since = stmt
+            .query_map([&key], |row| Ok(LoroUpdate::from_bytes(row.get(0)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(Some(StoredDocument { snapshot, updates }))
+        Ok(Some(StoredDocument {
+            snapshot: LoroSnapshot::from_bytes(snapshot),
+            updates_since,
+        }))
     }
 
-    fn versions(&self) -> Result<Vec<(ItemId, Vec<u8>)>> {
+    fn versions(&self) -> Result<Vec<(ItemId, LoroVersion)>> {
         versions_in(self, "SELECT id, version FROM items ORDER BY id")
     }
 
@@ -351,17 +358,19 @@ impl<C: Deref<Target = Connection>> StorageView for C {
         )?)
     }
 
-    fn set_aside(&self, id: ItemId) -> Result<Option<Vec<u8>>> {
+    fn set_aside(&self, id: ItemId) -> Result<Option<LoroSnapshot>> {
         let sql = "SELECT snapshot FROM set_aside WHERE id = ?1";
-        Ok(one(self, sql, [id.to_string()], |row| row.get(0)).optional()?)
+        let bytes = one(self, sql, [id.to_string()], |row| row.get(0)).optional()?;
+        Ok(bytes.map(LoroSnapshot::from_bytes))
     }
 
-    fn set_aside_version(&self, id: ItemId) -> Result<Option<Vec<u8>>> {
+    fn set_aside_version(&self, id: ItemId) -> Result<Option<LoroVersion>> {
         let sql = "SELECT version FROM set_aside WHERE id = ?1";
-        Ok(one(self, sql, [id.to_string()], |row| row.get(0)).optional()?)
+        let bytes = one(self, sql, [id.to_string()], |row| row.get(0)).optional()?;
+        Ok(bytes.map(LoroVersion::from_bytes))
     }
 
-    fn set_aside_versions(&self) -> Result<Vec<(ItemId, Vec<u8>)>> {
+    fn set_aside_versions(&self) -> Result<Vec<(ItemId, LoroVersion)>> {
         versions_in(self, "SELECT id, version FROM set_aside ORDER BY id")
     }
 
@@ -374,15 +383,20 @@ impl<C: Deref<Target = Connection>> StorageView for C {
         Ok(one(self, sql, [key], |r| r.get(0)).optional()?)
     }
 
-    fn log_bounds(&self) -> Result<(i64, Option<i64>)> {
-        Ok(one(self, LOG_BOUNDS, [], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    fn log_bounds(&self) -> Result<LogBounds> {
+        Ok(one(self, LOG_BOUNDS, [], |r| {
+            Ok(LogBounds {
+                newest: r.get(0)?,
+                oldest: r.get(1)?,
+            })
+        })?)
     }
 
-    fn log_after(&self, after: i64) -> Result<Vec<LogRow>> {
+    fn log_after(&self, seq: i64) -> Result<Vec<LogRow>> {
         let mut stmt = self.prepare_cached(
             "SELECT seq, item, kind, deleted, source, reason, clashes FROM change_log WHERE seq > ?1 ORDER BY seq",
         )?;
-        let rows = stmt.query_map([after], |r| {
+        let rows = stmt.query_map([seq], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -416,11 +430,11 @@ impl<C: Deref<Target = Connection>> StorageView for C {
         Ok(found)
     }
 
-    fn first_write_between(&self, start: i64, end: i64) -> Result<Option<i64>> {
+    fn first_write_between(&self, after: i64, through: i64) -> Result<Option<i64>> {
         Ok(one(
             self,
             "SELECT min(seq) FROM change_log WHERE seq > ?1 AND seq <= ?2 AND source = 'write'",
-            [start, end],
+            [after, through],
             |r| r.get(0),
         )?)
     }
@@ -447,14 +461,14 @@ impl<C: Deref<Target = Connection>> StorageView for C {
             "SELECT last_success, failure_time, failure_message, failures, last_commit FROM sync_state",
             [],
             |r| {
-                let failure = match (r.get(1)?, r.get(2)?) {
-                    (Some(time), Some(message)) => Some((time, message)),
+                let last_failure = match (r.get(1)?, r.get(2)?) {
+                    (Some(time), Some(message)) => Some(SyncFailure { time, message }),
                     _ => None,
                 };
                 Ok(SyncRecord {
                     last_success: r.get(0)?,
-                    failure,
-                    failures: r.get(3)?,
+                    last_failure,
+                    failures_in_a_row: r.get(3)?,
                     last_commit: r.get(4)?,
                 })
             },
@@ -561,8 +575,8 @@ impl StorageTransaction for Transaction<'_> {
         &self,
         id: ItemId,
         kind: &Kind,
-        version: &[u8],
-        snapshot: &[u8],
+        version: &LoroVersion,
+        snapshot: &LoroSnapshot,
     ) -> Result<()> {
         let key = id.to_string();
         run(self, "DELETE FROM updates WHERE item = ?1", [&key])?;
@@ -570,33 +584,38 @@ impl StorageTransaction for Transaction<'_> {
             self,
             "INSERT INTO items (id, kind, version, snapshot) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (id) DO UPDATE SET version = excluded.version, snapshot = excluded.snapshot",
-            params![key, kind.as_str(), version, snapshot],
+            params![key, kind.as_str(), version.as_bytes(), snapshot.as_bytes()],
         )
     }
 
-    fn append_update(&self, id: ItemId, version: &[u8], update: &[u8]) -> Result<()> {
+    fn append_update(&self, id: ItemId, version: &LoroVersion, update: &LoroUpdate) -> Result<()> {
         let key = id.to_string();
         run(
             self,
             "INSERT INTO updates (item, bytes) VALUES (?1, ?2)",
-            params![key, update],
+            params![key, update.as_bytes()],
         )?;
         run(
             self,
             "UPDATE items SET version = ?2 WHERE id = ?1",
-            params![key, version],
+            params![key, version.as_bytes()],
         )
     }
 
-    fn replace_document(&self, id: ItemId, version: &[u8], snapshot: &[u8]) -> Result<()> {
+    fn replace_document(
+        &self,
+        id: ItemId,
+        version: &LoroVersion,
+        snapshot: &LoroSnapshot,
+    ) -> Result<()> {
         let key = id.to_string();
         let sql = "SELECT version FROM items WHERE id = ?1";
-        let before: Vec<u8> = one(self, sql, [&key], |r| r.get(0))?;
+        let before = LoroVersion::from_bytes(one(self, sql, [&key], |r| r.get(0))?);
         run(self, "DELETE FROM updates WHERE item = ?1", [&key])?;
         run(
             self,
             "UPDATE items SET version = ?2, snapshot = ?3 WHERE id = ?1",
-            params![key, version, snapshot],
+            params![key, version.as_bytes(), snapshot.as_bytes()],
         )?;
         index::carry_version(self, id, &before, version)
     }
@@ -608,12 +627,17 @@ impl StorageTransaction for Transaction<'_> {
         run(self, "DELETE FROM items WHERE id = ?1", [&key])
     }
 
-    fn write_set_aside(&self, id: ItemId, version: &[u8], snapshot: &[u8]) -> Result<()> {
+    fn write_set_aside(
+        &self,
+        id: ItemId,
+        version: &LoroVersion,
+        snapshot: &LoroSnapshot,
+    ) -> Result<()> {
         run(
             self,
             "INSERT INTO set_aside (id, version, snapshot) VALUES (?1, ?2, ?3)
              ON CONFLICT (id) DO UPDATE SET version = excluded.version, snapshot = excluded.snapshot",
-            params![id.to_string(), version, snapshot],
+            params![id.to_string(), version.as_bytes(), snapshot.as_bytes()],
         )
     }
 
@@ -707,7 +731,7 @@ impl StorageTransaction for Transaction<'_> {
         &self,
         item: &Item,
         schema: Option<&KindSchema>,
-        version: &[u8],
+        version: &LoroVersion,
     ) -> Result<Vec<ItemId>> {
         index::write(self, item, schema, version)
     }
@@ -728,19 +752,13 @@ impl StorageTransaction for Transaction<'_> {
     fn replace_parts(
         &self,
         id: ItemId,
-        parts: &BTreeMap<PartKey, PartValue>,
-    ) -> Result<BTreeSet<PartKey>> {
+        parts: &BTreeMap<AggregateKey, PartValue>,
+    ) -> Result<BTreeSet<AggregateKey>> {
         index::replace_parts(self, id, parts)
     }
 
-    fn write_total(
-        &self,
-        target: ItemId,
-        kind: &Kind,
-        name: &str,
-        combination: Combination,
-    ) -> Result<()> {
-        index::write_total(self, target, kind, name, combination)
+    fn write_total(&self, aggregate: &AggregateKey, combination: Combination) -> Result<()> {
+        index::write_total(self, aggregate, combination)
     }
 
     fn commit(self: Box<Self>) -> Result<()> {

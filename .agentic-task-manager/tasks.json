@@ -7120,7 +7120,7 @@
         "docs/design.md"
       ],
       "created_at": "2026-12-25T00:01:34Z",
-      "updated_at": "2026-12-25T00:37:50Z",
+      "updated_at": "2026-12-25T20:19:09Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint": "anywhere",
@@ -7140,7 +7140,7 @@
         "who": "claude:b9df1f9d",
         "since": "2026-12-25T00:16:24Z"
       },
-      "commit": "672dc8ae088268b7696a767015204124dde832f7",
+      "commit": "5c0a2e1aa18825de43c868ee8e76ac9b63293ecc",
       "code_reviews": [
         {
           "id": "01a2aaa1-ef2f-7110-84f1-e685e8534440",

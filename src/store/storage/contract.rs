@@ -4,23 +4,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
-use super::{EventRow, ItemState, LOG_ROWS, LogEntry, PartKey, Storage, StoredDocument};
-use crate::changes::ChangeSource;
+use super::{AggregateKey, EventRow, ItemState, LOG_ROWS, LogBounds, LogEntry, Storage};
+use crate::changes::{ChangeSource, SyncFailure};
 use crate::expression::PartValue;
 use crate::page::SortPlace;
 use crate::query::{ClashQuery, Direction, Query};
 use crate::schema::{Combination, Schema};
 use crate::store::document_of;
+use crate::store::loro_document::{LoroSnapshot, LoroUpdate, LoroVersion, StoredDocument};
 use crate::{
     Aggregate, Change, Clash, ClashId, ClashSide, DerivedData, Event, EventQuery, FieldType, Item,
     ItemId, Kind, KindSchema, Refusal, Scalar,
 };
 
-/// A check of two storages on the same data, which holds nothing yet.
+/// Of two storages on the same empty data.
 type ContractCheck = fn(&dyn Storage, &dyn Storage);
 
-/// Each part of the contract, by name.
-pub(in crate::store) const CONTRACT: [(&str, ContractCheck); 13] = [
+pub(in crate::store) const CONTRACT: [(&str, ContractCheck); 15] = [
     ("a transaction writes all or nothing", all_or_nothing),
     ("a snapshot stays as it was", snapshots),
     ("a data version is of others' commits", data_versions),
@@ -33,14 +33,27 @@ pub(in crate::store) const CONTRACT: [(&str, ContractCheck); 13] = [
     ("an index is built for a schema", index_schema),
     ("kinds, links and lists", kinds_and_links),
     ("clashes", clashes),
-    ("derived fields, events and totals", derived),
+    ("derived fields", derived_fields),
+    ("events", events),
+    ("aggregates' totals", totals),
 ];
 
 fn task() -> Kind {
     Kind::new("task")
 }
 
-/// Tasks with a title, links and a field derived by an expression; and sprints that count and sum them.
+fn snapshot(name: &str) -> LoroSnapshot {
+    LoroSnapshot::from_bytes(name.into())
+}
+
+fn update(name: &str) -> LoroUpdate {
+    LoroUpdate::from_bytes(name.into())
+}
+
+fn version(name: &str) -> LoroVersion {
+    LoroVersion::from_bytes(name.into())
+}
+
 fn schema() -> Schema {
     Schema::new()
         .kind(
@@ -60,14 +73,12 @@ fn schema() -> Schema {
         )
 }
 
-/// Runs `write` in a transaction of its own.
 fn written(storage: &dyn Storage, write: impl FnOnce(&dyn super::StorageTransaction)) {
     let tx = storage.begin().unwrap();
     write(&*tx);
     tx.commit().unwrap();
 }
 
-/// Builds an empty index for [`schema`].
 fn indexed(storage: &dyn Storage) {
     written(storage, |tx| {
         tx.reset_index(&schema()).unwrap();
@@ -75,26 +86,27 @@ fn indexed(storage: &dyn Storage) {
     });
 }
 
-/// Writes the item `change` creates, its document and its index; the items it no longer links to.
 fn keep(storage: &dyn Storage, id: ItemId, change: Change) -> Vec<ItemId> {
     let doc = document_of(id, change);
     let item = Item::read(id, &doc).unwrap();
-    let mut lost = Vec::new();
+    let version = LoroVersion::of(&doc);
+    let mut former_targets = Vec::new();
     written(storage, |tx| {
-        tx.write_snapshot(id, item.kind(), b"v", b"s").unwrap();
-        lost = tx
-            .write_index(&item, schema().get(item.kind()), b"v")
+        tx.write_snapshot(id, item.kind(), &version, &LoroSnapshot::of(&doc).unwrap())
+            .unwrap();
+        former_targets = tx
+            .write_index(&item, schema().get(item.kind()), &version)
             .unwrap();
     });
-    lost
+    former_targets
 }
 
 fn all_or_nothing(one: &dyn Storage, other: &dyn Storage) {
     let id = ItemId::generate();
     let tx = one.begin().unwrap();
-    tx.write_snapshot(id, &task(), b"v1", b"snapshot").unwrap();
+    tx.write_snapshot(id, &task(), &version("v1"), &snapshot("s"))
+        .unwrap();
     tx.set_meta("key", "value").unwrap();
-    // A transaction reads what it wrote; another store doesn't
     assert!(tx.holds(id).unwrap());
     assert!(!other.holds(id).unwrap());
     drop(tx);
@@ -102,7 +114,8 @@ fn all_or_nothing(one: &dyn Storage, other: &dyn Storage) {
     assert_eq!(one.meta("key").unwrap(), None);
 
     written(one, |tx| {
-        tx.write_snapshot(id, &task(), b"v1", b"snapshot").unwrap();
+        tx.write_snapshot(id, &task(), &version("v1"), &snapshot("s"))
+            .unwrap();
         tx.set_meta("key", "value").unwrap();
     });
     assert!(other.holds(id).unwrap());
@@ -141,27 +154,28 @@ fn documents(one: &dyn Storage, _: &dyn Storage) {
     );
 
     written(one, |tx| {
-        tx.write_snapshot(b, &task(), b"b1", b"other").unwrap();
-        tx.write_snapshot(a, &task(), b"a1", b"snapshot").unwrap();
-        tx.append_update(a, b"a2", b"first").unwrap();
-        tx.append_update(a, b"a3", b"second").unwrap();
+        tx.write_snapshot(b, &task(), &version("b1"), &snapshot("other"))
+            .unwrap();
+        tx.write_snapshot(a, &task(), &version("a1"), &snapshot("snapshot"))
+            .unwrap();
+        tx.append_update(a, &version("a2"), &update("first"))
+            .unwrap();
+        tx.append_update(a, &version("a3"), &update("second"))
+            .unwrap();
     });
-    let stored = |snapshot: &[u8], updates: &[&[u8]]| {
+    let stored = |name: &str, updates: &[&str]| {
         Some(StoredDocument {
-            snapshot: snapshot.to_vec(),
-            updates: updates.iter().map(|update| update.to_vec()).collect(),
+            snapshot: snapshot(name),
+            updates_since: updates.iter().map(|name| update(name)).collect(),
         })
     };
     assert_eq!(
         one.document(a).unwrap(),
-        stored(b"snapshot", &[b"first", b"second"])
+        stored("snapshot", &["first", "second"])
     );
-    assert_eq!(one.document(b).unwrap(), stored(b"other", &[]));
-    // In ID order, whichever was written first
-    assert_eq!(
-        one.versions().unwrap(),
-        [(a, b"a3".to_vec()), (b, b"b1".to_vec())]
-    );
+    assert_eq!(one.document(b).unwrap(), stored("other", &[]));
+    let in_id_order = [(a, version("a3")), (b, version("b1"))];
+    assert_eq!(one.versions().unwrap(), in_id_order);
     assert_eq!(
         (one.item_count().unwrap(), one.holds(a).unwrap()),
         (2, true)
@@ -173,21 +187,23 @@ fn documents(one: &dyn Storage, _: &dyn Storage) {
     assert_eq!((state.snapshot_bytes, state.pending_updates), (8, 2));
     assert_eq!(state.written_at, None, "not in the index");
 
-    // A new snapshot, and a trimmed document, each take the updates in
     written(one, |tx| {
-        tx.write_snapshot(a, &task(), b"a4", b"folded").unwrap();
+        tx.write_snapshot(a, &task(), &version("a4"), &snapshot("folded"))
+            .unwrap();
     });
-    assert_eq!(one.document(a).unwrap(), stored(b"folded", &[]));
+    assert_eq!(one.document(a).unwrap(), stored("folded", &[]));
     written(one, |tx| {
-        tx.append_update(a, b"a5", b"third").unwrap();
-        tx.replace_document(a, b"a5", b"trimmed").unwrap();
+        tx.append_update(a, &version("a5"), &update("third"))
+            .unwrap();
+        tx.replace_document(a, &version("a5"), &snapshot("trimmed"))
+            .unwrap();
     });
-    assert_eq!(one.document(a).unwrap(), stored(b"trimmed", &[]));
-    assert_eq!(one.versions().unwrap()[0], (a, b"a5".to_vec()));
+    assert_eq!(one.document(a).unwrap(), stored("trimmed", &[]));
+    assert_eq!(one.versions().unwrap()[0], (a, version("a5")));
 
     written(one, |tx| tx.remove_item(a).unwrap());
     assert_eq!(one.document(a).unwrap(), None);
-    assert_eq!(one.versions().unwrap(), [(b, b"b1".to_vec())]);
+    assert_eq!(one.versions().unwrap(), [(b, version("b1"))]);
 }
 
 fn set_aside(one: &dyn Storage, _: &dyn Storage) {
@@ -195,20 +211,23 @@ fn set_aside(one: &dyn Storage, _: &dyn Storage) {
     assert_eq!(one.set_aside(id).unwrap(), None);
     assert_eq!(one.set_aside_version(id).unwrap(), None);
     written(one, |tx| {
-        tx.write_set_aside(id, b"v1", b"one").unwrap();
-        tx.write_set_aside(ItemId::DATABASE, b"r1", b"record")
-            .unwrap();
-        tx.write_set_aside(id, b"v2", b"two").unwrap();
+        for (id, at, name) in [
+            (id, "v1", "one"),
+            (ItemId::DATABASE, "r1", "record"),
+            (id, "v2", "two"),
+        ] {
+            tx.write_set_aside(id, &version(at), &snapshot(name))
+                .unwrap();
+        }
     });
-    assert_eq!(one.set_aside(id).unwrap(), Some(b"two".to_vec()));
-    assert_eq!(one.set_aside_version(id).unwrap(), Some(b"v2".to_vec()));
+    assert_eq!(one.set_aside(id).unwrap(), Some(snapshot("two")));
+    assert_eq!(one.set_aside_version(id).unwrap(), Some(version("v2")));
     assert_eq!(
         one.set_aside_versions().unwrap(),
-        [(ItemId::DATABASE, b"r1".to_vec()), (id, b"v2".to_vec())]
+        [(ItemId::DATABASE, version("r1")), (id, version("v2"))]
     );
     assert_eq!(one.set_aside_ids().unwrap(), [ItemId::DATABASE, id]);
-    // Apart from the items
-    assert!(!one.holds(id).unwrap());
+    assert!(!one.holds(id).unwrap(), "it isn't an item");
     written(one, |tx| tx.remove_set_aside(id).unwrap());
     assert_eq!(one.set_aside_ids().unwrap(), [ItemId::DATABASE]);
 }
@@ -237,7 +256,8 @@ fn entry(item: ItemId, source: ChangeSource, time: i64) -> LogEntry<'static> {
 }
 
 fn change_log(one: &dyn Storage, _: &dyn Storage) {
-    assert_eq!(one.log_bounds().unwrap(), (0, None));
+    let bounds = |oldest, newest| LogBounds { oldest, newest };
+    assert_eq!(one.log_bounds().unwrap(), bounds(None, 0));
     assert_eq!(one.log_after(0).unwrap(), []);
     let (a, b) = (ItemId::generate(), ItemId::generate());
     let refusal = Refusal::TooLarge { bytes: 9, limit: 5 };
@@ -256,7 +276,7 @@ fn change_log(one: &dyn Storage, _: &dyn Storage) {
         })
         .unwrap();
     });
-    assert_eq!(one.log_bounds().unwrap(), (3, Some(1)));
+    assert_eq!(one.log_bounds().unwrap(), bounds(Some(1), 3));
     let rows = one.log_after(0).unwrap();
     let read: Vec<_> = rows
         .iter()
@@ -277,7 +297,6 @@ fn change_log(one: &dyn Storage, _: &dyn Storage) {
         [false, true, false]
     );
     assert_eq!(one.log_after(2).unwrap(), rows[2..]);
-    // The writes after `start`, up to and with `end`
     assert_eq!(one.first_write_between(0, 3).unwrap(), Some(2));
     assert_eq!(one.first_write_between(1, 2).unwrap(), Some(2));
     assert_eq!(one.first_write_between(2, 3).unwrap(), None);
@@ -291,7 +310,8 @@ fn log_limit(one: &dyn Storage, _: &dyn Storage) {
             tx.log(&entry(id, ChangeSource::Write, time)).unwrap();
         }
     });
-    assert_eq!(one.log_bounds().unwrap(), (LOG_ROWS + 2, Some(3)));
+    let bounds = one.log_bounds().unwrap();
+    assert_eq!((bounds.oldest, bounds.newest), (Some(3), LOG_ROWS + 2));
 }
 
 fn sync_state(one: &dyn Storage, _: &dyn Storage) {
@@ -315,25 +335,30 @@ fn sync_state(one: &dyn Storage, _: &dyn Storage) {
     });
     let schedule = one.schedule().unwrap();
     assert_eq!((schedule.last_attempt, schedule.attempts), (Some(50), 1));
-    // The first of the store's own, a merge left out
     assert_eq!((schedule.failures, schedule.pending_since), (2, Some(2)));
     let record = one.sync_record().unwrap();
-    assert_eq!(record.failure, Some((70, "still offline".to_owned())));
-    assert_eq!((record.last_success, record.failures), (None, 2));
+    let last_failure = Some(SyncFailure {
+        time: 70,
+        message: "still offline".to_owned(),
+    });
+    assert_eq!(record.last_failure, last_failure);
+    assert_eq!((record.last_success, record.failures_in_a_row), (None, 2));
 
-    // Pushed through the write: what a rule settled after it is pending
     written(one, |tx| {
         tx.record_success(80, Some(2), Some("c1")).unwrap();
     });
     let schedule = one.schedule().unwrap();
     assert_eq!((schedule.failures, schedule.pending_since), (0, Some(3)));
     let record = one.sync_record().unwrap();
-    assert_eq!((record.last_success, record.failures), (Some(80), 0));
+    assert_eq!(
+        (record.last_success, record.failures_in_a_row),
+        (Some(80), 0)
+    );
     assert_eq!(record.last_commit.as_deref(), Some("c1"));
-    // The last failure stays known; what a success doesn't say stays as it was, and what is pushed never goes back
-    assert!(record.failure.is_some());
+    assert_eq!(record.last_failure, last_failure);
     written(one, |tx| tx.record_success(90, Some(1), None).unwrap());
-    assert_eq!(one.schedule().unwrap().pending_since, Some(3));
+    let pending_since = one.schedule().unwrap().pending_since;
+    assert_eq!(pending_since, Some(3), "what is pushed never goes back");
     assert_eq!(
         one.sync_record().unwrap().last_commit.as_deref(),
         Some("c1")
@@ -346,15 +371,13 @@ fn index_schema(one: &dyn Storage, _: &dyn Storage) {
     let other = Schema::new().kind("note", KindSchema::new());
     assert!(!one.has_index_for(&schema()).unwrap());
     written(one, |tx| tx.reset_index(&schema()).unwrap());
-    // Not until it's finished
-    assert!(!one.has_index_for(&schema()).unwrap());
+    assert!(!one.has_index_for(&schema()).unwrap(), "not finished");
     indexed(one);
     assert!(one.has_index_for(&schema()).unwrap());
     assert!(!one.has_index_for(&other).unwrap());
     let id = ItemId::generate();
     keep(one, id, Change::create("task"));
     assert_eq!(one.kind_of(id).unwrap(), Some(task()));
-    // Built again, it holds nothing until the items are written to it; the items stay
     indexed(one);
     assert_eq!(one.kind_of(id).unwrap(), None);
     assert!(one.holds(id).unwrap());
@@ -372,12 +395,11 @@ fn kinds_and_links(one: &dyn Storage, _: &dyn Storage) {
         keep(one, first, Change::create("task").link("in", sprint)),
         []
     );
-    // To itself, too
-    let links = Change::create("task")
+    let linked_to_itself_too = Change::create("task")
         .link("in", sprint)
         .link("after", first)
         .link("after", second);
-    assert_eq!(keep(one, second, links), []);
+    assert_eq!(keep(one, second, linked_to_itself_too), []);
 
     assert_eq!(one.kind_of(second).unwrap(), Some(task()));
     assert_eq!(one.kind_of(unknown).unwrap(), Some(Kind::new("unknown")));
@@ -396,7 +418,6 @@ fn kinds_and_links(one: &dyn Storage, _: &dyn Storage) {
         ends(second, Some("after"), Direction::Outgoing),
         [to(second, first, "after"), to(second, second, "after")]
     );
-    // Its link to itself once
     assert_eq!(
         ends(second, None, Direction::Both),
         [
@@ -412,14 +433,13 @@ fn kinds_and_links(one: &dyn Storage, _: &dyn Storage) {
         listed.into_iter().map(|(id, _)| id).collect()
     };
     assert_eq!(all(&Query::all()), ids);
-    // Written again without its links, and deleted: what it linked to and links to no more
-    let lost = keep(
+    let former_targets = keep(
         one,
         second,
         Change::create("task").link("in", sprint).delete(),
     );
     assert_eq!(
-        lost.into_iter().collect::<BTreeSet<_>>(),
+        former_targets.into_iter().collect::<BTreeSet<_>>(),
         BTreeSet::from([first, second])
     );
     assert_eq!(all(&Query::kind("task")), [first]);
@@ -487,124 +507,141 @@ fn clashes(one: &dyn Storage, _: &dyn Storage) {
     assert_eq!(read(&ClashQuery::new().kind("task"), None, None), all[..3]);
     assert_eq!(read(&ClashQuery::new().item(b), None, None), all[2..3]);
 
-    // A deleted item's are kept and never listed
     keep(one, a, Change::create("task").delete());
     assert_eq!(read(&every, None, None), all[2..]);
-    assert!(one.has_clashes(a).unwrap());
-    // Replaced, and none left
+    assert!(one.has_clashes(a).unwrap(), "kept, though not listed");
     written(one, |tx| tx.write_clashes(b, &[]).unwrap());
     assert!(!one.has_clashes(b).unwrap());
     assert_eq!(read(&every, None, None), all[3..]);
 }
 
-fn derived(one: &dyn Storage, _: &dyn Storage) {
-    indexed(one);
-    let schema = schema();
-    let of = |id: ItemId, kind: &str| {
-        let kind = Kind::new(kind);
-        one.derived_fields(id, &kind, schema.get(&kind).unwrap())
-            .unwrap()
+fn write_derived(
+    storage: &dyn Storage,
+    id: ItemId,
+    kind: &Kind,
+    fields: &[(&str, Scalar)],
+    event_times: &[i64],
+) {
+    let fields = fields.iter().cloned();
+    let events = event_times.iter().map(|time| Event::new(*time, "done"));
+    let derived = DerivedData {
+        fields: fields.map(|(name, v)| (name.to_owned(), v)).collect(),
+        events: events.collect(),
     };
-    let (sprint, a, b) = (ItemId::generate(), ItemId::generate(), ItemId::generate());
-    keep(one, sprint, Change::create("sprint"));
+    let schema = schema();
+    written(storage, |tx| {
+        tx.write_derived(id, Some((kind, schema.get(kind).unwrap())), &derived)
+            .unwrap();
+    });
+}
+
+fn read_derived(storage: &dyn Storage, id: ItemId, kind: &Kind) -> BTreeMap<String, Scalar> {
+    storage
+        .derived_fields(id, kind, schema().get(kind).unwrap())
+        .unwrap()
+}
+
+fn derived_fields(one: &dyn Storage, _: &dyn Storage) {
+    indexed(one);
+    let id = ItemId::generate();
+    keep(one, id, Change::create("task"));
+    assert_eq!(read_derived(one, id, &task()), BTreeMap::new());
+
+    let size = |value| BTreeMap::from([("size".to_owned(), value)]);
+    for (given, kept) in [
+        (Scalar::Int(3), size(Scalar::Int(3))),
+        (Scalar::Bool(true), size(Scalar::Int(1))),
+        (Scalar::Null, BTreeMap::new()),
+    ] {
+        let not_declared = ("other", Scalar::Int(1));
+        write_derived(one, id, &task(), &[("size", given), not_declared], &[]);
+        assert_eq!(read_derived(one, id, &task()), kept);
+    }
+
+    write_derived(one, id, &task(), &[("size", Scalar::Int(3))], &[]);
+    keep(one, id, Change::create("task"));
+    assert_eq!(read_derived(one, id, &task()), BTreeMap::new());
+}
+
+fn events(one: &dyn Storage, _: &dyn Storage) {
+    indexed(one);
+    let (a, b) = (ItemId::generate(), ItemId::generate());
     keep(one, a, Change::create("task"));
     keep(one, b, Change::create("task"));
-    assert_eq!(of(a, "task"), BTreeMap::new());
-    assert_eq!(of(ItemId::generate(), "task"), BTreeMap::new());
+    write_derived(one, b, &task(), &[], &[20, 10]);
+    write_derived(one, a, &task(), &[], &[20, 20, 5]);
 
-    let events = |times: &[i64]| -> Vec<Event> {
-        times
-            .iter()
-            .map(|time| Event::new(*time, "done").subject("T"))
-            .collect()
+    let read = |limit| -> Vec<EventRow> {
+        let now = one.snapshot().unwrap();
+        now.events(&EventQuery::new(), limit).unwrap()
     };
-    let write = |id: ItemId, kind: &str, fields: &[(&str, Scalar)], times: &[i64]| {
-        let kind = Kind::new(kind);
-        let data = DerivedData {
-            fields: fields
-                .iter()
-                .map(|(name, value)| ((*name).to_owned(), value.clone()))
-                .collect(),
-            events: events(times),
-        };
-        written(one, |tx| {
-            tx.write_derived(id, Some((&kind, schema.get(&kind).unwrap())), &data)
-                .unwrap();
-        });
+    let times = |rows: &[EventRow]| -> Vec<(ItemId, i64)> {
+        rows.iter().map(|row| (row.item, row.event.time)).collect()
     };
-    write(b, "task", &[("size", Scalar::Int(3))], &[20, 10]);
-    // A boolean as 1 or 0; a field the kind doesn't derive isn't kept
-    write(
-        a,
-        "task",
-        &[("size", Scalar::Bool(true)), ("other", Scalar::Int(1))],
-        &[20, 20, 5],
-    );
-    let size = |value| BTreeMap::from([("size".to_owned(), value)]);
-    assert_eq!(of(a, "task"), size(Scalar::Int(1)));
-    assert_eq!(of(b, "task"), size(Scalar::Int(3)));
-
-    // By time, then item, then the order they were given in, each with its place
-    let now = one.snapshot().unwrap();
-    let rows: Vec<EventRow> = now.events(&EventQuery::new(), None).unwrap();
-    let read: Vec<(ItemId, i64)> = rows.iter().map(|r| (r.item, r.event.time)).collect();
-    assert_eq!(read, [(a, 5), (b, 10), (a, 20), (a, 20), (b, 20)]);
-    let place = now.event_place(&rows[3]).unwrap();
+    let rows = read(None);
+    let by_time_then_item = [(a, 5), (b, 10), (a, 20), (a, 20), (b, 20)];
+    assert_eq!(times(&rows), by_time_then_item);
+    assert_eq!(times(&read(Some(2))), by_time_then_item[..2]);
+    let place = one.event_place(&rows[3]).unwrap();
     assert_eq!((place.time, place.item), (20, a));
     assert_eq!(place.nth, NonZeroU32::new(2).unwrap());
-    assert_eq!(now.events(&EventQuery::new(), Some(2)).unwrap().len(), 2);
-    drop(now);
 
-    // The parts of an aggregate, and its totals beside what expressions derive
-    let part =
-        |target: ItemId, name: &str| -> PartKey { (target, Kind::new("sprint"), name.to_owned()) };
-    let give = |id: ItemId, parts: &[(&str, PartValue)]| -> BTreeSet<PartKey> {
-        let parts = parts.iter().map(|(n, v)| (part(sprint, n), *v)).collect();
+    write_derived(one, b, &task(), &[], &[]);
+    assert_eq!(times(&read(None)), [(a, 5), (a, 20), (a, 20)]);
+}
+
+fn totals(one: &dyn Storage, _: &dyn Storage) {
+    indexed(one);
+    let sprint = Kind::new("sprint");
+    let (target, a, b) = (ItemId::generate(), ItemId::generate(), ItemId::generate());
+    keep(one, target, Change::create("sprint"));
+    keep(one, a, Change::create("task"));
+    keep(one, b, Change::create("task"));
+    let aggregate = |name: &str| AggregateKey {
+        target,
+        kind: sprint.clone(),
+        name: name.to_owned(),
+    };
+    let give = |id: ItemId, parts: &[(&str, PartValue)]| -> BTreeSet<AggregateKey> {
+        let parts = parts.iter().map(|(name, v)| (aggregate(name), *v));
+        let parts = parts.collect();
         let mut changed = BTreeSet::new();
         written(one, |tx| changed = tx.replace_parts(id, &parts).unwrap());
         changed
     };
     let total = |name: &str, combination: Combination| {
         written(one, |tx| {
-            tx.write_total(sprint, &Kind::new("sprint"), name, combination)
-                .unwrap();
+            tx.write_total(&aggregate(name), combination).unwrap();
         });
-        of(sprint, "sprint").get(name).cloned()
+        read_derived(one, target, &sprint).get(name).cloned()
     };
-    write(sprint, "sprint", &[("open", Scalar::Int(1))], &[]);
-    assert_eq!(total("sum", Combination::Sum), Some(Scalar::Int(0)));
-    let both = BTreeSet::from([part(sprint, "count"), part(sprint, "sum")]);
-    let ones = [("count", PartValue::Int(1)), ("sum", PartValue::Int(4))];
-    assert_eq!(give(a, &ones), both);
+    let count = || total("count", Combination::Count);
+    let sum = || total("sum", Combination::Sum);
+
+    assert_eq!((count(), sum()), (Some(0.into()), Some(0.into())));
+    let both = BTreeSet::from([aggregate("count"), aggregate("sum")]);
+    let one_of_each = [("count", PartValue::Int(1)), ("sum", PartValue::Int(4))];
+    assert_eq!(give(a, &one_of_each), both);
     assert_eq!(
         give(b, &[("sum", PartValue::Int(5))]),
-        [part(sprint, "sum")].into()
+        [aggregate("sum")].into()
     );
-    assert_eq!(total("count", Combination::Count), Some(Scalar::Int(1)));
-    assert_eq!(total("sum", Combination::Sum), Some(Scalar::Int(9)));
-    // An expression's field written again leaves the totals
-    write(sprint, "sprint", &[("open", Scalar::Int(0))], &[]);
-    assert_eq!(of(sprint, "sprint").len(), 3);
-    // One that isn't an integer, or a sum past them, makes a double
+    assert_eq!((count(), sum()), (Some(1.into()), Some(9.into())));
+
+    write_derived(one, target, &sprint, &[("open", Scalar::Int(0))], &[]);
+    let kept_beside_the_totals = read_derived(one, target, &sprint);
+    assert_eq!(kept_beside_the_totals.len(), 3);
+
     give(b, &[("sum", PartValue::Float(0.5))]);
-    assert_eq!(total("sum", Combination::Sum), Some(Scalar::Float(4.5)));
+    assert_eq!(sum(), Some(Scalar::Float(4.5)));
     give(b, &[("sum", PartValue::Int(i64::MAX))]);
     #[allow(
         clippy::cast_precision_loss,
         reason = "a sum past an integer is a double"
     )]
-    let double = i64::MAX as f64 + 4.0;
-    assert_eq!(total("sum", Combination::Sum), Some(Scalar::Float(double)));
-    // Those it gave before are among the changed ones, and gone
-    assert_eq!(give(a, &[]), both);
-    assert_eq!(total("count", Combination::Count), Some(Scalar::Int(0)));
+    let overflowed = i64::MAX as f64 + 4.0;
+    assert_eq!(sum(), Some(Scalar::Float(overflowed)));
 
-    // Written to the index again, an item has nothing derived until it's derived again
-    keep(one, a, Change::create("task"));
-    assert_eq!(of(a, "task"), BTreeMap::new());
-    // An item whose expressions derive nothing now loses what they did
-    write(b, "task", &[], &[]);
-    assert_eq!(of(b, "task"), BTreeMap::new());
-    let left = one.snapshot().unwrap().events(&EventQuery::new(), None);
-    assert!(left.unwrap().iter().all(|row| row.item == a));
+    assert_eq!(give(a, &[]), both);
+    assert_eq!(count(), Some(0.into()));
 }

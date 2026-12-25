@@ -1,24 +1,24 @@
-//! A [`Storage`] in memory, for the unit tests of the store's rules (ADR-013). It keeps the storage's contract, checked
-//! with SQLite's on the same tests ([`contract`](super::storage::contract)), but for the queries that are SQLite's to
-//! answer: a list in an order or with filters, a search and the counts give what a test scripted
-//! ([`FakeStorage::script`]).
+//! What the store's rules are unit tested on (ADR-013). It keeps the storage's
+//! [`contract`](super::storage::contract), but answers a filtered or ordered list, a search or a count only with what a
+//! test scripted.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use super::loro_document::{LoroSnapshot, LoroUpdate, LoroVersion, StoredDocument};
 use super::storage::{
-    EventRow, ItemState, LOG_ROWS, LogEntry, LogRow, PartKey, Storage, StorageTransaction,
-    StorageView, StoredDocument, SyncRecord,
+    AggregateKey, EventRow, ItemState, LOG_ROWS, LogBounds, LogEntry, LogRow, Storage,
+    StorageTransaction, StorageView, SyncRecord,
 };
-use crate::changes::{ChangeSource, Schedule};
+use crate::changes::{ChangeSource, Schedule, SyncFailure};
 use crate::expression::PartValue;
 use crate::page::{EventPlace, SortPlace, SortValue};
 use crate::query::{ClashQuery, CountQuery, Direction, Edge, Order, Query, SearchQuery};
 use crate::schema::{Combination, Schema};
 use crate::{Clash, DerivedData, EventQuery, Item, ItemId, Kind, KindSchema, Result, Scalar};
 
-/// What a test has the queries give, each answer once, in turn.
+/// Each given once, in turn.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ScriptedAnswers {
     pub(super) lists: VecDeque<Vec<(ItemId, SortPlace)>>,
@@ -27,50 +27,48 @@ pub(super) struct ScriptedAnswers {
     pub(super) event_counts: VecDeque<Vec<(String, i64, u64)>>,
 }
 
-/// What the index holds of an item.
 #[derive(Debug, Clone)]
 struct IndexedItem {
     item: Item,
     derived: BTreeMap<String, Scalar>,
 }
 
-/// All a storage keeps.
+#[derive(Debug, Clone)]
+struct LoggedChange {
+    row: LogRow,
+    time: i64,
+}
+
 #[derive(Debug, Clone, Default)]
 struct FakeData {
-    documents: BTreeMap<ItemId, (Vec<u8>, StoredDocument)>,
-    set_aside: BTreeMap<ItemId, (Vec<u8>, Vec<u8>)>,
+    documents: BTreeMap<ItemId, (LoroVersion, StoredDocument)>,
+    set_aside: BTreeMap<ItemId, (LoroVersion, LoroSnapshot)>,
     meta: BTreeMap<String, String>,
-    /// The log's rows, each with its time.
-    log: VecDeque<(LogRow, i64)>,
-    /// The number of the log's newest row, also once it's empty.
-    logged: i64,
+    log: VecDeque<LoggedChange>,
+    last_seq: i64,
     last_attempt: Option<i64>,
     attempts: u32,
     pushed_through: i64,
-    synced: SyncRecord,
-    /// The signature of the schema the index was finished for.
-    index: Option<String>,
+    sync_record: SyncRecord,
+    index_signature: Option<String>,
     indexed: BTreeMap<ItemId, IndexedItem>,
     clashes: BTreeMap<ItemId, Vec<Clash>>,
     events: Vec<EventRow>,
-    parts: BTreeMap<(PartKey, ItemId), PartValue>,
+    parts: BTreeMap<(AggregateKey, ItemId), PartValue>,
     answers: ScriptedAnswers,
 }
 
-/// The data several storages share, and how many commits each made.
 #[derive(Debug, Default)]
 struct SharedData {
     data: FakeData,
-    commits: Vec<i64>,
+    commits_by_handle: Vec<i64>,
 }
 
-/// One storage on data in memory; [`FakeStorage::another`] is another on the same.
+/// A transaction is one too, on a copy of the data.
 #[derive(Debug)]
 pub(crate) struct FakeStorage {
     shared: Arc<Mutex<SharedData>>,
-    /// Which of the storages on the data it is.
-    number: usize,
-    /// For a transaction, whose data is a copy: what it is copied back to when it commits.
+    handle: usize,
     commits_to: Option<Arc<Mutex<SharedData>>>,
 }
 
@@ -84,27 +82,25 @@ impl FakeStorage {
     fn on(data: FakeData) -> Self {
         let shared = SharedData {
             data,
-            commits: vec![0],
+            commits_by_handle: vec![0],
         };
         Self {
             shared: Arc::new(Mutex::new(shared)),
-            number: 0,
+            handle: 0,
             commits_to: None,
         }
     }
 
-    /// Another storage on the same data, as another process opens it.
-    pub(crate) fn another(&self) -> Self {
+    pub(crate) fn another_on_the_same_data(&self) -> Self {
         let mut shared = self.lock();
-        shared.commits.push(0);
+        shared.commits_by_handle.push(0);
         Self {
             shared: self.shared.clone(),
-            number: shared.commits.len() - 1,
+            handle: shared.commits_by_handle.len() - 1,
             commits_to: None,
         }
     }
 
-    /// Scripts what the queries give next.
     pub(super) fn script(&self, script: impl FnOnce(&mut ScriptedAnswers)) {
         script(&mut self.lock().data.answers);
     }
@@ -118,11 +114,19 @@ impl FakeStorage {
         Ok(read(&self.lock().data))
     }
 
-    /// Changes a transaction's own copy of the data.
     #[allow(clippy::unnecessary_wraps, reason = "as the storage's methods give it")]
     fn write<T>(&self, write: impl FnOnce(&mut FakeData) -> T) -> Result<T> {
         assert!(self.commits_to.is_some(), "only a transaction writes");
         Ok(write(&mut self.lock().data))
+    }
+
+    fn write_for_held_item<T>(
+        &self,
+        id: ItemId,
+        write: impl FnOnce(&mut FakeData) -> T,
+    ) -> Result<T> {
+        assert!(self.holds(id)?, "SQLite's foreign keys refuse it for {id}");
+        self.write(write)
     }
 
     fn answer<T>(&self, of: impl FnOnce(&mut ScriptedAnswers) -> Option<T>, what: &str) -> T {
@@ -131,22 +135,19 @@ impl FakeStorage {
     }
 }
 
-/// The first `limit` of `rows`, or all of them.
 fn first<T>(rows: impl IntoIterator<Item = T>, limit: Option<u64>) -> Vec<T> {
     let limit = limit.map_or(usize::MAX, |n| usize::try_from(n).unwrap());
     rows.into_iter().take(limit).collect()
 }
 
-/// Whether the items by ID answer the query: one of them all, or of a kind.
-fn is_plain(query: &Query) -> bool {
+fn is_unfiltered_by_id(query: &Query) -> bool {
     query.conditions.is_empty()
         && query.writes.is_empty()
         && query.after.is_none()
         && matches!(query.order, Order::Id)
 }
 
-/// The scalar as an index column holds it: a boolean as 1 or 0; none for a null, a list or a map.
-fn column_value(value: &Scalar) -> Option<Scalar> {
+fn as_sqlite_keeps_it(value: &Scalar) -> Option<Scalar> {
     match value {
         Scalar::Bool(b) => Some(Scalar::Int(i64::from(*b))),
         Scalar::Int(_) | Scalar::Float(_) | Scalar::String(_) => Some(value.clone()),
@@ -155,15 +156,14 @@ fn column_value(value: &Scalar) -> Option<Scalar> {
 }
 
 impl FakeData {
-    /// The number of the row of the first write after `after` that a sync pushes, and its time.
-    fn own_write_after(&self, after: i64) -> Option<i64> {
+    fn first_unpushed_time(&self) -> Option<i64> {
         self.log
             .iter()
-            .find(|(row, _)| {
-                row.seq > after
+            .find(|LoggedChange { row, .. }| {
+                row.seq > self.pushed_through
                     && matches!(row.source, Ok(ChangeSource::Write | ChangeSource::Resolve))
             })
-            .map(|(_, time)| *time)
+            .map(|logged| logged.time)
     }
 
     fn listed(&self, query: &Query) -> Vec<ItemId> {
@@ -182,7 +182,7 @@ impl StorageView for FakeStorage {
         self.read(|data| data.documents.get(&id).map(|(_, stored)| stored.clone()))
     }
 
-    fn versions(&self) -> Result<Vec<(ItemId, Vec<u8>)>> {
+    fn versions(&self) -> Result<Vec<(ItemId, LoroVersion)>> {
         self.read(|data| {
             let documents = data.documents.iter();
             documents
@@ -208,8 +208,8 @@ impl StorageView for FakeStorage {
             let stored = data.documents.get(&id).map(|(_, stored)| stored);
             let size = |n: usize| i64::try_from(n).unwrap();
             ItemState {
-                snapshot_bytes: stored.map_or(0, |stored| size(stored.snapshot.len())),
-                pending_updates: stored.map_or(0, |stored| size(stored.updates.len())),
+                snapshot_bytes: stored.map_or(0, |stored| size(stored.snapshot.as_bytes().len())),
+                pending_updates: stored.map_or(0, |stored| size(stored.updates_since.len())),
                 written_at: data
                     .indexed
                     .get(&id)
@@ -218,15 +218,19 @@ impl StorageView for FakeStorage {
         })
     }
 
-    fn set_aside(&self, id: ItemId) -> Result<Option<Vec<u8>>> {
-        self.read(|data| data.set_aside.get(&id).map(|(_, bytes)| bytes.clone()))
+    fn set_aside(&self, id: ItemId) -> Result<Option<LoroSnapshot>> {
+        self.read(|data| {
+            data.set_aside
+                .get(&id)
+                .map(|(_, snapshot)| snapshot.clone())
+        })
     }
 
-    fn set_aside_version(&self, id: ItemId) -> Result<Option<Vec<u8>>> {
+    fn set_aside_version(&self, id: ItemId) -> Result<Option<LoroVersion>> {
         self.read(|data| data.set_aside.get(&id).map(|(version, _)| version.clone()))
     }
 
-    fn set_aside_versions(&self) -> Result<Vec<(ItemId, Vec<u8>)>> {
+    fn set_aside_versions(&self) -> Result<Vec<(ItemId, LoroVersion)>> {
         self.read(|data| {
             let documents = data.set_aside.iter();
             documents
@@ -243,45 +247,43 @@ impl StorageView for FakeStorage {
         self.read(|data| data.meta.get(key).cloned())
     }
 
-    fn log_bounds(&self) -> Result<(i64, Option<i64>)> {
-        self.read(|data| {
-            let newest = data.log.back().map_or(0, |(row, _)| row.seq);
-            (newest, data.log.front().map(|(row, _)| row.seq))
+    fn log_bounds(&self) -> Result<LogBounds> {
+        self.read(|data| LogBounds {
+            oldest: data.log.front().map(|logged| logged.row.seq),
+            newest: data.log.back().map_or(0, |logged| logged.row.seq),
         })
     }
 
-    fn log_after(&self, after: i64) -> Result<Vec<LogRow>> {
+    fn log_after(&self, seq: i64) -> Result<Vec<LogRow>> {
         self.read(|data| {
-            let rows = data.log.iter().map(|(row, _)| row);
-            rows.filter(|row| row.seq > after).cloned().collect()
+            let rows = data.log.iter().map(|logged| &logged.row);
+            rows.filter(|row| row.seq > seq).cloned().collect()
         })
     }
 
-    fn first_write_between(&self, start: i64, end: i64) -> Result<Option<i64>> {
-        self.read(|data| {
-            let mut rows = data.log.iter().map(|(row, _)| row);
-            rows.find(|row| {
-                row.seq > start && row.seq <= end && row.source == Ok(ChangeSource::Write)
-            })
-            .map(|row| row.seq)
-        })
+    fn first_write_between(&self, after: i64, through: i64) -> Result<Option<i64>> {
+        Ok(self
+            .log_after(after)?
+            .into_iter()
+            .find(|row| row.seq <= through && row.source == Ok(ChangeSource::Write))
+            .map(|row| row.seq))
     }
 
     fn schedule(&self) -> Result<Schedule> {
         self.read(|data| Schedule {
             last_attempt: data.last_attempt,
             attempts: data.attempts,
-            failures: data.synced.failures,
-            pending_since: data.own_write_after(data.pushed_through),
+            failures: data.sync_record.failures_in_a_row,
+            pending_since: data.first_unpushed_time(),
         })
     }
 
     fn sync_record(&self) -> Result<SyncRecord> {
-        self.read(|data| data.synced.clone())
+        self.read(|data| data.sync_record.clone())
     }
 
     fn has_index_for(&self, schema: &Schema) -> Result<bool> {
-        self.read(|data| data.index == Some(schema.index_signature()))
+        self.read(|data| data.index_signature == Some(schema.index_signature()))
     }
 
     fn kind_of(&self, id: ItemId) -> Result<Option<Kind>> {
@@ -361,7 +363,7 @@ impl StorageView for FakeStorage {
     }
 
     fn list(&self, query: &Query, limit: Option<u64>) -> Result<Vec<(ItemId, SortPlace)>> {
-        if is_plain(query) {
+        if is_unfiltered_by_id(query) {
             let listed = self.read(|data| data.listed(query))?;
             let places = listed.into_iter().map(|id| (id, SortPlace::Time(None)));
             return Ok(first(places, limit));
@@ -433,7 +435,7 @@ impl StorageView for FakeStorage {
 impl Storage for FakeStorage {
     fn begin(&self) -> Result<Box<dyn StorageTransaction + '_>> {
         Ok(Box::new(Self {
-            number: self.number,
+            handle: self.handle,
             commits_to: Some(self.shared.clone()),
             ..Self::on(self.lock().data.clone())
         }))
@@ -444,8 +446,8 @@ impl Storage for FakeStorage {
     }
 
     fn data_version(&self) -> Result<i64> {
-        let shared = self.lock();
-        Ok(shared.commits.iter().sum::<i64>() - shared.commits[self.number])
+        let commits = &self.lock().commits_by_handle;
+        Ok(commits.iter().sum::<i64>() - commits[self.handle])
     }
 
     fn connection(&self) -> &rusqlite::Connection {
@@ -454,25 +456,36 @@ impl Storage for FakeStorage {
 }
 
 impl StorageTransaction for FakeStorage {
-    fn write_snapshot(&self, id: ItemId, _: &Kind, version: &[u8], snapshot: &[u8]) -> Result<()> {
+    fn write_snapshot(
+        &self,
+        id: ItemId,
+        _: &Kind,
+        version: &LoroVersion,
+        snapshot: &LoroSnapshot,
+    ) -> Result<()> {
         self.write(|data| {
             let stored = StoredDocument {
-                snapshot: snapshot.to_vec(),
-                updates: Vec::new(),
+                snapshot: snapshot.clone(),
+                updates_since: Vec::new(),
             };
-            data.documents.insert(id, (version.to_vec(), stored));
+            data.documents.insert(id, (version.clone(), stored));
         })
     }
 
-    fn append_update(&self, id: ItemId, version: &[u8], update: &[u8]) -> Result<()> {
+    fn append_update(&self, id: ItemId, version: &LoroVersion, update: &LoroUpdate) -> Result<()> {
         self.write(|data| {
             let (kept, stored) = data.documents.get_mut(&id).expect("an item it holds");
-            *kept = version.to_vec();
-            stored.updates.push(update.to_vec());
+            *kept = version.clone();
+            stored.updates_since.push(update.clone());
         })
     }
 
-    fn replace_document(&self, id: ItemId, version: &[u8], snapshot: &[u8]) -> Result<()> {
+    fn replace_document(
+        &self,
+        id: ItemId,
+        version: &LoroVersion,
+        snapshot: &LoroSnapshot,
+    ) -> Result<()> {
         assert!(self.holds(id)?, "an item it holds");
         self.write_snapshot(id, &Kind::new("its own"), version, snapshot)
     }
@@ -487,10 +500,15 @@ impl StorageTransaction for FakeStorage {
         })
     }
 
-    fn write_set_aside(&self, id: ItemId, version: &[u8], snapshot: &[u8]) -> Result<()> {
+    fn write_set_aside(
+        &self,
+        id: ItemId,
+        version: &LoroVersion,
+        snapshot: &LoroSnapshot,
+    ) -> Result<()> {
         self.write(|data| {
             data.set_aside
-                .insert(id, (version.to_vec(), snapshot.to_vec()));
+                .insert(id, (version.clone(), snapshot.clone()));
         })
     }
 
@@ -514,18 +532,20 @@ impl StorageTransaction for FakeStorage {
 
     fn log(&self, entry: &LogEntry<'_>) -> Result<()> {
         self.write(|data| {
-            data.logged += 1;
+            data.last_seq += 1;
             let row = LogRow {
-                seq: data.logged,
+                seq: data.last_seq,
                 item: entry.item,
                 kind: Kind::new(entry.kind),
                 deleted: entry.deleted,
                 source: entry.source.map_err(Clone::clone),
                 clashes_changed: entry.clashes_changed,
             };
-            data.log.push_back((row, entry.time));
-            let oldest = data.logged - LOG_ROWS;
-            while data.log.front().is_some_and(|(row, _)| row.seq <= oldest) {
+            data.log.push_back(LoggedChange {
+                row,
+                time: entry.time,
+            });
+            if data.log.len() > usize::try_from(LOG_ROWS).unwrap() {
                 data.log.pop_front();
             }
         })
@@ -545,25 +565,28 @@ impl StorageTransaction for FakeStorage {
         last_commit: Option<&str>,
     ) -> Result<()> {
         self.write(|data| {
-            data.synced.last_success = Some(now);
-            data.synced.failures = 0;
+            data.sync_record.last_success = Some(now);
+            data.sync_record.failures_in_a_row = 0;
             data.pushed_through = data.pushed_through.max(pushed_through.unwrap_or(0));
             if let Some(commit) = last_commit {
-                data.synced.last_commit = Some(commit.to_owned());
+                data.sync_record.last_commit = Some(commit.to_owned());
             }
         })
     }
 
     fn record_failure(&self, now: i64, message: &str) -> Result<()> {
         self.write(|data| {
-            data.synced.failures += 1;
-            data.synced.failure = Some((now, message.to_owned()));
+            data.sync_record.failures_in_a_row += 1;
+            data.sync_record.last_failure = Some(SyncFailure {
+                time: now,
+                message: message.to_owned(),
+            });
         })
     }
 
     fn reset_index(&self, _: &Schema) -> Result<()> {
         self.write(|data| {
-            data.index = None;
+            data.index_signature = None;
             data.indexed.clear();
             data.clashes.clear();
             data.events.clear();
@@ -572,11 +595,16 @@ impl StorageTransaction for FakeStorage {
     }
 
     fn finish_index(&self, schema: &Schema) -> Result<()> {
-        self.write(|data| data.index = Some(schema.index_signature()))
+        self.write(|data| data.index_signature = Some(schema.index_signature()))
     }
 
-    fn write_index(&self, item: &Item, _: Option<&KindSchema>, _: &[u8]) -> Result<Vec<ItemId>> {
-        self.write(|data| {
+    fn write_index(
+        &self,
+        item: &Item,
+        _: Option<&KindSchema>,
+        _: &LoroVersion,
+    ) -> Result<Vec<ItemId>> {
+        self.write_for_held_item(item.id(), |data| {
             let indexed = IndexedItem {
                 item: item.clone(),
                 derived: BTreeMap::new(),
@@ -590,7 +618,7 @@ impl StorageTransaction for FakeStorage {
     }
 
     fn write_clashes(&self, id: ItemId, clashes: &[Clash]) -> Result<()> {
-        self.write(|data| {
+        self.write_for_held_item(id, |data| {
             data.clashes.remove(&id);
             if !clashes.is_empty() {
                 data.clashes.insert(id, clashes.to_vec());
@@ -604,7 +632,7 @@ impl StorageTransaction for FakeStorage {
         schema: Option<(&Kind, &KindSchema)>,
         derived: &DerivedData,
     ) -> Result<()> {
-        self.write(|data| {
+        self.write_for_held_item(id, |data| {
             data.events.retain(|row| row.item != id);
             let newest = data.events.iter().map(|row| row.seq).max().unwrap_or(0);
             for (seq, event) in (newest + 1..).zip(&derived.events) {
@@ -616,7 +644,6 @@ impl StorageTransaction for FakeStorage {
             }
             let indexed = data.indexed.get_mut(&id);
             if let (Some(indexed), Some((_, schema))) = (indexed, schema) {
-                // The totals stay: they are written apart
                 let totals = &schema.aggregates;
                 indexed
                     .derived
@@ -624,7 +651,7 @@ impl StorageTransaction for FakeStorage {
                 for (field, value) in &derived.fields {
                     if schema.is_derived(field)
                         && !totals.contains_key(field)
-                        && let Some(value) = column_value(value)
+                        && let Some(value) = as_sqlite_keeps_it(value)
                     {
                         indexed.derived.insert(field.clone(), value);
                     }
@@ -636,10 +663,10 @@ impl StorageTransaction for FakeStorage {
     fn replace_parts(
         &self,
         id: ItemId,
-        parts: &BTreeMap<PartKey, PartValue>,
-    ) -> Result<BTreeSet<PartKey>> {
-        self.write(|data| {
-            let mut changed: BTreeSet<PartKey> = parts.keys().cloned().collect();
+        parts: &BTreeMap<AggregateKey, PartValue>,
+    ) -> Result<BTreeSet<AggregateKey>> {
+        self.write_for_held_item(id, |data| {
+            let mut changed: BTreeSet<AggregateKey> = parts.keys().cloned().collect();
             data.parts.retain(|(key, item), _| {
                 if *item == id {
                     changed.insert(key.clone());
@@ -657,19 +684,12 @@ impl StorageTransaction for FakeStorage {
         clippy::cast_precision_loss,
         reason = "a sum past an integer is a double"
     )]
-    fn write_total(
-        &self,
-        target: ItemId,
-        kind: &Kind,
-        name: &str,
-        combination: Combination,
-    ) -> Result<()> {
+    fn write_total(&self, aggregate: &AggregateKey, combination: Combination) -> Result<()> {
         self.write(|data| {
-            let key = (target, kind.clone(), name.to_owned());
             let parts: Vec<PartValue> = data
                 .parts
                 .iter()
-                .filter(|((part, _), _)| *part == key)
+                .filter(|((key, _), _)| key == aggregate)
                 .map(|(_, value)| *value)
                 .collect();
             let whole = parts.iter().try_fold(0_i64, |sum, part| match part {
@@ -689,8 +709,8 @@ impl StorageTransaction for FakeStorage {
                         .sum(),
                 ),
             };
-            if let Some(indexed) = data.indexed.get_mut(&target) {
-                indexed.derived.insert(name.to_owned(), total);
+            if let Some(indexed) = data.indexed.get_mut(&aggregate.target) {
+                indexed.derived.insert(aggregate.name.clone(), total);
             }
         })
     }
@@ -699,7 +719,7 @@ impl StorageTransaction for FakeStorage {
         let origin = self.commits_to.as_ref().expect("a transaction");
         let mut origin = origin.lock().unwrap();
         origin.data = self.lock().data.clone();
-        origin.commits[self.number] += 1;
+        origin.commits_by_handle[self.handle] += 1;
         Ok(())
     }
 }
@@ -714,7 +734,7 @@ mod tests {
         for (name, keeps) in CONTRACT {
             println!("{name}");
             let one = FakeStorage::default();
-            let other = one.another();
+            let other = one.another_on_the_same_data();
             keeps(&one, &other);
         }
     }

@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::deletion::DeletionRecord;
+use super::loro_document::LoroVersion;
 use super::storage::StorageView;
 use super::{documents, versions};
 use crate::schema::SchemaChain;
@@ -39,7 +40,7 @@ impl DatabaseRecord {
 /// The record last decoded, with the version it was decoded at (`None`: the store had no record).
 #[derive(Debug, Default)]
 pub(crate) struct RecordCache {
-    kept: Option<(Option<Vec<u8>>, Arc<DatabaseRecord>)>,
+    kept: Option<(Option<LoroVersion>, Arc<DatabaseRecord>)>,
 }
 
 impl RecordCache {

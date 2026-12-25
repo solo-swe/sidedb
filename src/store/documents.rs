@@ -3,6 +3,7 @@
 
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
 
+use super::loro_document::{LoroSnapshot, LoroUpdate, LoroVersion, StoredDocument};
 use super::storage::{LogEntry, StorageTransaction, StorageView};
 use crate::changes::ChangeSource;
 use crate::clash;
@@ -46,39 +47,24 @@ pub(crate) fn newer_loro(tx: &dyn StorageTransaction) -> Result<Option<String>> 
     }
 }
 
-/// The item's document as it stands: its snapshot with its pending updates imported. `None` when there's no such item.
 pub(crate) fn load(view: &dyn StorageView, id: ItemId) -> Result<Option<LoroDoc>> {
-    let Some(stored) = view.document(id)? else {
-        return Ok(None);
-    };
     // Loro folds a peer's consecutive changes with one message into one, here and on import alike (ADR-007): every
     // write's message starts with its stamp, so only writes by one author with one message in one millisecond fold
-    let doc = LoroDoc::new();
-    doc.import(&stored.snapshot)?;
-    if !stored.updates.is_empty() {
-        doc.import_batch(&stored.updates)?;
-    }
-    Ok(Some(doc))
+    view.document(id)?.map(StoredDocument::decode).transpose()
 }
 
-/// The set-aside document `id`, `None` when there's none.
 pub(crate) fn load_set_aside(view: &dyn StorageView, id: ItemId) -> Result<Option<LoroDoc>> {
-    let Some(snapshot) = view.set_aside(id)? else {
-        return Ok(None);
-    };
-    let doc = LoroDoc::new();
-    doc.import(&snapshot)?;
-    Ok(Some(doc))
+    view.set_aside(id)?
+        .map(|snapshot| snapshot.decode())
+        .transpose()
 }
 
-/// Keeps `doc` set aside as `id`, replacing what was.
 pub(crate) fn write_set_aside(
     tx: &dyn StorageTransaction,
     id: ItemId,
     doc: &LoroDoc,
 ) -> Result<()> {
-    let snapshot = doc.export(ExportMode::snapshot())?;
-    tx.write_set_aside(id, &doc.oplog_vv().encode(), &snapshot)
+    tx.write_set_aside(id, &LoroVersion::of(doc), &LoroSnapshot::of(doc)?)
 }
 
 /// Every document a sync compares and pushes, with its version: the items, and what is set aside (design §3.6).
@@ -88,7 +74,7 @@ pub(crate) fn synced_versions(view: &dyn StorageView) -> Result<Vec<(ItemId, Ver
     versions.sort_by_key(|(id, _)| *id);
     versions
         .into_iter()
-        .map(|(id, version)| Ok((id, VersionVector::decode(&version)?)))
+        .map(|(id, version)| Ok((id, version.decode()?)))
         .collect()
 }
 
@@ -130,8 +116,7 @@ pub(crate) fn replace_document(
     time: i64,
 ) -> Result<()> {
     let id = item.id();
-    let snapshot = doc.export(ExportMode::snapshot())?;
-    tx.replace_document(id, &doc.oplog_vv().encode(), &snapshot)?;
+    tx.replace_document(id, &LoroVersion::of(doc), &LoroSnapshot::of(doc)?)?;
     let listed = clashes_of(tx, id)?;
     tx.write_clashes(id, &clash::unsettled(doc, item, schema)?)?;
     if !clash::same_clashes(&clashes_of(tx, id)?, &listed) {
@@ -187,14 +172,13 @@ pub(crate) fn write(tx: &dyn StorageTransaction, row: &ItemRow<'_>) -> Result<Ve
     } else {
         Vec::new()
     };
-    let version = row.doc.oplog_vv().encode();
+    let version = LoroVersion::of(row.doc);
     let state = tx.item_state(id)?;
     match row.loaded {
         Some(loaded)
             if state.snapshot_bytes > SMALL_SNAPSHOT && state.pending_updates + 1 < FOLD_AT =>
         {
-            let update = row.doc.export(ExportMode::updates(loaded))?;
-            tx.append_update(id, &version, &update)?;
+            tx.append_update(id, &version, &LoroUpdate::since(loaded, row.doc)?)?;
         }
         _ => {
             // This replica's own second write of a millisecond; a trimmed document has no change to fold from
@@ -203,9 +187,9 @@ pub(crate) fn write(tx: &dyn StorageTransaction, row: &ItemRow<'_>) -> Result<Ve
                 && state.written_at == row.item.last_updated_at()
                 && !row.doc.is_shallow();
             let snapshot = if folds {
-                folded(row.doc)?.export(ExportMode::snapshot())?
+                LoroSnapshot::of(&folded(row.doc)?)?
             } else {
-                row.doc.export(ExportMode::snapshot())?
+                LoroSnapshot::of(row.doc)?
             };
             tx.write_snapshot(id, row.item.kind(), &version, &snapshot)?;
         }

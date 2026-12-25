@@ -5,10 +5,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use super::storage::LogBounds;
 use super::{Store, documents};
-use crate::changes::{
-    self, Changes, Cursor, ItemChange, Since, SyncFailure, SyncPolicy, SyncStatus,
-};
+use crate::changes::{self, Changes, Cursor, ItemChange, Since, SyncPolicy, SyncStatus};
 use crate::sync::{SyncLimits, Transport, TransportError};
 use crate::{Error, ItemId, RefusedItem, Result, SyncReport};
 
@@ -38,7 +37,7 @@ impl Store {
     pub(crate) fn cursor(&self) -> Result<Cursor> {
         Ok(Cursor {
             replica: self.replica,
-            seq: self.storage.log_bounds()?.0,
+            seq: self.storage.log_bounds()?.newest,
         })
     }
 
@@ -94,7 +93,7 @@ impl Store {
         failure: Option<&str>,
         stop: Option<&AtomicBool>,
     ) -> Result<Changes> {
-        let (start, _) = self.storage.log_bounds()?;
+        let start = self.storage.log_bounds()?.newest;
         let millis = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
         let deadline = self.clock.now_millis().saturating_add(millis);
         loop {
@@ -217,7 +216,7 @@ impl Store {
         transport: &mut dyn Transport,
         limits: SyncLimits,
     ) -> Result<SyncReport> {
-        let (start, _) = self.storage.log_bounds()?;
+        let start = self.storage.log_bounds()?.newest;
         let result = self.unrecorded_sync(transport, limits);
         let now = self.clock.now_millis();
         match &result {
@@ -225,7 +224,7 @@ impl Store {
                 // Every write before the sync is pushed, unless something was left for the next one; a write another
                 // store made while it ran may not be
                 let pushed_through = if report.deferred.is_empty() {
-                    let (end, _) = self.storage.log_bounds()?;
+                    let end = self.storage.log_bounds()?.newest;
                     let first = self.storage.first_write_between(start, end)?;
                     Some(first.map_or(end, |w| w - 1))
                 } else {
@@ -247,7 +246,10 @@ impl Store {
     }
 
     fn changes_after(&self, since: Since, start: i64) -> Result<Changes> {
-        let (end, oldest) = self.storage.log_bounds()?;
+        let LogBounds {
+            oldest,
+            newest: end,
+        } = self.storage.log_bounds()?;
         let (after, complete) = match since {
             Since::Now => (start, true),
             Since::After(cursor)
@@ -325,10 +327,8 @@ impl Store {
         let now = self.clock.now_millis();
         Ok(SyncStatus {
             last_success: record.last_success,
-            last_failure: record
-                .failure
-                .map(|(time, message)| SyncFailure { time, message }),
-            failures: record.failures,
+            last_failure: record.last_failure,
+            failures: record.failures_in_a_row,
             next_due: policy
                 .map(|policy| changes::next_due(policy, &schedule, self.replica, false).max(now)),
             pending_writes: schedule.pending_since.is_some(),

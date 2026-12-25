@@ -35,7 +35,8 @@ use crate::query::{
     WriteCondition,
 };
 use crate::schema::{Combination, Schema};
-use crate::store::storage::{EventRow, PartKey};
+use crate::store::loro_document::LoroVersion;
+use crate::store::storage::{AggregateKey, EventRow};
 use crate::{
     Author, Clash, ClashId, ClashSide, DerivedData, Event, EventQuery, FieldType, Item, ItemId,
     Kind, KindSchema, Result, Scalar, Value,
@@ -356,12 +357,12 @@ pub(super) fn finish(tx: &Transaction<'_>, schema: &Schema) -> Result<()> {
 pub(super) fn carry_version(
     tx: &Transaction<'_>,
     id: ItemId,
-    before: &[u8],
-    version: &[u8],
+    before: &LoroVersion,
+    version: &LoroVersion,
 ) -> Result<()> {
     tx.execute(
         "UPDATE item_index SET version = ?3 WHERE id = ?1 AND version = ?2",
-        params![id.to_string(), before, version],
+        params![id.to_string(), before.as_bytes(), version.as_bytes()],
     )?;
     Ok(())
 }
@@ -374,7 +375,7 @@ pub(super) fn write(
     tx: &Transaction<'_>,
     item: &Item,
     schema: Option<&KindSchema>,
-    version: &[u8],
+    version: &LoroVersion,
 ) -> Result<Vec<ItemId>> {
     let key = item.id().to_string();
     let mut former_targets = ids(
@@ -406,7 +407,7 @@ pub(super) fn write(
             key,
             item.kind().as_str(),
             item.is_deleted(),
-            version,
+            version.as_bytes(),
             created.map(|a| &a.name),
             created.and_then(|a| a.email.as_ref()),
             item.created_at(),
@@ -663,10 +664,10 @@ pub(super) fn write_derived(
 pub(super) fn replace_parts(
     tx: &Transaction<'_>,
     id: ItemId,
-    parts: &BTreeMap<PartKey, PartValue>,
-) -> Result<BTreeSet<PartKey>> {
+    parts: &BTreeMap<AggregateKey, PartValue>,
+) -> Result<BTreeSet<AggregateKey>> {
     let key = id.to_string();
-    let mut changed: BTreeSet<PartKey> = parts.keys().cloned().collect();
+    let mut changed: BTreeSet<AggregateKey> = parts.keys().cloned().collect();
     {
         let mut stmt = tx.prepare_cached(
             "SELECT target, kind, aggregate FROM aggregate_parts WHERE item = ?1",
@@ -679,9 +680,10 @@ pub(super) fn replace_parts(
             ))
         })?;
         for row in rows {
-            let (target, kind, aggregate) = row?;
-            if let Ok(target) = target.parse::<ItemId>() {
-                changed.insert((target, Kind::new(kind), aggregate));
+            let (target, kind, name) = row?;
+            if let Ok(target) = target.parse() {
+                let kind = Kind::new(kind);
+                changed.insert(AggregateKey { target, kind, name });
             }
         }
     }
@@ -690,15 +692,15 @@ pub(super) fn replace_parts(
     let mut insert = tx.prepare_cached(
         "INSERT INTO aggregate_parts (target, kind, aggregate, item, value) VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
-    for ((target, kind, aggregate), value) in parts {
+    for (aggregate, value) in parts {
         let value = match value {
             PartValue::Float(f) => SqlValue::Real(*f),
             PartValue::Int(i) => SqlValue::Integer(*i),
         };
         insert.execute(params![
-            target.to_string(),
-            kind.as_str(),
-            aggregate,
+            aggregate.target.to_string(),
+            aggregate.kind.as_str(),
+            aggregate.name,
             key,
             value
         ])?;
@@ -706,14 +708,10 @@ pub(super) fn replace_parts(
     Ok(changed)
 }
 
-/// Sums the parts of the aggregate `name` of `target`, an item of `kind`, by `combination`, and writes the total as the
-/// target's derived field: a count is an integer; a sum an integer when every part is one and the sum fits, a double
-/// otherwise; 0 with no parts. The parts are summed in the index's order, the same on every replica.
+/// The parts are summed in the index's order, the same on every replica.
 pub(super) fn write_total(
     tx: &Transaction<'_>,
-    target: ItemId,
-    kind: &Kind,
-    name: &str,
+    AggregateKey { target, kind, name }: &AggregateKey,
     combination: Combination,
 ) -> Result<()> {
     let key = target.to_string();

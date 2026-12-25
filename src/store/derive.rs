@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::documents;
-use super::storage::{PartKey, StorageTransaction, StorageView};
+use super::storage::{AggregateKey, StorageTransaction, StorageView};
 use crate::expression::KindRules;
 use crate::expression::PartValue;
 use crate::query::Direction;
@@ -66,15 +66,19 @@ pub(crate) fn refresh(
             .into_iter()
             .flat_map(|k| k.aggregates.keys())
         {
-            totals.insert((id, item.kind().clone(), name.clone()));
+            totals.insert(AggregateKey {
+                target: id,
+                kind: item.kind().clone(),
+                name: name.clone(),
+            });
         }
     }
-    for (target, kind, name) in totals {
+    for key in totals {
         // A target this replica doesn't have, or one of another kind, has no total: its parts wait for it. The parts
         // name only the schema's aggregates: an index built for another schema was rebuilt, parts and all
-        let here = tx.kind_of(target)?.as_ref() == Some(&kind);
-        if let Some(aggregate) = schema.aggregate(&kind, &name).filter(|_| here) {
-            tx.write_total(target, &kind, &name, aggregate.combination())?;
+        let here = tx.kind_of(key.target)?.as_ref() == Some(&key.kind);
+        if let Some(aggregate) = schema.aggregate(&key.kind, &key.name).filter(|_| here) {
+            tx.write_total(&key, aggregate.combination())?;
         }
     }
     Ok(())
@@ -82,7 +86,7 @@ pub(crate) fn refresh(
 
 /// The parts `item` gives to aggregates (ADR-008): one per aggregate and target it links to by the aggregate's relation,
 /// however many links of it point there.
-fn parts(schema: &Schema, item: &Item) -> BTreeMap<PartKey, PartValue> {
+fn parts(schema: &Schema, item: &Item) -> BTreeMap<AggregateKey, PartValue> {
     let mut parts = BTreeMap::new();
     for rule in schema.parts_of(item.kind()) {
         let Some(value) = rule.part(item) else {
@@ -90,7 +94,11 @@ fn parts(schema: &Schema, item: &Item) -> BTreeMap<PartKey, PartValue> {
         };
         for (_, link) in item.links().filter(|(_, link)| link.rel == rule.rel) {
             parts.insert(
-                (link.target, rule.target.clone(), rule.aggregate.clone()),
+                AggregateKey {
+                    target: link.target,
+                    kind: rule.target.clone(),
+                    name: rule.aggregate.clone(),
+                },
                 value,
             );
         }
