@@ -22,10 +22,14 @@ pub(super) mod contract;
 /// The most rows the change log keeps: a row past it drops the oldest.
 pub(crate) const LOG_ROWS: i64 = 10_000;
 
-/// An item's document as it is kept: its last snapshot, and the updates written since, in order.
+/// An item's Loro document in Loro's own binary encoding, which a storage keeps without reading it. It holds the item's
+/// history as well as its fields: [`documents::load`](super::documents::load) decodes it to a `LoroDoc`, and
+/// [`Item::read`] gives the fields and their values.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct StoredDocument {
+    /// The whole document when it was last exported.
     pub(crate) snapshot: Vec<u8>,
+    /// What each write since added, in order: imported on top of the snapshot.
     pub(crate) updates: Vec<Vec<u8>>,
 }
 

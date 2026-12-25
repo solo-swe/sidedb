@@ -7101,7 +7101,7 @@
       "number": 88,
       "name": "Put SQLite behind a storage trait, with a fake for unit tests",
       "type": "refactor",
-      "status": "in_progress",
+      "status": "in_review",
       "description": "The store's rules call SQLite directly, so no unit test can reach them without a database. As the git transport does with its command line: a trait, a fake, and one adapter.\n\n## Change\n- A `Storage` trait that begins a `StorageTransaction`; the transaction loads and writes documents, their index rows, links, clashes, meta, the set-aside documents, the change log and the sync schedule, and runs the queries. Dropped without a commit, it writes nothing.\n- `SqliteStorage` holds all the SQL and nothing else. `FakeStorage`, for tests only, keeps documents, links, meta and the log in maps, and gives lists, searches and counts as the test scripts them: no SQL is written again.\n- One set of contract tests runs on both.\n- An ADR records the decision, its cost and the alternatives.\n\nThe public API, the file format and the statements stay the same.\n\n## Checks\n`cargo bench --bench index` and `--bench sync`, before and after: writes and reads aren't slower.",
       "priority": "P1",
       "labels": [
@@ -7120,7 +7120,7 @@
         "docs/design.md"
       ],
       "created_at": "2026-12-25T00:01:34Z",
-      "updated_at": "2026-12-25T00:16:24Z",
+      "updated_at": "2026-12-25T00:37:50Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint": "anywhere",
@@ -7139,7 +7139,24 @@
       "worker": {
         "who": "claude:b9df1f9d",
         "since": "2026-12-25T00:16:24Z"
-      }
+      },
+      "commit": "672dc8ae088268b7696a767015204124dde832f7",
+      "code_reviews": [
+        {
+          "id": "01a2aaa1-ef2f-7110-84f1-e685e8534440",
+          "ref": "CR-80"
+        }
+      ],
+      "review_requested_at": "2026-12-25T00:37:50Z",
+      "notes": [
+        {
+          "at": "2026-12-25T00:37:50Z",
+          "kind": "review",
+          "text": "CR-80: Put SQLite behind a storage trait, with a fake for unit tests",
+          "by": "claude:b9df1f9d"
+        }
+      ],
+      "review_state": "waiting"
     },
     {
       "id": "01a2aa80-c2b0-779b-8511-d7c099b689c8",
