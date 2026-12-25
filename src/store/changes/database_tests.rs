@@ -143,7 +143,7 @@ fn a_cursor_from_another_file_past_the_end_or_older_than_the_log_reads_as_incomp
     // The oldest rows dropped, the schema's and two tasks', as a log past its bound drops them: a cursor before them
     // may have missed some
     store
-        .conn
+        .conn()
         .execute("DELETE FROM change_log WHERE seq <= 3", [])
         .unwrap();
     let missed = store.changes(Since::After(start), NOW).unwrap();
@@ -158,9 +158,9 @@ fn a_cursor_from_another_file_past_the_end_or_older_than_the_log_reads_as_incomp
 fn the_log_keeps_its_last_rows_and_never_reuses_a_number() {
     let clock = clock();
     let mut store = store_at(&clock);
-    let rows = super::db::LOG_ROWS;
+    let rows = crate::store::storage::LOG_ROWS;
     store
-        .conn
+        .conn()
         .execute(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
              INSERT INTO change_log (item, kind, deleted, source, time)
@@ -170,7 +170,7 @@ fn the_log_keeps_its_last_rows_and_never_reuses_a_number() {
         .unwrap();
     add(&mut store, "One more");
     let (count, oldest, newest): (i64, i64, i64) = store
-        .conn
+        .conn()
         .query_row(
             "SELECT count(*), min(seq), max(seq) FROM change_log",
             [],
@@ -233,7 +233,7 @@ fn a_call_with_nothing_to_sync_through_reads_no_schedule() {
     let mut store = store_at(&clock());
     add(&mut store, "One");
     // A schedule that can't be read: a call that reads it fails
-    store.conn.execute_batch("DROP TABLE sync_state").unwrap();
+    store.conn().execute_batch("DROP TABLE sync_state").unwrap();
     let policy = SyncPolicy::default();
     let synced_by_hand: Option<NoTransport> = None;
     assert!(
@@ -254,18 +254,14 @@ fn the_pending_write_is_the_first_of_the_stores_own_after_the_last_push() {
     let store = store_at(&clock());
     let log = |source: &str, time: i64| {
         store
-            .conn
+            .conn()
             .execute(
                 "INSERT INTO change_log (item, kind, deleted, source, time) VALUES ('i', 'task', 0, ?1, ?2)",
                 rusqlite::params![source, time],
             )
             .unwrap();
     };
-    let pending = || {
-        crate::store::db::schedule(&store.conn)
-            .unwrap()
-            .pending_since
-    };
+    let pending = || store.storage.schedule().unwrap().pending_since;
     assert_eq!(pending(), None, "an empty log");
     log("pull", 5);
     assert_eq!(pending(), None, "none of the store's own");
@@ -275,12 +271,12 @@ fn the_pending_write_is_the_first_of_the_stores_own_after_the_last_push() {
     assert_eq!(pending(), Some(30));
     // Pushed through the first write: the next one is pending, and a migration or a resolve counts as one
     store
-        .conn
+        .conn()
         .execute("UPDATE sync_state SET pushed_through = 2", [])
         .unwrap();
     assert_eq!(pending(), Some(20));
     store
-        .conn
+        .conn()
         .execute("UPDATE sync_state SET pushed_through = 3", [])
         .unwrap();
     assert_eq!(pending(), None);
@@ -294,7 +290,7 @@ fn the_pending_write_is_the_first_of_the_stores_own_after_the_last_push() {
 fn the_pending_write_is_read_up_the_log_from_the_last_push_never_all_of_it() {
     let store = store_at(&clock());
     assert_eq!(
-        plan(&store, crate::store::db::PENDING_SINCE, [0]),
+        plan(&store, crate::store::sqlite::PENDING_SINCE, [0]),
         ["SEARCH change_log USING INTEGER PRIMARY KEY (rowid>?)"],
         "no sort, no scan"
     );
@@ -302,7 +298,7 @@ fn the_pending_write_is_read_up_the_log_from_the_last_push_never_all_of_it() {
 
 #[test]
 fn the_logs_bounds_are_looked_up_never_scanned_for() {
-    let plan = plan(&store_at(&clock()), crate::store::db::LOG_BOUNDS, []);
+    let plan = plan(&store_at(&clock()), crate::store::sqlite::LOG_BOUNDS, []);
     let looked_up = plan.iter().filter(|step| step.contains("SEARCH")).count();
     assert_eq!(looked_up, 2, "{plan:?}");
     assert!(!plan.iter().any(|step| step.contains("SCAN change_log")));
@@ -311,7 +307,7 @@ fn the_logs_bounds_are_looked_up_never_scanned_for() {
 /// SQLite's plan for the statement, one line per step.
 fn plan(store: &Store, sql: &str, params: impl rusqlite::Params) -> Vec<String> {
     store
-        .conn
+        .conn()
         .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
         .unwrap()
         .query_map(params, |row| row.get(3))

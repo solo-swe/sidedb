@@ -128,7 +128,7 @@ fn a_filter_with_many_matches_counts_the_same_labels() {
     let store = Store::in_memory(declared()).unwrap();
     // Rows alone: 2,100 tasks, two of three to do, each with one label of three; and a rank for half of them
     store
-        .conn
+        .conn()
         .execute_batch(
             "CREATE TEMP TABLE n AS WITH RECURSIVE s (n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n < 2099)
                  SELECT n, printf('01a2a762-0000-7000-8000-%012x', n) AS id FROM s;

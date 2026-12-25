@@ -7021,7 +7021,7 @@
       "number": 87,
       "name": "Split the tests: those that open a database run in the integration suite",
       "type": "test",
-      "status": "in_progress",
+      "status": "done",
       "description": "A test that opens SQLite is an integration test. The unit suite takes 3.6 s, past its 1.5 s budget, because its tests wait on a lock SQLite takes at every allocation to keep memory statistics.\n\n## Change\n- Tests that open a database are in modules named `database_tests`, next to the code in `src/` (they use private functions that `tests/` can't reach). `cargo make unit` skips them, `cargo make integration` runs them; `cargo test` still runs both.\n- Tests in those files that open no database stay unit tests.\n- SQLite's memory statistics are off in this repository's own builds (`SQLITE_DEFAULT_MEMSTATUS=0` through `LIBSQLITE3_FLAGS`, in `.cargo/config.toml`). Applications using sidedb aren't affected.\n- `a_revert_sets_every_item_or_some_back_to_a_sync_or_an_items_commit` creates and updates an item in one millisecond when it runs fast, so both fold into one revision (ADR-007) and the test fails: it gets a fake clock. Look for other tests that depend on the clock in the same way.\n- The coverage check counts both suites until the last task of this group.\n\n## Tests\nEvery test that ran before still runs, in one suite or the other: the counts add up. Both suites are within their budgets.",
       "priority": "P1",
       "labels": [
@@ -7038,7 +7038,7 @@
         "AGENTS.md"
       ],
       "created_at": "2026-12-25T00:01:34Z",
-      "updated_at": "2026-12-25T00:01:45Z",
+      "updated_at": "2026-12-25T00:16:23Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint": "anywhere",
@@ -7054,17 +7054,54 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "worker": {
-        "who": "claude:b9df1f9d",
-        "since": "2026-12-25T00:01:45Z"
-      }
+      "commit": "bcdcf161306db05751c9c12039e9275b67fbad2b",
+      "code_reviews": [
+        {
+          "id": "01a2aa8c-2e92-70dd-ad79-9b6be6440b37",
+          "ref": "CR-79"
+        }
+      ],
+      "review_requested_at": "2026-12-25T00:14:03Z",
+      "notes": [
+        {
+          "at": "2026-12-25T00:14:03Z",
+          "kind": "review",
+          "text": "CR-79: Split the tests: those that open a database run in the integration suite",
+          "by": "claude:b9df1f9d"
+        },
+        {
+          "at": "2026-12-25T00:15:14Z",
+          "kind": "note",
+          "text": "Approved: in CR-79 (round 1)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-25T00:16:23Z",
+          "kind": "outcome",
+          "text": "Unit suite 0.08 s without SQLite, 388 database tests in the integration suite (7.3 s). CR-79 approved.",
+          "by": "claude:b9df1f9d"
+        }
+      ],
+      "completed_at": "2026-12-25T00:16:23Z",
+      "completed_by": "claude:b9df1f9d",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      },
+      "reviews": [
+        {
+          "from": "2026-12-25T00:14:03Z",
+          "to": "2026-12-25T00:15:14Z",
+          "outcome": "approved"
+        }
+      ]
     },
     {
       "id": "01a2aa80-c2b0-779b-8511-d7bf19ce24fc",
       "number": 88,
       "name": "Put SQLite behind a storage trait, with a fake for unit tests",
       "type": "refactor",
-      "status": "todo",
+      "status": "in_progress",
       "description": "The store's rules call SQLite directly, so no unit test can reach them without a database. As the git transport does with its command line: a trait, a fake, and one adapter.\n\n## Change\n- A `Storage` trait that begins a `StorageTransaction`; the transaction loads and writes documents, their index rows, links, clashes, meta, the set-aside documents, the change log and the sync schedule, and runs the queries. Dropped without a commit, it writes nothing.\n- `SqliteStorage` holds all the SQL and nothing else. `FakeStorage`, for tests only, keeps documents, links, meta and the log in maps, and gives lists, searches and counts as the test scripts them: no SQL is written again.\n- One set of contract tests runs on both.\n- An ADR records the decision, its cost and the alternatives.\n\nThe public API, the file format and the statements stay the same.\n\n## Checks\n`cargo bench --bench index` and `--bench sync`, before and after: writes and reads aren't slower.",
       "priority": "P1",
       "labels": [
@@ -7083,7 +7120,7 @@
         "docs/design.md"
       ],
       "created_at": "2026-12-25T00:01:34Z",
-      "updated_at": "2026-12-25T00:01:34Z",
+      "updated_at": "2026-12-25T00:16:24Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint": "anywhere",
@@ -7092,7 +7129,17 @@
           "sprint": "anywhere",
           "from": "2026-12-25T00:01:34Z"
         }
-      ]
+      ],
+      "started_at": "2026-12-25T00:16:24Z",
+      "started_by": "claude:b9df1f9d",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      },
+      "worker": {
+        "who": "claude:b9df1f9d",
+        "since": "2026-12-25T00:16:24Z"
+      }
     },
     {
       "id": "01a2aa80-c2b0-779b-8511-d7c099b689c8",

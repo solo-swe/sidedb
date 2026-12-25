@@ -8,6 +8,8 @@ mod page_tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use rusqlite::{Connection, Transaction, TransactionBehavior};
+
 use super::*;
 use crate::changes::Since;
 use crate::clock::FakeClock;
@@ -335,7 +337,7 @@ fn a_refused_change_writes_nothing() {
 
 fn rows(store: &Store, table: &str) -> i64 {
     store
-        .conn
+        .conn()
         .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
         .unwrap()
 }
@@ -365,11 +367,11 @@ fn a_store_of_a_later_format_is_refused() {
     drop(Store::open(&path, schema()).unwrap());
     Connection::open(database_in(&path))
         .unwrap()
-        .pragma_update(None, "user_version", db::FORMAT + 1)
+        .pragma_update(None, "user_version", sqlite::FORMAT + 1)
         .unwrap();
     let refused = Store::open(&path, schema());
     assert!(
-        matches!(refused, Err(Error::NewerStoreFormat { found, supported }) if found == db::FORMAT + 1 && supported == db::FORMAT)
+        matches!(refused, Err(Error::NewerStoreFormat { found, supported }) if found == sqlite::FORMAT + 1 && supported == sqlite::FORMAT)
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -441,7 +443,7 @@ fn a_store_of_an_earlier_format_is_migrated() {
         let found: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(found, db::FORMAT, "format {format}");
+        assert_eq!(found, sqlite::FORMAT, "format {format}");
         // What only the code migrations used is gone
         let gone: i64 = conn
             .query_row(
@@ -587,13 +589,17 @@ fn tempdir() -> std::path::PathBuf {
 /// The size of the item's stored snapshot
 fn snapshot_size(store: &Store, id: ItemId) -> i64 {
     store
-        .conn
+        .conn()
         .query_row(
             "SELECT length(snapshot) FROM items WHERE id = ?1",
             [id.to_string()],
             |r| r.get(0),
         )
         .unwrap()
+}
+
+fn pending_updates(store: &Store, id: ItemId) -> i64 {
+    store.storage.item_state(id).unwrap().pending_updates
 }
 
 #[test]
@@ -604,9 +610,9 @@ fn a_write_to_a_small_item_leaves_no_pending_update() {
         store
             .put(Change::update(id).increment("votes", 1.0))
             .unwrap();
-        assert_eq!(db::pending_updates(&store.conn, id), 0);
+        assert_eq!(pending_updates(&store, id), 0);
     }
-    assert!(snapshot_size(&store, id) <= db::SMALL_SNAPSHOT);
+    assert!(snapshot_size(&store, id) <= documents::SMALL_SNAPSHOT);
     assert_eq!(field(&store, id, "votes"), Some(Value::Counter(3.0)));
 }
 
@@ -616,30 +622,33 @@ fn the_updates_an_earlier_sidedb_left_pending_are_read_and_folded_by_the_next_wr
     let id = task(&mut store, "T", "");
     let key = id.to_string();
     let snapshot: Vec<u8> = store
-        .conn
+        .conn()
         .query_row("SELECT snapshot FROM items WHERE id = ?1", [&key], |r| {
             r.get(0)
         })
         .unwrap();
-    let before = db::load(&store.conn, id).unwrap().unwrap().oplog_vv();
+    let before = documents::load(&store.conn(), id)
+        .unwrap()
+        .unwrap()
+        .oplog_vv();
     store
         .put(Change::update(id).increment("votes", 1.0))
         .unwrap();
     // As 0.5.0 stored that write: the snapshot from before it, and an update
-    let update = db::load(&store.conn, id)
+    let update = documents::load(&store.conn(), id)
         .unwrap()
         .unwrap()
         .export(loro::ExportMode::updates(&before))
         .unwrap();
     store
-        .conn
+        .conn()
         .execute(
             "UPDATE items SET snapshot = ?2 WHERE id = ?1",
             rusqlite::params![key, snapshot],
         )
         .unwrap();
     store
-        .conn
+        .conn()
         .execute(
             "INSERT INTO updates (item, bytes) VALUES (?1, ?2)",
             rusqlite::params![key, update],
@@ -649,7 +658,7 @@ fn the_updates_an_earlier_sidedb_left_pending_are_read_and_folded_by_the_next_wr
     store
         .put(Change::update(id).increment("votes", 1.0))
         .unwrap();
-    assert_eq!(db::pending_updates(&store.conn, id), 0);
+    assert_eq!(pending_updates(&store, id), 0);
     assert_eq!(field(&store, id, "votes"), Some(Value::Counter(2.0)));
 }
 
@@ -659,21 +668,21 @@ fn writes_to_a_large_item_append_updates_until_they_are_folded() {
     // IDs, as Loro compresses a text that repeats itself
     let text: String = (0..2_000).map(|_| ItemId::generate().to_string()).collect();
     let id = task(&mut store, "T", &text);
-    assert!(snapshot_size(&store, id) > db::SMALL_SNAPSHOT);
-    assert_eq!(db::pending_updates(&store.conn, id), 0);
-    for n in 1..db::FOLD_AT {
+    assert!(snapshot_size(&store, id) > documents::SMALL_SNAPSHOT);
+    assert_eq!(pending_updates(&store, id), 0);
+    for n in 1..documents::FOLD_AT {
         store
             .put(Change::update(id).increment("votes", 1.0))
             .unwrap();
-        assert_eq!(db::pending_updates(&store.conn, id), n);
+        assert_eq!(pending_updates(&store, id), n);
     }
     // The write that would make FOLD_AT pending updates folds them all into the snapshot instead
     store
         .put(Change::update(id).increment("votes", 1.0))
         .unwrap();
-    assert_eq!(db::pending_updates(&store.conn, id), 0);
+    assert_eq!(pending_updates(&store, id), 0);
     #[allow(clippy::cast_precision_loss, reason = "FOLD_AT is small")]
-    let expected = db::FOLD_AT as f64;
+    let expected = documents::FOLD_AT as f64;
     assert_eq!(field(&store, id, "votes"), Some(Value::Counter(expected)));
 }
 
@@ -683,7 +692,7 @@ fn the_index_follows_the_tombstone() {
     let id = task(&mut store, "T", "");
     let deleted = |store: &Store| -> bool {
         store
-            .conn
+            .conn()
             .query_row(
                 "SELECT deleted FROM item_index WHERE id = ?1",
                 [id.to_string()],
@@ -1006,7 +1015,7 @@ fn writes_of_one_millisecond_are_one_revision_on_every_replica_and_after_a_later
         .put(Change::update(id).set("title", "c").message("edit"))
         .unwrap();
     // The later write folded what the two of one millisecond left pending
-    assert_eq!(db::pending_updates(&writer.conn, id), 0);
+    assert_eq!(pending_updates(&writer, id), 0);
     sync(&mut writer, &mut synced, id);
     let new = replica_of(&writer, id, schema());
     for (replica, store) in [("writer", &writer), ("synced", &synced), ("new", &new)] {
@@ -1203,15 +1212,15 @@ fn a_read_only_open_refuses_what_it_cant_read_as_is() {
             .pragma_update(None, "user_version", format)
             .unwrap();
     };
-    set_format(db::FORMAT + 1);
+    set_format(sqlite::FORMAT + 1);
     assert!(matches!(
         Store::open_read_only(&path),
         Err(Error::NewerStoreFormat { .. })
     ));
-    set_format(db::FORMAT - 1);
+    set_format(sqlite::FORMAT - 1);
     assert!(matches!(
         Store::open_read_only(&path),
-        Err(Error::OlderStoreFormat { found, current }) if found == db::FORMAT - 1 && current == db::FORMAT
+        Err(Error::OlderStoreFormat { found, current }) if found == sqlite::FORMAT - 1 && current == sqlite::FORMAT
     ));
     // Not a database
     let junk = dir.join("junk");
@@ -1357,7 +1366,7 @@ fn a_document_with_a_malformed_version_is_merged_and_records_none() {
 }
 
 fn chain(store: &Store) -> crate::schema::SchemaChain {
-    versions::stored(&store.conn).unwrap()
+    versions::stored(&store.conn()).unwrap()
 }
 
 #[test]
@@ -1372,7 +1381,7 @@ fn a_store_adds_its_schemas_versions_to_the_database_with_its_first_write_once()
         .collect();
     assert_eq!(ids.len(), 2);
     let record = |store: &Store| {
-        db::load_set_aside(&store.conn, ItemId::DATABASE)
+        documents::load_set_aside(&store.conn(), ItemId::DATABASE)
             .unwrap()
             .map(|doc| doc.oplog_vv())
     };
@@ -1452,8 +1461,8 @@ fn a_database_opens_only_with_a_schema_that_starts_from_its_first_version() {
 #[test]
 fn a_record_that_does_not_read_holds_no_versions() {
     let mut store = memory(first_version());
-    let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
-    db::write_set_aside(&tx, ItemId::DATABASE, &LoroDoc::new()).unwrap();
+    let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate).unwrap();
+    documents::write_set_aside(&tx, ItemId::DATABASE, &LoroDoc::new()).unwrap();
     tx.commit().unwrap();
     assert_eq!(chain(&store).entries.len(), 0);
     // Writes go on; what the store publishes into it reads no better (a sync refuses such a record, which names no
@@ -1479,7 +1488,7 @@ fn a_database_with_a_version_this_sidedb_cant_read_is_read_and_never_written() {
         let mut store = Store::open(&path, first_version()).unwrap();
         let id = store.put(Change::create("task").set("title", "T")).unwrap();
         // A later sidedb's version, with an operation this one doesn't know
-        let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
+        let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate).unwrap();
         let json = r#"{"parent":null,"lens":[{"op":"split_field"}]}"#;
         let name = VersionId::of(json.as_bytes());
         let source = crate::changes::ChangeSource::Write;
@@ -1542,7 +1551,7 @@ fn a_store_at_the_databases_head_follows_a_head_another_store_added() {
     assert_eq!(app.schema_version().cloned(), first);
 
     // A later sidedb's version: the store at the head may no longer write, as one opened then
-    let tx = Transaction::new_unchecked(&app.conn, TransactionBehavior::Immediate).unwrap();
+    let tx = Transaction::new_unchecked(app.conn(), TransactionBehavior::Immediate).unwrap();
     let json = r#"{"parent":null,"lens":[{"op":"split_field"}]}"#;
     let name = VersionId::of(json.as_bytes());
     let source = crate::changes::ChangeSource::Write;

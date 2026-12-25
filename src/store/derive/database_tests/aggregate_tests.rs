@@ -300,7 +300,7 @@ fn a_tasks_write_never_derives_its_sprint_for_an_aggregate() {
     changed.wrote(id, before);
     // The sprint holds aggregates and nothing else: it isn't read, only its totals summed
     assert_eq!(
-        targets(&store.conn, &schema(), &changed).unwrap(),
+        targets(&*store.storage, &schema(), &changed).unwrap(),
         [id].into()
     );
     assert_eq!(totals(&store, sprint), ints(1, 1, 0, 1));

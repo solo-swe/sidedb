@@ -10,7 +10,6 @@ use crate::clock::FakeClock;
 use crate::query::Direction;
 use crate::schema::Schema;
 use crate::store::Store;
-use crate::store::index;
 use crate::store::memory_transport_tests::SharedTransport;
 use crate::{
     Change, DerivedData, Error, Event, EventQuery, EventRule, FieldType, HistoryQuery, Item,
@@ -270,8 +269,8 @@ fn transitions(store: &mut Store, id: ItemId, entries: &[&str]) {
         fields: BTreeMap::new(),
         events,
     };
-    let tx = store.conn.transaction().unwrap();
-    index::write_derived(&tx, id, None, &derived).unwrap();
+    let tx = store.storage.begin().unwrap();
+    tx.write_derived(id, None, &derived).unwrap();
     tx.commit().unwrap();
 }
 
@@ -1584,19 +1583,17 @@ fn reading_store() -> (Store, ItemId, [ItemId; 4]) {
 /// The items `change` derives again, written as a write writes it: what it was before, and the items it no longer
 /// links to, recorded by the write itself.
 fn targets_of(store: &mut Store, change: Change) -> BTreeSet<ItemId> {
-    let tx =
-        rusqlite::Transaction::new_unchecked(&store.conn, rusqlite::TransactionBehavior::Immediate)
-            .unwrap();
+    let tx = store.storage.begin().unwrap();
     let mut changed = ChangedItems::default();
     crate::store::put_in(
-        &tx,
+        &*tx,
         &store.schema,
         (store.committer(), crate::ChangeSource::Write),
         change,
         &mut changed,
     )
     .unwrap();
-    let found = targets(&tx, &store.schema, &changed).unwrap();
+    let found = targets(&*tx, &store.schema, &changed).unwrap();
     tx.commit().unwrap();
     found
 }

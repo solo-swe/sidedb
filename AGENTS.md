@@ -69,6 +69,10 @@ From the repository root:
   real. A test through real git or timing is an integration test, in `tests/`. So is one that opens a database, also in
   memory: it is in `tests/`, or, when it uses what isn't public, next to the code in a module named `database_tests`.
   A unit test that opens a store fails.
+- **The store's rules are tested on `FakeStorage`** (ADR-013), a `Storage` in memory. All SQL is in
+  `src/store/sqlite.rs` and `src/store/sqlite/`; a rule takes a `StorageView` or a `StorageTransaction`. What a rule
+  relies on of the storage is checked in `src/store/storage/contract.rs`, which runs on the fake and on SQLite: a new
+  storage method gets its check there. A query's answer is scripted, never worked out by the fake.
 - **A clean machine, wherever the tests run:** `cargo make` runs every test with no system or global git config
   (`GIT_CONFIG_NOSYSTEM`, and `GIT_CONFIG_GLOBAL` set to the empty `tests/global.gitconfig`): no git user, no
   credential helper, no line-ending conversion. What a test needs (a git user for its own commit, a hostile setting)

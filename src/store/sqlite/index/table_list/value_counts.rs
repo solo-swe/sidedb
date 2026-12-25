@@ -9,7 +9,7 @@ use super::{
 };
 use crate::page::SortValue;
 use crate::query::CountQuery;
-use crate::store::index::{Statement, deleted_condition};
+use crate::store::sqlite::index::{Statement, deleted_condition};
 use crate::{Error, Result};
 
 /// The first `limit` values, or all of them, each with its number of items, in order; then the number of items with

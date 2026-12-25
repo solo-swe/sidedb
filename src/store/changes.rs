@@ -5,9 +5,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use rusqlite::{Transaction, TransactionBehavior};
-
-use super::{Store, db, index};
+use super::{Store, documents};
 use crate::changes::{
     self, Changes, Cursor, ItemChange, Since, SyncFailure, SyncPolicy, SyncStatus,
 };
@@ -40,7 +38,7 @@ impl Store {
     pub(crate) fn cursor(&self) -> Result<Cursor> {
         Ok(Cursor {
             replica: self.replica,
-            seq: db::log_bounds(&self.conn)?.0,
+            seq: self.storage.log_bounds()?.0,
         })
     }
 
@@ -96,13 +94,13 @@ impl Store {
         failure: Option<&str>,
         stop: Option<&AtomicBool>,
     ) -> Result<Changes> {
-        let (start, _) = db::log_bounds(&self.conn)?;
+        let (start, _) = self.storage.log_bounds()?;
         let millis = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
         let deadline = self.clock.now_millis().saturating_add(millis);
         loop {
             // Taken before reading: another store's commit from here on ends the wait, though it lands before the wait
             // starts. The store's own writes (a sync's) leave it as it is
-            let version = db::data_version(&self.conn)?;
+            let version = self.storage.data_version()?;
             // A deletion or restore another process wrote (design §3.6), as any of its writes
             self.sync_due(timeout.is_zero())?;
             let changes = self.changes_after(since, start)?;
@@ -126,7 +124,7 @@ impl Store {
     /// was at `version`, looking every [`POLL`].
     fn wait(&self, version: i64, until: i64, stop: Option<&AtomicBool>) -> Result<()> {
         loop {
-            if db::data_version(&self.conn)? != version {
+            if self.storage.data_version()? != version {
                 return Ok(());
             }
             let now = self.clock.now_millis();
@@ -192,18 +190,18 @@ impl Store {
         // Read first without the write lock, and before starting git: a waiting store passes here at every other
         // store's commit, and most calls find nothing due
         let now = self.clock.now_millis();
-        if now < changes::next_due(policy, &db::schedule(&self.conn)?, self.replica, immediate) {
+        if now < changes::next_due(policy, &self.storage.schedule()?, self.replica, immediate) {
             return Ok(None);
         }
         let Some(mut transport) = transport(self)? else {
             return Ok(None);
         };
         // Taken under the write lock: two processes finding it due at once make one sync
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        if now < changes::next_due(policy, &db::schedule(&tx)?, self.replica, immediate) {
+        let tx = self.storage.begin()?;
+        if now < changes::next_due(policy, &tx.schedule()?, self.replica, immediate) {
             return Ok(None);
         }
-        db::record_attempt(&tx, now)?;
+        tx.record_attempt(now)?;
         tx.commit()?;
         match self.recorded_sync(&mut *transport, SyncLimits::default()) {
             Ok(report) => Ok(Some(Ok(report))),
@@ -219,7 +217,7 @@ impl Store {
         transport: &mut dyn Transport,
         limits: SyncLimits,
     ) -> Result<SyncReport> {
-        let (start, _) = db::log_bounds(&self.conn)?;
+        let (start, _) = self.storage.log_bounds()?;
         let result = self.unrecorded_sync(transport, limits);
         let now = self.clock.now_millis();
         match &result {
@@ -227,22 +225,29 @@ impl Store {
                 // Every write before the sync is pushed, unless something was left for the next one; a write another
                 // store made while it ran may not be
                 let pushed_through = if report.deferred.is_empty() {
-                    let (end, _) = db::log_bounds(&self.conn)?;
-                    Some(db::first_write_between(&self.conn, start, end)?.map_or(end, |w| w - 1))
+                    let (end, _) = self.storage.log_bounds()?;
+                    let first = self.storage.first_write_between(start, end)?;
+                    Some(first.map_or(end, |w| w - 1))
                 } else {
                     None
                 };
                 let commit = transport.last_revision();
-                db::record_success(&self.conn, now, pushed_through, commit.as_deref())?;
+                let tx = self.storage.begin()?;
+                tx.record_success(now, pushed_through, commit.as_deref())?;
+                tx.commit()?;
             }
-            Err(Error::Transport(e)) => db::record_failure(&self.conn, now, &e.to_string())?,
+            Err(Error::Transport(e)) => {
+                let tx = self.storage.begin()?;
+                tx.record_failure(now, &e.to_string())?;
+                tx.commit()?;
+            }
             Err(_) => {}
         }
         result
     }
 
     fn changes_after(&self, since: Since, start: i64) -> Result<Changes> {
-        let (end, oldest) = db::log_bounds(&self.conn)?;
+        let (end, oldest) = self.storage.log_bounds()?;
         let (after, complete) = match since {
             Since::Now => (start, true),
             Since::After(cursor)
@@ -257,7 +262,7 @@ impl Store {
         };
         let mut items: HashMap<ItemId, (i64, ItemChange)> = HashMap::new();
         let mut refused = Vec::new();
-        for row in db::log_after(&self.conn, after)? {
+        for row in self.storage.log_after(after)? {
             match row.source {
                 // The database's own record, which no application reads
                 Ok(_) if row.item == ItemId::DATABASE => {}
@@ -275,7 +280,7 @@ impl Store {
                         )
                     });
                     if row.clashes_changed && entry.1.clashes.is_none() {
-                        entry.1.clashes = Some(index::clashes_of(&self.conn, row.item)?);
+                        entry.1.clashes = Some(documents::clashes_of(&*self.storage, row.item)?);
                     }
                     entry.0 = row.seq;
                     entry.1.kind = row.kind;
@@ -315,17 +320,19 @@ impl Store {
 
     /// How syncing goes, as the file records it: the next sync due by `policy`, `None` without one.
     pub(crate) fn sync_status_under(&self, policy: Option<&SyncPolicy>) -> Result<SyncStatus> {
-        let (last_success, failure, failures, last_revision) = db::sync_record(&self.conn)?;
-        let schedule = db::schedule(&self.conn)?;
+        let record = self.storage.sync_record()?;
+        let schedule = self.storage.schedule()?;
         let now = self.clock.now_millis();
         Ok(SyncStatus {
-            last_success,
-            last_failure: failure.map(|(time, message)| SyncFailure { time, message }),
-            failures,
+            last_success: record.last_success,
+            last_failure: record
+                .failure
+                .map(|(time, message)| SyncFailure { time, message }),
+            failures: record.failures,
             next_due: policy
                 .map(|policy| changes::next_due(policy, &schedule, self.replica, false).max(now)),
             pending_writes: schedule.pending_since.is_some(),
-            last_revision,
+            last_revision: record.last_commit,
         })
     }
 }

@@ -8,7 +8,7 @@ use rusqlite::types::Value as SqlValue;
 use crate::page::{SortPlace, SortValue};
 use crate::schema::Schema;
 use crate::store::Store;
-use crate::store::index::{
+use crate::store::sqlite::index::{
     self, Section, event_counts_by_group_statement, event_counts_statement, links_statement,
     search_statement, sections,
 };
@@ -20,14 +20,14 @@ use crate::{
 /// The first statement the query runs
 fn query_statement(query: &Query) -> Option<Statement> {
     if index::table_list::answers(query) {
-        let statements = index::table_list::statements(&store().conn, query);
+        let statements = index::table_list::statements(store().conn(), query);
         return statements.unwrap().into_iter().next();
     }
     section_statement(&store(), query, sections(query).unwrap()[0])
 }
 
 fn section_statement(store: &Store, query: &Query, section: Section) -> Option<Statement> {
-    index::query_statement(&store.conn, query, section, query.limit.map(u64::from)).unwrap()
+    index::query_statement(store.conn(), query, section, query.limit.map(u64::from)).unwrap()
 }
 
 fn events_statement(query: &EventQuery) -> Statement {
@@ -56,7 +56,7 @@ fn store() -> Store {
 /// SQLite's plan for the statement: one line per step, as `EXPLAIN QUERY PLAN` details it.
 fn plan(store: &Store, (sql, args): (String, Vec<SqlValue>)) -> Vec<String> {
     let mut stmt = store
-        .conn
+        .conn()
         .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
         .unwrap();
     stmt.query_map(params_from_iter(args), |row| row.get::<_, String>(3))
@@ -255,7 +255,7 @@ fn ordered_store(rows: i64) -> Store {
     .unwrap();
     // Rows alone: a plan reads no document
     store
-        .conn
+        .conn()
         .execute_batch(&format!(
             "INSERT INTO items WITH RECURSIVE s (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < {rows})
                  SELECT printf('%d', n), 'task', x'', x'' FROM s;
@@ -324,7 +324,7 @@ fn a_page_by_fields_seeks_in_the_index_that_fits_and_sorts_nothing() {
         if let Some(values) = after {
             query = query.after(Position::of_item(&order, &place(values), id));
         }
-        let steps = index::table_list::statements(&store.conn, &query).unwrap();
+        let steps = index::table_list::statements(store.conn(), &query).unwrap();
         assert_eq!(steps.len(), statements, "{query:?}");
         for step in steps {
             let plan = plan(&store, step);
@@ -345,7 +345,7 @@ fn a_filter_few_items_match_is_read_first_and_a_list_by_id_sorts_nothing() {
     let store = ordered_store(1);
     let todo = Query::kind("task").eq("status", "todo");
     let one = |query: &Query| {
-        let mut steps = index::table_list::statements(&store.conn, query).unwrap();
+        let mut steps = index::table_list::statements(store.conn(), query).unwrap();
         assert_eq!(steps.len(), 1, "{query:?}");
         plan(&store, steps.remove(0))
     };
@@ -412,7 +412,7 @@ fn a_count_by_value_reads_the_columns_index_or_starts_from_a_filter() {
         ),
     ] {
         let query = CountQuery::new(items.clone(), field);
-        let statements = index::table_list::value_counts::statements(&store.conn, &query);
+        let statements = index::table_list::value_counts::statements(store.conn(), &query);
         let (values, nothing) = statements.unwrap().unwrap();
         let steps = plan(&store, values);
         assert!(

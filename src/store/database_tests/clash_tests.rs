@@ -1,5 +1,7 @@
 //! Clashes between stores (ADR-010): what every replica lists, what settles one, and what is refused.
 
+use rusqlite::{Transaction, TransactionBehavior};
+
 use super::author_tests::{ada, store_by};
 use super::*;
 use crate::store::memory_transport_tests::MemoryTransport;
@@ -396,21 +398,21 @@ fn a_trim_keeps_an_unsettled_clash_unless_the_document_is_too_large_to_wait() {
     };
     let (a, whole) = trimmed(too_large, false);
     assert_eq!((listed(&a).len(), whole), (0, true));
-    let logged = db::log_after(&a.conn, 0).unwrap();
+    let logged = a.storage.log_after(0).unwrap();
     assert!(logged.last().unwrap().clashes_changed);
 }
 
 #[test]
 fn a_clash_outlives_the_change_log_and_an_index_rebuild() {
     let (a, _, _, clash) = clashing();
-    a.conn.execute("DELETE FROM change_log", []).unwrap();
+    a.conn().execute("DELETE FROM change_log", []).unwrap();
     assert_eq!(only(&a), clash);
-    a.conn
+    a.conn()
         .execute_batch("DELETE FROM clash_sides; DELETE FROM clash_index; DELETE FROM index_meta;")
         .unwrap();
     assert_eq!(listed(&a), []);
-    let tx = Transaction::new_unchecked(&a.conn, TransactionBehavior::Immediate).unwrap();
-    index::ensure(&tx, &a.schema, db::load).unwrap();
+    let tx = Transaction::new_unchecked(a.conn(), TransactionBehavior::Immediate).unwrap();
+    documents::ensure_index(&tx, &a.schema).unwrap();
     tx.commit().unwrap();
     assert_eq!(listed(&a), [clash]);
 }
@@ -494,7 +496,9 @@ fn a_clash_of_values_that_never_equal_themselves_is_one_clash_and_changes_once()
     // The same document again, then a write of another field: neither changes it
     a.merge(id, &b.snapshot(id)).unwrap().unwrap();
     a.put(Change::update(id).set("status", "done")).unwrap();
-    let changed: Vec<bool> = db::log_after(&a.conn, 0)
+    let changed: Vec<bool> = a
+        .storage
+        .log_after(0)
         .unwrap()
         .iter()
         .map(|row| row.clashes_changed)

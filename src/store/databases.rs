@@ -2,10 +2,10 @@
 
 use std::path::Path;
 
-use rusqlite::{Connection, Transaction, TransactionBehavior};
-
 use super::deletion::{self, DeletionRecord};
-use super::{Store, database_in, db};
+use super::sqlite::SqliteStorage;
+use super::storage::StorageView;
+use super::{Store, database_in};
 use crate::{Error, ItemId, Result};
 
 /// The name a database's file records, in `meta`.
@@ -63,21 +63,22 @@ pub(crate) fn summaries_in(folder: &Path) -> Result<Vec<DatabaseSummary>> {
 }
 
 fn summary_of(database: &Path) -> Result<Option<DatabaseSummary>> {
-    summary_in(&db::open_read_only(database)?)
+    summary_in(&SqliteStorage::open_read_only(database)?)
 }
 
-/// The summary of the database `conn` holds; `None` for one that records no name.
-pub(crate) fn summary_in(conn: &Connection) -> Result<Option<DatabaseSummary>> {
-    let Some(name) = db::meta(conn, NAME)? else {
+/// The summary of the database `view` shows; `None` for one that records no name.
+pub(crate) fn summary_in(view: &dyn StorageView) -> Result<Option<DatabaseSummary>> {
+    let Some(name) = view.meta(NAME)? else {
         return Ok(None);
     };
-    let record = DeletionRecord::read(conn)?;
+    let record = DeletionRecord::read(view)?;
     let set_aside = record.set_aside();
-    let coming_back = db::set_aside_versions(conn)?
+    let coming_back = view
+        .set_aside_ids()?
         .iter()
-        .filter(|(id, _)| *id != ItemId::DATABASE && !set_aside.contains(id))
+        .filter(|id| **id != ItemId::DATABASE && !set_aside.contains(id))
         .count();
-    let items = db::item_count(conn)? + coming_back;
+    let items = view.item_count()? + coming_back;
     Ok(Some(DatabaseSummary {
         name,
         items,
@@ -92,8 +93,8 @@ impl Store {
     /// aside. The store sets them aside from its index at once.
     pub(crate) fn delete_database(&mut self, name: &str) -> Result<usize> {
         self.writable()?;
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let deleted = deletion::delete(&tx, self.committer())?
+        let tx = self.storage.begin()?;
+        let deleted = deletion::delete(&*tx, self.committer())?
             .ok_or_else(|| Error::DatabaseDeleted(name.to_owned()))?;
         tx.commit()?;
         self.reconcile(crate::changes::ChangeSource::Write)?;
@@ -104,8 +105,8 @@ impl Store {
     /// store brings back at once.
     pub(crate) fn restore_database(&mut self, name: &str) -> Result<usize> {
         self.writable()?;
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let restored = deletion::restore(&tx, self.committer())?
+        let tx = self.storage.begin()?;
+        let restored = deletion::restore(&*tx, self.committer())?
             .ok_or_else(|| Error::DatabaseNotDeleted(name.to_owned()))?;
         tx.commit()?;
         self.reconcile(crate::changes::ChangeSource::Write)?;
@@ -114,7 +115,7 @@ impl Store {
 
     /// The summary of the database this store holds.
     pub(crate) fn summary(&self) -> Result<Option<DatabaseSummary>> {
-        summary_in(&self.conn)
+        summary_in(&*self.storage)
     }
 }
 

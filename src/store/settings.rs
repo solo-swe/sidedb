@@ -3,10 +3,9 @@
 
 use std::time::Duration;
 
-use rusqlite::{Transaction, TransactionBehavior};
 use serde_json::{Value as Json, json};
 
-use super::{Store, db};
+use super::Store;
 use crate::{AuthorMode, Error, Result, Settings, SyncMode, SyncPolicy};
 
 /// The `meta` key the settings are kept under, as one JSON object.
@@ -80,7 +79,9 @@ impl DatabaseSettings {
 impl Store {
     /// The database's settings, as this replica keeps them.
     pub(crate) fn settings(&self) -> Result<DatabaseSettings> {
-        Ok(db::meta(&self.conn, KEY)?
+        Ok(self
+            .storage
+            .meta(KEY)?
             .map(|text| DatabaseSettings::read(&text))
             .unwrap_or_default())
     }
@@ -92,8 +93,9 @@ impl Store {
     /// write, for a store that may not write.
     pub(crate) fn update_settings(&mut self, change: &Settings) -> Result<DatabaseSettings> {
         self.writable()?;
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let current = db::meta(&tx, KEY)?
+        let tx = self.storage.begin()?;
+        let current = tx
+            .meta(KEY)?
             .map(|text| DatabaseSettings::read(&text))
             .unwrap_or_default();
         let settings = DatabaseSettings {
@@ -104,7 +106,7 @@ impl Store {
         if let Some(reason) = settings.policy.invalid() {
             return Err(Error::InvalidPolicy(reason));
         }
-        db::set_meta(&tx, KEY, &settings.text())?;
+        tx.set_meta(KEY, &settings.text())?;
         tx.commit()?;
         Ok(settings)
     }

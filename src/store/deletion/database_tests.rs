@@ -8,7 +8,7 @@ use crate::changes::{ChangeSource, Since};
 use crate::item::FIELDS;
 use crate::schema::Schema;
 use crate::store::memory_transport_tests::SharedTransport;
-use crate::store::{Store, db};
+use crate::store::{Store, documents};
 use crate::{Change, FieldType, ItemId, KindSchema, Query, Refusal};
 
 fn schema() -> Schema {
@@ -54,7 +54,7 @@ fn visible(store: &Store) -> BTreeSet<ItemId> {
 
 /// What `sidedb deletedb` does to the store's file, through the store's own connection.
 fn delete(store: &Store) -> Option<usize> {
-    let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
+    let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate).unwrap();
     let deleted = super::delete(&tx, store.committer()).unwrap();
     tx.commit().unwrap();
     deleted
@@ -62,18 +62,20 @@ fn delete(store: &Store) -> Option<usize> {
 
 /// What `sidedb restoredb` does: the record only; the store brings the items back when it reconciles.
 fn restore(store: &Store) -> Option<usize> {
-    let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
+    let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate).unwrap();
     let restored = super::restore(&tx, store.committer()).unwrap();
     tx.commit().unwrap();
     restored
 }
 
 fn record(store: &Store) -> DeletionRecord {
-    DeletionRecord::read(&store.conn).unwrap()
+    DeletionRecord::read(&store.conn()).unwrap()
 }
 
 fn set_aside_count(store: &Store) -> usize {
-    db::set_aside_versions(&store.conn)
+    store
+        .storage
+        .set_aside_versions()
         .unwrap()
         .iter()
         .filter(|(id, _)| *id != ItemId::DATABASE)
@@ -257,7 +259,7 @@ fn a_set_aside_document_that_fails_its_checks_is_refused_and_the_rest_syncs() {
 }
 
 fn merge_set_aside(store: &Store, id: ItemId, bytes: &[u8]) -> Result<(), Refusal> {
-    let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
+    let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate).unwrap();
     let merged = super::merge_set_aside(&tx, id, bytes).unwrap();
     tx.commit().unwrap();
     merged
@@ -268,12 +270,12 @@ fn a_set_aside_document_that_reads_but_doesnt_merge_is_refused_and_nothing_chang
     let mut a = store();
     let item = add(&mut a, "first");
     // Another replica's copy, edited concurrently from the first version
-    let behind = db::load(&a.conn, item).unwrap().unwrap();
+    let behind = documents::load(&a.conn(), item).unwrap().unwrap();
     behind.set_peer_id(42).unwrap();
     behind.get_map(FIELDS).insert("title", "other").unwrap();
     behind.commit();
     retitle(&mut a, item, "second");
-    let later = db::load(&a.conn, item).unwrap().unwrap();
+    let later = documents::load(&a.conn(), item).unwrap().unwrap();
 
     // Set aside here from a copy trimmed at its latest version: the edit that builds on what was trimmed can't merge
     let b = store();
@@ -301,7 +303,7 @@ fn an_item_a_deletion_in_force_names_is_set_aside_again_wherever_it_turns_up() {
     let item = add(&mut store, "item");
     delete(&store);
     // Back among the items with the record unchanged, as no step of sidedb's leaves it
-    let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
+    let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate).unwrap();
     super::bring_back(&tx, &store.schema, &[item], ChangeSource::Write, 0).unwrap();
     tx.commit().unwrap();
     assert!(due(&store));
@@ -313,7 +315,7 @@ fn an_item_a_deletion_in_force_names_is_set_aside_again_wherever_it_turns_up() {
 
 /// Writes to the record by hand, in its own transaction.
 fn write_record(store: &Store, edit: impl FnOnce(&loro::LoroMap) -> crate::Result<()>) {
-    let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
+    let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate).unwrap();
     let source = crate::changes::ChangeSource::Write;
     super::write_record(&tx, store.committer(), source, "by hand", edit).unwrap();
     tx.commit().unwrap();
@@ -344,7 +346,7 @@ fn the_store_is_out_of_line_with_its_record_in_each_way_and_otherwise_not() {
     // An item it names held again (as no step of sidedb's leaves it): among no more held than named, each held item
     // is looked for among the named; among more, each named one among the held
     let held_again = |store: &mut Store| {
-        let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
+        let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate).unwrap();
         super::bring_back(&tx, &store.schema, &[a], ChangeSource::Write, 0).unwrap();
         tx.commit().unwrap();
         assert!(due(store));
@@ -368,9 +370,9 @@ fn the_store_is_out_of_line_with_its_record_in_each_way_and_otherwise_not() {
 /// Whether the store is out of line with its record, as it reads now.
 fn due(store: &Store) -> bool {
     let record = crate::store::record::RecordCache::default()
-        .get(&store.conn)
+        .get(&store.conn())
         .unwrap();
-    super::due(&store.conn, &record).unwrap()
+    super::due(&store.conn(), &record).unwrap()
 }
 
 #[test]
@@ -390,9 +392,16 @@ fn a_revert_leaves_set_aside_items_as_they_are() {
     assert_eq!(visible(&store), BTreeSet::from([kept]));
 }
 
+/// Forgets the record's trim, as a sync does that trimmed it far enough.
+fn forget_trim(store: &Store) {
+    let tx = store.storage.begin().unwrap();
+    super::record_trimmed(&*tx).unwrap();
+    tx.commit().unwrap();
+}
+
 /// The record's field names, as the store keeps it.
 fn record_fields(store: &Store) -> Vec<String> {
-    let doc = db::load_set_aside(&store.conn, ItemId::DATABASE)
+    let doc = documents::load_set_aside(&store.conn(), ItemId::DATABASE)
         .unwrap()
         .unwrap();
     doc.get_map(FIELDS).keys().map(|k| k.to_string()).collect()
@@ -407,7 +416,7 @@ fn fields_of(store: &Store, prefix: &str) -> usize {
 }
 
 fn record_doc(store: &Store) -> LoroDoc {
-    db::load_set_aside(&store.conn, ItemId::DATABASE)
+    documents::load_set_aside(&store.conn(), ItemId::DATABASE)
         .unwrap()
         .unwrap()
 }
@@ -420,7 +429,7 @@ fn a_restore_drops_what_its_deletion_set_aside_and_keeps_the_deletion_and_the_re
     let second = add(&mut store, "second");
     delete(&store);
     assert_eq!(fields_of(&store, "deleted:"), 2);
-    assert_eq!(super::record_trim(&store.conn).unwrap(), None);
+    assert_eq!(super::record_trim(&store.conn()).unwrap(), None);
 
     assert_eq!(restore(&store), Some(1));
     // The restored deletion's item is dropped; the deletion and its restore stay, and so does the other deletion's
@@ -430,7 +439,7 @@ fn a_restore_drops_what_its_deletion_set_aside_and_keeps_the_deletion_and_the_re
     assert_eq!(record(&store).set_aside(), BTreeSet::from([first]));
     // The syncs are asked to trim its history through the restore
     assert_eq!(
-        super::record_trim(&store.conn).unwrap(),
+        super::record_trim(&store.conn()).unwrap(),
         Some(record_doc(&store).oplog_vv())
     );
     store.reconcile(ChangeSource::Write).unwrap();
@@ -461,7 +470,7 @@ fn items_named_for_a_restored_deletion_are_dropped_wherever_they_turn_up() {
         fields.insert(&format!("deleted:{deletion}:{item}"), true)?;
         Ok(())
     });
-    super::record_trimmed(&store.conn).unwrap();
+    forget_trim(&store);
     assert!(record(&store).names_restored());
     assert!(due(&store));
 
@@ -470,7 +479,7 @@ fn items_named_for_a_restored_deletion_are_dropped_wherever_they_turn_up() {
     assert!(!due(&store));
     assert_eq!(visible(&store), BTreeSet::from([item]));
     assert_eq!(
-        super::record_trim(&store.conn).unwrap(),
+        super::record_trim(&store.conn()).unwrap(),
         Some(record_doc(&store).oplog_vv())
     );
 }
@@ -508,30 +517,28 @@ fn a_record_that_fails_its_checks_is_refused_and_asks_for_no_trim() {
     let store = store();
     delete(&store);
     let before = record_doc(&store).oplog_vv();
-    let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate).unwrap();
+    let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate).unwrap();
     let merged = super::merge_record(&tx, b"not a document", 0).unwrap();
     tx.commit().unwrap();
     assert_eq!(merged, Err(Refusal::Corrupt));
     assert_eq!(record_doc(&store).oplog_vv(), before);
-    assert_eq!(super::record_trim(&store.conn).unwrap(), None);
+    assert_eq!(super::record_trim(&store.conn()).unwrap(), None);
 }
 
 #[test]
 fn a_trim_asked_of_the_record_reads_back_what_reads_and_is_forgotten() {
     let store = store();
-    assert_eq!(super::record_trim(&store.conn).unwrap(), None);
-    db::set_meta(
-        &store.conn,
-        super::TRIM_RECORD,
-        "1 2\nnot a line\n3 x\ny 4\n5 6",
-    )
-    .unwrap();
+    assert_eq!(super::record_trim(&store.conn()).unwrap(), None);
+    let tx = store.storage.begin().unwrap();
+    tx.set_meta(super::TRIM_RECORD, "1 2\nnot a line\n3 x\ny 4\n5 6")
+        .unwrap();
+    tx.commit().unwrap();
     let mut expected = loro::VersionVector::new();
     expected.insert(1, 2);
     expected.insert(5, 6);
-    assert_eq!(super::record_trim(&store.conn).unwrap(), Some(expected));
-    super::record_trimmed(&store.conn).unwrap();
-    assert_eq!(super::record_trim(&store.conn).unwrap(), None);
+    assert_eq!(super::record_trim(&store.conn()).unwrap(), Some(expected));
+    forget_trim(&store);
+    assert_eq!(super::record_trim(&store.conn()).unwrap(), None);
 }
 
 #[test]
@@ -548,18 +555,21 @@ fn a_sync_trims_the_record_as_far_as_every_replica_holds_until_through_the_resto
     let deleted = record_doc(&a).oplog_vv();
     restore(&a);
     let full = record_doc(&a).export(loro::ExportMode::snapshot()).unwrap();
-    let through = super::record_trim(&a.conn).unwrap().unwrap();
+    let through = super::record_trim(&a.conn()).unwrap().unwrap();
 
     // The transport can't tell how far: pushed whole, the trim still asked for, and not pushed again with no news
     sync(&mut a, &remote);
     assert!(!record_doc(&a).is_shallow());
-    assert!(super::record_trim(&a.conn).unwrap().is_some());
+    assert!(super::record_trim(&a.conn()).unwrap().is_some());
     let stores = remote.with(|t| t.stores);
     sync(&mut a, &remote);
     assert_eq!(remote.with(|t| t.stores), stores);
     // B learns of the restore: it asks for a trim of its own copy, through it
     sync(&mut b, &remote);
-    assert_eq!(super::record_trim(&b.conn).unwrap(), Some(through.clone()));
+    assert_eq!(
+        super::record_trim(&b.conn()).unwrap(),
+        Some(through.clone())
+    );
     assert_eq!(set_aside_count(&b), 0);
 
     // Every replica holds the deletion, not yet the restore: trimmed that far, the trim still asked for
@@ -569,7 +579,7 @@ fn a_sync_trims_the_record_as_far_as_every_replica_holds_until_through_the_resto
     });
     sync(&mut a, &remote);
     assert!(record_doc(&a).is_shallow());
-    assert!(super::record_trim(&a.conn).unwrap().is_some());
+    assert!(super::record_trim(&a.conn()).unwrap().is_some());
 
     // Every replica holds the restore: trimmed through it, pushed, and no more asked for
     remote.with(|t| {
@@ -577,7 +587,7 @@ fn a_sync_trims_the_record_as_far_as_every_replica_holds_until_through_the_resto
             .insert(ItemId::DATABASE, crate::sync::Version(through.clone()))
     });
     sync(&mut a, &remote);
-    assert_eq!(super::record_trim(&a.conn).unwrap(), None);
+    assert_eq!(super::record_trim(&a.conn()).unwrap(), None);
     let trimmed = record_doc(&a).export(loro::ExportMode::snapshot()).unwrap();
     // The dropped fields' history goes; Loro keeps a dropped key's name in the record's state
     assert!(
@@ -594,7 +604,7 @@ fn a_sync_trims_the_record_as_far_as_every_replica_holds_until_through_the_resto
     sync(&mut b, &remote);
     assert!(record_doc(&b).is_shallow());
     assert!(!record(&b).deleted());
-    assert_eq!(super::record_trim(&b.conn).unwrap(), None);
+    assert_eq!(super::record_trim(&b.conn()).unwrap(), None);
 }
 
 #[test]
@@ -602,7 +612,7 @@ fn a_trimmed_set_aside_document_replaces_ours_only_when_ours_adds_nothing() {
     let mut a = store();
     let item = add(&mut a, "first");
     retitle(&mut a, item, "second");
-    let doc = db::load(&a.conn, item).unwrap().unwrap();
+    let doc = documents::load(&a.conn(), item).unwrap().unwrap();
     let full = doc.export(loro::ExportMode::snapshot()).unwrap();
     let trimmed = doc
         .export(loro::ExportMode::shallow_snapshot(&doc.oplog_frontiers()))
@@ -612,7 +622,7 @@ fn a_trimmed_set_aside_document_replaces_ours_only_when_ours_adds_nothing() {
     assert_eq!(merge_set_aside(&b, item, &full), Ok(()));
     assert_eq!(merge_set_aside(&b, item, &trimmed), Ok(()));
     assert!(
-        db::load_set_aside(&b.conn, item)
+        documents::load_set_aside(&b.conn(), item)
             .unwrap()
             .unwrap()
             .is_shallow()
@@ -621,15 +631,15 @@ fn a_trimmed_set_aside_document_replaces_ours_only_when_ours_adds_nothing() {
     // Ours has a change the trimmed one lacks: it keeps its own whole, with both
     let c = store();
     assert_eq!(merge_set_aside(&c, item, &full), Ok(()));
-    let ours = db::load_set_aside(&c.conn, item).unwrap().unwrap();
+    let ours = documents::load_set_aside(&c.conn(), item).unwrap().unwrap();
     ours.set_peer_id(7).unwrap();
     ours.get_map(FIELDS).insert("note", "c's").unwrap();
     ours.commit();
-    let tx = Transaction::new_unchecked(&c.conn, TransactionBehavior::Immediate).unwrap();
-    db::write_set_aside(&tx, item, &ours).unwrap();
+    let tx = Transaction::new_unchecked(c.conn(), TransactionBehavior::Immediate).unwrap();
+    documents::write_set_aside(&tx, item, &ours).unwrap();
     tx.commit().unwrap();
     assert_eq!(merge_set_aside(&c, item, &trimmed), Ok(()));
-    let kept = db::load_set_aside(&c.conn, item).unwrap().unwrap();
+    let kept = documents::load_set_aside(&c.conn(), item).unwrap().unwrap();
     assert!(!kept.is_shallow());
     assert!(kept.get_map(FIELDS).get("note").is_some());
 }

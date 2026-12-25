@@ -5,10 +5,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use rusqlite::Connection;
-
 use super::deletion::DeletionRecord;
-use super::{db, versions};
+use super::storage::StorageView;
+use super::{documents, versions};
 use crate::schema::SchemaChain;
 use crate::{ItemId, Result};
 
@@ -23,8 +22,8 @@ pub(crate) struct DatabaseRecord {
 
 impl DatabaseRecord {
     /// The record as the store keeps it now: empty when it has none.
-    fn read(conn: &Connection) -> Result<Self> {
-        Ok(db::load_set_aside(conn, ItemId::DATABASE)?
+    fn read(view: &dyn StorageView) -> Result<Self> {
+        Ok(documents::load_set_aside(view, ItemId::DATABASE)?
             .map(|doc| {
                 let deletions = DeletionRecord::of(&doc);
                 Self {
@@ -47,14 +46,14 @@ impl RecordCache {
     /// The record as the store keeps it now: the one kept, when its version is the record's. Its version is read
     /// before it, so a record another process changes in between is kept at the older version, and decoded again at
     /// the next call.
-    pub(crate) fn get(&mut self, conn: &Connection) -> Result<Arc<DatabaseRecord>> {
-        let version = db::set_aside_version(conn, ItemId::DATABASE)?;
+    pub(crate) fn get(&mut self, view: &dyn StorageView) -> Result<Arc<DatabaseRecord>> {
+        let version = view.set_aside_version(ItemId::DATABASE)?;
         if let Some((kept, record)) = &self.kept
             && *kept == version
         {
             return Ok(record.clone());
         }
-        let record = Arc::new(DatabaseRecord::read(conn)?);
+        let record = Arc::new(DatabaseRecord::read(view)?);
         self.kept = Some((version, record.clone()));
         Ok(record)
     }

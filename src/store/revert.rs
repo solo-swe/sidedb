@@ -4,9 +4,9 @@
 use std::collections::BTreeSet;
 
 use loro::{ExportMode, Frontiers, LoroDoc};
-use rusqlite::Transaction;
 
-use super::{Committer, db, derive, put_in, sync};
+use super::storage::StorageTransaction;
+use super::{Committer, derive, documents, put_in, sync};
 use crate::change::{ChangeTarget, FieldOp};
 use crate::schema::Schema;
 use crate::sync::PastState;
@@ -47,7 +47,7 @@ pub(super) type Target<'a> = (ItemId, Option<&'a LoroDoc>);
 /// The items of `past` to set back, each with its document, and the store's items it lacked: `ids`, or every one.
 /// A refused past item is left out, so it's left as it is, not deleted.
 pub(super) fn targets<'a>(
-    tx: &Transaction<'_>,
+    tx: &dyn StorageTransaction,
     past: &'a PastState,
     ids: Option<&[ItemId]>,
 ) -> Result<Vec<Target<'a>>> {
@@ -58,7 +58,7 @@ pub(super) fn targets<'a>(
         .iter()
         .map(|r| r.item)
         .chain([ItemId::DATABASE])
-        .chain(db::set_aside_versions(tx)?.into_iter().map(|(id, _)| id))
+        .chain(tx.set_aside_ids()?)
         .collect();
     let find = |id: ItemId| {
         past.items
@@ -72,7 +72,7 @@ pub(super) fn targets<'a>(
             .items
             .iter()
             .map(|(id, ..)| *id)
-            .chain(db::versions(tx)?.into_iter().map(|(id, _)| id))
+            .chain(tx.versions()?.into_iter().map(|(id, _)| id))
             .collect(),
     };
     let mut targets = Vec::new();
@@ -82,7 +82,7 @@ pub(super) fn targets<'a>(
         }
         match find(id) {
             Some(doc) => targets.push((id, Some(doc))),
-            None if db::kind_of(tx, id)?.is_some() => targets.push((id, None)),
+            None if tx.kind_of(id)?.is_some() => targets.push((id, None)),
             None => {}
         }
     }
@@ -107,7 +107,7 @@ pub(super) fn past_of(doc: &LoroDoc, id: ItemId, revision: ItemRevisionId) -> Re
 
 /// Sets every target back, in one transaction, one commit each with `message`, then derives again what changed.
 pub(super) fn revert(
-    tx: &Transaction<'_>,
+    tx: &dyn StorageTransaction,
     schema: &Schema,
     committer: Committer,
     targets: Vec<Target<'_>>,
@@ -116,7 +116,7 @@ pub(super) fn revert(
     let mut report = RevertReport::default();
     let mut touched = derive::ChangedItems::default();
     for (id, past) in targets {
-        let Some(doc) = db::load(tx, id)? else {
+        let Some(doc) = documents::load(tx, id)? else {
             if let Some(past) = past {
                 let bytes = past.export(ExportMode::snapshot())?;
                 // As it was: a clash it had then isn't settled by a rule now

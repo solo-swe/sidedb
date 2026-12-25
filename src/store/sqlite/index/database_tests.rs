@@ -337,7 +337,7 @@ fn a_lists_elements_follow_its_changes_and_its_items_tombstone() {
     // Set aside, as a deletion of the database does: no row stays
     let bare = labeled(&mut store, "task", &[]);
     assert_eq!(store.query(&empty).unwrap(), [bare]);
-    let tx = store.conn.unchecked_transaction().unwrap();
+    let tx = store.conn().unchecked_transaction().unwrap();
     for id in [id, bare] {
         super::remove(&tx, id).unwrap();
     }

@@ -23,13 +23,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::num::NonZeroU32;
 
-use loro::LoroDoc;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 
 use self::table_list::KeyColumn;
-use super::db::run;
-use crate::clash;
+use super::run;
 use crate::expression::PartValue;
 use crate::page::{EventPlace, SortPlace, SortValue};
 use crate::query::{
@@ -37,6 +35,7 @@ use crate::query::{
     WriteCondition,
 };
 use crate::schema::{Combination, Schema};
+use crate::store::storage::{EventRow, PartKey};
 use crate::{
     Author, Clash, ClashId, ClashSide, DerivedData, Event, EventQuery, FieldType, Item, ItemId,
     Kind, KindSchema, Result, Scalar, Value,
@@ -320,59 +319,41 @@ fn write_fields(tx: &Transaction<'_>, key: &str, item: &Item, schema: &KindSchem
     Ok(())
 }
 
-fn version(schema: &Schema) -> String {
+/// The version of an index built for `schema`.
+pub(super) fn version(schema: &Schema) -> String {
     format!("{INDEX_FORMAT}\n{}", schema.index_signature())
 }
 
-/// Rebuilds the index from the documents when it's missing or was built for another schema; `load` reads an item's.
-/// Returns the items it indexed again, whose derived data is to be derived again: none when the index was current.
-pub(crate) fn ensure(
-    tx: &Transaction<'_>,
-    schema: &Schema,
-    load: impl Fn(&Connection, ItemId) -> Result<Option<LoroDoc>>,
-) -> Result<Vec<ItemId>> {
-    let built: Option<String> = tx
-        .query_row(
-            "SELECT value FROM index_meta WHERE key = 'version'",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
-    let wanted = version(schema);
-    if built.as_deref() == Some(wanted.as_str()) {
-        return Ok(Vec::new());
-    }
+/// The version of the index there is, `None` when there's none, or none that was finished.
+pub(super) fn built_for(conn: &Connection) -> Option<String> {
+    conn.query_row(
+        "SELECT value FROM index_meta WHERE key = 'version'",
+        [],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+/// Drops the index there is, and makes an empty one for `schema`.
+pub(super) fn reset(tx: &Transaction<'_>, schema: &Schema) -> Result<()> {
     drop_tables(tx)?;
     tx.execute_batch(TABLES)?;
-    create_field_tables(tx, schema)?;
-    let rows: Vec<(String, Vec<u8>)> = tx
-        .prepare("SELECT id, version FROM items")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut indexed = Vec::new();
-    for (key, version) in rows {
-        let Ok(id) = key.parse::<ItemId>() else {
-            continue;
-        };
-        if let Some(doc) = load(tx, id)? {
-            let item = schema.read(id, &doc)?;
-            let kind = schema.get(item.kind());
-            write(tx, &item, kind, &version)?;
-            write_clashes(tx, id, &clash::unsettled(&doc, &item, kind)?)?;
-            indexed.push(id);
-        }
-    }
+    create_field_tables(tx, schema)
+}
+
+/// Merges the search's segments, and records the schema the index is built for.
+pub(super) fn finish(tx: &Transaction<'_>, schema: &Schema) -> Result<()> {
     tx.execute("INSERT INTO search (search) VALUES ('optimize')", [])?;
     tx.execute(
         "INSERT INTO index_meta (key, value) VALUES ('version', ?1)",
-        [wanted],
+        [version(schema)],
     )?;
-    Ok(indexed)
+    Ok(())
 }
 
 /// Records that the item's rows were read from the document at `version` as well, when they were read from the one at
 /// `before`: a trim changes the document's version, not what it holds (design §4.2).
-pub(crate) fn carry_version(
+pub(super) fn carry_version(
     tx: &Transaction<'_>,
     id: ItemId,
     before: &[u8],
@@ -389,7 +370,7 @@ pub(crate) fn carry_version(
 /// `None` for a kind the application doesn't know, whose items are indexed by kind and links only. Its derived fields
 /// go too, until they're derived again. Returns the items it linked to before and links to no more: a link it lost
 /// changes what they derive. One it still links to is its neighbor, and sees the write as its other neighbors do.
-pub(crate) fn write(
+pub(super) fn write(
     tx: &Transaction<'_>,
     item: &Item,
     schema: Option<&KindSchema>,
@@ -466,7 +447,7 @@ pub(crate) fn write(
 }
 
 /// Replaces the item's clashes with `clashes`.
-pub(crate) fn write_clashes(tx: &Transaction<'_>, id: ItemId, clashes: &[Clash]) -> Result<()> {
+pub(super) fn write_clashes(tx: &Transaction<'_>, id: ItemId, clashes: &[Clash]) -> Result<()> {
     let key = id.to_string();
     for table in ["clash_sides", "clash_index"] {
         tx.prepare_cached(&format!("DELETE FROM {table} WHERE item = ?1"))?
@@ -497,15 +478,10 @@ pub(crate) fn write_clashes(tx: &Transaction<'_>, id: ItemId, clashes: &[Clash])
 }
 
 /// Whether the index holds a clash of the item, also a deleted one.
-pub(crate) fn has_clashes(conn: &Connection, id: ItemId) -> Result<bool> {
+pub(super) fn has_clashes(conn: &Connection, id: ItemId) -> Result<bool> {
     Ok(conn
         .prepare_cached("SELECT EXISTS (SELECT 1 FROM clash_index WHERE item = ?1)")?
         .query_row([id.to_string()], |r| r.get(0))?)
-}
-
-/// The item's clashes as a list gives them: none when it's deleted.
-pub(crate) fn clashes_of(conn: &Connection, id: ItemId) -> Result<Vec<Clash>> {
-    clashes(conn, &ClashQuery::new().item(id), None, None)
 }
 
 fn clashes_statement(
@@ -543,7 +519,7 @@ fn clashes_statement(
 
 /// The first `limit` unsettled clashes the query matches after the one of that item and field, or all of them. The
 /// query's own limit and position aren't read.
-pub(crate) fn clashes(
+pub(super) fn clashes(
     conn: &Connection,
     query: &ClashQuery,
     after: Option<(ItemId, &str)>,
@@ -606,7 +582,7 @@ fn clash_sides(conn: &Connection, item: &str, field: &str) -> Result<Vec<ClashSi
 
 /// Removes every row of the item, its derived fields, events, aggregates' parts and clashes included: for an item set
 /// aside (design §3.6), which a deletion does to every item of the database at once.
-pub(crate) fn remove(tx: &Transaction<'_>, id: ItemId) -> Result<()> {
+pub(super) fn remove(tx: &Transaction<'_>, id: ItemId) -> Result<()> {
     let key = id.to_string();
     tx.execute(
         "DELETE FROM search WHERE rowid IN (SELECT row FROM search_rows WHERE item = ?1)",
@@ -634,7 +610,7 @@ pub(crate) fn remove(tx: &Transaction<'_>, id: ItemId) -> Result<()> {
 }
 
 /// Replaces the item's derived fields and events with `derived`'s: only the fields its kind declares.
-pub(crate) fn write_derived(
+pub(super) fn write_derived(
     tx: &Transaction<'_>,
     id: ItemId,
     schema: Option<(&Kind, &KindSchema)>,
@@ -682,12 +658,9 @@ pub(crate) fn write_derived(
     Ok(())
 }
 
-/// One part an item gives to an aggregate (ADR-008): the target, the target's kind, and the aggregate's name.
-pub(crate) type PartKey = (ItemId, Kind, String);
-
 /// Replaces the parts `id` gives to aggregates with `parts`, each with its value. Returns the aggregates whose parts
 /// changed, before or after: those it gave a part to and those it gives one to now.
-pub(crate) fn replace_parts(
+pub(super) fn replace_parts(
     tx: &Transaction<'_>,
     id: ItemId,
     parts: &BTreeMap<PartKey, PartValue>,
@@ -736,7 +709,7 @@ pub(crate) fn replace_parts(
 /// Sums the parts of the aggregate `name` of `target`, an item of `kind`, by `combination`, and writes the total as the
 /// target's derived field: a count is an integer; a sum an integer when every part is one and the sum fits, a double
 /// otherwise; 0 with no parts. The parts are summed in the index's order, the same on every replica.
-pub(crate) fn write_total(
+pub(super) fn write_total(
     tx: &Transaction<'_>,
     target: ItemId,
     kind: &Kind,
@@ -772,7 +745,7 @@ pub(crate) fn write_total(
 }
 
 /// The item's derived fields its kind declares, as the index holds them.
-pub(crate) fn derived_fields(
+pub(super) fn derived_fields(
     conn: &Connection,
     id: ItemId,
     kind: &Kind,
@@ -858,14 +831,6 @@ fn event_conditions(query: &EventQuery) -> (String, Vec<SqlValue>) {
     (sql, args)
 }
 
-/// An event as the index holds it: its row's number orders an item's events of one time, until it's derived again.
-#[derive(Debug)]
-pub(crate) struct EventRow {
-    pub(crate) item: ItemId,
-    pub(crate) event: Event,
-    seq: i64,
-}
-
 /// The events the query matches after the row `after` (its time, item and number), at most `limit`.
 fn events_statement(
     query: &EventQuery,
@@ -916,8 +881,8 @@ fn events_statement(
 ///
 /// # Errors
 /// [`Error::InvalidArgument`] for a position made in another order or kind of list.
-pub(crate) fn events(
-    conn: &Transaction<'_>,
+pub(super) fn events(
+    conn: &Connection,
     query: &EventQuery,
     limit: Option<u64>,
 ) -> Result<Vec<EventRow>> {
@@ -968,7 +933,7 @@ fn event_row(conn: &Connection, place: EventPlace) -> Result<i64> {
 }
 
 /// The place of an event [`events`] gave, in the same transaction.
-pub(crate) fn event_place(conn: &Transaction<'_>, row: &EventRow) -> Result<EventPlace> {
+pub(super) fn event_place(conn: &Connection, row: &EventRow) -> Result<EventPlace> {
     let nth: u32 = conn
         .prepare_cached("SELECT count(*) FROM events WHERE item = ?1 AND time = ?2 AND seq <= ?3")?
         .query_row(
@@ -1007,7 +972,7 @@ fn event_counts_statement(query: &EventQuery, width: i64) -> (String, Vec<SqlVal
     (sql, with_bucket_args(width, args))
 }
 
-pub(crate) fn event_counts(
+pub(super) fn event_counts(
     conn: &Connection,
     query: &EventQuery,
     width: i64,
@@ -1041,7 +1006,7 @@ fn event_counts_by_group_statement(query: &EventQuery, width: i64) -> (String, V
     (sql, with_bucket_args(width, args))
 }
 
-pub(crate) fn event_counts_by_group(
+pub(super) fn event_counts_by_group(
     conn: &Connection,
     query: &EventQuery,
     width: i64,
@@ -1165,8 +1130,8 @@ fn sections(query: &Query) -> Result<&'static [Section]> {
 ///
 /// # Errors
 /// [`Error::InvalidArgument`] for a position made in another order, or an order there can't be ([`Order::by`]).
-pub(crate) fn query(
-    conn: &Transaction<'_>,
+pub(super) fn query(
+    conn: &Connection,
     query: &Query,
     limit: Option<u64>,
 ) -> Result<Vec<(ItemId, SortPlace)>> {
@@ -1200,7 +1165,7 @@ pub(crate) fn query(
 ///
 /// # Errors
 /// As [`query`].
-pub(crate) fn count(conn: &Transaction<'_>, query: &Query) -> Result<usize> {
+pub(super) fn count(conn: &Connection, query: &Query) -> Result<usize> {
     if table_list::answers(query) {
         let count = table_list::count(conn, query)?;
         return Ok(usize::try_from(count).unwrap_or(usize::MAX));
@@ -1228,8 +1193,8 @@ pub(crate) fn count(conn: &Transaction<'_>, query: &Query) -> Result<usize> {
 
 /// The first `limit` values of the count's field, or all of them, each with how many items have it, as
 /// [`table_list::value_counts::read`] gives them.
-pub(crate) fn count_by(
-    conn: &Transaction<'_>,
+pub(super) fn count_by(
+    conn: &Connection,
     query: &CountQuery,
     limit: Option<u64>,
 ) -> Result<Vec<(SortValue, u64)>> {
@@ -1409,7 +1374,7 @@ fn push_write_conditions(query: &Query, wheres: &mut Vec<String>, args: &mut Vec
 }
 
 /// The kind of the item `id`, as the index holds it: `None` for an item it doesn't hold.
-pub(crate) fn kind_of(conn: &Connection, id: ItemId) -> Result<Option<Kind>> {
+pub(super) fn kind_of(conn: &Connection, id: ItemId) -> Result<Option<Kind>> {
     Ok(conn
         .prepare_cached("SELECT kind FROM item_index WHERE id = ?1")?
         .query_row([id.to_string()], |r| r.get::<_, String>(0))
@@ -1417,7 +1382,7 @@ pub(crate) fn kind_of(conn: &Connection, id: ItemId) -> Result<Option<Kind>> {
         .map(Kind::new))
 }
 
-pub(crate) fn links_of(
+pub(super) fn links_of(
     conn: &Connection,
     id: ItemId,
     rel: Option<&str>,
@@ -1467,7 +1432,7 @@ fn links_statement(id: ItemId, rel: Option<&str>, direction: Direction) -> (Stri
 
 /// Items of the query's kind whose searched fields match its text, best match first; items with the tombstone left out.
 /// The first `skipped` are left out too, and at most `limit` given: the query's own limit and position aren't read.
-pub(crate) fn search(
+pub(super) fn search(
     conn: &Connection,
     query: &SearchQuery,
     skipped: u32,

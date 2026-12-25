@@ -10,10 +10,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use loro::{LoroDoc, LoroMap, VersionVector};
-use rusqlite::{Connection, Transaction};
 
 use super::record::DatabaseRecord;
-use super::{Committer, db, derive};
+use super::storage::{StorageTransaction, StorageView};
+use super::{Committer, derive, documents};
 use crate::changes::ChangeSource;
 use crate::clash;
 use crate::item::{FIELDS, ITEM};
@@ -46,8 +46,8 @@ struct DeletionEntry {
 
 impl DeletionRecord {
     /// The record as the store keeps it: empty when the database was never deleted.
-    pub(crate) fn read(conn: &Connection) -> Result<Self> {
-        Ok(db::load_set_aside(conn, ItemId::DATABASE)?
+    pub(crate) fn read(view: &dyn StorageView) -> Result<Self> {
+        Ok(documents::load_set_aside(view, ItemId::DATABASE)?
             .map(|doc| Self::of(&doc))
             .unwrap_or_default())
     }
@@ -151,13 +151,13 @@ impl DeletionRecord {
 /// Writes to the database's record, as one commit of the store's peer, logged as `source`'s: the record is created the
 /// first time. Returns its version after.
 pub(crate) fn write_record(
-    tx: &Transaction<'_>,
+    tx: &dyn StorageTransaction,
     committer: Committer,
     source: ChangeSource,
     message: &str,
     edit: impl FnOnce(&LoroMap) -> Result<()>,
 ) -> Result<VersionVector> {
-    let doc = if let Some(doc) = db::load_set_aside(tx, ItemId::DATABASE)? {
+    let doc = if let Some(doc) = documents::load_set_aside(tx, ItemId::DATABASE)? {
         doc.set_peer_id(committer.peer)?;
         doc
     } else {
@@ -171,18 +171,18 @@ pub(crate) fn write_record(
     edit(&doc.get_map(FIELDS))?;
     committer.prepare(&doc, Some(message));
     doc.commit();
-    db::write_set_aside(tx, ItemId::DATABASE, &doc)?;
-    db::log_record(tx, RECORD_KIND, source, committer.millis)?;
+    documents::write_set_aside(tx, ItemId::DATABASE, &doc)?;
+    documents::log_record(tx, RECORD_KIND, source, committer.millis)?;
     Ok(doc.oplog_vv())
 }
 
 /// Deletes the database: a new deletion in the record, then every item set aside. `None` when a deletion is in force
 /// and the database holds no items: it is deleted already. Returns how many items it set aside.
-pub(crate) fn delete(tx: &Transaction<'_>, committer: Committer) -> Result<Option<usize>> {
-    if DeletionRecord::read(tx)?.deleted() && db::item_count(tx)? == 0 {
+pub(crate) fn delete(tx: &dyn StorageTransaction, committer: Committer) -> Result<Option<usize>> {
+    if DeletionRecord::read(tx)?.deleted() && tx.item_count()? == 0 {
         return Ok(None);
     }
-    let held = db::item_count(tx)?;
+    let held = tx.item_count()?;
     let deletion = ItemId::generate().to_string();
     let source = ChangeSource::Write;
     write_record(tx, committer, source, "delete the database", |fields| {
@@ -198,7 +198,7 @@ pub(crate) fn delete(tx: &Transaction<'_>, committer: Committer) -> Result<Optio
 /// Restores the database: the latest deletion in force is undone, and what it set aside comes back, as far as no other
 /// deletion in force set it aside too. `None` when no deletion is in force. Returns how many items come back; the
 /// application's store brings them back (into its index) when it next opens, syncs or looks for changes.
-pub(crate) fn restore(tx: &Transaction<'_>, committer: Committer) -> Result<Option<usize>> {
+pub(crate) fn restore(tx: &dyn StorageTransaction, committer: Committer) -> Result<Option<usize>> {
     let record = DeletionRecord::read(tx)?;
     let Some(latest) = record.latest() else {
         return Ok(None);
@@ -218,7 +218,7 @@ pub(crate) fn restore(tx: &Transaction<'_>, committer: Committer) -> Result<Opti
 /// Drops what deletions a restore undid set aside from the record, when it still names any: one a replica that
 /// learned of a deletion before its restore set aside, its fields merged in after the restore dropped the rest.
 pub(crate) fn drop_restored(
-    tx: &Transaction<'_>,
+    tx: &dyn StorageTransaction,
     committer: Committer,
     source: ChangeSource,
 ) -> Result<()> {
@@ -261,18 +261,18 @@ fn drop_items_of(fields: &LoroMap, restored: &BTreeSet<&str>) -> Result<()> {
 const TRIM_RECORD: &str = "trim_record_through";
 
 /// Asks the syncs to trim the record's history through `version`.
-fn trim_record_through(tx: &Transaction<'_>, version: &VersionVector) -> Result<()> {
+fn trim_record_through(tx: &dyn StorageTransaction, version: &VersionVector) -> Result<()> {
     let lines: Vec<String> = version
         .iter()
         .map(|(peer, counter)| format!("{peer} {counter}"))
         .collect();
-    db::set_meta(tx, TRIM_RECORD, &lines.join("\n"))
+    tx.set_meta(TRIM_RECORD, &lines.join("\n"))
 }
 
 /// The record's version a sync is to trim its history through, when one is asked for. A line that doesn't read is
 /// left out: the version is then lower, and the trim reaches it sooner, never later.
-pub(crate) fn record_trim(conn: &Connection) -> Result<Option<VersionVector>> {
-    Ok(db::meta(conn, TRIM_RECORD)?.map(|text| {
+pub(crate) fn record_trim(view: &dyn StorageView) -> Result<Option<VersionVector>> {
+    Ok(view.meta(TRIM_RECORD)?.map(|text| {
         let mut version = VersionVector::new();
         for line in text.lines() {
             if let Some((peer, counter)) = line.split_once(' ')
@@ -286,13 +286,14 @@ pub(crate) fn record_trim(conn: &Connection) -> Result<Option<VersionVector>> {
 }
 
 /// Forgets the record's trim: a sync trimmed it as far.
-pub(crate) fn record_trimmed(conn: &Connection) -> Result<()> {
-    db::delete_meta(conn, TRIM_RECORD)
+pub(crate) fn record_trimmed(tx: &dyn StorageTransaction) -> Result<()> {
+    tx.delete_meta(TRIM_RECORD)
 }
 
 /// The deletions this replica has set its items aside for.
-fn applied(conn: &Connection) -> Result<BTreeSet<String>> {
-    Ok(db::meta(conn, APPLIED)?
+fn applied(view: &dyn StorageView) -> Result<BTreeSet<String>> {
+    Ok(view
+        .meta(APPLIED)?
         .unwrap_or_default()
         .lines()
         .map(str::to_owned)
@@ -303,11 +304,11 @@ fn applied(conn: &Connection) -> Result<BTreeSet<String>> {
 /// hasn't applied, an item a deletion in force set aside, or a set-aside item none does, by the store's `record`. Read
 /// without the write lock: most passes find nothing to do. Every call makes it, so it reads only what the record names
 /// and what is set aside, never every item (SDB-59).
-pub(crate) fn due(conn: &Connection, record: &DatabaseRecord) -> Result<bool> {
+pub(crate) fn due(view: &dyn StorageView, record: &DatabaseRecord) -> Result<bool> {
     if record.deletions.names_restored() {
         return Ok(true);
     }
-    let applied = applied(conn)?;
+    let applied = applied(view)?;
     if record
         .deletions
         .in_force()
@@ -315,26 +316,27 @@ pub(crate) fn due(conn: &Connection, record: &DatabaseRecord) -> Result<bool> {
     {
         return Ok(true);
     }
-    if holds_any(conn, &record.set_aside)? {
+    if holds_any(view, &record.set_aside)? {
         return Ok(true);
     }
-    Ok(db::set_aside_ids(conn)?
+    Ok(view
+        .set_aside_ids()?
         .iter()
         .any(|id| *id != ItemId::DATABASE && !record.set_aside.contains(id)))
 }
 
 /// Whether the store holds any of the items `ids` among its items, by the fewer of them and what it holds: a deleted
 /// database names many and holds none, one in use holds many and none is named.
-fn holds_any(conn: &Connection, ids: &BTreeSet<ItemId>) -> Result<bool> {
+fn holds_any(view: &dyn StorageView, ids: &BTreeSet<ItemId>) -> Result<bool> {
     if ids.is_empty() {
         return Ok(false);
     }
-    let held = db::item_ids(conn, ids.len() + 1)?;
+    let held = view.item_ids(ids.len() + 1)?;
     if held.len() <= ids.len() {
         return Ok(held.iter().any(|id| ids.contains(id)));
     }
     for id in ids {
-        if db::holds(conn, *id)? {
+        if view.holds(*id)? {
             return Ok(true);
         }
     }
@@ -345,7 +347,7 @@ fn holds_any(conn: &Connection, ids: &BTreeSet<ItemId>) -> Result<bool> {
 /// it holds; every item a deletion in force names is set aside, logged as deleted by `source`, of its kind as `schema`
 /// reads it. Returns the set-aside items no deletion in force names: restored, for [`bring_back`].
 pub(crate) fn apply(
-    tx: &Transaction<'_>,
+    tx: &dyn StorageTransaction,
     schema: &Schema,
     committer: Committer,
     source: ChangeSource,
@@ -358,7 +360,7 @@ pub(crate) fn apply(
         .filter(|id| !applied.contains(id))
         .collect();
     if !new.is_empty() {
-        let held: Vec<ItemId> = db::versions(tx)?.into_iter().map(|(id, _)| id).collect();
+        let held: Vec<ItemId> = tx.versions()?.into_iter().map(|(id, _)| id).collect();
         if !held.is_empty() {
             write_record(
                 tx,
@@ -378,21 +380,21 @@ pub(crate) fn apply(
         }
         applied.extend(new);
         let lines: Vec<&str> = applied.iter().map(String::as_str).collect();
-        db::set_meta(tx, APPLIED, &lines.join("\n"))?;
+        tx.set_meta(APPLIED, &lines.join("\n"))?;
     }
     let set_aside = record.set_aside();
-    for (id, _) in db::versions(tx)? {
+    for (id, _) in tx.versions()? {
         if set_aside.contains(&id)
-            && let Some(doc) = db::load(tx, id)?
+            && let Some(doc) = documents::load(tx, id)?
         {
             let item = schema.read(id, &doc)?;
-            db::write_set_aside(tx, id, &doc)?;
-            db::remove_item(tx, &item, source, committer.millis)?;
+            documents::write_set_aside(tx, id, &doc)?;
+            documents::remove_item(tx, &item, source, committer.millis)?;
         }
     }
-    Ok(db::set_aside_versions(tx)?
+    Ok(tx
+        .set_aside_ids()?
         .into_iter()
-        .map(|(id, _)| id)
         .filter(|id| *id != ItemId::DATABASE && !set_aside.contains(id))
         .collect())
 }
@@ -400,7 +402,7 @@ pub(crate) fn apply(
 /// Brings set-aside items back among the items, into the index, logged as `source`'s; then derives again what they and
 /// the items they link to derive.
 pub(crate) fn bring_back(
-    tx: &Transaction<'_>,
+    tx: &dyn StorageTransaction,
     schema: &Schema,
     ids: &[ItemId],
     source: ChangeSource,
@@ -408,10 +410,10 @@ pub(crate) fn bring_back(
 ) -> Result<()> {
     let mut changed = derive::ChangedItems::default();
     for id in ids {
-        if let Some(doc) = db::load_set_aside(tx, *id)? {
+        if let Some(doc) = documents::load_set_aside(tx, *id)? {
             let item = schema.read(*id, &doc)?;
             let clashes = clash::unsettled(&doc, &item, schema.get(item.kind()))?;
-            let row = db::ItemRow {
+            let row = documents::ItemRow {
                 item: &item,
                 doc: &doc,
                 loaded: None,
@@ -420,8 +422,8 @@ pub(crate) fn bring_back(
                 time,
                 clashes: Some(&clashes),
             };
-            changed.alone.extend(db::write(tx, &row)?);
-            db::remove_set_aside(tx, *id)?;
+            changed.alone.extend(documents::write(tx, &row)?);
+            tx.remove_set_aside(*id)?;
             // Back among the items: new to the index, so its neighbors see every part of it change
             changed.wrote(*id, None);
         }
@@ -433,7 +435,7 @@ pub(crate) fn bring_back(
 /// replica asks the syncs to trim the record's history: it still holds what the restored deletion set aside. Logged at
 /// `time` as a pull.
 pub(crate) fn merge_record(
-    tx: &Transaction<'_>,
+    tx: &dyn StorageTransaction,
     bytes: &[u8],
     time: i64,
 ) -> Result<Result<(), Refusal>> {
@@ -445,14 +447,14 @@ pub(crate) fn merge_record(
     if DeletionRecord::of(&merged).restored().len() > restores {
         trim_record_through(tx, &merged.oplog_vv())?;
     }
-    db::log_record(tx, RECORD_KIND, ChangeSource::Pull, time)?;
+    documents::log_record(tx, RECORD_KIND, ChangeSource::Pull, time)?;
     Ok(Ok(()))
 }
 
 /// Merges another replica's document of a set-aside item, or of the database's record, into the one set aside here,
 /// or takes it as new: checked first (design §5), never indexed. `Ok(Err(_))` when it's refused, with nothing written.
 pub(crate) fn merge_set_aside(
-    tx: &Transaction<'_>,
+    tx: &dyn StorageTransaction,
     id: ItemId,
     bytes: &[u8],
 ) -> Result<Result<(), Refusal>> {
@@ -461,7 +463,7 @@ pub(crate) fn merge_set_aside(
 
 /// [`merge_set_aside`], with the document as merged.
 fn merged_set_aside(
-    tx: &Transaction<'_>,
+    tx: &dyn StorageTransaction,
     id: ItemId,
     bytes: &[u8],
 ) -> Result<Result<LoroDoc, Refusal>> {
@@ -469,7 +471,7 @@ fn merged_set_aside(
         Ok((incoming, _)) => incoming,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let ours = db::load_set_aside(tx, id)?;
+    let ours = documents::load_set_aside(tx, id)?;
     let before = ours.as_ref().map(LoroDoc::oplog_vv);
     let mut doc = ours.unwrap_or_default();
     match doc.import(bytes) {
@@ -487,7 +489,7 @@ fn merged_set_aside(
     {
         doc = incoming;
     }
-    db::write_set_aside(tx, id, &doc)?;
+    documents::write_set_aside(tx, id, &doc)?;
     Ok(Ok(doc))
 }
 

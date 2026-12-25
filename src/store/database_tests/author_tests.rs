@@ -641,7 +641,7 @@ fn the_databases_record_is_written_by_its_author_too() {
         .unwrap();
     // The record is set aside from the items: read from its own table
     assert_eq!(record, None);
-    let doc = db::load_set_aside(&store.conn, ItemId::DATABASE)
+    let doc = documents::load_set_aside(&*store.storage, ItemId::DATABASE)
         .unwrap()
         .unwrap();
     let history = crate::history::revisions_of(&doc);

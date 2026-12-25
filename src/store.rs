@@ -1,19 +1,23 @@
 //! The store: items read and written through their documents, every write checked against the schema and written in
-//! one SQLite transaction with the index ([`db`], [`index`]).
+//! one transaction with the index. Its rules are here and in the modules beside it, written against [`storage`]; the
+//! SQL is in [`sqlite`] (ADR-013).
 
 mod changes;
 #[cfg(test)]
 mod database_tests;
 mod databases;
-mod db;
 mod deletion;
 mod derive;
-mod index;
+mod documents;
+#[cfg(test)]
+mod fake_storage;
 #[cfg(test)]
 mod memory_transport_tests;
 mod record;
 mod revert;
 mod settings;
+mod sqlite;
+mod storage;
 mod sync;
 mod versions;
 
@@ -28,8 +32,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use loro::{LoroDoc, LoroValue, UpdateOptions};
-use rusqlite::{Connection, Transaction, TransactionBehavior};
 
+use self::sqlite::SqliteStorage;
+use self::storage::{Storage, StorageTransaction, StorageView};
 use crate::author::{CREATED, Stamp, UPDATED};
 use crate::change::{ChangeTarget, FieldOp};
 use crate::changes::ChangeSource;
@@ -61,7 +66,7 @@ pub struct Store {
     schema: Schema,
     peer: u64,
     replica: crate::ReplicaId,
-    conn: Connection,
+    storage: Box<dyn Storage + Send>,
     /// Items [`Store::trim`] asked to trim at the next sync.
     trim_requests: BTreeSet<ItemId>,
     /// Why the store is read and never written, when it is.
@@ -173,9 +178,11 @@ impl Store {
     ) -> Result<Self> {
         let store = Self::open_database(database, schema)?;
         if store.read_only.is_none()
-            && db::meta(&store.conn, databases::NAME)?.as_deref() != Some(name)
+            && store.storage.meta(databases::NAME)?.as_deref() != Some(name)
         {
-            db::set_meta(&store.conn, databases::NAME, name)?;
+            let tx = store.storage.begin()?;
+            tx.set_meta(databases::NAME, name)?;
+            tx.commit()?;
         }
         Ok(store)
     }
@@ -189,15 +196,15 @@ impl Store {
         if self.read_only.is_some() {
             return Ok(());
         }
-        let record = self.record.get(&self.conn)?;
-        if !deletion::due(&self.conn, &record)? {
+        let record = self.record.get(&*self.storage)?;
+        if !deletion::due(&*self.storage, &record)? {
             return Ok(());
         }
         let committer = self.committer();
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        deletion::drop_restored(&tx, committer, source)?;
-        let back = deletion::apply(&tx, &self.schema, committer, source)?;
-        deletion::bring_back(&tx, &self.schema, &back, source, committer.millis)?;
+        let tx = self.storage.begin()?;
+        deletion::drop_restored(&*tx, committer, source)?;
+        let back = deletion::apply(&*tx, &self.schema, committer, source)?;
+        deletion::bring_back(&*tx, &self.schema, &back, source, committer.millis)?;
         tx.commit()?;
         Ok(())
     }
@@ -211,7 +218,7 @@ impl Store {
         }
         // Read without the write lock first: the head seldom moves, and the record it is in is decoded again only when
         // it changed
-        let record = self.record.get(&self.conn)?;
+        let record = self.record.get(&*self.storage)?;
         if self
             .followed
             .as_ref()
@@ -229,13 +236,13 @@ impl Store {
             return Ok(());
         }
         let schema = settled.schema;
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let indexed = index::ensure(&tx, &schema, db::load)?;
+        let tx = self.storage.begin()?;
+        let indexed = documents::ensure_index(&*tx, &schema)?;
         let rebuilt = derive::ChangedItems {
             alone: indexed.into_iter().collect(),
             ..derive::ChangedItems::default()
         };
-        derive::refresh(&tx, &schema, &rebuilt)?;
+        derive::refresh(&*tx, &schema, &rebuilt)?;
         tx.commit()?;
         self.schema = schema;
         self.followed = Some(record);
@@ -244,7 +251,7 @@ impl Store {
 
     /// [`Store::open`] of the database itself: a path, or one of SQLite's `file:` URIs.
     pub(crate) fn open_database(database: impl AsRef<Path>, schema: Schema) -> Result<Self> {
-        Self::with_connection(Connection::open(database)?, schema)
+        Self::on(Box::new(SqliteStorage::open(database.as_ref())?), schema)
     }
 
     /// A store in memory, gone when it is dropped: for the engine's tests and the fuzzer.
@@ -253,36 +260,36 @@ impl Store {
     /// [`Error::Sqlite`] when SQLite can't create it.
     #[cfg(any(test, fuzzing))]
     pub fn in_memory(schema: Schema) -> Result<Self> {
-        Self::with_connection(Connection::open_in_memory()?, schema)
+        Self::on(Box::new(SqliteStorage::in_memory()?), schema)
     }
 
-    fn with_connection(mut conn: Connection, schema: Schema) -> Result<Self> {
-        db::prepare(&mut conn)?;
+    /// A store on the data `storage` keeps, readied for `schema`.
+    pub(crate) fn on(storage: Box<dyn Storage + Send>, schema: Schema) -> Result<Self> {
         // Loro draws a new document's peer at random: the store takes that one
         let peer = LoroDoc::new().peer_id();
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
-        let replica = db::replica(&tx)?;
-        let newer_loro = db::newer_loro(&tx)?;
-        let settled = versions::settle(&tx, schema)?;
+        let tx = storage.begin()?;
+        let replica = documents::replica(&*tx)?;
+        let newer_loro = documents::newer_loro(&*tx)?;
+        let settled = versions::settle(&*tx, schema)?;
         let read_only = match (newer_loro, settled.unreadable) {
             (Some(found), _) => Some(ReadOnlyCause::NewerLoro(found)),
             (None, 0) => None,
             (None, unreadable) => Some(ReadOnlyCause::UnreadableSchema(unreadable)),
         };
         let schema = settled.schema;
-        let indexed = index::ensure(&tx, &schema, db::load)?;
+        let indexed = documents::ensure_index(&*tx, &schema)?;
         let rebuilt = derive::ChangedItems {
             alone: indexed.into_iter().collect(),
             ..derive::ChangedItems::default()
         };
-        derive::refresh(&tx, &schema, &rebuilt)?;
+        derive::refresh(&*tx, &schema, &rebuilt)?;
         tx.commit()?;
         let mut store = Self {
             schema,
             peer,
             replica,
-            conn,
+            storage,
             trim_requests: BTreeSet::new(),
             read_only,
             clock,
@@ -301,7 +308,7 @@ impl Store {
 
     /// Adds the schema's versions the database still lacks to its record, in `tx`, logged as `source`'s. The caller
     /// clears `unpublished` once `tx` commits: the record then holds every one.
-    fn publish_versions(&self, tx: &Transaction<'_>, source: ChangeSource) -> Result<()> {
+    fn publish_versions(&self, tx: &dyn StorageTransaction, source: ChangeSource) -> Result<()> {
         if self.unpublished.is_empty() {
             return Ok(());
         }
@@ -367,15 +374,18 @@ impl Store {
     /// - [`Error::NewerStoreFormat`] or [`Error::OlderStoreFormat`] for a store in another format than this sidedb's.
     #[cfg(any(test, fuzzing))]
     pub fn open_read_only(folder: impl AsRef<Path>) -> Result<Self> {
-        let conn = db::open_read_only(&database_in(folder.as_ref()))?;
+        let storage = Box::new(SqliteStorage::open_read_only(&database_in(
+            folder.as_ref(),
+        ))?);
         // A store opened read-only never syncs: an ID drawn here is only ever reported
-        let replica = db::kept_replica(&conn)?.unwrap_or_else(crate::ReplicaId::generate);
-        let schema = versions::settle(&conn, Schema::stored())?.schema;
+        let replica =
+            documents::kept_replica(&*storage)?.unwrap_or_else(crate::ReplicaId::generate);
+        let schema = versions::settle(&*storage, Schema::stored())?.schema;
         Ok(Self {
             schema,
             peer: LoroDoc::new().peer_id(),
             replica,
-            conn,
+            storage,
             trim_requests: BTreeSet::new(),
             read_only: Some(ReadOnlyCause::Opened),
             clock: Arc::new(SystemClock),
@@ -410,7 +420,7 @@ impl Store {
     /// # Errors
     /// [`Error::Sqlite`] when the database's record can't be read.
     pub(crate) fn unreadable_schema_versions(&self) -> Result<usize> {
-        Ok(versions::stored(&self.conn)?.unreadable)
+        Ok(versions::stored(&*self.storage)?.unreadable)
     }
 
     /// Every item it holds, each with its document, in ID order, as the database's past state at `commit`: what
@@ -421,9 +431,15 @@ impl Store {
         refused: Vec<crate::RefusedItem>,
     ) -> Result<PastState> {
         // The items it lists, each with its document; the database's record is kept apart, never listed (design §3.6)
-        let items = db::versions(&self.conn)?
+        let items = self
+            .storage
+            .versions()?
             .into_iter()
-            .filter_map(|(id, _)| db::load(&self.conn, id).transpose().map(|doc| (id, doc)))
+            .filter_map(|(id, _)| {
+                documents::load(&*self.storage, id)
+                    .transpose()
+                    .map(|doc| (id, doc))
+            })
             .map(|(id, doc)| {
                 let doc = doc?;
                 let item = self.schema.read(id, &doc)?;
@@ -471,10 +487,10 @@ impl Store {
     /// - [`Error::ReadOnly`], [`Error::NewerLoro`] or [`Error::UnreadableSchema`] for a store this one may not write.
     pub fn set_schema(&mut self, change: &SchemaChange) -> Result<VersionId> {
         self.writable()?;
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let tx = self.storage.begin()?;
         // Its own versions first: the change may start from one of them
-        self.publish_versions(&tx, ChangeSource::Write)?;
-        let id = versions::set(&tx, self.committer(), change)?;
+        self.publish_versions(&*tx, ChangeSource::Write)?;
+        let id = versions::set(&*tx, self.committer(), change)?;
         tx.commit()?;
         self.unpublished.clear();
         // A store at the database's head reads and writes at the one it just set
@@ -500,7 +516,7 @@ impl Store {
     /// - [`Error::MalformedDocument`] when its document doesn't hold an item;
     /// - [`Error::Sqlite`] or [`Error::Loro`] when the store can't be read.
     pub fn get(&self, id: ItemId) -> Result<Option<Item>> {
-        db::load(&self.conn, id)?
+        documents::load(&*self.storage, id)?
             .map(|doc| self.schema.read(id, &doc))
             .transpose()
     }
@@ -514,7 +530,7 @@ impl Store {
     /// [`Error::MalformedDocument`] when its document doesn't hold an item; [`Error::Sqlite`] or [`Error::Loro`] when
     /// the store can't be read.
     pub fn history(&self, id: ItemId, query: &HistoryQuery) -> Result<Option<crate::History>> {
-        let Some(doc) = db::load(&self.conn, id)? else {
+        let Some(doc) = documents::load(&*self.storage, id)? else {
             return Ok(None);
         };
         let kind = Item::read(id, &doc)?.kind().clone();
@@ -555,10 +571,10 @@ impl Store {
         self.writable()?;
         // Immediate: the items are read and written under the write lock, so another process's write to one can't
         // land in between and be folded away
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        self.publish_versions(&tx, ChangeSource::Write)?;
+        let tx = self.storage.begin()?;
+        self.publish_versions(&*tx, ChangeSource::Write)?;
         let ids = put_in_all(
-            &tx,
+            &*tx,
             &self.schema,
             (self.committer(), ChangeSource::Write),
             changes,
@@ -582,11 +598,11 @@ impl Store {
         ids: Option<&[ItemId]>,
     ) -> Result<RevertReport> {
         self.writable()?;
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        self.publish_versions(&tx, ChangeSource::Write)?;
-        let targets = revert::targets(&tx, past, ids)?;
+        let tx = self.storage.begin()?;
+        self.publish_versions(&*tx, ChangeSource::Write)?;
+        let targets = revert::targets(&*tx, past, ids)?;
         let message = format!("revert to {}", past.commit());
-        let report = revert::revert(&tx, &self.schema, self.committer(), targets, &message)?;
+        let report = revert::revert(&*tx, &self.schema, self.committer(), targets, &message)?;
         tx.commit()?;
         self.unpublished.clear();
         Ok(report)
@@ -606,13 +622,13 @@ impl Store {
         revision: crate::ItemRevisionId,
     ) -> Result<RevertReport> {
         self.writable()?;
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let doc = db::load(&tx, id)?.ok_or(Error::ItemNotFound(id))?;
+        let tx = self.storage.begin()?;
+        let doc = documents::load(&*tx, id)?.ok_or(Error::ItemNotFound(id))?;
         let past = revert::past_of(&doc, id, revision)?;
-        self.publish_versions(&tx, ChangeSource::Write)?;
+        self.publish_versions(&*tx, ChangeSource::Write)?;
         let message = format!("revert to {revision}");
         let report = revert::revert(
-            &tx,
+            &*tx,
             &self.schema,
             self.committer(),
             vec![(id, Some(&past))],
@@ -634,12 +650,12 @@ impl Store {
             return Ok(BTreeMap::new());
         }
         // In one transaction: another process may rebuild the index, its columns with it, between two statements
-        let tx = self.read()?;
-        let Some(kind) = db::kind_of(&tx, id)? else {
+        let now = self.storage.snapshot()?;
+        let Some(kind) = now.kind_of(id)? else {
             return Ok(BTreeMap::new());
         };
         match self.schema.get(&kind) {
-            Some(schema) => index::derived_fields(&tx, id, &kind, schema),
+            Some(schema) => now.derived_fields(id, &kind, schema),
             None => Ok(BTreeMap::new()),
         }
     }
@@ -660,12 +676,12 @@ impl Store {
         &self,
         query: &crate::EventQuery,
     ) -> Result<Page<(ItemId, crate::Event)>> {
-        let tx = self.read()?;
-        let (rows, more) = page_of(query.limit, |limit| index::events(&tx, query, limit))?;
+        let now = self.storage.snapshot()?;
+        let (rows, more) = page_of(query.limit, |limit| now.events(query, limit))?;
         let next = rows
             .last()
             .filter(|_| more)
-            .map(|row| index::event_place(&tx, row))
+            .map(|row| now.event_place(row))
             .transpose()?
             .map(|place| Position::of_event(query.newest_first, place));
         Ok(Page {
@@ -685,7 +701,7 @@ impl Store {
         width: std::num::NonZeroU64,
     ) -> Result<Vec<(i64, u64)>> {
         let width = i64::try_from(width.get()).unwrap_or(i64::MAX);
-        index::event_counts(&self.conn, query, width)
+        self.storage.event_counts(query, width)
     }
 
     /// [`Store::event_counts`] for every group at once (atm: each sprint's burndown): `(group, bucket, count)`, by
@@ -699,7 +715,7 @@ impl Store {
         width: std::num::NonZeroU64,
     ) -> Result<Vec<(String, i64, u64)>> {
         let width = i64::try_from(width.get()).unwrap_or(i64::MAX);
-        index::event_counts_by_group(&self.conn, query, width)
+        self.storage.event_counts_by_group(query, width)
     }
 
     /// [`Store::list`]'s entries.
@@ -715,8 +731,8 @@ impl Store {
     /// [`Error::InvalidArgument`] for a limit of 0, or a position made in another order or kind of list;
     /// [`Error::Sqlite`] when the store can't be read.
     pub fn list(&self, query: &Query) -> Result<Page<ItemId>> {
-        let tx = self.read()?;
-        let (items, more) = page_of(query.limit, |limit| index::query(&tx, query, limit))?;
+        let now = self.storage.snapshot()?;
+        let (items, more) = page_of(query.limit, |limit| now.list(query, limit))?;
         let next = items
             .last()
             .filter(|_| more)
@@ -734,10 +750,8 @@ impl Store {
     /// the store can't be read.
     pub fn clashes(&self, query: &ClashQuery) -> Result<Page<Clash>> {
         let after = query.after.as_ref().map(Position::in_clashes).transpose()?;
-        let tx = self.read()?;
-        let (entries, more) = page_of(query.limit, |limit| {
-            index::clashes(&tx, query, after, limit)
-        })?;
+        let now = self.storage.snapshot()?;
+        let (entries, more) = page_of(query.limit, |limit| now.clashes(query, after, limit))?;
         let next = entries
             .last()
             .filter(|_| more)
@@ -753,18 +767,18 @@ impl Store {
     pub(crate) fn settle(&mut self, clash: &ClashId, value: Option<Scalar>) -> Result<()> {
         self.writable()?;
         // Looked for and written under the write lock: another process can't change it in between
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        if !db::holds(&tx, clash.item)? {
+        let tx = self.storage.begin()?;
+        if !tx.holds(clash.item)? {
             return Err(Error::ItemNotFound(clash.item));
         }
-        let listed = index::clashes_of(&tx, clash.item)?;
+        let listed = documents::clashes_of(&*tx, clash.item)?;
         if !listed.iter().any(|known| known.id == *clash) {
             return Err(Error::ClashChanged(clash.clone()));
         }
-        self.publish_versions(&tx, ChangeSource::Write)?;
+        self.publish_versions(&*tx, ChangeSource::Write)?;
         let settlement = Change::update(clash.item).settle(clash.field.as_str(), value);
         put_in_all(
-            &tx,
+            &*tx,
             &self.schema,
             (self.committer(), ChangeSource::Write),
             [settlement],
@@ -776,13 +790,13 @@ impl Store {
 
     /// How many items the query matches: [`Store::list`]'s, counted by the index.
     pub(crate) fn count(&self, query: &Query) -> Result<usize> {
-        index::count(&self.read()?, query)
+        self.storage.snapshot()?.count(query)
     }
 
     /// How many of the query's items have each value of its field, up to its limit, and where the next ones start.
     pub(crate) fn count_by(&self, query: &CountQuery) -> Result<Page<ValueCount>> {
-        let tx = self.read()?;
-        let (counts, more) = page_of(query.limit, |limit| index::count_by(&tx, query, limit))?;
+        let now = self.storage.snapshot()?;
+        let (counts, more) = page_of(query.limit, |limit| now.count_by(query, limit))?;
         let next = counts
             .last()
             .filter(|_| more)
@@ -797,11 +811,6 @@ impl Store {
         Ok(Page { entries, next })
     }
 
-    /// A transaction that only reads: its statements see the store at one moment.
-    fn read(&self) -> Result<Transaction<'_>> {
-        Ok(self.conn.unchecked_transaction()?)
-    }
-
     /// The item's links of relation `rel` (any relation for `None`): those it holds, or those pointing to it.
     ///
     /// # Errors
@@ -812,7 +821,7 @@ impl Store {
         rel: Option<&str>,
         direction: Direction,
     ) -> Result<Vec<Edge>> {
-        index::links_of(&self.conn, id, rel, direction)
+        self.storage.links_of(id, rel, direction)
     }
 
     /// [`Store::matches`]'s entries, for a text alone.
@@ -832,7 +841,7 @@ impl Store {
             None => 0,
         };
         let (entries, more) = page_of(Some(query.limit), |limit| {
-            index::search(&self.conn, query, read, limit)
+            self.storage.search(query, read, limit)
         })?;
         // With more to come, as many were given as the limit
         let next = NonZeroU32::new(read.saturating_add(query.limit))
@@ -841,10 +850,16 @@ impl Store {
         Ok(Page { entries, next })
     }
 
+    /// The connection of a database test's store.
+    #[cfg(test)]
+    pub(crate) fn conn(&self) -> &rusqlite::Connection {
+        self.storage.connection()
+    }
+
     /// The item's whole document, as a sync would send it.
     #[cfg(test)]
     pub(crate) fn snapshot(&self, id: ItemId) -> Vec<u8> {
-        db::load(&self.conn, id)
+        documents::load(&*self.storage, id)
             .unwrap()
             .unwrap()
             .export(loro::ExportMode::snapshot())
@@ -858,10 +873,10 @@ impl Store {
         id: ItemId,
         bytes: &[u8],
     ) -> Result<std::result::Result<Vec<Clash>, crate::Refusal>> {
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let tx = self.storage.begin()?;
         let by_rules = self.settles_by_rules;
         let merged =
-            sync::merge_document(&tx, &self.schema, id, bytes, self.committer(), by_rules)?;
+            sync::merge_document(&*tx, &self.schema, id, bytes, self.committer(), by_rules)?;
         if merged.is_ok() {
             tx.commit()?;
         }
@@ -871,7 +886,7 @@ impl Store {
 
 /// Writes every change, then derives again what they changed, in the caller's transaction.
 fn put_in_all(
-    tx: &Transaction<'_>,
+    tx: &dyn StorageTransaction,
     schema: &Schema,
     by: (Committer, ChangeSource),
     changes: impl IntoIterator<Item = Change>,
@@ -887,7 +902,7 @@ fn put_in_all(
 
 /// Writes one change; adds to `changed` the item, and the items it linked to before.
 fn put_in(
-    tx: &Transaction<'_>,
+    tx: &dyn StorageTransaction,
     schema: &Schema,
     (committer, source): (Committer, ChangeSource),
     change: Change,
@@ -898,7 +913,7 @@ fn put_in(
             (ItemId::generate(), LoroDoc::new(), kind.clone(), None, None)
         }
         ChangeTarget::Update(id) => {
-            let doc = db::load(tx, *id)?.ok_or(Error::ItemNotFound(*id))?;
+            let doc = documents::load(tx, *id)?.ok_or(Error::ItemNotFound(*id))?;
             let raw = Item::read(*id, &doc)?;
             let before = schema.translate(raw.clone());
             (*id, doc, before.kind().clone(), Some(raw), Some(before))
@@ -982,9 +997,9 @@ fn put_in(
     committer.prepare(&doc, change.message.as_deref());
     doc.commit();
     let item = schema.read(id, &doc)?;
-    let former_targets = db::write(
+    let former_targets = documents::write(
         tx,
-        &db::ItemRow {
+        &documents::ItemRow {
             item: &item,
             doc: &doc,
             loaded: loaded.as_ref(),
@@ -1000,7 +1015,7 @@ fn put_in(
 }
 
 fn check(
-    conn: &Connection,
+    view: &dyn StorageView,
     id: ItemId,
     kind: &Kind,
     schema: &KindSchema,
@@ -1061,7 +1076,7 @@ fn check(
                         rel: rel.clone(),
                     })?;
                 if !targets.is_empty()
-                    && let Some(target_kind) = db::kind_of(conn, *target)?
+                    && let Some(target_kind) = view.kind_of(*target)?
                     && !targets.contains(&target_kind)
                 {
                     return Err(Error::LinkTargetKind {

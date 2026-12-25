@@ -196,7 +196,7 @@ fn a_filter_with_many_matches_gives_the_same_from_the_orders_index() {
     let store = Store::in_memory(declared()).unwrap();
     // Over the number read from the filter: half of them match it. Rows alone, as documents take a second to write
     store
-        .conn
+        .conn()
         .execute_batch(
             "CREATE TEMP TABLE n AS WITH RECURSIVE s (n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n < 2099)
                  SELECT n, printf('01a2a762-0000-7000-8000-%012x', n) AS id FROM s;
@@ -408,7 +408,7 @@ fn a_forged_index_by_no_column_is_left_out_and_the_store_opens() {
     let kind = task_kind().index_by(["nope"]).index_by(["labels"]);
     let (store, _) = store_of(Schema::new().kind("task", kind));
     let indexes: i64 = store
-        .conn
+        .conn()
         .query_row("SELECT count(*) FROM declared_indexes", [], |r| r.get(0))
         .unwrap();
     assert_eq!(indexes, 0);

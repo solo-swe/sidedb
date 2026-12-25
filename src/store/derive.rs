@@ -3,9 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{Connection, Transaction};
-
-use super::{db, index};
+use super::documents;
+use super::storage::{PartKey, StorageTransaction, StorageView};
 use crate::expression::KindRules;
 use crate::expression::PartValue;
 use crate::query::Direction;
@@ -34,7 +33,11 @@ impl ChangedItems {
 /// Derives again the items `changed` names, and the neighbors of those written that may derive differently, and
 /// writes what the expressions give into the index; then the totals of the aggregates whose parts changed (ADR-008).
 /// Nothing when no kind has an expression or an aggregate.
-pub(crate) fn refresh(tx: &Transaction<'_>, schema: &Schema, changed: &ChangedItems) -> Result<()> {
+pub(crate) fn refresh(
+    tx: &dyn StorageTransaction,
+    schema: &Schema,
+    changed: &ChangedItems,
+) -> Result<()> {
     if !schema.derives() {
         return Ok(());
     }
@@ -52,10 +55,10 @@ pub(crate) fn refresh(tx: &Transaction<'_>, schema: &Schema, changed: &ChangedIt
         if let Some(neighbors) = neighbors {
             let derived = derive(schema, &item, &neighbors);
             let kind = schema.get(item.kind()).map(|own| (item.kind(), own));
-            index::write_derived(tx, id, kind, &derived)?;
+            tx.write_derived(id, kind, &derived)?;
         }
         if !schema.parts_of(item.kind()).is_empty() {
-            totals.extend(index::replace_parts(tx, id, &parts(schema, &item))?);
+            totals.extend(tx.replace_parts(id, &parts(schema, &item))?);
         }
         // Its own write took its totals from the index: they're written again, 0 with no parts
         for name in schema
@@ -69,9 +72,9 @@ pub(crate) fn refresh(tx: &Transaction<'_>, schema: &Schema, changed: &ChangedIt
     for (target, kind, name) in totals {
         // A target this replica doesn't have, or one of another kind, has no total: its parts wait for it. The parts
         // name only the schema's aggregates: an index built for another schema was rebuilt, parts and all
-        let here = index::kind_of(tx, target)?.as_ref() == Some(&kind);
+        let here = tx.kind_of(target)?.as_ref() == Some(&kind);
         if let Some(aggregate) = schema.aggregate(&kind, &name).filter(|_| here) {
-            index::write_total(tx, target, &kind, &name, aggregate.combination())?;
+            tx.write_total(target, &kind, &name, aggregate.combination())?;
         }
     }
     Ok(())
@@ -79,7 +82,7 @@ pub(crate) fn refresh(tx: &Transaction<'_>, schema: &Schema, changed: &ChangedIt
 
 /// The parts `item` gives to aggregates (ADR-008): one per aggregate and target it links to by the aggregate's relation,
 /// however many links of it point there.
-fn parts(schema: &Schema, item: &Item) -> BTreeMap<index::PartKey, PartValue> {
+fn parts(schema: &Schema, item: &Item) -> BTreeMap<PartKey, PartValue> {
     let mut parts = BTreeMap::new();
     for rule in schema.parts_of(item.kind()) {
         let Some(value) = rule.part(item) else {
@@ -97,15 +100,19 @@ fn parts(schema: &Schema, item: &Item) -> BTreeMap<index::PartKey, PartValue> {
 
 /// The items to derive again: those `changed` names, and the neighbors of those written whose expressions read what
 /// changed of them.
-fn targets(conn: &Connection, schema: &Schema, changed: &ChangedItems) -> Result<BTreeSet<ItemId>> {
+fn targets(
+    view: &dyn StorageView,
+    schema: &Schema,
+    changed: &ChangedItems,
+) -> Result<BTreeSet<ItemId>> {
     let mut targets = changed.alone.clone();
     for (id, before) in &changed.written {
         targets.insert(*id);
-        let change = ItemChange::between(before.as_ref(), read(conn, schema, *id)?.as_ref());
+        let change = ItemChange::between(before.as_ref(), read(view, schema, *id)?.as_ref());
         for direction in [Direction::Outgoing, Direction::Incoming] {
-            for edge in index::links_of(conn, *id, None, direction)? {
+            for edge in view.links_of(*id, None, direction)? {
                 let other = if edge.from == *id { edge.to } else { edge.from };
-                if !targets.contains(&other) && seen_by(conn, schema, other, &change)? {
+                if !targets.contains(&other) && seen_by(view, schema, other, &change)? {
                     targets.insert(other);
                 }
             }
@@ -160,8 +167,13 @@ impl ItemChange {
 
 /// Whether the item `id`, one link away from an item that changed by `change`, may derive differently: its kind's
 /// expressions read neighbors, and what they read of one changed. Its kind is read from the index, its document never.
-fn seen_by(conn: &Connection, schema: &Schema, id: ItemId, change: &ItemChange) -> Result<bool> {
-    let Some(kind) = index::kind_of(conn, id)? else {
+fn seen_by(
+    view: &dyn StorageView,
+    schema: &Schema,
+    id: ItemId,
+    change: &ItemChange,
+) -> Result<bool> {
+    let Some(kind) = view.kind_of(id)? else {
         return Ok(false);
     };
     let Some(rules) = schema.rules(&kind).filter(|r| r.reads_neighbors()) else {
@@ -209,21 +221,21 @@ mod database_tests;
 mod tests;
 
 /// The item, read at `schema`'s version.
-fn read(conn: &Connection, schema: &Schema, id: ItemId) -> Result<Option<Item>> {
-    db::load(conn, id)?
+fn read(view: &dyn StorageView, schema: &Schema, id: ItemId) -> Result<Option<Item>> {
+    documents::load(view, id)?
         .map(|doc| schema.read(id, &doc))
         .transpose()
 }
 
 /// The items one link away, in the order of their links: outgoing first, then incoming. A link to an item this replica
 /// doesn't have is left out.
-fn neighbors(conn: &Connection, schema: &Schema, id: ItemId) -> Result<Vec<Neighbor>> {
+fn neighbors(view: &dyn StorageView, schema: &Schema, id: ItemId) -> Result<Vec<Neighbor>> {
     let mut neighbors = Vec::new();
     for direction in [Direction::Outgoing, Direction::Incoming] {
-        for edge in index::links_of(conn, id, None, direction)? {
+        for edge in view.links_of(id, None, direction)? {
             // The other end; a link of the item to itself is its own neighbor either way
             let other = if edge.from == id { edge.to } else { edge.from };
-            if let Some(item) = read(conn, schema, other)? {
+            if let Some(item) = read(view, schema, other)? {
                 neighbors.push(Neighbor { edge, item });
             }
         }

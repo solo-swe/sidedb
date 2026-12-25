@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use loro::{ExportMode, LoroDoc, VersionVector};
-use rusqlite::{Transaction, TransactionBehavior};
 
 use super::deletion::{self, DeletionRecord};
-use super::{Committer, Store, db, derive, index, put_in_all};
+use super::storage::StorageTransaction;
+use super::{Committer, Store, derive, documents, put_in_all};
 use crate::changes::ChangeSource;
 use crate::clash::{self, FoundClash, RESOLUTION};
 use crate::schema::Schema;
@@ -47,7 +47,9 @@ impl Store {
         // A merge writes to the store as much as a put does
         self.writable()?;
         // It counts as the schedule's attempt (design §3.5), and its outcome goes in the file
-        db::record_attempt(&self.conn, self.clock.now_millis())?;
+        let tx = self.storage.begin()?;
+        tx.record_attempt(self.clock.now_millis())?;
+        tx.commit()?;
         self.recorded_sync(transport, limits)
     }
 
@@ -57,10 +59,10 @@ impl Store {
             return Ok(());
         }
         let time = self.clock.now_millis();
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let tx = self.storage.begin()?;
         for refused in refused {
-            let kind = db::kind_of(&tx, refused.item)?;
-            db::log_refusal(&tx, refused.item, kind.as_ref(), &refused.reason, time)?;
+            let kind = tx.kind_of(refused.item)?;
+            documents::log_refusal(&*tx, refused.item, kind.as_ref(), &refused.reason, time)?;
         }
         tx.commit()?;
         Ok(())
@@ -111,7 +113,7 @@ impl Store {
         // What a second attempt pulled may have changed a clash the first found
         let mut standing = Vec::new();
         for clash in std::mem::take(&mut report.clashes) {
-            let listed = index::clashes_of(&self.conn, clash.item)?;
+            let listed = documents::clashes_of(&*self.storage, clash.item)?;
             if listed.iter().any(|known| known.id == clash.id) {
                 standing.push(clash);
             }
@@ -127,11 +129,11 @@ impl Store {
     /// Merges a pulled set-aside document, or the database's record, into its set-aside copy; after the record, applies
     /// what it now says (design §3.6).
     fn pull_set_aside(&mut self, id: ItemId, bytes: &[u8], report: &mut SyncReport) -> Result<()> {
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let tx = self.storage.begin()?;
         let merged = if id == ItemId::DATABASE {
-            deletion::merge_record(&tx, bytes, self.clock.now_millis())?
+            deletion::merge_record(&*tx, bytes, self.clock.now_millis())?
         } else {
-            deletion::merge_set_aside(&tx, id, bytes)?
+            deletion::merge_set_aside(&*tx, id, bytes)?
         };
         match merged {
             Ok(()) => {
@@ -164,8 +166,9 @@ impl Store {
             .into_iter()
             .map(|item| (item.id, item.version))
             .collect();
-        let local: HashMap<ItemId, VersionVector> =
-            db::synced_versions(&self.conn)?.into_iter().collect();
+        let local: HashMap<ItemId, VersionVector> = documents::synced_versions(&*self.storage)?
+            .into_iter()
+            .collect();
 
         let mut pull: Vec<_> = remote
             .iter()
@@ -179,7 +182,7 @@ impl Store {
         // In ID order, which puts the database's record (the nil ID) first: what it says applies before any item it
         // names is merged
         pull.sort();
-        let mut set_aside = DeletionRecord::read(&self.conn)?.set_aside();
+        let mut set_aside = DeletionRecord::read(&*self.storage)?.set_aside();
         let mut fetched = 0_usize;
         for id in pull {
             let bytes = transport.fetch(id)?;
@@ -201,13 +204,13 @@ impl Store {
             if id == ItemId::DATABASE || set_aside.contains(&id) {
                 self.pull_set_aside(id, &bytes, &mut report)?;
                 if id == ItemId::DATABASE {
-                    set_aside = DeletionRecord::read(&self.conn)?.set_aside();
+                    set_aside = DeletionRecord::read(&*self.storage)?.set_aside();
                 }
                 continue;
             }
-            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            let tx = self.storage.begin()?;
             let by_rules = self.settles_by_rules;
-            match merge_document(&tx, &self.schema, id, &bytes, self.committer(), by_rules)? {
+            match merge_document(&*tx, &self.schema, id, &bytes, self.committer(), by_rules)? {
                 Ok(clashes) => {
                     tx.commit()?;
                     report.pulled.push(id);
@@ -218,8 +221,8 @@ impl Store {
         }
 
         // The schema's versions the remote didn't bring, pushed with the rest: no write left for the next sync
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        self.publish_versions(&tx, ChangeSource::Pull)?;
+        let tx = self.storage.begin()?;
+        self.publish_versions(&*tx, ChangeSource::Pull)?;
         tx.commit()?;
         self.unpublished.clear();
         self.log_refusals(&report.refused)?;
@@ -237,10 +240,10 @@ impl Store {
         forget_before: i64,
         report: &mut SyncReport,
     ) -> Result<()> {
-        for (id, ours) in db::synced_versions(&self.conn)? {
+        for (id, ours) in documents::synced_versions(&*self.storage)? {
             let theirs = remote.get(&id);
             let requested = self.trim_requests.contains(&id)
-                || id == ItemId::DATABASE && deletion::record_trim(&self.conn)?.is_some();
+                || id == ItemId::DATABASE && deletion::record_trim(&*self.storage)?.is_some();
             match theirs {
                 Some(theirs) if theirs.0.includes_vv(&ours) && !requested => continue,
                 // It has changes this store didn't import (refused or deferred): storing ours would drop them
@@ -248,9 +251,9 @@ impl Store {
                 _ => {}
             }
             // A set-aside document is pushed whole, never trimmed: it's kept for a restore (the record: below)
-            let (mut doc, trimmable) = match db::load(&self.conn, id)? {
+            let (mut doc, trimmable) = match documents::load(&*self.storage, id)? {
                 Some(doc) => (doc, true),
-                None => match db::load_set_aside(&self.conn, id)? {
+                None => match documents::load_set_aside(&*self.storage, id)? {
                     Some(doc) => (doc, false),
                     None => continue,
                 },
@@ -304,8 +307,8 @@ impl Store {
         };
         let item = self.schema.read(id, &trimmed)?;
         let kind = self.schema.get(item.kind());
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        db::replace_document(&tx, &item, &trimmed, kind, self.clock.now_millis())?;
+        let tx = self.storage.begin()?;
+        documents::replace_document(&*tx, &item, &trimmed, kind, self.clock.now_millis())?;
         tx.commit()?;
         Ok(Some(trimmed))
     }
@@ -323,7 +326,7 @@ impl Store {
         if id != ItemId::DATABASE {
             return Ok(None);
         }
-        let Some(through) = deletion::record_trim(&self.conn)? else {
+        let Some(through) = deletion::record_trim(&*self.storage)? else {
             return Ok(None);
         };
         let Some((trimmed, at)) =
@@ -331,10 +334,10 @@ impl Store {
         else {
             return Ok(None);
         };
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        db::write_set_aside(&tx, ItemId::DATABASE, &trimmed)?;
+        let tx = self.storage.begin()?;
+        documents::write_set_aside(&*tx, ItemId::DATABASE, &trimmed)?;
         if at.includes_vv(&through) {
-            deletion::record_trimmed(&tx)?;
+            deletion::record_trimmed(&*tx)?;
         }
         tx.commit()?;
         Ok(Some(trimmed))
@@ -384,7 +387,7 @@ mod database_tests;
 /// `by_rules`, and the unsettled ones this replica didn't list before are returned. `Ok(Err(_))` when it's refused, with
 /// nothing written. Whatever version wrote it, nothing is written back: it's translated on read (ADR-004).
 pub(crate) fn merge_document(
-    tx: &Transaction<'_>,
+    tx: &dyn StorageTransaction,
     schema: &Schema,
     id: ItemId,
     bytes: &[u8],
@@ -397,7 +400,7 @@ pub(crate) fn merge_document(
     };
     let theirs = incoming.oplog_vv();
 
-    let ours = db::load(tx, id)?;
+    let ours = documents::load(tx, id)?;
     let before = ours.as_ref().map(LoroDoc::oplog_vv);
     let held = ours.as_ref().map(|doc| schema.read(id, doc)).transpose()?;
     let mut doc = ours.unwrap_or_default();
@@ -421,7 +424,7 @@ pub(crate) fn merge_document(
     }
     let item = schema.read(id, &doc)?;
     let kind = schema.get(item.kind());
-    let listed = index::clashes_of(tx, id)?;
+    let listed = documents::clashes_of(tx, id)?;
     let found = clash::find(&doc, &item, kind)?;
     let (resolutions, unsettled) = if by_rules {
         settle(schema, &item, found)
@@ -429,9 +432,9 @@ pub(crate) fn merge_document(
         let all = found.into_iter().map(|found| found.clash).collect();
         (Vec::new(), all)
     };
-    let former_targets = db::write(
+    let former_targets = documents::write(
         tx,
-        &db::ItemRow {
+        &documents::ItemRow {
             item: &item,
             doc: &doc,
             loaded,
@@ -450,7 +453,7 @@ pub(crate) fn merge_document(
     if !resolutions.is_empty() {
         put_in_all(tx, schema, (committer, ChangeSource::Resolve), resolutions)?;
     }
-    let mut new = index::clashes_of(tx, id)?;
+    let mut new = documents::clashes_of(tx, id)?;
     new.retain(|clash| !listed.iter().any(|known| known.id == clash.id));
     Ok(Ok(new))
 }

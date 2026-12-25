@@ -4,9 +4,8 @@
 //! Kept in the record rather than a document of their own: it already syncs like an item, through every transport,
 //! and no application sees it, which is all the chain needs.
 
-use rusqlite::{Connection, Transaction};
-
-use super::{Committer, db, deletion};
+use super::storage::{StorageTransaction, StorageView};
+use super::{Committer, deletion, documents};
 use crate::changes::ChangeSource;
 use crate::schema::{KindDecl, check_aggregates, first_kinds};
 use crate::schema::{Schema, SchemaChain, VersionEntry, VersionKinds};
@@ -16,8 +15,8 @@ use crate::{Error, ItemId, Result, Scalar, SchemaChange, Value, VersionId};
 const PREFIX: &str = "schema:";
 
 /// The chain the database's record holds.
-pub(crate) fn stored(conn: &Connection) -> Result<SchemaChain> {
-    Ok(db::load_set_aside(conn, ItemId::DATABASE)?
+pub(crate) fn stored(view: &dyn StorageView) -> Result<SchemaChain> {
+    Ok(documents::load_set_aside(view, ItemId::DATABASE)?
         .map(|doc| chain_of(&doc))
         .unwrap_or_default())
 }
@@ -42,7 +41,7 @@ pub(crate) fn chain_of(doc: &loro::LoroDoc) -> SchemaChain {
 impl super::Store {
     /// Every schema version the database keeps, each after its parent.
     pub(crate) fn schema_versions(&self) -> Result<Vec<crate::SchemaVersion>> {
-        Ok(stored(&self.conn)?.versions())
+        Ok(stored(&*self.storage)?.versions())
     }
 
     /// The kinds at `version`, or at the version the store reads and writes at.
@@ -53,14 +52,14 @@ impl super::Store {
         &self,
         version: Option<&VersionId>,
     ) -> Result<crate::SchemaDescription> {
-        let chain = stored(&self.conn)?;
+        let chain = stored(&*self.storage)?;
         crate::SchemaDescription::of(&chain, version.or(self.schema_version()))
     }
 }
 
 /// Writes versions to the record, as one commit of `committer`'s.
 pub(crate) fn publish(
-    tx: &Transaction<'_>,
+    tx: &dyn StorageTransaction,
     committer: Committer,
     source: ChangeSource,
     versions: &[(VersionId, VersionEntry)],
@@ -94,8 +93,8 @@ pub(crate) struct SettledSchema {
 ///   are the missing ones.
 ///
 /// Either way, the schema learns what every field the chain drops reads as for an older version.
-pub(crate) fn settle(conn: &Connection, schema: Schema) -> Result<SettledSchema> {
-    settle_on(&stored(conn)?, schema)
+pub(crate) fn settle(view: &dyn StorageView, schema: Schema) -> Result<SettledSchema> {
+    settle_on(&stored(view)?, schema)
 }
 
 /// [`settle`] against `chain`, decoded already.
@@ -151,7 +150,7 @@ fn check_indexes(kinds: &VersionKinds) -> Result<()> {
 
 /// Adds `change` to the database's chain, as one commit of `committer`'s; the version it names.
 pub(crate) fn set(
-    tx: &Transaction<'_>,
+    tx: &dyn StorageTransaction,
     committer: Committer,
     change: &SchemaChange,
 ) -> Result<VersionId> {

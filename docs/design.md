@@ -142,12 +142,13 @@ indexed or derived fields has a table with a column per field, each with an SQLi
 element in a table beside them, so `Query::eq` finds an element whole, and `Query::empty` finds the items with nothing in
 a field. **A list goes by an application's own fields** too (`Order::by`, SDB-79): the schema declares indexes over several
 of them (`KindSchema::index_by`), which SQLite keeps, and a page is read from one in steps, each a seek. An order no index
-fits sorts. SQLite has no statistics on a store, so `src/store/index/table_list.rs` chooses what a list is read from: a
+fits sorts. SQLite has no statistics on a store, so `src/store/sqlite/index/table_list.rs` chooses what a list is read from: a
 filter few items match, or else the order's index. **`Items::count_by`** (SDB-80) groups a query's items by a field's
 values, or a list's elements, in one statement, and counts those with nothing in it in another.
 
 **SQLite with FTS5** (settled, CR-422), through `rusqlite` with its bundled SQLite: one file, with queries. The spike
-measured queries under a millisecond at 10,000 items, and full-text in 2 ms at 50,000.
+measured queries under a millisecond at 10,000 items, and full-text in 2 ms at 50,000. The store's rules reach it through
+a trait of the crate's own, `Storage`, and all SQL is behind it ([ADR-013](adr/ADR-013-the-store-reaches-sqlite-through-a-storage-trait.md)).
 
 **FTS5 contentless** (decided in S4, by measuring): the search table keeps the words' index but not the text, which
 the documents already hold. On 10,000 items like the spike's, the file is 15.3 MB against 21.2 MB with FTS5's own
@@ -454,7 +455,7 @@ writes.
 The tests check this on what a sync writes, never on its time (`tests/git_costs.rs`): a push of `k` changed items
 adds at most `2k + 4` objects to the ref (a blob per item, the trees on their paths, the commit and the replicas file)
 whatever the store's size, and a sync with nothing new leaves the ref as it was. That every query is answered from an
-index is checked on SQLite's query plan (`src/store/index/database_tests/plan_tests.rs`); the query times are measured by
+index is checked on SQLite's query plan (`src/store/sqlite/index/database_tests/plan_tests.rs`); the query times are measured by
 `cargo bench --bench index`.
 
 A snapshot per item rewrites that item's whole blob on every change. git's deltas keep the pack small, and an item is
