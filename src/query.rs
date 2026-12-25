@@ -396,6 +396,9 @@ impl SearchQuery {
 
     /// At most `limit` items, 1,000 unless it's set; the [`Page`](crate::Page) they come in says where the rest starts.
     /// A search refuses 0.
+    ///
+    /// Each page runs the whole search again, as every match is ranked to find the best: to read all the matches of a
+    /// common word, use large pages.
     #[must_use]
     pub fn limit(mut self, limit: u32) -> Self {
         self.limit = limit;
