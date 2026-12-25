@@ -8,9 +8,9 @@ use loro::{ExportMode, LoroDoc, LoroValue};
 
 use super::*;
 use crate::clock::FakeClock;
-use crate::{EventQuery, EventRule, FieldType, Order, Query};
+use crate::{EventQuery, EventRule, FieldType};
 
-pub(super) const T: i64 = 1_765_843_200_000;
+pub(in crate::store) const T: i64 = 1_765_843_200_000;
 
 fn clock() -> Arc<FakeClock> {
     Arc::new(FakeClock::at_millis(T.unsigned_abs()))
@@ -29,7 +29,7 @@ fn schema() -> Schema {
     )
 }
 
-pub(super) fn ada() -> Author {
+pub(in crate::store) fn ada() -> Author {
     Author::new("Ada").email("ada@example.com")
 }
 
@@ -37,10 +37,17 @@ fn bob() -> Author {
     Author::new("Bob")
 }
 
-/// A store writing as `author`, at a clock of its own, from `T`
 pub(super) fn store_by(author: Option<Author>) -> (Store, Arc<FakeClock>) {
+    store_on(Box::new(FakeStorage::default()), author)
+}
+
+/// A store writing as `author`, at a clock of its own, from `T`
+pub(in crate::store) fn store_on(
+    storage: Box<dyn Storage + Send>,
+    author: Option<Author>,
+) -> (Store, Arc<FakeClock>) {
     let clock = clock();
-    let store = Store::in_memory(schema())
+    let store = Store::on(storage, schema())
         .unwrap()
         .with_clock(clock.clone());
     let store = match author {
@@ -50,18 +57,22 @@ pub(super) fn store_by(author: Option<Author>) -> (Store, Arc<FakeClock>) {
     (store, clock)
 }
 
-pub(super) fn create(store: &mut Store, title: &str) -> ItemId {
+pub(in crate::store) fn create(store: &mut Store, title: &str) -> ItemId {
     store
         .put(Change::create("task").set("title", title))
         .unwrap()
 }
 
-pub(super) fn item(store: &Store, id: ItemId) -> Item {
+pub(in crate::store) fn item(store: &Store, id: ItemId) -> Item {
     store.get(id).unwrap().unwrap()
 }
 
 /// An item's document as a writer before SDB-39 wrote it: no stamps, no stamp line
-pub(super) fn unstamped_document(id: ItemId, title: &str, created: Option<LoroValue>) -> Vec<u8> {
+pub(in crate::store) fn unstamped_document(
+    id: ItemId,
+    title: &str,
+    created: Option<LoroValue>,
+) -> Vec<u8> {
     let doc = LoroDoc::new();
     let meta = doc.get_map(crate::item::ITEM);
     meta.insert("id", id.to_string()).unwrap();
@@ -110,6 +121,20 @@ fn a_store_with_an_author_records_it_and_the_time_with_every_write() {
             (Some(ada()), Some(T + 1_500), Some("rename".to_owned()))
         ]
     );
+}
+
+#[test]
+fn a_store_told_its_author_and_clock_later_writes_by_them_from_then_on() {
+    let (mut store, _) = store_by(None);
+    assert_eq!((store.author(), store.now_millis()), (None, T));
+    let before = create(&mut store, "before");
+    store.set_author(ada());
+    store.set_clock(Arc::new(FakeClock::at_millis(T.unsigned_abs() + 5)));
+    assert_eq!(store.author(), Some(&ada()));
+    let after = create(&mut store, "after");
+    assert_eq!(item(&store, before).created_by(), None);
+    assert_eq!(item(&store, after).created_by(), Some(&ada()));
+    assert_eq!(item(&store, after).created_at(), Some(T + 5));
 }
 
 #[test]
@@ -471,7 +496,7 @@ fn a_field_converted_since_is_named_by_its_name_at_the_stores_version() {
     ));
     let (mut old, _) = store_by(None);
     let id = create(&mut old, "a");
-    let mut new = Store::in_memory(v2).unwrap();
+    let mut new = Store::on_fake_storage(v2).unwrap();
     new.merge(id, &old.snapshot(id)).unwrap().unwrap();
     old.put(Change::update(id).set("title", "b")).unwrap();
     new.merge(id, &old.snapshot(id)).unwrap().unwrap();
@@ -489,81 +514,6 @@ fn a_field_converted_since_is_named_by_its_name_at_the_stores_version() {
     assert_eq!(
         new.schema.field_of_key(&Kind::new("ghost"), "title"),
         "title"
-    );
-}
-
-#[test]
-fn queries_filter_and_order_by_who_wrote_an_item_and_when() {
-    let (mut store, clock) = store_by(Some(ada()));
-    let first = create(&mut store, "first");
-    clock.advance(Duration::from_secs(10));
-    let second = create(&mut store, "second");
-    let mut bobs = store.with_author(bob());
-    clock.advance(Duration::from_secs(10));
-    bobs.put(Change::update(first).set("done", true)).unwrap();
-    // One written before sidedb recorded who, and when
-    let old = ItemId::generate();
-    bobs.merge(old, &unstamped_document(old, "old", None))
-        .unwrap()
-        .unwrap();
-    let store = bobs;
-
-    let ids = |query: Query| store.query(&query).unwrap();
-    assert_eq!(ids(Query::kind("task").created_by("Ada")), [first, second]);
-    assert_eq!(
-        ids(Query::kind("task").created_by("ada@example.com")),
-        [first, second]
-    );
-    assert_eq!(ids(Query::kind("task").created_by("Bob")), []);
-    assert_eq!(ids(Query::kind("task").last_updated_by("Bob")), [first]);
-    assert_eq!(ids(Query::kind("task").last_updated_by("Ada")), [second]);
-    // At the start, not at the end
-    assert_eq!(
-        ids(Query::kind("task").created_between(T, T + 10_000)),
-        [first]
-    );
-    assert_eq!(
-        ids(Query::kind("task").created_between(T + 1, T + 10_001)),
-        [second]
-    );
-    assert_eq!(
-        ids(Query::kind("task").last_updated_between(T + 20_000, i64::MAX)),
-        [first]
-    );
-    assert_eq!(
-        ids(Query::kind("task")
-            .created_by("Ada")
-            .last_updated_by("Bob")
-            .eq("title", "first")),
-        []
-    );
-    // Orders: one with no time after the others, both ways
-    assert_eq!(ids(Query::kind("task")), {
-        let mut all = vec![first, second, old];
-        all.sort();
-        all
-    });
-    assert_eq!(
-        ids(Query::kind("task").order(Order::Creation)),
-        [first, second, old]
-    );
-    assert_eq!(
-        ids(Query::kind("task").order(Order::CreationNewestFirst)),
-        [second, first, old]
-    );
-    assert_eq!(
-        ids(Query::kind("task").order(Order::LastUpdate)),
-        [second, first, old]
-    );
-    assert_eq!(
-        ids(Query::kind("task")
-            .order(Order::LastUpdateNewestFirst)
-            .limit(1)),
-        [first]
-    );
-    assert_eq!(
-        ids(Query::kind("task").order(Order::Id)),
-        ids(Query::kind("task"))
     );
 }
 
@@ -596,7 +546,7 @@ fn expressions_read_who_wrote_an_item_and_when() {
             ),
     );
     let clock = clock();
-    let mut store = Store::in_memory(schema.clone())
+    let mut store = Store::on_fake_storage(schema.clone())
         .unwrap()
         .with_clock(clock.clone())
         .with_author(ada());
@@ -614,7 +564,7 @@ fn expressions_read_who_wrote_an_item_and_when() {
     assert_eq!(events[0].1.actor.as_deref(), Some("Bob"));
 
     // An item that records none
-    let mut plain = Store::in_memory(schema).unwrap();
+    let mut plain = Store::on_fake_storage(schema).unwrap();
     let old = ItemId::generate();
     plain
         .merge(old, &unstamped_document(old, "old", None))

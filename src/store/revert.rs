@@ -161,13 +161,8 @@ pub(super) fn revert(
             ops,
             message: Some(message.to_owned()),
         };
-        put_in(
-            tx,
-            schema,
-            (committer, crate::ChangeSource::Write),
-            change,
-            &mut touched,
-        )?;
+        let written_by = (committer, crate::ChangeSource::Write);
+        put_in(tx, schema, written_by, change, &mut touched)?;
         if created_since {
             report.deleted.push(id);
         } else {
@@ -355,6 +350,6 @@ fn align<'a>(past: &'a [Scalar], current: &[Scalar]) -> Vec<Step<'a>> {
 }
 
 #[cfg(test)]
-mod database_tests;
+mod store_tests;
 #[cfg(test)]
 mod tests;

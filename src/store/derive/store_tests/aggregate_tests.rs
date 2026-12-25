@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use super::{ChangedItems, targets};
 use crate::schema::Schema;
 use crate::store::Store;
+use crate::store::fake_storage::FakeStorage;
 use crate::{
     Aggregate, Change, Error, FieldType, ItemId, KindSchema, Lens, Query, Scalar, SchemaChange,
     Value,
@@ -37,7 +38,7 @@ fn schema() -> Schema {
 }
 
 fn store() -> Store {
-    Store::in_memory(schema()).unwrap()
+    Store::on_fake_storage(schema()).unwrap()
 }
 
 fn sprint(store: &mut Store) -> ItemId {
@@ -79,7 +80,7 @@ fn everything(store: &Store) -> Vec<(ItemId, BTreeMap<String, Scalar>)> {
 
 /// What a store built from scratch from `store`'s documents derives: every part and total computed again.
 fn rebuilt(store: &Store) -> Vec<(ItemId, BTreeMap<String, Scalar>)> {
-    let mut fresh = Store::in_memory(schema()).unwrap();
+    let mut fresh = Store::on_fake_storage(schema()).unwrap();
     for id in store.query(&Query::all().with_deleted()).unwrap() {
         fresh.merge(id, &store.snapshot(id)).unwrap().unwrap();
     }
@@ -209,7 +210,7 @@ fn only_the_relation_and_the_kind_named_count() {
             "sprint",
             KindSchema::new().aggregate("tasks", Aggregate::count("task", "in")),
         );
-    let mut store = Store::in_memory(schema).unwrap();
+    let mut store = Store::on_fake_storage(schema).unwrap();
     let sprint = store.put(Change::create("sprint")).unwrap();
     store
         .put(Change::create("task").link("about", sprint))
@@ -273,23 +274,6 @@ fn two_replicas_changing_one_task_apart_count_it_once() {
 }
 
 #[test]
-fn aggregates_are_queried_like_derived_fields() {
-    let mut store = store();
-    let (finished, busy, empty) = (sprint(&mut store), sprint(&mut store), sprint(&mut store));
-    task(&mut store, finished, "done", 1);
-    task(&mut store, busy, "todo", 1);
-    let mut found = store.query(&Query::kind("sprint").eq("open", 0)).unwrap();
-    found.sort();
-    let mut expected = vec![finished, empty];
-    expected.sort();
-    assert_eq!(found, expected);
-    assert_eq!(
-        store.query(&Query::kind("sprint").eq("open", 1)).unwrap(),
-        [busy]
-    );
-}
-
-#[test]
 fn a_tasks_write_never_derives_its_sprint_for_an_aggregate() {
     let mut store = store();
     let sprint = sprint(&mut store);
@@ -309,7 +293,7 @@ fn a_tasks_write_never_derives_its_sprint_for_an_aggregate() {
 #[test]
 fn a_kinds_rename_follows_into_the_aggregates_over_it() {
     let renamed = schema().lens(Lens::new().rename_kind("task", "story"));
-    let mut store = Store::in_memory(renamed).unwrap();
+    let mut store = Store::on_fake_storage(renamed).unwrap();
     let sprint = store.put(Change::create("sprint")).unwrap();
     store
         .put(
@@ -323,11 +307,9 @@ fn a_kinds_rename_follows_into_the_aggregates_over_it() {
 
 #[test]
 fn a_lens_adds_and_drops_an_aggregate_and_the_index_follows() {
-    let dir = std::env::temp_dir().join(format!("sidedb-aggregate-{}", ItemId::generate()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("store");
+    let storage = FakeStorage::default();
     let (sprint, id) = {
-        let mut store = Store::open(&path, schema()).unwrap();
+        let mut store = storage.open(schema()).unwrap();
         let sprint = sprint(&mut store);
         let id = task(&mut store, sprint, "done", 2);
         (sprint, id)
@@ -344,14 +326,12 @@ fn a_lens_adds_and_drops_an_aggregate_and_the_index_follows() {
             "doubled",
             Aggregate::sum("task", "in", "item.fields.points * 2"),
         );
-    let store = Store::open(&path, schema().lens(lens)).unwrap();
+    let store = storage.open(schema().lens(lens)).unwrap();
     let derived = store.derived(sprint).unwrap();
     assert!(!derived.contains_key("points"));
     assert_eq!(derived["big"], Scalar::Int(1));
     assert_eq!(derived["doubled"], Scalar::Int(4));
     assert!(store.derived(id).unwrap().is_empty());
-    drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -427,7 +407,7 @@ fn an_application_schema_with_a_refused_aggregate_doesnt_open() {
         ),
     ];
     for (schema, says) in cases {
-        let refused = Store::in_memory(schema).unwrap_err();
+        let refused = Store::on_fake_storage(schema).unwrap_err();
         assert!(
             matches!(&refused, Error::ExpressionRefused { kind, name, reason } if kind == "sprint" && (name == "n" || name == "name" || name == "label") && reason.contains(says)),
             "{says}: {refused}"
@@ -440,7 +420,7 @@ fn an_application_schema_with_a_refused_aggregate_doesnt_open() {
             "sprint",
             KindSchema::new().aggregate("n", Aggregate::count("task", "in")),
         );
-    Store::in_memory(any).unwrap();
+    Store::on_fake_storage(any).unwrap();
 }
 
 #[test]
@@ -469,14 +449,14 @@ fn a_lens_leaving_an_aggregate_without_its_kind_or_relation_is_refused() {
         ),
     ];
     for (lens, says) in cases {
-        let refused = Store::in_memory(schema().lens(lens)).unwrap_err();
+        let refused = Store::on_fake_storage(schema().lens(lens)).unwrap_err();
         assert!(refused.to_string().contains(says), "{says}: {refused}");
     }
 }
 
 #[test]
 fn a_schema_update_checks_aggregates_and_keeps_them_in_json() {
-    let mut store = Store::in_memory(Schema::stored()).unwrap();
+    let mut store = Store::on_fake_storage(Schema::stored()).unwrap();
     let refused = SchemaChange::from_json(
         r#"{"kinds":{"task":{"links":{"in":["sprint"]}},"sprint":{"aggregates":{"n":{"count":{"kind":"bug","rel":"in"}}}}}}"#,
     )

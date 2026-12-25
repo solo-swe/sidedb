@@ -226,13 +226,10 @@ pub(crate) fn drop_restored(
     if !record.names_restored() {
         return Ok(());
     }
-    let version = write_record(
-        tx,
-        committer,
-        source,
-        "drop what restored deletions set aside",
-        |fields| drop_items_of(fields, &record.restored()),
-    )?;
+    let message = "drop what restored deletions set aside";
+    let version = write_record(tx, committer, source, message, |fields| {
+        drop_items_of(fields, &record.restored())
+    })?;
     trim_record_through(tx, &version)
 }
 
@@ -362,20 +359,15 @@ pub(crate) fn apply(
     if !new.is_empty() {
         let held: Vec<ItemId> = tx.versions()?.into_iter().map(|(id, _)| id).collect();
         if !held.is_empty() {
-            write_record(
-                tx,
-                committer,
-                source,
-                "set aside for a deletion",
-                |fields| {
-                    for deletion in &new {
-                        for item in &held {
-                            fields.insert(&format!("{DELETED}{deletion}:{item}"), true)?;
-                        }
+            let message = "set aside for a deletion";
+            write_record(tx, committer, source, message, |fields| {
+                for deletion in &new {
+                    for item in &held {
+                        fields.insert(&format!("{DELETED}{deletion}:{item}"), true)?;
                     }
-                    Ok(())
-                },
-            )?;
+                }
+                Ok(())
+            })?;
             record = DeletionRecord::read(tx)?;
         }
         applied.extend(new);
@@ -495,5 +487,7 @@ fn merged_set_aside(
 
 #[cfg(test)]
 mod database_tests;
+#[cfg(test)]
+mod store_tests;
 #[cfg(test)]
 mod tests;

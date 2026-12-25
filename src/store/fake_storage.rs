@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use super::Store;
 use super::loro_document::{LoroSnapshot, LoroUpdate, LoroVersion, StoredDocument};
 use super::storage::{
     AggregateKey, EventRow, ItemState, LOG_ROWS, LogBounds, LogEntry, LogRow, Storage,
@@ -55,7 +56,7 @@ struct FakeData {
     clashes: BTreeMap<ItemId, Vec<Clash>>,
     events: Vec<EventRow>,
     parts: BTreeMap<(AggregateKey, ItemId), PartValue>,
-    answers: ScriptedAnswers,
+    answers: Arc<Mutex<ScriptedAnswers>>,
 }
 
 #[derive(Debug, Default)]
@@ -101,8 +102,16 @@ impl FakeStorage {
         }
     }
 
+    pub(super) fn open(&self, schema: Schema) -> Result<Store> {
+        Store::on(Box::new(self.another_on_the_same_data()), schema)
+    }
+
+    pub(super) fn open_read_only(&self) -> Result<Store> {
+        Store::read_only_on(Box::new(self.another_on_the_same_data()))
+    }
+
     pub(super) fn script(&self, script: impl FnOnce(&mut ScriptedAnswers)) {
-        script(&mut self.lock().data.answers);
+        script(&mut self.lock().data.answers.lock().unwrap());
     }
 
     fn lock(&self) -> MutexGuard<'_, SharedData> {
@@ -130,8 +139,9 @@ impl FakeStorage {
     }
 
     fn answer<T>(&self, of: impl FnOnce(&mut ScriptedAnswers) -> Option<T>, what: &str) -> T {
-        of(&mut self.lock().data.answers)
-            .unwrap_or_else(|| panic!("a test scripts what {what} gives"))
+        let answers = self.lock().data.answers.clone();
+        let answer = of(&mut answers.lock().unwrap());
+        answer.unwrap_or_else(|| panic!("a test scripts what {what} gives"))
     }
 }
 
@@ -391,8 +401,12 @@ impl StorageView for FakeStorage {
     }
 
     fn events(&self, query: &EventQuery, limit: Option<u64>) -> Result<Vec<EventRow>> {
+        let whole = EventQuery {
+            limit: query.limit,
+            ..EventQuery::new()
+        };
         assert!(
-            format!("{query:?}") == format!("{:?}", EventQuery::new()),
+            format!("{query:?}") == format!("{whole:?}"),
             "the fake gives every event, oldest first: {query:?}"
         );
         self.read(|data| {

@@ -1,11 +1,10 @@
-use std::path::PathBuf;
-
 use loro::{ExportMode, LoroDoc};
 
 use super::past_of;
 use crate::item::ITEM;
 use crate::schema::Schema;
 use crate::store::Store;
+use crate::store::fake_storage::FakeStorage;
 use crate::sync::PastState;
 use crate::{
     Change, Error, FieldType, HistoryQuery, Item, ItemId, ItemRevisionId, Kind, KindSchema, Lens,
@@ -34,7 +33,7 @@ fn schema() -> Schema {
 }
 
 fn store() -> Store {
-    Store::in_memory(schema()).unwrap()
+    Store::on_fake_storage(schema()).unwrap()
 }
 
 /// The item as a revert sets it back: a revert is a write, with a stamp of its own
@@ -381,6 +380,21 @@ fn a_database_is_set_back_item_by_item() {
 }
 
 #[test]
+fn a_database_is_set_back_to_the_past_state_another_store_reads() {
+    let mut store = store();
+    let id = create(&mut store, "then");
+    let mut elsewhere = self::store();
+    elsewhere.merge(id, &store.snapshot(id)).unwrap().unwrap();
+    let past = elsewhere.past_state("abc123", vec![]).unwrap();
+    store.put(Change::update(id).set("title", "now")).unwrap();
+    assert_eq!(store.revert_to(&past, None).unwrap().changed, [id]);
+    assert_eq!(
+        get(&store, id).field("title"),
+        Some(&Value::Scalar("then".into()))
+    );
+}
+
+#[test]
 fn only_the_items_named_are_set_back() {
     let mut store = store();
     let a = create(&mut store, "a");
@@ -481,7 +495,7 @@ fn an_item_of_an_unknown_kind_is_left_alone() {
     let other_schema = Schema::new()
         .kind("task", task())
         .kind("note", KindSchema::new().field("title", FieldType::Scalar));
-    let mut other = Store::in_memory(other_schema).unwrap();
+    let mut other = Store::on_fake_storage(other_schema).unwrap();
     let note = other.put(Change::create("note").set("title", "n")).unwrap();
     let at = last_revision(&other, note);
     let mut store = store();
@@ -503,7 +517,7 @@ fn what_the_schema_doesnt_know_is_kept() {
             .field("extra", FieldType::Scalar)
             .link("follows", Vec::<Kind>::new()),
     );
-    let mut newer = Store::in_memory(newer_schema).unwrap();
+    let mut newer = Store::on_fake_storage(newer_schema).unwrap();
     let target = ItemId::generate();
     let id = newer
         .put(
@@ -540,31 +554,22 @@ fn what_the_schema_doesnt_know_is_kept() {
     assert_eq!(item.links().count(), 0);
 }
 
-fn tempfile() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("sidedb-test-{}", ItemId::generate()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join("store.db")
-}
-
 #[test]
 fn a_past_item_an_older_version_wrote_is_compared_at_the_stores_version() {
-    let path = tempfile();
-    let (id, at) = {
-        let mut old = Store::open(&path, schema()).unwrap();
-        let id = old
-            .put(Change::create("task").set("title", "t").set("owner", "ada"))
-            .unwrap();
-        let at = last_revision(&old, id);
-        old.put(Change::update(id).set("owner", "bob")).unwrap();
-        (id, at)
-    };
+    let storage = FakeStorage::default();
+    let mut old = storage.open(schema()).unwrap();
+    let id = old
+        .put(Change::create("task").set("title", "t").set("owner", "ada"))
+        .unwrap();
+    let at = last_revision(&old, id);
+    old.put(Change::update(id).set("owner", "bob")).unwrap();
     // The next version calls the owner an assignee: the same field, by another name
     let newer = schema().lens(
         Lens::new()
             .drop_field("task", "assignee", None)
             .rename_field("task", "owner", "assignee"),
     );
-    let mut store = Store::open(&path, newer).unwrap();
+    let mut store = storage.open(newer).unwrap();
     assert_eq!(
         get(&store, id).field("assignee"),
         Some(&Value::Scalar("bob".into()))
@@ -577,22 +582,16 @@ fn a_past_item_an_older_version_wrote_is_compared_at_the_stores_version() {
     assert_eq!(item.field("owner"), None);
     assert_eq!(item.field("assignee"), Some(&Value::Scalar("ada".into())));
     assert_eq!(item.schema_version(), store.schema_version());
-    drop(store);
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn a_store_opened_to_read_is_never_reverted() {
-    let path = tempfile();
-    let (id, at) = {
-        let mut store = Store::open(&path, schema()).unwrap();
-        let id = create(&mut store, "t");
-        (id, last_revision(&store, id))
-    };
-    let mut store = Store::open_read_only(&path).unwrap();
+    let storage = FakeStorage::default();
+    let mut writer = storage.open(schema()).unwrap();
+    let id = create(&mut writer, "t");
+    let at = last_revision(&writer, id);
+    let mut store = storage.open_read_only().unwrap();
     assert!(matches!(store.revert_item(id, at), Err(Error::ReadOnly)));
     let past = PastState::from_documents("abc123", vec![], vec![]);
     assert!(matches!(store.revert_to(&past, None), Err(Error::ReadOnly)));
-    drop(store);
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

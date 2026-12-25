@@ -14,6 +14,9 @@
 //! - the index's tables ([`index`]), derived from the documents and rebuilt from them at will.
 
 mod index;
+mod opening;
+
+pub(crate) use opening::database_in;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;

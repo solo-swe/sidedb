@@ -29,6 +29,8 @@ pub(crate) struct MemoryTransport {
     pub store_fails: bool,
     /// What `last_revision` answers
     pub commit: Option<String>,
+    /// What another process does while a sync finishes, once
+    pub during_finish: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Transport for MemoryTransport {
@@ -73,6 +75,9 @@ impl Transport for MemoryTransport {
     /// The stores since the list land only when the finish does, as a git push's
     fn finish(&mut self, record: &ReplicaRecord) -> Result<Vec<ReplicaId>, TransportError> {
         self.records.push(record.clone());
+        if let Some(happens) = self.during_finish.take() {
+            happens();
+        }
         let staged = std::mem::take(&mut self.staged);
         let answer = self.finishes.pop_front().unwrap_or(Ok(Vec::new()));
         if answer.is_ok() {

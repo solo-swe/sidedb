@@ -226,6 +226,8 @@ fn derive(schema: &Schema, item: &Item, neighbors: &[Neighbor]) -> DerivedData {
 #[cfg(test)]
 mod database_tests;
 #[cfg(test)]
+mod store_tests;
+#[cfg(test)]
 mod tests;
 
 /// The item, read at `schema`'s version.

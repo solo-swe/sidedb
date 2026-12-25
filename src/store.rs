@@ -20,21 +20,22 @@ mod settings;
 mod sqlite;
 mod storage;
 mod sync;
+#[cfg(test)]
+mod tests;
 mod versions;
 
 pub(crate) use databases::summaries_in;
 pub use databases::{DatabaseSummary, SyncSchedule};
 pub use revert::RevertReport;
 pub(crate) use settings::DatabaseSettings;
+pub(crate) use sqlite::database_in;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
-use std::path::Path;
 use std::sync::Arc;
 
 use loro::{LoroDoc, LoroValue, UpdateOptions};
 
-use self::sqlite::SqliteStorage;
 use self::storage::{Storage, StorageTransaction, StorageView};
 use crate::author::{CREATED, Stamp, UPDATED};
 use crate::change::{ChangeTarget, FieldOp};
@@ -51,11 +52,6 @@ use crate::{
     Author, Change, Clash, ClashId, Error, FieldType, Item, ItemId, Kind, KindSchema, Page,
     Position, Result, Scalar, SchemaChange, Value, ValueCount, VersionId,
 };
-
-/// The database in a store's folder. Its name says nothing on purpose: the folder's contents are sidedb's own.
-pub(crate) fn database_in(folder: &Path) -> std::path::PathBuf {
-    folder.join("0")
-}
 
 /// A replica's items, kept where sidedb chooses ([`Store::open_in_repository`]).
 ///
@@ -142,50 +138,14 @@ enum ReadOnlyCause {
 }
 
 impl Store {
-    /// Opens the store kept in `folder`, creating both when there are none: the engine alone, for its tests and the
-    /// fuzzer. Applications open a [`Database`](crate::Database) through a [`Repository`](crate::Repository).
-    ///
-    /// The store opens at the schema's version (ADR-004): every item, whatever version wrote it, reads at that one.
-    /// The schema's versions the database lacks are added to it, and sync to every replica; [`Schema::stored`] opens at
-    /// the database's own head. The index is rebuilt from the documents when it's missing, or was built for another
-    /// version, or other indexed or searched fields.
-    ///
-    /// # Errors
-    /// - [`Error::Io`] when the folder can't be created;
-    /// - [`Error::Sqlite`] when the store can't be opened or what the folder holds isn't one;
-    /// - [`Error::NewerStoreFormat`] when a later sidedb wrote it in a format this one doesn't know;
-    /// - [`Error::LensRefused`] for a lens of the schema's that doesn't apply, or holds an expression that is refused;
-    /// - [`Error::ExpressionRefused`] for an expression of the schema's first version that is refused (ADR-005);
-    /// - [`Error::SchemaChangeRefused`] for a schema whose first version isn't the database's: a schema changes by a lens.
-    #[cfg(any(test, fuzzing))]
-    pub fn open(folder: impl AsRef<Path>, schema: Schema) -> Result<Self> {
-        let folder = folder.as_ref();
-        std::fs::create_dir_all(folder)?;
-        Self::open_database(database_in(folder), schema)
-    }
-
-    /// [`Store::open`], recording the name its application opens it by: how the `sidedb` command finds it (design
-    /// §3.6).
-    pub(crate) fn open_named(folder: &Path, name: &str, schema: Schema) -> Result<Self> {
-        std::fs::create_dir_all(folder)?;
-        Self::open_named_database(database_in(folder), name, schema)
-    }
-
-    /// [`Store::open_named`] of the database itself: a path, or one of SQLite's `file:` URIs.
-    pub(crate) fn open_named_database(
-        database: impl AsRef<Path>,
-        name: &str,
-        schema: Schema,
-    ) -> Result<Self> {
-        let store = Self::open_database(database, schema)?;
-        if store.read_only.is_none()
-            && store.storage.meta(databases::NAME)?.as_deref() != Some(name)
+    fn record_name(&self, name: &str) -> Result<()> {
+        if self.read_only.is_none() && self.storage.meta(databases::NAME)?.as_deref() != Some(name)
         {
-            let tx = store.storage.begin()?;
+            let tx = self.storage.begin()?;
             tx.set_meta(databases::NAME, name)?;
             tx.commit()?;
         }
-        Ok(store)
+        Ok(())
     }
 
     /// Brings the store in line with its database's record (design §3.6): a store at the database's head takes in a
@@ -250,18 +210,9 @@ impl Store {
         Ok(())
     }
 
-    /// [`Store::open`] of the database itself: a path, or one of SQLite's `file:` URIs.
-    pub(crate) fn open_database(database: impl AsRef<Path>, schema: Schema) -> Result<Self> {
-        Self::on(Box::new(SqliteStorage::open(database.as_ref())?), schema)
-    }
-
-    /// A store in memory, gone when it is dropped: for the engine's tests and the fuzzer.
-    ///
-    /// # Errors
-    /// [`Error::Sqlite`] when SQLite can't create it.
-    #[cfg(any(test, fuzzing))]
-    pub fn in_memory(schema: Schema) -> Result<Self> {
-        Self::on(Box::new(SqliteStorage::in_memory()?), schema)
+    #[cfg(test)]
+    pub(crate) fn on_fake_storage(schema: Schema) -> Result<Self> {
+        Self::on(Box::new(fake_storage::FakeStorage::default()), schema)
     }
 
     /// A store on the data `storage` keeps, readied for `schema`.
@@ -365,19 +316,8 @@ impl Store {
         self.author = Some(author);
     }
 
-    /// Opens the store kept in `folder` (as [`Store::open`] keeps one) to read it, at the database's own schema
-    /// ([`Schema::stored`]), without its application's: [`Store::get`], [`Store::history`] and the index's queries
-    /// work, and nothing in the store changes, not even its index. A write or a sync is refused with
-    /// [`Error::ReadOnly`].
-    ///
-    /// # Errors
-    /// - [`Error::Sqlite`] when the folder holds no store, or it can't be opened;
-    /// - [`Error::NewerStoreFormat`] or [`Error::OlderStoreFormat`] for a store in another format than this sidedb's.
     #[cfg(any(test, fuzzing))]
-    pub fn open_read_only(folder: impl AsRef<Path>) -> Result<Self> {
-        let storage = Box::new(SqliteStorage::open_read_only(&database_in(
-            folder.as_ref(),
-        ))?);
+    fn read_only_on(storage: Box<dyn Storage + Send>) -> Result<Self> {
         // A store opened read-only never syncs: an ID drawn here is only ever reported
         let replica =
             documents::kept_replica(&*storage)?.unwrap_or_else(crate::ReplicaId::generate);
@@ -825,12 +765,6 @@ impl Store {
         self.storage.links_of(id, rel, direction)
     }
 
-    /// [`Store::matches`]'s entries, for a text alone.
-    #[cfg(test)]
-    pub(crate) fn search(&self, text: &str) -> Result<Vec<ItemId>> {
-        Ok(self.matches(&SearchQuery::new(text))?.entries)
-    }
-
     /// The items the search matches, best first, up to its limit, and where the next ones start (ADR-009).
     ///
     /// # Errors
@@ -849,12 +783,6 @@ impl Store {
             .filter(|_| more)
             .map(|read| Position::of_match(query, read));
         Ok(Page { entries, next })
-    }
-
-    /// The connection of a database test's store.
-    #[cfg(test)]
-    pub(crate) fn conn(&self) -> &rusqlite::Connection {
-        self.storage.connection()
     }
 
     /// The item's whole document, as a sync would send it.

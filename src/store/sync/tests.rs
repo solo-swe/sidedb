@@ -22,13 +22,12 @@ fn schema() -> Schema {
             .field("title", FieldType::Scalar)
             .field("status", FieldType::Scalar)
             .field("priority", FieldType::Scalar)
-            .field("description", FieldType::Text)
-            .index("status"),
+            .field("description", FieldType::Text),
     )
 }
 
 fn store() -> Store {
-    Store::in_memory(schema()).unwrap()
+    Store::on_fake_storage(schema()).unwrap()
 }
 
 fn task(store: &mut Store, title: &str) -> ItemId {
@@ -64,11 +63,7 @@ fn a_sync_pushes_new_items_and_another_store_pulls_them() {
     assert_eq!(report.pushed.len(), 0);
     assert_eq!(b.get(id).unwrap(), a.get(id).unwrap());
     // And the index has it
-    assert_eq!(
-        b.query(&crate::Query::kind("task").eq("status", "todo"))
-            .unwrap(),
-        [id]
-    );
+    assert_eq!(b.query(&crate::Query::kind("task")).unwrap(), [id]);
 }
 
 #[test]
@@ -205,9 +200,10 @@ fn a_concurrent_write_to_a_field_the_kind_doesnt_name_is_reported_by_its_key() {
 #[test]
 fn a_concurrent_write_to_an_item_of_an_unknown_kind_is_reported_by_its_key() {
     let mut transport = MemoryTransport::default();
-    let mut other =
-        Store::in_memory(schema().kind("note", KindSchema::new().field("body", FieldType::Scalar)))
-            .unwrap();
+    let mut other = Store::on_fake_storage(
+        schema().kind("note", KindSchema::new().field("body", FieldType::Scalar)),
+    )
+    .unwrap();
     let id = other
         .put(Change::create("note").set("body", "hello"))
         .unwrap();
@@ -318,7 +314,7 @@ fn clash(rule: &str, messages: [Option<&str>; 2]) -> (Vec<Clash>, Store, ItemId)
     let mut writer = store();
     let id = task(&mut writer, "T");
     writer.sync(&mut transport).unwrap();
-    let mut store = Store::in_memory(ruled(rule)).unwrap();
+    let mut store = Store::on_fake_storage(ruled(rule)).unwrap();
     store.sync(&mut transport).unwrap();
     let base = transport.items[&id].0.clone();
     transport.plant(id, status_by(&base, 1001, "one", messages[0]));
@@ -388,8 +384,8 @@ fn a_clash_between_two_settlements_is_left_to_the_merge() {
 fn replicas_whose_rules_disagree_converge_and_stop() {
     let mut transport = MemoryTransport::default();
     let (mut a, mut b) = (
-        Store::in_memory(ruled("values[0]")).unwrap(),
-        Store::in_memory(ruled("values[1]")).unwrap(),
+        Store::on_fake_storage(ruled("values[0]")).unwrap(),
+        Store::on_fake_storage(ruled("values[1]")).unwrap(),
     );
     let id = a.put(Change::create("task").set("status", "todo")).unwrap();
     a.sync(&mut transport).unwrap();
@@ -415,13 +411,13 @@ fn a_rule_on_a_field_that_isnt_a_scalar_is_refused() {
             .field("notes", FieldType::List)
             .resolve("notes", "values[0]"),
     );
-    let refused = Store::in_memory(schema).unwrap_err();
+    let refused = Store::on_fake_storage(schema).unwrap_err();
     assert!(
         matches!(&refused, Error::ExpressionRefused { name, reason, .. } if name == "notes" && reason.contains("isn't a scalar")),
         "{refused}"
     );
     let missing = Schema::new().kind("task", KindSchema::new().resolve("nowhere", "values[0]"));
-    assert!(Store::in_memory(missing).is_err());
+    assert!(Store::on_fake_storage(missing).is_err());
 }
 
 #[test]

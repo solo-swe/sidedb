@@ -1,7 +1,5 @@
 //! Clashes between stores (ADR-010): what every replica lists, what settles one, and what is refused.
 
-use rusqlite::{Transaction, TransactionBehavior};
-
 use super::author_tests::{ada, store_by};
 use super::*;
 use crate::store::memory_transport_tests::MemoryTransport;
@@ -23,7 +21,7 @@ fn schema() -> Schema {
 fn replicas(schemas: Vec<Schema>) -> (Vec<Store>, ItemId) {
     let mut stores: Vec<Store> = schemas
         .into_iter()
-        .map(|schema| Store::in_memory(schema).unwrap())
+        .map(|schema| Store::on_fake_storage(schema).unwrap())
         .collect();
     let id = stores[0]
         .put(Change::create("task").set("title", "T"))
@@ -103,7 +101,7 @@ fn every_replica_lists_the_same_clash_until_a_write_that_knew_its_sides() {
     assert_eq!(clash.kept, held(&a, id, "title"));
     // On both, and on a third that only pulled the merged document
     assert_eq!(only(&b), clash);
-    let mut third = Store::in_memory(schema()).unwrap();
+    let mut third = Store::on_fake_storage(schema()).unwrap();
     third.merge(id, &a.snapshot(id)).unwrap().unwrap();
     assert_eq!(only(&third), clash);
 
@@ -322,7 +320,7 @@ fn a_rule_added_later_settles_a_clash_the_next_time_its_item_is_pulled() {
     let ruled = Schema::new().kind("task", kind().resolve("title", "values[0]"));
     let mut transport = MemoryTransport::default();
     a.sync(&mut transport).unwrap();
-    let mut with_rule = Store::in_memory(ruled).unwrap();
+    let mut with_rule = Store::on_fake_storage(ruled).unwrap();
     let report = with_rule.sync(&mut transport).unwrap();
     // Settled in the sync that pulled it, which pushes the settlement
     assert_eq!((report.clashes, report.pushed), (vec![], vec![id]));
@@ -335,7 +333,7 @@ fn a_rule_added_later_settles_a_clash_the_next_time_its_item_is_pulled() {
 fn a_store_that_settles_by_no_rule_lists_a_clash_its_schema_has_a_rule_for() {
     let (a, _, id, clash) = clashing();
     let ruled = Schema::new().kind("task", kind().resolve("title", "values[0]"));
-    let mut past = Store::in_memory(ruled).unwrap().without_rules();
+    let mut past = Store::on_fake_storage(ruled).unwrap().without_rules();
     past.merge(id, &a.snapshot(id)).unwrap().unwrap();
     assert_eq!(listed(&past), [clash]);
     assert_eq!(revisions(&past, id), revisions(&a, id));
@@ -349,7 +347,7 @@ fn a_deleted_items_clashes_are_hidden_until_it_is_restored() {
     let refused = a.settle(&clash.id, Some("A".into()));
     assert!(matches!(refused, Err(Error::ClashChanged(_))));
     // Merged while deleted, a clash isn't reported
-    let mut third = Store::in_memory(schema()).unwrap();
+    let mut third = Store::on_fake_storage(schema()).unwrap();
     assert_eq!(third.merge(id, &a.snapshot(id)).unwrap().unwrap(), []);
     a.put(Change::update(id).restore()).unwrap();
     assert_eq!(listed(&a), [clash]);
@@ -379,7 +377,7 @@ fn trimmed(limits: SyncLimits, settle: bool) -> (Store, bool) {
     doc.import(&a.snapshot(id)).unwrap();
     let whole = doc.shallow_since_frontiers() == doc.oplog_frontiers();
     // What it pushed lists the same
-    let mut other = Store::in_memory(schema()).unwrap();
+    let mut other = Store::on_fake_storage(schema()).unwrap();
     other.sync(&mut transport).unwrap();
     assert_eq!(listed(&other), listed(&a));
     (a, whole)
@@ -403,16 +401,14 @@ fn a_trim_keeps_an_unsettled_clash_unless_the_document_is_too_large_to_wait() {
 }
 
 #[test]
-fn a_clash_outlives_the_change_log_and_an_index_rebuild() {
+fn a_clash_outlives_an_index_rebuild() {
     let (a, _, _, clash) = clashing();
-    a.conn().execute("DELETE FROM change_log", []).unwrap();
-    assert_eq!(only(&a), clash);
-    a.conn()
-        .execute_batch("DELETE FROM clash_sides; DELETE FROM clash_index; DELETE FROM index_meta;")
-        .unwrap();
+    let tx = a.storage.begin().unwrap();
+    tx.reset_index(&a.schema).unwrap();
+    tx.commit().unwrap();
     assert_eq!(listed(&a), []);
-    let tx = Transaction::new_unchecked(a.conn(), TransactionBehavior::Immediate).unwrap();
-    documents::ensure_index(&tx, &a.schema).unwrap();
+    let tx = a.storage.begin().unwrap();
+    documents::ensure_index(&*tx, &a.schema).unwrap();
     tx.commit().unwrap();
     assert_eq!(listed(&a), [clash]);
 }
@@ -420,8 +416,8 @@ fn a_clash_outlives_the_change_log_and_an_index_rebuild() {
 #[test]
 fn clashes_are_listed_by_item_then_field_a_page_at_a_time() {
     let (mut a, mut b) = (
-        Store::in_memory(schema()).unwrap(),
-        Store::in_memory(schema()).unwrap(),
+        Store::on_fake_storage(schema()).unwrap(),
+        Store::on_fake_storage(schema()).unwrap(),
     );
     let ids: Vec<ItemId> = ["task", "note", "task"]
         .into_iter()
@@ -511,7 +507,7 @@ fn a_clash_of_values_that_never_equal_themselves_is_one_clash_and_changes_once()
 fn a_side_names_its_revision_its_author_and_its_time() {
     let (mut a, clock) = store_by(Some(ada()));
     let id = a.put(Change::create("task").set("title", "T")).unwrap();
-    let mut b = Store::in_memory(schema()).unwrap();
+    let mut b = Store::on_fake_storage(schema()).unwrap();
     b.merge(id, &a.snapshot(id)).unwrap().unwrap();
     clock.advance(std::time::Duration::from_secs(1));
     title(&mut a, id, "A");

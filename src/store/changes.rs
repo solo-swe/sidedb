@@ -314,6 +314,8 @@ impl Store {
 
 #[cfg(test)]
 mod database_tests;
+#[cfg(test)]
+mod tests;
 
 impl Store {
     fn sync_status(&self) -> Result<SyncStatus> {

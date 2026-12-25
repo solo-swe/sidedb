@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use super::author_tests::{T, ada, create, item, store_by, unstamped_document};
 use super::*;
 use crate::Order;
+use crate::store::tests::author_tests::item;
 
 const ORDERS: [Order; 5] = [
     Order::Id,
