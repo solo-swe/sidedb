@@ -7101,7 +7101,7 @@
       "number": 88,
       "name": "Put SQLite behind a storage trait, with a fake for unit tests",
       "type": "refactor",
-      "status": "in_review",
+      "status": "done",
       "description": "The store's rules call SQLite directly, so no unit test can reach them without a database. As the git transport does with its command line: a trait, a fake, and one adapter.\n\n## Change\n- A `Storage` trait that begins a `StorageTransaction`; the transaction loads and writes documents, their index rows, links, clashes, meta, the set-aside documents, the change log and the sync schedule, and runs the queries. Dropped without a commit, it writes nothing.\n- `SqliteStorage` holds all the SQL and nothing else. `FakeStorage`, for tests only, keeps documents, links, meta and the log in maps, and gives lists, searches and counts as the test scripts them: no SQL is written again.\n- One set of contract tests runs on both.\n- An ADR records the decision, its cost and the alternatives.\n\nThe public API, the file format and the statements stay the same.\n\n## Checks\n`cargo bench --bench index` and `--bench sync`, before and after: writes and reads aren't slower.",
       "priority": "P1",
       "labels": [
@@ -7120,7 +7120,7 @@
         "docs/design.md"
       ],
       "created_at": "2026-12-25T00:01:34Z",
-      "updated_at": "2026-12-25T20:19:09Z",
+      "updated_at": "2026-12-25T20:32:09Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint": "anywhere",
@@ -7136,11 +7136,7 @@
         "name": "Hakan Serce",
         "email": "hakanserce@gmail.com"
       },
-      "worker": {
-        "who": "claude:b9df1f9d",
-        "since": "2026-12-25T00:16:24Z"
-      },
-      "commit": "5c0a2e1aa18825de43c868ee8e76ac9b63293ecc",
+      "commit": "256c05e124513306871ed7d47b7e906c415f124c",
       "code_reviews": [
         {
           "id": "01a2aaa1-ef2f-7110-84f1-e685e8534440",
@@ -7154,16 +7150,40 @@
           "kind": "review",
           "text": "CR-80: Put SQLite behind a storage trait, with a fake for unit tests",
           "by": "claude:b9df1f9d"
+        },
+        {
+          "at": "2026-12-25T20:32:03Z",
+          "kind": "note",
+          "text": "Approved: in CR-80 (round 3)",
+          "by": "Hakan Serce"
+        },
+        {
+          "at": "2026-12-25T20:32:09Z",
+          "kind": "outcome",
+          "text": "The store’s rules reach SQLite through a storage trait, with a fake for unit tests and one contract checked on both. Approved in CR-80.",
+          "by": "claude:b9df1f9d"
         }
       ],
-      "review_state": "waiting"
+      "completed_at": "2026-12-25T20:32:09Z",
+      "completed_by": "claude:b9df1f9d",
+      "completed_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      },
+      "reviews": [
+        {
+          "from": "2026-12-25T00:37:50Z",
+          "to": "2026-12-25T20:32:03Z",
+          "outcome": "approved"
+        }
+      ]
     },
     {
       "id": "01a2aa80-c2b0-779b-8511-d7c099b689c8",
       "number": 89,
       "name": "Unit test the store's rules on the fake storage",
       "type": "test",
-      "status": "todo",
+      "status": "in_progress",
       "description": "Writes, merge, sync, clashes, authors, deletion, revert, deriving, schema versions, the change log and the schedule are tested on `FakeStorage`, without a database. Tests that check the rules move over where they can; those that check what SQLite does stay database tests.\n\n## Tests\nEach of these files has at least 99% of its lines run by unit tests alone: happy paths, each refusal, and each class of input.",
       "priority": "P1",
       "labels": [
@@ -7184,7 +7204,7 @@
         "src/store/changes.rs"
       ],
       "created_at": "2026-12-25T00:01:34Z",
-      "updated_at": "2026-12-25T00:01:34Z",
+      "updated_at": "2026-12-25T20:32:10Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint": "anywhere",
@@ -7193,7 +7213,17 @@
           "sprint": "anywhere",
           "from": "2026-12-25T00:01:34Z"
         }
-      ]
+      ],
+      "started_at": "2026-12-25T20:32:10Z",
+      "started_by": "claude:b9df1f9d",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      },
+      "worker": {
+        "who": "claude:b9df1f9d",
+        "since": "2026-12-25T20:32:10Z"
+      }
     },
     {
       "id": "01a2aa80-c2b0-779b-8511-d7c176b9c67e",

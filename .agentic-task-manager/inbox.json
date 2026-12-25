@@ -367,37 +367,64 @@
       "id": "01a2aaa4-84af-73ab-b43f-59a46506307a",
       "number": 17,
       "name": "Three costs atm measured on sidedb at 10,000 items (a release build, 2026-12-24); what is left once atm stops reading more than it needs is sidedb's own speed on these.",
-      "status": "created",
+      "status": "discarded",
       "description": "Three costs atm measured on sidedb at 10,000 items (a release build, 2026-12-24); what is left once atm stops reading more than it needs is sidedb's own speed on these.\n\n1. **Import throughput.** One `import` of 10,000 new items takes about 3.8 s, about 380 µs an item. Converting a project to sidedb is mostly this.\n\n2. **Links to items created in the same import.** A link needs its target's ID, which a new item only has once imported, so atm imports the links in a second call: about 5.9 s for 10,000 links, about 590 µs a link, more than the items themselves. Could one import create items and the links between them, naming the new items by something the import gives back or a key of its own?\n\n3. **Reading the feed from the start.** Reading every item from the change feed takes about 430 ms at 10,000 items (about 43 µs an item). atm is moving to reads by key and index, but a first read of everything (a dashboard's first load, an export) still pays this.\n\nNumbers: atm's design for lean commands, §1 (docs/lean-commands-design.md in the Agentic Task Manager repository).",
       "created_at": "2026-12-25T00:40:38Z",
-      "updated_at": "2026-12-25T00:40:38Z",
+      "updated_at": "2026-12-25T21:53:05Z",
       "created_by": "claude:1e915263",
-      "updated_by": "claude:1e915263",
-      "from_project": "ATM"
+      "updated_by": "claude:b9df1f9d",
+      "from_project": "ATM",
+      "skipped_at": "2026-12-25T21:53:05Z",
+      "notes": [
+        {
+          "at": "2026-12-25T21:53:05Z",
+          "kind": "outcome",
+          "text": "Importing in two passes, items and then links, is fine. The import and first feed read are fast enough.",
+          "by": "claude:b9df1f9d"
+        }
+      ]
     },
     {
       "id": "01a2aaa8-7291-74c7-a5d5-062a31aff863",
       "number": 18,
       "name": "Opening a database costs about 8.5 ms, even with 3 items (a release build, 2026-12-25): `repository.database(name)` on a clone whose database exists. Each atm command opens its database once, so on a small project this is most of a command's time (a status change takes about 19 ms, against 6 ms on atm's file store). Opening the repository itself takes about 0.6 ms and listing the schema's versions about 1 ms.",
-      "status": "created",
+      "status": "discarded",
       "description": "Opening a database costs about 8.5 ms, even with 3 items (a release build, 2026-12-25): `repository.database(name)` on a clone whose database exists. Each atm command opens its database once, so on a small project this is most of a command's time (a status change takes about 19 ms, against 6 ms on atm's file store). Opening the repository itself takes about 0.6 ms and listing the schema's versions about 1 ms.\n\nIs there a cheaper way to open a database a process will read a few items from and maybe write one, or could the open defer its work until the first read?",
       "created_at": "2026-12-25T00:44:55Z",
-      "updated_at": "2026-12-25T00:44:55Z",
+      "updated_at": "2026-12-25T21:53:05Z",
       "created_by": "claude:1e915263",
-      "updated_by": "claude:1e915263",
-      "from_project": "ATM"
+      "updated_by": "claude:b9df1f9d",
+      "from_project": "ATM",
+      "skipped_at": "2026-12-25T21:53:05Z",
+      "notes": [
+        {
+          "at": "2026-12-25T21:53:05Z",
+          "kind": "outcome",
+          "text": "8.5 ms is fast enough. Open the database once and keep using the same handle.",
+          "by": "claude:b9df1f9d"
+        }
+      ]
     },
     {
       "id": "01a2ac75-12c2-75d0-ae00-f6436274e843",
       "number": 19,
       "name": "An import of 50,000 items fails with SQLite's \"too many SQL variables\" (sidedb 0.7.0).",
-      "status": "created",
+      "status": "discarded",
       "description": "An import of 50,000 items fails with SQLite's \"too many SQL variables\" (sidedb 0.7.0).\n\natm's `db convert --to sidedb` on a project of 50,000 tasks, one import of them all, stops with:\n\n```\nthe store's file: too many SQL variables in SELECT EXISTS (SELECT 1 FROM element_index WHERE table_number = 3\nAND column_number = 10 AND deleted IN (0, 1) AND value IN (?, ?, ?, … one per item))\n```\n\nThe check that none of an import's values is taken puts every value in one `IN` list, and SQLite refuses a statement\nwith more than 32,766 variables (`SQLITE_MAX_VARIABLE_NUMBER`). 1,000 and 10,000 items import fine.\n\nAsked: split that list, and any other list that grows with the import's size, into statements under the limit, so an\nimport of any size goes through. A test importing more than 32,766 items with a unique column would catch it.\n\nFound by atm's store benchmark (`tests/scripts/bench.mjs --stores` at 50,000 tasks).",
       "created_at": "2026-12-25T09:08:03Z",
-      "updated_at": "2026-12-25T09:08:03Z",
+      "updated_at": "2026-12-25T21:53:05Z",
       "created_by": "claude:1e915263",
-      "updated_by": "claude:1e915263",
-      "from_project": "ATM"
+      "updated_by": "claude:b9df1f9d",
+      "from_project": "ATM",
+      "skipped_at": "2026-12-25T21:53:05Z",
+      "notes": [
+        {
+          "at": "2026-12-25T21:53:05Z",
+          "kind": "outcome",
+          "text": "A filter is not for bulk lookups. Check for duplicates within the import, and look up existing keys in batches.",
+          "by": "claude:b9df1f9d"
+        }
+      ]
     }
   ]
 }
