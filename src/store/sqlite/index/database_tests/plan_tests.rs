@@ -5,12 +5,15 @@
 use rusqlite::params_from_iter;
 use rusqlite::types::Value as SqlValue;
 
-use crate::page::{SortPlace, SortValue};
+use crate::page::{IndexValue, SortPlace};
 use crate::schema::Schema;
 use crate::store::Store;
+use crate::store::index_plan::events::EventStart;
+use crate::store::index_plan::list::reads_a_kinds_table;
+use crate::store::index_plan::section::{Section, listed_sections};
 use crate::store::sqlite::index::{
-    self, Section, event_counts_by_group_statement, event_counts_statement, links_statement,
-    search_statement, sections,
+    self, event_counts_by_group_statement, event_counts_statement, links_statement,
+    search_statement,
 };
 use crate::{
     ClashQuery, CountQuery, Direction, EventQuery, FieldType, ItemId, KindSchema, Order, Position,
@@ -19,11 +22,11 @@ use crate::{
 
 /// The first statement the query runs
 fn query_statement(query: &Query) -> Option<Statement> {
-    if index::table_list::answers(query) {
+    if reads_a_kinds_table(query) {
         let statements = index::table_list::statements(store().conn(), query);
         return statements.unwrap().into_iter().next();
     }
-    section_statement(&store(), query, sections(query).unwrap()[0])
+    section_statement(&store(), query, listed_sections(query).unwrap()[0])
 }
 
 fn section_statement(store: &Store, query: &Query, section: Section) -> Option<Statement> {
@@ -220,7 +223,8 @@ fn a_page_of_a_kind_seeks_its_position_in_an_index_and_sorts_nothing() {
             pages.push((first.after(timeless), format!("AND {time}=? AND id{past}?")));
         }
         for (query, seek) in pages {
-            for section in sections(&query).unwrap() {
+            let sections = listed_sections(&query).unwrap();
+            for section in &sections {
                 let plan = plan(&store, section_statement(&store, &query, *section).unwrap());
                 let [step] = &plan[..] else {
                     panic!("{order:?}, {section:?}: more than a search: {plan:?}");
@@ -230,7 +234,7 @@ fn a_page_of_a_kind_seeks_its_position_in_an_index_and_sorts_nothing() {
                         && step.contains(&format!("INDEX {index} (kind=? AND deleted=?")),
                     "{order:?}, {section:?}: {step}"
                 );
-                if section == &sections(&query).unwrap()[0] {
+                if section == &sections[0] {
                     assert!(step.contains(&seek), "{order:?}, {section:?}: {step}");
                 }
             }
@@ -270,8 +274,8 @@ fn a_page_by_fields_seeks_in_the_index_that_fits_and_sorts_nothing() {
     let store = ordered_store(1_001);
     let id = ItemId::generate();
     let two = Order::by([SortKey::descending("rank"), "number".into()]);
-    let place = |values: Vec<SortValue>| SortPlace::Fields(values);
-    let (one, five) = (SortValue::Integer(1), SortValue::Integer(5));
+    let place = |values: Vec<IndexValue>| SortPlace::Fields(values);
+    let (one, five) = (IndexValue::Integer(1), IndexValue::Integer(5));
     let tasks = Query::kind("task");
     let todo = tasks.clone().eq("status", "todo");
     let cases = [
@@ -287,14 +291,14 @@ fn a_page_by_fields_seeks_in_the_index_that_fits_and_sorts_nothing() {
         (
             &tasks,
             two.clone(),
-            Some(vec![one.clone(), SortValue::Nothing]),
+            Some(vec![one.clone(), IndexValue::Nothing]),
             "fields_0_i0",
             3,
         ),
         (
             &tasks,
             two.clone(),
-            Some(vec![SortValue::Nothing; 2]),
+            Some(vec![IndexValue::Nothing; 2]),
             "fields_0_i0",
             1,
         ),
@@ -589,7 +593,12 @@ fn a_page_of_events_seeks_its_position_in_an_index_and_sorts_only_those_of_one_t
         ),
     ] {
         for (query, past) in [(query.clone(), "time>?"), (query.newest_first(), "time<?")] {
-            let statement = index::events_statement(&query, Some((50, id, 7)), Some(51));
+            let start = EventStart {
+                time: 50,
+                item: id,
+                seq: 7,
+            };
+            let statement = index::events_statement(&query, Some(start), Some(51));
             assert_eq!(
                 statement.0.matches("time <").count() + statement.0.matches("time >").count(),
                 usize::from(query.from.is_some()),

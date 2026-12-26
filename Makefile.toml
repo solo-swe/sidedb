@@ -115,7 +115,7 @@ args = [
     "--lib",
     "--quiet",
     "--ignore-filename-regex",
-    "(command_line|contract|fake_storage|merge_props|plan_tests|transport_tests|scripted|tests)\\.rs$",
+    "(command_line|contract|fake_contents|fake_storage|merge_props|plan_tests|transport_tests|scripted|tests)\\.rs$",
     "--show-missing-lines",
     "--fail-under-lines",
     "${COVERAGE_MIN_LINES}",

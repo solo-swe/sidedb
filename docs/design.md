@@ -142,7 +142,7 @@ indexed or derived fields has a table with a column per field, each with an SQLi
 element in a table beside them, so `Query::eq` finds an element whole, and `Query::empty` finds the items with nothing in
 a field. **A list goes by an application's own fields** too (`Order::by`, SDB-79): the schema declares indexes over several
 of them (`KindSchema::index_by`), which SQLite keeps, and a page is read from one in steps, each a seek. An order no index
-fits sorts. SQLite has no statistics on a store, so `src/store/sqlite/index/table_list.rs` chooses what a list is read from: a
+fits sorts. SQLite has no statistics on a store, so `src/store/index_plan/list.rs` chooses what a list is read from: a
 filter few items match, or else the order's index. **`Items::count_by`** (SDB-80) groups a query's items by a field's
 values, or a list's elements, in one statement, and counts those with nothing in it in another.
 

@@ -43,11 +43,11 @@ fn a_position_by_fields_is_written_and_read_back_with_its_values() {
     ];
     let order = Order::By(keys);
     let values = vec![
-        SortValue::Integer(-1),
-        SortValue::Text("S.3, é".into()),
-        SortValue::Nothing,
-        SortValue::Real(2.5_f64.to_bits()),
-        SortValue::Compound,
+        IndexValue::Integer(-1),
+        IndexValue::Text("S.3, é".into()),
+        IndexValue::Nothing,
+        IndexValue::Real(2.5_f64.to_bits()),
+        IndexValue::Compound,
     ];
     let place = SortPlace::Fields(values.clone());
     let position = Position::of_item(&order, &place, id);
@@ -101,9 +101,9 @@ fn a_position_by_fields_is_written_and_read_back_with_its_values() {
 #[test]
 fn a_position_among_a_fields_values_is_written_and_read_back() {
     for (value, written) in [
-        (SortValue::Text("ui.kit".into()), "sui%2Ekit"),
-        (SortValue::Integer(3), "i3"),
-        (SortValue::Nothing, "-"),
+        (IndexValue::Text("ui.kit".into()), "sui%2Ekit"),
+        (IndexValue::Integer(3), "i3"),
+        (IndexValue::Nothing, "-"),
     ] {
         let position = Position::of_value("a.label", value.clone());
         let text = position.to_string();

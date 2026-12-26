@@ -50,13 +50,13 @@ enum Place {
     /// An item's, in a list by fields: its value for each key.
     Sorted {
         keys: Vec<SortKey>,
-        values: Vec<SortValue>,
+        values: Vec<IndexValue>,
         id: ItemId,
     },
     /// A value of a field, among those its items are counted by.
     Value {
         field: String,
-        value: SortValue,
+        value: IndexValue,
     },
     Event {
         newest_first: bool,
@@ -81,9 +81,9 @@ enum Place {
     },
 }
 
-/// What an item has for a [`SortKey`], as the index holds it.
+/// What an item has in a field, as the index holds it: what a list goes by, a filter matches and a count is by.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SortValue {
+pub(crate) enum IndexValue {
     Nothing,
     Integer(i64),
     /// A double's bits: read back exactly, and compared for the position's own sake, not to sort.
@@ -93,7 +93,19 @@ pub(crate) enum SortValue {
     Compound,
 }
 
-impl SortValue {
+impl IndexValue {
+    /// `None` for a list or a map.
+    pub(crate) fn of_scalar(scalar: &Scalar) -> Option<Self> {
+        Some(match scalar {
+            Scalar::Null => Self::Nothing,
+            Scalar::Bool(b) => Self::Integer(i64::from(*b)),
+            Scalar::Int(n) => Self::Integer(*n),
+            Scalar::Float(n) => Self::Real(n.to_bits()),
+            Scalar::String(text) => Self::Text(text.clone()),
+            Scalar::List(_) | Scalar::Map(_) => return None,
+        })
+    }
+
     /// One word without a `.` or a `,`: `-`, `i5`, `r4004000000000000`, `stodo` or `c`.
     fn written(&self) -> String {
         match self {
@@ -135,7 +147,7 @@ pub(crate) enum SortPlace {
     /// `None` in ID order, and for an item that records no time.
     Time(Option<i64>),
     /// Its value for each key of [`Order::By`].
-    Fields(Vec<SortValue>),
+    Fields(Vec<IndexValue>),
 }
 
 /// A revision's place in its item's history, oldest first: a peer writes one revision at a Lamport time.
@@ -220,7 +232,7 @@ impl Position {
         }
     }
 
-    pub(crate) fn of_value(field: &str, value: SortValue) -> Self {
+    pub(crate) fn of_value(field: &str, value: IndexValue) -> Self {
         Self(Place::Value {
             field: field.to_owned(),
             value,
@@ -281,7 +293,7 @@ impl Position {
     ///
     /// # Errors
     /// As [`Position::in_order`].
-    pub(crate) fn in_fields(&self, order: &Order) -> Result<(&[SortValue], ItemId)> {
+    pub(crate) fn in_fields(&self, order: &Order) -> Result<(&[IndexValue], ItemId)> {
         match (&self.0, order) {
             (Place::Sorted { keys, values, id }, Order::By(wanted)) if keys == wanted => {
                 Ok((values, *id))
@@ -294,7 +306,7 @@ impl Position {
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] for a position in the values of another field, or in a list.
-    pub(crate) fn in_values(&self, field: &str) -> Result<&SortValue> {
+    pub(crate) fn in_values(&self, field: &str) -> Result<&IndexValue> {
         match &self.0 {
             Place::Value { field: own, value } if own == field => Ok(value),
             _ => Err(self.refused_in(&values_of(field))),
@@ -427,7 +439,7 @@ fn events_in(newest_first: bool) -> &'static str {
 const NO_TIME: &str = "none";
 
 /// `id.<ID>` or `<order>.<time>.<ID>` for an item, `by.<key>,<key>.<value>,<value>.<ID>` for one in a list by fields
-/// (each field encoded, with `:desc` after a descending one; each value as `SortValue::written` has it), `value.<field, encoded>.<value>` for a value, `event.<time>.<item's ID>.<nth>` for an event,
+/// (each field encoded, with `:desc` after a descending one; each value as `IndexValue::written` has it), `value.<field, encoded>.<value>` for a value, `event.<time>.<item's ID>.<nth>` for an event,
 /// `search.<the search's hash>.<read>` for a match, `history.<Lamport time>.<peer>.<item's ID>` for a revision,
 /// `log.<ID>` for a sync and `clash.<item's ID>.<field, encoded>` for a clash.
 impl fmt::Display for Position {
@@ -449,7 +461,7 @@ impl fmt::Display for Position {
                         encoded(&key.field) + direction
                     })
                     .collect();
-                let values: Vec<String> = values.iter().map(SortValue::written).collect();
+                let values: Vec<String> = values.iter().map(IndexValue::written).collect();
                 write!(
                     f,
                     "{BY_FIELDS}.{}.{}.{id}",
@@ -557,7 +569,7 @@ fn read(text: &str) -> Option<Position> {
     }
     if list == VALUE {
         let (field, value) = rest.split_once('.')?;
-        let value = SortValue::read(value)?;
+        let value = IndexValue::read(value)?;
         return Some(Position::of_value(&decoded(field)?, value));
     }
     if list == BY_FIELDS {
@@ -575,7 +587,7 @@ fn read(text: &str) -> Option<Position> {
             .collect::<Option<Vec<_>>>()?;
         let values = values
             .split(',')
-            .map(SortValue::read)
+            .map(IndexValue::read)
             .collect::<Option<Vec<_>>>()?;
         let place = Place::Sorted {
             id: id.parse().ok()?,

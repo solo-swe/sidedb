@@ -14,7 +14,7 @@ use super::storage::{
 };
 use crate::changes::{ChangeSource, Schedule, SyncFailure};
 use crate::expression::PartValue;
-use crate::page::{EventPlace, SortPlace, SortValue};
+use crate::page::{EventPlace, IndexValue, SortPlace};
 use crate::query::{ClashQuery, CountQuery, Direction, Edge, Order, Query, SearchQuery};
 use crate::schema::{Combination, Schema};
 use crate::{Clash, DerivedData, EventQuery, Item, ItemId, Kind, KindSchema, Result, Scalar};
@@ -23,7 +23,7 @@ use crate::{Clash, DerivedData, EventQuery, Item, ItemId, Kind, KindSchema, Resu
 #[derive(Debug, Clone, Default)]
 pub(super) struct ScriptedAnswers {
     pub(super) lists: VecDeque<Vec<(ItemId, SortPlace)>>,
-    pub(super) value_counts: VecDeque<Vec<(SortValue, u64)>>,
+    pub(super) value_counts: VecDeque<Vec<(IndexValue, u64)>>,
     pub(super) searches: VecDeque<Vec<ItemId>>,
     pub(super) event_counts: VecDeque<Vec<(String, i64, u64)>>,
 }
@@ -388,7 +388,7 @@ impl StorageView for FakeStorage {
         Ok(self.list(query, query.limit.map(u64::from))?.len())
     }
 
-    fn count_by(&self, _: &CountQuery, limit: Option<u64>) -> Result<Vec<(SortValue, u64)>> {
+    fn count_by(&self, _: &CountQuery, limit: Option<u64>) -> Result<Vec<(IndexValue, u64)>> {
         Ok(first(
             self.answer(|answers| answers.value_counts.pop_front(), "a count"),
             limit,
@@ -764,7 +764,7 @@ mod tests {
             answers.searches.push_back(ids.to_vec());
             answers
                 .value_counts
-                .push_back(vec![(SortValue::Integer(1), 2)]);
+                .push_back(vec![(IndexValue::Integer(1), 2)]);
             answers.event_counts.push_back(vec![("S1".into(), 0, 3)]);
             answers.event_counts.push_back(vec![(String::new(), 5, 4)]);
         });
@@ -775,7 +775,7 @@ mod tests {
         let by_status = CountQuery::new(Query::kind("task"), "status");
         assert_eq!(
             storage.count_by(&by_status, None).unwrap(),
-            [(SortValue::Integer(1), 2)]
+            [(IndexValue::Integer(1), 2)]
         );
         let every = EventQuery::new();
         assert_eq!(

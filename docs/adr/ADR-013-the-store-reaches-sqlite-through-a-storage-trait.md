@@ -20,8 +20,9 @@
 2. **`SqliteStorage` is the one the crate uses** (`src/store/sqlite.rs`, and the index in `src/store/sqlite/`). All SQL
    is there. The rules are in the modules beside it and take a view or a transaction.
 3. **A storage stores and answers; it decides nothing.** When to fold updates into a snapshot, what a change logs, which
-   totals to compute again: these are rules. What stays in the adapter is how SQLite keeps and finds things, the choice of
-   index included.
+   totals to compute again: these are rules. What stays in the adapter is how SQLite keeps and finds things. What the
+   index holds of an item, which index a query reads and in which steps are functions on values
+   (`src/store/index_plan/`, SDB-90): the adapter tells them what the index has, and writes what they answer as SQL.
 4. **`FakeStorage` keeps the same in memory**, for unit tests only. It answers a plain list of items and of events. For
    anything that is SQLite's to work out (an order, a filter, a search, a count) a test scripts the answer, and the fake
    fails a test that scripted none. It is not a second query engine.

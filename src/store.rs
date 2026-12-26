@@ -11,6 +11,7 @@ mod derive;
 mod documents;
 #[cfg(test)]
 mod fake_storage;
+mod index_plan;
 mod loro_document;
 #[cfg(test)]
 mod memory_transport_tests;

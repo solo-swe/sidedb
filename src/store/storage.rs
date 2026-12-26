@@ -7,7 +7,7 @@ use std::fmt::Debug;
 use super::loro_document::{LoroSnapshot, LoroUpdate, LoroVersion, StoredDocument};
 use crate::changes::{ChangeSource, Schedule, SyncFailure};
 use crate::expression::PartValue;
-use crate::page::{EventPlace, SortPlace, SortValue};
+use crate::page::{EventPlace, IndexValue, SortPlace};
 use crate::query::{ClashQuery, CountQuery, Direction, Edge, Query, SearchQuery};
 use crate::schema::{Combination, Schema};
 use crate::{
@@ -119,7 +119,7 @@ pub(crate) trait StorageView {
     /// `limit` instead of the query's own. It may take several reads: call it on a snapshot.
     fn list(&self, query: &Query, limit: Option<u64>) -> Result<Vec<(ItemId, SortPlace)>>;
     fn count(&self, query: &Query) -> Result<usize>;
-    fn count_by(&self, query: &CountQuery, limit: Option<u64>) -> Result<Vec<(SortValue, u64)>>;
+    fn count_by(&self, query: &CountQuery, limit: Option<u64>) -> Result<Vec<(IndexValue, u64)>>;
     fn search(&self, query: &SearchQuery, skipped: u32, limit: Option<u64>) -> Result<Vec<ItemId>>;
     /// `limit` instead of the query's own. It may take several reads: call it on a snapshot.
     fn events(&self, query: &EventQuery, limit: Option<u64>) -> Result<Vec<EventRow>>;

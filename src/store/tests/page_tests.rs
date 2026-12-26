@@ -3,7 +3,7 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
 use super::*;
-use crate::page::{EventPlace, SortPlace, SortValue};
+use crate::page::{EventPlace, IndexValue, SortPlace};
 use crate::{EventQuery, EventRule, Order};
 
 fn store_with(script: impl FnOnce(&mut crate::store::fake_storage::ScriptedAnswers)) -> Store {
@@ -45,11 +45,11 @@ fn a_count_is_of_what_the_query_matches() {
 
 #[test]
 fn a_page_of_a_count_by_value_goes_on_after_its_last_value() {
-    let text = |value: &str| SortValue::Text(value.to_owned());
+    let text = |value: &str| IndexValue::Text(value.to_owned());
     let store = store_with(|answers| {
         answers.value_counts.extend([
             vec![
-                (SortValue::Nothing, 3),
+                (IndexValue::Nothing, 3),
                 (text("done"), 2),
                 (text("todo"), 1),
             ],

@@ -1,6 +1,7 @@
 //! The store's SQLite file (design §4.1, option C): documents, their pending updates and the index, so that one
 //! transaction writes them together and they can never disagree. All of sidedb's SQL is here and in [`index`]: a
-//! [`Storage`] for the store's rules, which decide nothing here (ADR-013).
+//! [`Storage`] for the store's rules, which decide nothing here (ADR-013). What the index holds, and how a query reads
+//! it, is decided in [`index_plan`](super::index_plan).
 //!
 //! - `items`: an item's last folded snapshot, its kind and its current version vector;
 //! - `updates`: the updates written since that snapshot, in order: a write to an item with a large snapshot appends one
@@ -33,7 +34,7 @@ use super::storage::{
 };
 use crate::changes::{ChangeSource, Schedule, SyncFailure};
 use crate::expression::PartValue;
-use crate::page::{EventPlace, SortPlace, SortValue};
+use crate::page::{EventPlace, IndexValue, SortPlace};
 use crate::query::{ClashQuery, CountQuery, Direction, Edge, Query, SearchQuery};
 use crate::schema::{Combination, Schema};
 use crate::{
@@ -520,7 +521,7 @@ impl<C: Deref<Target = Connection>> StorageView for C {
         index::count(self, query)
     }
 
-    fn count_by(&self, query: &CountQuery, limit: Option<u64>) -> Result<Vec<(SortValue, u64)>> {
+    fn count_by(&self, query: &CountQuery, limit: Option<u64>) -> Result<Vec<(IndexValue, u64)>> {
         index::count_by(self, query, limit)
     }
 
