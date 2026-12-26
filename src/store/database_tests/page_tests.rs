@@ -33,7 +33,8 @@ fn pages(store: &Store, query: &Query, size: u32) -> Vec<Vec<ItemId>> {
 /// An item written before sidedb recorded who and when, or one that claims to be created at `created`.
 fn merge_unstamped(store: &mut Store, created: Option<i64>) -> ItemId {
     let id = ItemId::generate();
-    let created = created.map(|at| HashMap::from([("at".to_owned(), LoroValue::I64(at))]).into());
+    let created =
+        created.map(|at| HashMap::from([("at".to_owned(), loro::LoroValue::I64(at))]).into());
     store
         .merge(id, &unstamped_document(id, "old", created))
         .unwrap()

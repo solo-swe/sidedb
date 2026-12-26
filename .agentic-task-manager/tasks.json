@@ -7335,7 +7335,7 @@
         "docs/adr/ADR-014-the-storage-engine-is-private.md"
       ],
       "created_at": "2026-12-26T00:55:39Z",
-      "updated_at": "2026-12-26T00:55:53Z",
+      "updated_at": "2026-12-26T01:06:02Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint": "anywhere",
@@ -7354,7 +7354,11 @@
       "worker": {
         "who": "claude:b9df1f9d",
         "since": "2026-12-26T00:55:53Z"
-      }
+      },
+      "commit": "e8db330b73277d0439601400264381fe71e5b57b",
+      "commits": [
+        "e8db330b73277d0439601400264381fe71e5b57b"
+      ]
     }
   ]
 }

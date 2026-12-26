@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use loro::{LoroDoc, LoroValue, UpdateOptions};
+use loro::{LoroDoc, UpdateOptions};
 
 use self::storage::{Storage, StorageTransaction, StorageView};
 use crate::author::{CREATED, Stamp, UPDATED};
@@ -1042,14 +1042,14 @@ fn check(
 
 fn apply(doc: &LoroDoc, op: FieldOp) -> Result<()> {
     match op {
-        FieldOp::Set(field, value) => doc.get_map(FIELDS).insert(&field, LoroValue::from(value))?,
+        FieldOp::Set(field, value) => doc.get_map(FIELDS).insert(&field, value.into_loro())?,
         FieldOp::Unset(field) => doc.get_map(FIELDS).delete(&field)?,
         FieldOp::Settle(field, value) => {
             let fields = doc.get_map(FIELDS);
             // Unset first: Loro writes nothing when a map is given the value it has
             fields.delete(&field)?;
             if let Some(value) = value {
-                fields.insert(&field, LoroValue::from(value))?;
+                fields.insert(&field, value.into_loro())?;
             }
         }
         FieldOp::SetText(field, text) => doc
@@ -1064,10 +1064,10 @@ fn apply(doc: &LoroDoc, op: FieldOp) -> Result<()> {
         }
         FieldOp::Push(field, value) => doc
             .get_list(format!("{LIST_PREFIX}{field}"))
-            .push(LoroValue::from(value))?,
+            .push(value.into_loro())?,
         FieldOp::ListInsert(field, index, value) => doc
             .get_list(format!("{LIST_PREFIX}{field}"))
-            .insert(index, LoroValue::from(value))?,
+            .insert(index, value.into_loro())?,
         FieldOp::ListDelete(field, index) => doc
             .get_list(format!("{LIST_PREFIX}{field}"))
             .delete(index, 1)?,
@@ -1112,7 +1112,7 @@ fn write_key(
     match (ty, value) {
         (FieldType::Scalar, Some(Value::Scalar(scalar))) => {
             doc.get_map(FIELDS)
-                .insert(key, LoroValue::from(scalar.clone()))?;
+                .insert(key, scalar.clone().into_loro())?;
         }
         (FieldType::Scalar, _) => doc.get_map(FIELDS).delete(key)?,
         (FieldType::List, value) => {
@@ -1122,7 +1122,7 @@ fn write_key(
             }
             if let Some(Value::List(entries)) = value {
                 for entry in entries {
-                    list.push(LoroValue::from(entry.clone()))?;
+                    list.push(entry.clone().into_loro())?;
                 }
             }
         }

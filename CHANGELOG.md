@@ -16,6 +16,7 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
   | `impl Database`, `R::Database` | `Database` |
   | `use sidedb::{Database, Items as _}` to call their methods | no import |
 
+- `From<Scalar> for loro::LoroValue` is gone.
 - **Errors no longer hold `rusqlite`'s or `loro`'s types.** `StorageError` gives the message alone.
 
   | 0.7 | 0.8 |

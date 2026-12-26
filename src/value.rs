@@ -58,28 +58,26 @@ impl From<f64> for Scalar {
     }
 }
 
-impl From<Scalar> for LoroValue {
-    fn from(value: Scalar) -> Self {
-        match value {
-            Scalar::Null => LoroValue::Null,
-            Scalar::Bool(b) => LoroValue::from(b),
-            Scalar::Int(i) => LoroValue::from(i),
-            Scalar::Float(f) => LoroValue::from(f),
-            Scalar::String(s) => LoroValue::from(s),
-            Scalar::List(items) => {
-                LoroValue::from(items.into_iter().map(LoroValue::from).collect::<Vec<_>>())
+impl Scalar {
+    pub(crate) fn into_loro(self) -> LoroValue {
+        match self {
+            Self::Null => LoroValue::Null,
+            Self::Bool(b) => LoroValue::from(b),
+            Self::Int(i) => LoroValue::from(i),
+            Self::Float(f) => LoroValue::from(f),
+            Self::String(s) => LoroValue::from(s),
+            Self::List(items) => {
+                LoroValue::from(items.into_iter().map(Self::into_loro).collect::<Vec<_>>())
             }
-            Scalar::Map(entries) => LoroValue::from(
+            Self::Map(entries) => LoroValue::from(
                 entries
                     .into_iter()
-                    .map(|(k, v)| (k, LoroValue::from(v)))
+                    .map(|(k, v)| (k, v.into_loro()))
                     .collect::<std::collections::HashMap<_, _>>(),
             ),
         }
     }
-}
 
-impl Scalar {
     /// `None` for what a scalar can't hold: binary data or a container, which only a document written outside
     /// sidedb has in a scalar's place.
     pub(crate) fn from_loro(value: &LoroValue) -> Option<Self> {
@@ -308,7 +306,7 @@ mod tests {
             Scalar::Map(BTreeMap::new()),
             nested,
         ] {
-            let loro = LoroValue::from(scalar.clone());
+            let loro = scalar.clone().into_loro();
             assert_eq!(Scalar::from_loro(&loro), Some(scalar));
         }
     }

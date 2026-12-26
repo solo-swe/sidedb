@@ -302,7 +302,7 @@ pub(crate) fn link_value(link: &Link) -> LoroValue {
         ("target".to_owned(), Scalar::String(link.target.to_string())),
         ("attrs".to_owned(), attrs),
     ]))
-    .into()
+    .into_loro()
 }
 
 fn read_link(value: &LoroValue) -> Option<Link> {
@@ -396,10 +396,10 @@ mod tests {
                     .map(|(k, v)| (k.to_owned(), v))
                     .collect(),
             )
-            .into()
+            .into_loro()
         };
         let cases: [(&str, LoroValue); 7] = [
-            ("not a map", Scalar::String("depends_on".into()).into()),
+            ("not a map", Scalar::String("depends_on".into()).into_loro()),
             ("no rel", link(vec![("target", target.as_str().into())])),
             (
                 "a rel that isn't text",

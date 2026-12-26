@@ -1076,7 +1076,9 @@ fn every_write_records_the_writers_version_in_the_item() {
         doc.get_map(SCHEMA)
             .get(VERSION)
             .map(|v| v.into_value().unwrap()),
-        Some(LoroValue::from(new.schema_version().unwrap().as_str()))
+        Some(loro::LoroValue::from(
+            new.schema_version().unwrap().as_str()
+        ))
     );
     // An older application's write is its version's: the item reads at each one's
     let mut old = replica_of(&new, id, first_version());
@@ -1487,7 +1489,7 @@ fn a_renamed_kinds_items_keep_the_name_they_were_created_with() {
         doc.get_map(ITEM)
             .get("kind")
             .map(|v| v.into_value().unwrap()),
-        Some(LoroValue::from("task"))
+        Some(loro::LoroValue::from("task"))
     );
     old.merge(created, &new.snapshot(created)).unwrap().unwrap();
     assert_eq!(field(&old, created, "title"), scalar("N"));
