@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::tests::{expect_git_dir, git_dir, repository};
 use super::*;
 use crate::sync::git::scripted::{Answer, ScriptedGit, prints};
-use crate::{Change, FieldType, Items, Kind, KindSchema, Lens};
+use crate::{Change, FieldType, Kind, KindSchema, Lens};
 
 const CONFIG: [&str; 3] = ["config", "--list", "-z"];
 const SHARED: [&str; 5] = ["ls-remote", "--refs", "--", "origin", "refs/sidedb/db/*"];

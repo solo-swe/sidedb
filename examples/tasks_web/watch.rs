@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use sidedb::SyncSchedule;
 use sidedb::SyncStatus;
-use sidedb::{ChangesQuery, Database, DatabaseStatus, LoroSqliteDatabase, Update};
+use sidedb::{ChangesQuery, Database, DatabaseStatus, Update};
 
 use crate::json::Json;
 use crate::model;
@@ -122,7 +122,7 @@ pub fn run(repo: &Path, state: &Arc<Mutex<WatchState>>) -> anyhow::Result<()> {
     }
 }
 
-fn record_status(db: &LoroSqliteDatabase, state: &Mutex<WatchState>) -> anyhow::Result<()> {
+fn record_status(db: &Database, state: &Mutex<WatchState>) -> anyhow::Result<()> {
     let status = db.status()?;
     if let Ok(mut state) = state.lock() {
         state.record_status(&status);

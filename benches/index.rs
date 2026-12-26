@@ -13,7 +13,7 @@ use sidedb::{
     Aggregate, Change, CountQuery, Direction, EventQuery, EventRule, FieldType, HistoryQuery,
     ItemId, Kind, KindSchema, Order, Query, Scalar, SchemaChange, SearchQuery, SortKey, Width,
 };
-use sidedb::{Database, Events, InMemoryRepository, Items, LoroSqliteDatabase, Repository};
+use sidedb::{Database, InMemoryRepository, Repository};
 
 const ITEMS: usize = 10_000;
 const STATUSES: [&str; 8] = [
@@ -32,7 +32,7 @@ const WORDS: [&str; 12] = [
 ];
 
 /// A database in memory with `schema`
-fn database(schema: &SchemaChange) -> LoroSqliteDatabase {
+fn database(schema: &SchemaChange) -> Database {
     InMemoryRepository::new()
         .create_with("bench")
         .schema(schema)
@@ -41,13 +41,13 @@ fn database(schema: &SchemaChange) -> LoroSqliteDatabase {
 }
 
 /// Writes the changes, a JSON value each, in one transaction; their items
-fn import(db: &LoroSqliteDatabase, changes: impl Iterator<Item = Value>) -> Vec<ItemId> {
+fn import(db: &Database, changes: impl Iterator<Item = Value>) -> Vec<ItemId> {
     let lines: String = changes.map(|change| change.to_string() + "\n").collect();
     db.items().import(&mut lines.as_bytes()).unwrap()
 }
 
 /// 10,000 tasks, each with 40 words of text, all but the first depending on the first
-fn tasks() -> (LoroSqliteDatabase, ItemId) {
+fn tasks() -> (Database, ItemId) {
     let db = database(
         &SchemaChange::first().kind(
             "task",
@@ -246,7 +246,7 @@ enum SprintRules {
 
 /// A sprint of 2,000 tasks, each linked to it unless `linked` is false, and its tasks. Each task derives whether it's
 /// done; the sprint keeps `rules`.
-fn sprint(linked: bool, rules: SprintRules) -> (LoroSqliteDatabase, Vec<ItemId>) {
+fn sprint(linked: bool, rules: SprintRules) -> (Database, Vec<ItemId>) {
     let mut sprint = KindSchema::new().field("name", FieldType::Scalar);
     match rules {
         SprintRules::Nothing => {}

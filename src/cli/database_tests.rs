@@ -1,6 +1,6 @@
 use super::tests::command;
 use super::*;
-use crate::{FieldType, InMemoryRepository, Items, KindSchema, Scalar, Schema};
+use crate::{FieldType, InMemoryRepository, KindSchema, Scalar};
 
 #[test]
 fn a_view_opens_the_database_named_or_the_default_at_a_revision_and_a_schema_version() {

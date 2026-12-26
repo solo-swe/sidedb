@@ -2,14 +2,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::super::database::Origin;
-use super::{ChangesQuery, LoroSqliteDatabase, Update};
+use super::super::storage_engine::{Origin, StorageEngine};
+use super::{ChangesQuery, Update};
 use crate::clock::{Clock, FakeClock};
 use crate::sync::git::scripted::{Answer, ScriptedGit, prints};
 use crate::sync::{MemoryRemote, RemoteHandle};
 use crate::{
-    Change, ChangeSource, ClashQuery, Clashes, Database, FieldType, InMemoryRepository, ItemId,
-    Items, Kind, KindSchema, Repository, Schema, SchemaChange, SyncControl, SyncOptions,
+    Change, ChangeSource, ClashQuery, Database, FieldType, InMemoryRepository, ItemId, Kind,
+    KindSchema, Repository, SchemaChange, SyncControl, SyncOptions,
 };
 
 fn schema() -> SchemaChange {
@@ -22,7 +22,7 @@ fn titled(title: &str) -> Change {
     Change::new().set("title", title)
 }
 
-fn updates(db: &impl Database, query: &ChangesQuery) -> Vec<Update> {
+fn updates(db: &Database, query: &ChangesQuery) -> Vec<Update> {
     db.changes(query).unwrap().map(Result::unwrap).collect()
 }
 
@@ -321,10 +321,11 @@ fn memory() -> PathBuf {
 }
 
 /// A handle of the database "tasks" in the store at `location`, syncing with `origin`.
-fn handle(location: &Path, origin: Origin) -> LoroSqliteDatabase {
+fn handle(location: &Path, origin: Origin) -> Database {
     let schema = crate::schema::Schema::stored();
     let store = crate::store::Store::open_named_database(location, "tasks", schema).unwrap();
-    LoroSqliteDatabase::new("tasks", location.to_owned(), store, origin, None)
+    let engine = StorageEngine::new("tasks", location.to_owned(), store, origin, None);
+    Database::on(engine)
 }
 
 fn in_memory(remote: &RemoteHandle) -> Origin {
@@ -567,10 +568,7 @@ fn a_manual_handle_syncs_only_when_asked_and_hears_of_what_another_synced() {
 }
 
 /// A database synced already, by a clock an hour later: a sync is long due. Also when it synced last.
-fn overdue(
-    repo: &InMemoryRepository,
-    control: SyncControl,
-) -> (LoroSqliteDatabase, Arc<FakeClock>) {
+fn overdue(repo: &InMemoryRepository, control: SyncControl) -> (Database, Arc<FakeClock>) {
     let name = format!("{control:?}");
     let new = repo.create_with(&name).schema(&schema()).sync(control);
     let db = new.build().unwrap();
@@ -580,7 +578,7 @@ fn overdue(
     (db, clock)
 }
 
-fn synced_at(db: &LoroSqliteDatabase) -> Option<i64> {
+fn synced_at(db: &Database) -> Option<i64> {
     db.status().unwrap().status.last_success
 }
 
@@ -589,7 +587,7 @@ fn a_batch_syncs_once_after_it_when_a_sync_is_due_and_never_in_it() {
     let repo = InMemoryRepository::new();
     let (db, clock) = overdue(&repo, SyncControl::Managed);
     let last = synced_at(&db);
-    let add = |db: &LoroSqliteDatabase| db.items().create(&Kind::new("task"), &titled("A"));
+    let add = |db: &Database| db.items().create(&Kind::new("task"), &titled("A"));
     let start = db.cursor();
     // The cursor's own due sync came first
     assert_ne!(synced_at(&db), last);

@@ -8,10 +8,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use sidedb::{
-    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
-    SyncOptions,
-};
+use sidedb::{Database, GitRepository, Repository, RepositoryOptions, SyncOptions};
 use sidedb::{FieldType, ItemId, KindSchema, Query, SchemaChange, Settings, SyncMode};
 
 const ITEMS: usize = 1_000;
@@ -35,7 +32,7 @@ fn git(path: &Path, args: &[&str]) {
 }
 
 /// A clone whose `origin` is `bare`, and its database `bench`, syncing only when the benchmark says
-fn replica(dir: &Path, name: &str, bare: &Path) -> LoroSqliteDatabase {
+fn replica(dir: &Path, name: &str, bare: &Path) -> Database {
     let clone = dir.join(name);
     std::fs::create_dir_all(&clone).unwrap();
     git(&clone, &["init", "--quiet"]);
@@ -56,12 +53,12 @@ fn replica(dir: &Path, name: &str, bare: &Path) -> LoroSqliteDatabase {
     db
 }
 
-fn sync(db: &LoroSqliteDatabase) {
+fn sync(db: &Database) {
     db.sync_with(&SyncOptions::new().now()).unwrap();
 }
 
 /// Creates `count` tasks in one transaction; their IDs
-fn create(db: &LoroSqliteDatabase, count: usize) -> Vec<ItemId> {
+fn create(db: &Database, count: usize) -> Vec<ItemId> {
     let lines: String = (0..count)
         .map(|n| {
             let ops =
@@ -73,7 +70,7 @@ fn create(db: &LoroSqliteDatabase, count: usize) -> Vec<ItemId> {
 }
 
 /// Sets each item's status in one transaction
-fn set_status(db: &LoroSqliteDatabase, ids: &[ItemId], status: &str) {
+fn set_status(db: &Database, ids: &[ItemId], status: &str) {
     let lines: String = ids
         .iter()
         .map(|id| {

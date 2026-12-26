@@ -9,11 +9,10 @@ mod common;
 use std::path::Path;
 
 use common::{DATA_REF, Scratch, create, field, git, item, open, sync, update};
-use sidedb::{Change, ItemId, Scalar, Value};
-use sidedb::{Database, Items, LoroSqliteDatabase};
+use sidedb::{Change, Database, ItemId, Scalar, Value};
 
 /// `count` edits to the item, each its own commit
-fn edits(db: &LoroSqliteDatabase, id: ItemId, count: usize) {
+fn edits(db: &Database, id: ItemId, count: usize) {
     for n in 0..count {
         update(db, id, &Change::new().set("title", format!("edit {n}")));
     }

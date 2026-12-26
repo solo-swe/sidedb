@@ -967,15 +967,18 @@ fn a_search_of_a_kind_fills_its_pages_with_that_kind_alone() {
 }
 
 #[test]
-fn a_query_fts5_cant_parse_is_an_error() {
+fn a_text_fts5_cant_parse_is_the_callers_and_a_table_it_cant_read_is_the_storages() {
     let mut store = store();
     store.put(Change::create("task").set("title", "x")).unwrap();
-    for bad in ["\"unclosed", "AND", "(", "title:"] {
+    for bad in ["\"unclosed", "AND", "(", "title:", "nope:x"] {
+        let refused = store.search(bad);
         assert!(
-            matches!(store.search(bad), Err(Error::Sqlite(_))),
-            "{bad:?}"
+            matches!(&refused, Err(Error::InvalidArgument(why)) if why.starts_with("the search text can't be parsed: ")),
+            "{bad:?}: {refused:?}"
         );
     }
+    store.conn().execute_batch("DROP TABLE search").unwrap();
+    assert!(matches!(store.search("x"), Err(Error::Storage(_))));
 }
 
 #[test]

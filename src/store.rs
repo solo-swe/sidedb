@@ -359,7 +359,7 @@ impl Store {
     /// How many of the database's schema versions this sidedb can't read (ADR-004): any makes it refuse writes.
     ///
     /// # Errors
-    /// [`Error::Sqlite`] when the database's record can't be read.
+    /// [`Error::Storage`] when the database's record can't be read.
     pub(crate) fn unreadable_schema_versions(&self) -> Result<usize> {
         Ok(versions::stored(&*self.storage)?.unreadable)
     }
@@ -394,7 +394,7 @@ impl Store {
     /// this one can't write back.
     pub(crate) fn writable(&self) -> Result<()> {
         match &self.read_only {
-            Some(ReadOnlyCause::NewerLoro(found)) => Err(Error::NewerLoro {
+            Some(ReadOnlyCause::NewerLoro(found)) => Err(Error::NewerDocumentFormat {
                 found: found.clone(),
                 supported: crate::encoding::LORO_VERSION.to_owned(),
             }),
@@ -425,7 +425,7 @@ impl Store {
     /// - [`Error::SchemaMismatch`] when it doesn't lead to the kinds the change gives;
     /// - [`Error::UnknownSchemaVersion`], [`Error::SeveralSchemaHeads`] or [`Error::SchemaChangeRefused`] for a parent
     ///   that isn't there, or that a change without one can't choose;
-    /// - [`Error::ReadOnly`], [`Error::NewerLoro`] or [`Error::UnreadableSchema`] for a store this one may not write.
+    /// - [`Error::ReadOnly`], [`Error::NewerDocumentFormat`] or [`Error::UnreadableSchema`] for a store this one may not write.
     pub fn set_schema(&mut self, change: &SchemaChange) -> Result<VersionId> {
         self.writable()?;
         let tx = self.storage.begin()?;
@@ -455,7 +455,7 @@ impl Store {
     ///
     /// # Errors
     /// - [`Error::MalformedDocument`] when its document doesn't hold an item;
-    /// - [`Error::Sqlite`] or [`Error::Loro`] when the store can't be read.
+    /// - [`Error::Storage`] when the store can't be read.
     pub fn get(&self, id: ItemId) -> Result<Option<Item>> {
         documents::load(&*self.storage, id)?
             .map(|doc| self.schema.read(id, &doc))
@@ -468,7 +468,7 @@ impl Store {
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] for a limit of 0, or a position from another item's history or the other order;
-    /// [`Error::MalformedDocument`] when its document doesn't hold an item; [`Error::Sqlite`] or [`Error::Loro`] when
+    /// [`Error::MalformedDocument`] when its document doesn't hold an item; [`Error::Storage`] when
     /// the store can't be read.
     pub fn history(&self, id: ItemId, query: &HistoryQuery) -> Result<Option<crate::History>> {
         let Some(doc) = documents::load(&*self.storage, id)? else {
@@ -497,7 +497,7 @@ impl Store {
     /// - [`Error::UnknownRelation`] or [`Error::LinkTargetKind`] for a link the kind doesn't allow; a target this
     ///   replica doesn't have yet is allowed, since a sync may bring it;
     /// - [`Error::UnknownLink`] for removing a link the item doesn't have;
-    /// - [`Error::NewerLoro`] or [`Error::UnreadableSchema`] for a store a later Loro wrote, or whose schema has
+    /// - [`Error::NewerDocumentFormat`] or [`Error::UnreadableSchema`] for a store a later Loro wrote, or whose schema has
     ///   versions this sidedb can't read: it's read, never written.
     pub fn put(&mut self, change: Change) -> Result<ItemId> {
         let mut ids = self.put_all([change])?;
@@ -531,8 +531,8 @@ impl Store {
     /// compared at the store's schema version, whatever version wrote it (ADR-004). All of it is one transaction.
     ///
     /// # Errors
-    /// - [`Error::ReadOnly`], [`Error::NewerLoro`] or [`Error::UnreadableSchema`] for a store this one may not write;
-    /// - [`Error::Sqlite`] or [`Error::Loro`] when the store can't be read or written.
+    /// - [`Error::ReadOnly`], [`Error::NewerDocumentFormat`] or [`Error::UnreadableSchema`] for a store this one may not write;
+    /// - [`Error::Storage`] when the store can't be read or written.
     pub(crate) fn revert_to(
         &mut self,
         past: &PastState,
@@ -585,7 +585,7 @@ impl Store {
     /// doesn't have.
     ///
     /// # Errors
-    /// [`Error::Sqlite`] when the store can't be read.
+    /// [`Error::Storage`] when the store can't be read.
     pub fn derived(&self, id: ItemId) -> Result<BTreeMap<String, crate::Scalar>> {
         if !self.schema.derives() {
             return Ok(BTreeMap::new());
@@ -612,7 +612,7 @@ impl Store {
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] for a limit of 0, or a position made in another order or kind of list;
-    /// [`Error::Sqlite`] when the store can't be read.
+    /// [`Error::Storage`] when the store can't be read.
     pub(crate) fn list_events(
         &self,
         query: &crate::EventQuery,
@@ -635,7 +635,7 @@ impl Store {
     /// at a multiple of `width`, and only those with events are given, by time.
     ///
     /// # Errors
-    /// [`Error::Sqlite`] when the store can't be read.
+    /// [`Error::Storage`] when the store can't be read.
     pub fn event_counts(
         &self,
         query: &crate::EventQuery,
@@ -649,7 +649,7 @@ impl Store {
     /// group, then time. Events without a group aren't counted.
     ///
     /// # Errors
-    /// [`Error::Sqlite`] when the store can't be read.
+    /// [`Error::Storage`] when the store can't be read.
     pub fn event_counts_by_group(
         &self,
         query: &crate::EventQuery,
@@ -670,7 +670,7 @@ impl Store {
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] for a limit of 0, or a position made in another order or kind of list;
-    /// [`Error::Sqlite`] when the store can't be read.
+    /// [`Error::Storage`] when the store can't be read.
     pub fn list(&self, query: &Query) -> Result<Page<ItemId>> {
         let now = self.storage.snapshot()?;
         let (items, more) = page_of(query.limit, |limit| now.list(query, limit))?;
@@ -687,7 +687,7 @@ impl Store {
     /// The unsettled clashes the query matches, by item, then field, up to its limit, and where the next ones start.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] for a limit of 0, or a position made in another kind of list; [`Error::Sqlite`] when
+    /// [`Error::InvalidArgument`] for a limit of 0, or a position made in another kind of list; [`Error::Storage`] when
     /// the store can't be read.
     pub fn clashes(&self, query: &ClashQuery) -> Result<Page<Clash>> {
         let after = query.after.as_ref().map(Position::in_clashes).transpose()?;
@@ -755,7 +755,7 @@ impl Store {
     /// The item's links of relation `rel` (any relation for `None`): those it holds, or those pointing to it.
     ///
     /// # Errors
-    /// [`Error::Sqlite`] when the store can't be read.
+    /// [`Error::Storage`] when the store can't be read.
     pub fn links_of(
         &self,
         id: ItemId,
@@ -768,8 +768,8 @@ impl Store {
     /// The items the search matches, best first, up to its limit, and where the next ones start (ADR-009).
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] for a limit of 0, or a position of another search or kind of list;
-    /// [`Error::Sqlite`] for a text FTS5 can't parse, or when the store can't be read.
+    /// [`Error::InvalidArgument`] for a text FTS5 can't parse, a limit of 0, or a position of another search or kind of
+    /// list; [`Error::Storage`] when the store can't be read.
     pub(crate) fn matches(&self, query: &SearchQuery) -> Result<Page<ItemId>> {
         let read = match &query.after {
             Some(position) => position.in_search(query)?.get(),

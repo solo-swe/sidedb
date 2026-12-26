@@ -3,6 +3,27 @@
 What each release of sidedb and sidedb-cli changed. Before 1.0, a release may break the API and the data an earlier one
 wrote (the design's §4.3); each break is named here under **Breaking**.
 
+## Unreleased
+
+### Breaking
+- **`Database` is a type, and what it runs on is private** (ADR-014). `Database`, `Items`, `Clashes`, `Schema` and `Events`
+  were traits; they are types with the same methods. An application no longer imports them to call a method, and can't
+  implement them: `InMemoryRepository` is for its tests.
+
+  | 0.7 | 0.8 |
+  |---|---|
+  | `LoroSqliteDatabase` | `Database` |
+  | `impl Database`, `R::Database` | `Database` |
+  | `use sidedb::{Database, Items as _}` to call their methods | no import |
+
+- **Errors no longer hold `rusqlite`'s or `loro`'s types.** `StorageError` gives the message alone.
+
+  | 0.7 | 0.8 |
+  |---|---|
+  | `Error::Sqlite`, `Error::Loro`, `Error::LoroExport` | `Error::Storage` |
+  | `Error::Sqlite` for a search text that can't be parsed | `Error::InvalidArgument` |
+  | `Error::NewerLoro`, `TransportError::NewerLoro` | `Error::NewerDocumentFormat`, `TransportError::NewerDocumentFormat` |
+
 ## 0.7.0 (2026-12-24)
 
 ### Breaking

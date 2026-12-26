@@ -452,7 +452,7 @@ impl Transport for GitTransport {
                 return Ok(Vec::new());
             }
             self.pending.clear();
-            return Err(TransportError::NewerLoro {
+            return Err(TransportError::NewerDocumentFormat {
                 found: found.clone(),
                 supported: LORO_VERSION.to_owned(),
             });

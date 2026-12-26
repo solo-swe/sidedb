@@ -389,13 +389,13 @@ fn a_store_a_later_loro_wrote_is_read_and_never_written() {
     assert_eq!(store.query(&crate::Query::kind("task")).unwrap(), [id]);
     let refused = store.put(Change::update(id).set("title", "No"));
     assert!(
-        matches!(&refused, Err(Error::NewerLoro { found, .. }) if found == "99.0.0"),
+        matches!(&refused, Err(Error::NewerDocumentFormat { found, .. }) if found == "99.0.0"),
         "{refused:?}"
     );
     let mut remote = crate::store::memory_transport_tests::MemoryTransport::default();
     assert!(matches!(
         store.sync(&mut remote),
-        Err(Error::NewerLoro { .. })
+        Err(Error::NewerDocumentFormat { .. })
     ));
     assert_eq!(loro_marker(&storage), "99.0.0");
     assert!(remote.items.is_empty());
@@ -980,7 +980,7 @@ fn a_store_made_read_only_refuses_writes_and_keeps_an_earlier_cause() {
     let mut newer = storage.open(schema()).unwrap().into_read_only();
     let refused = newer.put(Change::create("task"));
     assert!(
-        matches!(refused, Err(Error::NewerLoro { .. })),
+        matches!(refused, Err(Error::NewerDocumentFormat { .. })),
         "{refused:?}"
     );
 }

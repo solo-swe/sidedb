@@ -257,7 +257,7 @@ impl DatabaseView {
     ///
     /// # Errors
     /// What each of them refuses.
-    pub fn open<R: Repository>(&self, repository: &R) -> Result<R::Database> {
+    pub fn open(&self, repository: &impl Repository) -> Result<Database> {
         let mut database = match &self.name {
             Some(name) => repository.database(name)?,
             None => repository.default_database()?,

@@ -10,10 +10,7 @@ use sidedb::{
     Change, Error, FieldType, ItemId, Kind, KindSchema, Scalar, SchemaChange, Settings, SyncMode,
     Value,
 };
-use sidedb::{
-    ChangesQuery, Database, GitRepository, Items, LoroSqliteDatabase, Repository,
-    RepositoryOptions, Schema, Update,
-};
+use sidedb::{ChangesQuery, Database, GitRepository, Repository, RepositoryOptions, Update};
 
 /// What the following thread hands over: a reset, an item's title, a deleted item, or anything else
 #[derive(Debug, PartialEq)]
@@ -27,7 +24,7 @@ enum Handover {
 const GUARD: Duration = Duration::from_secs(60);
 
 /// The database `tasks` of the clone, made by the first open, syncing only when asked: it has nothing to sync with
-fn open(clone: &Path) -> LoroSqliteDatabase {
+fn open(clone: &Path) -> Database {
     let repo = GitRepository::open(&RepositoryOptions::new(clone)).unwrap();
     let db = match repo.create("tasks") {
         Ok(db) => db,
@@ -56,7 +53,7 @@ fn next_show(seen: &mpsc::Receiver<Handover>) -> String {
     }
 }
 
-fn create(db: &LoroSqliteDatabase, title: &str) -> ItemId {
+fn create(db: &Database, title: &str) -> ItemId {
     db.items()
         .create(&Kind::new("task"), &Change::new().set("title", title))
         .unwrap()

@@ -1,680 +1,493 @@
-//! [`LoroSqliteDatabase`]: a database's copy in one repository, Loro documents indexed in SQLite, and the handles on
-//! its items, clashes, schema and events.
+//! [`Database`], and the handles on its items, clashes, schema and events: what applications name. They run on the
+//! [`StorageEngine`], which they never show (ADR-014).
 
-use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
-
-use crate::changes::{Changes, Cursor, Since};
-
-use super::memory::DefaultName;
+use super::feed::ChangeFeed;
+use super::storage_engine::StorageEngine;
 use super::{
-    Clashes, Database, DatabaseInfo, DatabaseStatus, EventCount, Events, Items, Schema,
-    SyncControl, SyncOptions, ValueCount,
+    ChangesQuery, DatabaseInfo, DatabaseStatus, EventCount, SyncOptions, Update, ValueCount,
 };
 use crate::change::ChangeTarget;
-use crate::page::page_of;
-use crate::schema::Schema as KindsAtVersion;
-use crate::store::{DatabaseSettings, Store};
-use crate::sync::git::{
-    GitConfig, GitHandle, GitRepository as GitReader, database_transport, synced_remote,
-};
-use crate::sync::{
-    CommitSnapshot, MemoryRemote, MemoryTransport, PastState, RemoteHandle, SyncLimits, Transport,
-};
 use crate::{
-    Author, Change, Clash, ClashId, ClashQuery, CountQuery, DatabaseRevision, Direction, Edge,
-    Error, Event, EventQuery, History, HistoryQuery, Item, ItemId, Kind, LogQuery, Page, Position,
+    Author, Change, Clash, ClashId, ClashQuery, CountQuery, Cursor, DatabaseRevision, Direction,
+    Edge, Error, Event, EventQuery, History, HistoryQuery, Item, ItemId, Kind, LogQuery, Page,
     Query, Result, RevertReport, Revision, Scalar, SchemaChange, SchemaDescription, SchemaVersion,
-    SearchQuery, Settings, SyncMode, SyncReport, SyncSchedule, VersionId, Width,
+    SearchQuery, Settings, SyncReport, VersionId, Width,
 };
 
-/// A database's copy in one repository: its items as Loro documents, indexed in SQLite with full-text search (design
-/// §2.4). Both repositories hand it out; only where it is kept and how it syncs differ.
+/// One database of a repository. Each method syncs first when a sync is due, by the database's schedule: the
+/// application needn't sync it itself (ADR-006), unless it opened it to
+/// ([`SyncControl::Manual`](crate::SyncControl::Manual)). One with writes no sync pushed yet pushes them when it is
+/// dropped, by the same rule.
 ///
-/// Every method takes `&self`, and syncs first when a sync is due by the database's schedule; one with writes no sync
-/// pushed yet pushes them when the database is dropped. One opened with [`SyncControl::Manual`] does neither. Several
-/// processes may open the same database: a write is one transaction, and waits up to 5 seconds for another process's.
+/// Every repository hands out the same type: only where a database is kept and how it syncs differ. Several processes
+/// may open one database: a write is one transaction, and waits up to 5 seconds for another process's.
 #[derive(Debug)]
-pub struct LoroSqliteDatabase {
-    name: String,
-    /// Where its store is: a file, or one of SQLite's `file:` URIs in memory.
-    location: PathBuf,
-    store: RefCell<Store>,
-    origin: Origin,
-    /// Who it writes as, whole: its writes record as much of it as its author mode says.
-    author: Option<Author>,
-    /// Whether it found nothing to sync with (a clone without the remote): a due sync doesn't ask again while the
-    /// handle lives, so a call costs no git.
-    no_remote: Cell<bool>,
-    /// Who decides when this handle syncs.
-    control: SyncControl,
-    /// How many batches run on it, each inside the one before: it doesn't sync by itself during one.
-    batches: Cell<usize>,
+pub struct Database {
+    engine: StorageEngine,
 }
 
-/// One batch running on a database, over when it is dropped, also by a panic.
-struct RunningBatch<'a>(&'a Cell<usize>);
-
-impl<'a> RunningBatch<'a> {
-    fn start(batches: &'a Cell<usize>) -> Self {
-        batches.set(batches.get() + 1);
-        Self(batches)
-    }
-}
-
-impl Drop for RunningBatch<'_> {
-    fn drop(&mut self) {
-        self.0.set(self.0.get() - 1);
-    }
-}
-
-/// The refusal of a revision no sync brought in.
-fn unknown_revision(rev: &str) -> crate::TransportError {
-    crate::TransportError::Revision {
-        rev: rev.to_owned(),
-        reason: crate::RevisionRefusal::Unknown,
-    }
-}
-
-/// Where a database syncs from: what its repository makes a transport of.
-#[derive(Debug, Clone)]
-pub(crate) enum Origin {
-    /// A git clone's remote, as the clone's configuration names it.
-    Git(GitHandle),
-    /// The memory its repository's replicas share, and the repository's default database.
-    Memory {
-        remote: RemoteHandle,
-        default: DefaultName,
-    },
-}
-
-impl Origin {
-    /// The transport the database `name` syncs through, its commits by `author` with `message`; or the name of the
-    /// remote the clone lacks.
-    pub(crate) fn transport(
-        &self,
-        name: &str,
-        author: Option<&Author>,
-        message: Option<&str>,
-    ) -> Result<std::result::Result<Box<dyn Transport + Send>, String>> {
-        match self {
-            Self::Git(git) => {
-                let config = GitConfig::read(&**git)?;
-                Ok(
-                    match database_transport(Box::new(git.clone()), &config, name)? {
-                        Ok(mut transport) => {
-                            if let Some(author) = author {
-                                transport = transport.authored_by(author.clone());
-                            }
-                            if let Some(message) = message {
-                                transport = transport.with_message(message);
-                            }
-                            Ok(Box::new(transport))
-                        }
-                        Err(remote) => Err(remote),
-                    },
-                )
-            }
-            Self::Memory { remote, .. } => Ok(Ok(Box::new(
-                MemoryTransport::new(remote.clone(), name)
-                    .authored_by(author.cloned())
-                    .with_message(message),
-            ))),
-        }
+impl Database {
+    pub(super) fn on(engine: StorageEngine) -> Self {
+        Self { engine }
     }
 
-    /// The database `name`'s syncs, newest first, at most `limit` of them: none before its first. Only those before the
-    /// sync `after`, when it's given.
-    fn log(&self, name: &str, limit: usize, after: Option<&str>) -> Result<Vec<DatabaseRevision>> {
-        match self {
-            Self::Git(git) => {
-                let reader = GitReader::last_sync_of_with_git(Box::new(git.clone()), name)?;
-                match (reader.database(name)?, after) {
-                    (Some(database), after) => Ok(reader.log(&database, limit, after)?),
-                    (None, None) => Ok(Vec::new()),
-                    (None, Some(rev)) => Err(unknown_revision(rev).into()),
-                }
-            }
-            Self::Memory { remote, .. } => Ok(lock(remote).log(name, limit, after)?),
-        }
-    }
-
-    /// The commit `rev` names in the database `name`'s history, and every document as it left them, unchecked.
-    fn documents_at(&self, name: &str, rev: &str) -> Result<CommitSnapshot> {
-        match self {
-            Self::Git(git) => {
-                let reader = GitReader::last_sync_of_with_git(Box::new(git.clone()), name)?;
-                let database = reader
-                    .database(name)?
-                    .ok_or_else(|| unknown_revision(rev))?;
-                let at = reader.database_at(&database, rev)?;
-                Ok(CommitSnapshot {
-                    documents: reader.documents(&at)?,
-                    commit: at.commit().to_owned(),
-                })
-            }
-            Self::Memory { remote, .. } => Ok(lock(remote).documents_at(name, rev)?),
-        }
-    }
-
-    /// Whether the database `name` has something to sync with.
-    fn has_remote(&self, name: &str) -> Result<bool> {
-        Ok(match self {
-            Self::Git(git) => synced_remote(&GitConfig::read(&**git)?, name).is_ok(),
-            Self::Memory { .. } => true,
-        })
-    }
-
-    /// Clears the repository's default when it names the database `name`, which is deleted.
-    fn forget_default(&self, name: &str) -> Result<()> {
-        match self {
-            Self::Git(git) => super::git::forget_default(&**git, name),
-            Self::Memory { default, .. } => {
-                super::memory::forget_default(default, name);
-                Ok(())
-            }
-        }
-    }
-}
-
-/// The remote, whole: a replica that panicked mid-sync left it so, every push landing under one lock.
-fn lock(remote: &RemoteHandle) -> std::sync::MutexGuard<'_, MemoryRemote> {
-    remote.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl LoroSqliteDatabase {
-    /// The database `name` kept in `store`, which opened at `location`, writing as `author` as its author mode says.
-    pub(crate) fn new(
-        name: &str,
-        location: PathBuf,
-        store: Store,
-        origin: Origin,
-        author: Option<Author>,
-    ) -> Self {
-        Self {
-            name: name.to_owned(),
-            location,
-            store: RefCell::new(store),
-            origin,
-            author,
-            no_remote: Cell::new(false),
-            control: SyncControl::Managed,
-            batches: Cell::new(0),
-        }
-    }
-
-    /// The database, its handle syncing as `control` says.
-    pub(crate) fn controlled_by(mut self, control: SyncControl) -> Self {
-        self.control = control;
-        self
-    }
-
-    /// The database as the documents `documents` hold it, synced into a store of its own in memory, read-only: each
-    /// document checked as any sync checks what it pulls (design §5). Also the documents it refused.
-    fn past(&self, documents: Vec<(ItemId, Vec<u8>)>) -> Result<(Self, Vec<crate::RefusedItem>)> {
-        let remote: RemoteHandle =
-            Arc::new(Mutex::new(MemoryRemote::holding(&self.name, documents)));
-        let location = PathBuf::from(super::memory::memory_uri());
-        let mut store =
-            Store::open_named_database(&location, &self.name, KindsAtVersion::stored())?
-                .without_rules();
-        // Every document at once, each checked (its size, its header, that it is the item it's stored as): the clone
-        // holds them all already, as the past state read them before (design §5)
-        let limits = SyncLimits {
-            pull_bytes: usize::MAX,
-            ..SyncLimits::default()
-        };
-        let mut transport = MemoryTransport::new(remote.clone(), &self.name);
-        let refused = store.sync_with(&mut transport, limits)?.refused;
-        // It syncs only when asked, and then refuses: the past is read
-        store.update_settings(&Settings::new().sync(SyncMode::Manual))?;
-        let origin = Origin::Memory {
-            remote,
-            default: DefaultName::default(),
-        };
-        Ok((
-            Self::new(&self.name, location, store.into_read_only(), origin, None),
-            refused,
-        ))
-    }
-
-    /// The database as it was at `revision`, a database revision, and the documents it refused; also the commit it
-    /// names.
-    fn past_at(&self, revision: &Revision) -> Result<(Self, Vec<crate::RefusedItem>, String)> {
-        let Revision::Database(rev) = revision else {
-            return Err(Error::InvalidArgument(format!(
-                "{revision} is an item's revision: a database goes back to a sync's ID or a tag"
-            )));
-        };
-        let snapshot = self.origin.documents_at(&self.name, rev)?;
-        let (past, refused) = self.past(snapshot.documents)?;
-        Ok((past, refused, snapshot.commit))
-    }
-
-    /// Every item as it was at `revision`, a database revision: what a revert sets items back to.
-    fn past_state(&self, revision: &Revision) -> Result<PastState> {
-        let (past, refused, commit) = self.past_at(revision)?;
-        let store = past.store.borrow();
-        store.past_state(&commit, refused)
+    #[cfg(test)]
+    pub(crate) fn set_clock(&self, clock: std::sync::Arc<dyn crate::clock::Clock>) {
+        self.engine.set_clock(clock);
     }
 
     /// Its name in its repository.
     #[must_use]
     pub fn name(&self) -> &str {
-        &self.name
+        self.engine.name()
     }
 
-    /// What [`Repository::databases`](super::Repository::databases) lists of it.
-    pub(crate) fn store_summary(&self) -> Result<Option<crate::DatabaseSummary>> {
-        self.store.borrow().summary()
+    /// The database as this replica holds it: its items, replica, schema version, settings and syncing.
+    ///
+    /// # Errors
+    /// [`Error::Storage`](crate::Error::Storage) when its store can't be read.
+    pub fn show(&self) -> Result<DatabaseInfo> {
+        self.engine.show()
     }
 
-    /// The sync its schedule says is due, made first by every method; `immediate` for a write no sync pushed yet. One
-    /// that fails is recorded in the schedule, not returned. Its settings are read first, as another process may have
-    /// changed them: a manual database, or handle, is only brought in line with its record.
-    fn sync_due(&self, immediate: bool) -> Result<()> {
-        let mut store = self.store.borrow_mut();
-        let settings = self.settle(&mut store)?;
-        // Nothing to sync with, or synced only when asked: the schedule isn't read at all
-        let syncs =
-            self.syncs_itself() && !self.no_remote.get() && settings.sync != SyncMode::Manual;
-        let transport = syncs.then_some(|store: &Store| self.transport(store, None));
-        store.sync_due_through(&settings.policy, immediate, transport)?;
-        Ok(())
+    /// Changes the settings `settings` names, for this replica alone, and shows the database with them: a manual
+    /// database syncs only when asked; a scheduled one by its policy, inside its methods; the author mode decides
+    /// whether its writes record the author's email.
+    ///
+    /// # Errors
+    /// [`Error::InvalidPolicy`](crate::Error::InvalidPolicy) for a schedule that doesn't hold (as
+    /// [`SyncPolicy`](crate::SyncPolicy) says), nothing changed; [`Error::ReadOnly`](crate::Error::ReadOnly) and the like for a database
+    /// this sidedb may not write.
+    pub fn update(&self, settings: &Settings) -> Result<DatabaseInfo> {
+        self.engine.update(settings)
     }
 
-    /// Whether its methods sync when a sync is due, as far as the handle has a say: not a manual one, nor any in a
-    /// batch.
-    fn syncs_itself(&self) -> bool {
-        self.control == SyncControl::Managed && self.batches.get() == 0
+    /// Deletes the database (design §3.6): every item is set aside, kept in its history and in what sync shares, and
+    /// it reads as empty. Its next sync carries the deletion to every replica. Returns how many items it set aside.
+    ///
+    /// # Errors
+    /// [`Error::DatabaseDeleted`](crate::Error::DatabaseDeleted) for a database deleted already.
+    pub fn delete(&self) -> Result<usize> {
+        self.engine.delete()
     }
 
-    /// What it syncs through, its commits with `message`; `None` when there is nothing to sync with.
-    fn transport(
+    /// Undoes the database's latest deletion: its items come back. Returns how many.
+    ///
+    /// # Errors
+    /// [`Error::DatabaseNotDeleted`](crate::Error::DatabaseNotDeleted) for a database no deletion is in force for.
+    pub fn restore(&self) -> Result<usize> {
+        self.engine.restore()
+    }
+
+    /// Sets every item back to what it was at `to`, a database revision ([`Revision::Database`]), as one forward change
+    /// each (design §4.5): `revert to <revision>`, merging with every replica's newer changes like any edit. An item
+    /// created since gets the tombstone; one this copy lacks is brought back as it was. One transaction.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for an item's revision;
+    /// [`Error::Transport`](crate::Error::Transport) for a revision the database's history doesn't hold
+    /// ([`TransportError::Revision`](crate::TransportError::Revision)).
+    pub fn revert(&self, to: &Revision) -> Result<RevertReport> {
+        self.engine.revert(to, None)
+    }
+
+    /// The database as it was at `revision`, a database revision: every read works on it, items, search, links,
+    /// history, the schema and events, each document checked as a sync checks what it pulls (design §5); a write or a
+    /// sync fails with [`Error::ReadOnly`](crate::Error::ReadOnly). It reads the history the last sync brought in.
+    ///
+    /// # Errors
+    /// As [`Database::revert`].
+    pub fn at(&self, revision: &Revision) -> Result<Self> {
+        self.engine.at(revision).map(Self::on)
+    }
+
+    /// The database read and written at the schema version `version`, one it keeps, whatever its head: an older build
+    /// of an application opens at its own version, and reads and writes through the lenses (ADR-004).
+    ///
+    /// # Errors
+    /// [`Error::UnknownSchemaVersion`](crate::Error::UnknownSchemaVersion) for a version the database doesn't keep.
+    pub fn at_schema(&self, version: &VersionId) -> Result<Self> {
+        self.engine.at_schema(version).map(Self::on)
+    }
+
+    /// The database's syncs, newest first, as far as the last sync brought them in: a page of them with
+    /// [`LogQuery::limit`], all of them without. A sync between two pages comes before both, so none is repeated or
+    /// missed.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0, or a position from another kind of
+    /// list; [`Error::Transport`](crate::Error::Transport) when the history can't be read, or doesn't hold the
+    /// position's sync ([`TransportError::Revision`](crate::TransportError::Revision)).
+    pub fn log(&self, query: &LogQuery) -> Result<Page<DatabaseRevision>> {
+        self.engine.log(query)
+    }
+
+    /// One feed of what an application must not miss while the database syncs on its own schedule (ADR-006): item
+    /// changes, each item's unsettled clashes, documents a sync refused, and syncing failing or working again, each at a cursor
+    /// ([`Update::cursor`]) to read on from. The iterator reads as it goes: with [`ChangesQuery::follow`] it waits for
+    /// each next change, and syncs whenever one is due.
+    ///
+    /// # Errors
+    /// [`Error::Storage`](crate::Error::Storage) when the database can't be read, from the iterator too, which then ends:
+    /// a failed sync is an [`Update::SyncFailed`], not an error.
+    pub fn changes(
         &self,
-        store: &Store,
-        message: Option<&str>,
-    ) -> Result<Option<Box<dyn Transport + Send>>> {
-        let transport = self.origin.transport(&self.name, store.author(), message)?;
-        self.no_remote.set(transport.is_err());
-        Ok(transport.ok())
+        query: &ChangesQuery,
+    ) -> Result<impl Iterator<Item = Result<Update>> + use<'_>> {
+        Ok(ChangeFeed::new(&self.engine, query))
     }
 
-    /// The database's settings, its writes from now on recording as much of its author as they say.
-    fn settle(&self, store: &mut Store) -> Result<DatabaseSettings> {
-        let settings = store.settings()?;
-        if let Some(author) = &self.author {
-            store.set_author(settings.author_mode.of(author));
-        }
-        Ok(settings)
+    /// The cursor after the latest change the database holds, its own or synced, without reading any item: a stamp to
+    /// tell whether an answer still holds, or where a feed starts from now ([`ChangesQuery::since`]). A write, a merge,
+    /// a refusal, a schema change and the database's deletion or restore each move it; a sync that brings nothing and a
+    /// change of its settings don't.
+    ///
+    /// Take it before reading what it stamps: a change in between then makes the stamp old, never wrong.
+    ///
+    /// ```
+    /// # use sidedb::{Change, FieldType, InMemoryRepository, Kind, KindSchema, Query, Repository, SchemaChange};
+    /// # let schema = SchemaChange::first().kind("task", KindSchema::new().field("title", FieldType::Scalar));
+    /// # let db = InMemoryRepository::new().create_with("tasks").schema(&schema).build()?;
+    /// let stamp = db.cursor()?;
+    /// let answer = db.items().list(&Query::kind("task").limit(50))?;
+    /// // Asked again: the answer still holds
+    /// assert_eq!(db.cursor()?, stamp);
+    /// db.items().create(&Kind::new("task"), &Change::new().set("title", "Ship it"))?;
+    /// assert_ne!(db.cursor()?, stamp);
+    /// # Ok::<(), sidedb::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// [`Error::Storage`](crate::Error::Storage) when the database can't be read.
+    pub fn cursor(&self) -> Result<Cursor> {
+        self.engine.store()?.cursor()
     }
 
-    /// The store, after the sync that is due.
-    fn store(&self) -> Result<std::cell::RefMut<'_, Store>> {
-        self.sync_due(false)?;
-        Ok(self.store.borrow_mut())
+    /// The database, writing as `author` (SDB-39): each change records it, with its time.
+    #[must_use]
+    pub fn with_author(self, author: Author) -> Self {
+        Self::on(self.engine.with_author(author))
     }
 
-    /// The sync its schedule says is due, as every method makes first: for a feed between its waits.
-    pub(super) fn sync_due_now(&self) -> Result<()> {
-        self.sync_due(false)?;
-        Ok(())
-    }
-
-    /// When its next sync is due, by its schedule: `None` for a database, or a handle, that syncs only when asked, or
-    /// that has nothing to sync with.
-    pub(super) fn next_due(&self) -> Result<Option<i64>> {
-        if !self.syncs_itself() {
-            return Ok(None);
-        }
-        let status = self.status()?;
-        Ok(status
-            .status
-            .next_due
-            .filter(|_| status.schedule == SyncSchedule::WhenDue))
-    }
-
-    /// Reads the time from `clock` from now on: its schedule, its waits and its commits.
-    #[cfg(test)]
-    pub(crate) fn set_clock(&self, clock: Arc<dyn crate::clock::Clock>) {
-        self.store.borrow_mut().set_clock(clock);
-    }
-
-    /// The time by its store's clock, in milliseconds since the Unix epoch.
-    pub(super) fn now(&self) -> i64 {
-        self.store.borrow().now_millis()
-    }
-
-    /// The items changed after `after`, waiting up to `wait` for one, for another process's write, or until syncing no
-    /// longer fails with `failure` (works, when none).
-    pub(super) fn changes_after(
-        &self,
-        after: Cursor,
-        wait: Duration,
-        failure: Option<&str>,
-    ) -> Result<Changes> {
-        self.store
-            .borrow_mut()
-            .changes_until(Since::After(after), wait, failure, None)
-    }
-
-    /// The item `id` as it is now, the tombstone included; `None` when it isn't there.
-    pub(super) fn item_now(&self, id: ItemId) -> Result<Option<Item>> {
-        read_item(&self.store.borrow(), id)
-    }
-
-    /// The page's items. An ID the index gives has its document: a missing one was set aside since, and is left out.
-    fn items_of(&self, ids: Page<ItemId>) -> Result<Page<Item>> {
-        let entries = ids
-            .entries
-            .into_iter()
-            .filter_map(|id| self.item_now(id).transpose())
-            .collect::<Result<_>>()?;
-        Ok(Page {
-            entries,
-            next: ids.next,
-        })
-    }
-
-    /// Every item it holds, deleted ones left out, their unsettled clashes, and the cursor taken before they were read:
-    /// what changes while they are read comes after it.
-    pub(super) fn every_item(&self) -> Result<(Cursor, Vec<Item>, Vec<Clash>)> {
-        let store = self.store.borrow();
-        let cursor = store.cursor()?;
-        let mut items = Vec::new();
-        for id in store.list(&Query::all())? {
-            items.extend(read_item(&store, id)?);
-        }
-        let clashes = store.clashes(&ClashQuery::new())?.entries;
-        Ok((cursor, items, clashes))
-    }
-
-    /// The item `id`, which must be there.
-    fn item(&self, id: ItemId) -> Result<Item> {
-        read_item(&self.store.borrow(), id)?.ok_or(Error::ItemNotFound(id))
-    }
-
-    /// Writes one change to each of `ids`, `change` made for each, in one transaction.
-    fn write_each(&self, ids: &[ItemId], change: impl Fn(ItemId) -> Change) -> Result<()> {
-        self.store()?.put_all(ids.iter().map(|id| change(*id)))?;
-        Ok(())
-    }
-}
-
-/// The item `id` as every read gives it: its document, read at the store's version, and its derived fields from the
-/// index (ADR-006); `None` for an item the store doesn't have.
-fn read_item(store: &Store, id: ItemId) -> Result<Option<Item>> {
-    store
-        .get(id)?
-        .map(|item| Ok(item.with_derived(store.derived(id)?)))
-        .transpose()
-}
-
-/// Pushes what no sync pushed yet, when its schedule allows; a failure is recorded in the schedule, never raised.
-impl Drop for LoroSqliteDatabase {
-    fn drop(&mut self) {
-        let _ = self.sync_due(true);
-    }
-}
-
-impl Database for LoroSqliteDatabase {
-    fn show(&self) -> Result<DatabaseInfo> {
-        let status = self.status()?;
-        let store = self.store.borrow();
-        let settings = store.settings()?;
-        Ok(DatabaseInfo {
-            // A database it opened has its name in its store: its summary is there
-            summary: store
-                .summary()?
-                .unwrap_or_else(|| crate::DatabaseSummary::shared(self.name.clone())),
-            replica: store.replica(),
-            schema_version: store.schema_version().cloned(),
-            unreadable_schema_versions: store.unreadable_schema_versions()?,
-            sync: settings.sync,
-            policy: settings.policy,
-            author_mode: settings.author_mode,
-            status,
-        })
-    }
-
-    fn update(&self, settings: &Settings) -> Result<DatabaseInfo> {
-        {
-            // A setting is this replica's own, applied before any sync: a database set to manual syncs no more
-            let mut store = self.store.borrow_mut();
-            store.update_settings(settings)?;
-            self.settle(&mut store)?;
-        }
-        self.show()
-    }
-
-    fn delete(&self) -> Result<usize> {
-        let deleted = self.store()?.delete_database(&self.name)?;
-        self.origin.forget_default(&self.name)?;
-        Ok(deleted)
-    }
-
-    fn restore(&self) -> Result<usize> {
-        self.store()?.restore_database(&self.name)
-    }
-
-    fn revert(&self, to: &Revision) -> Result<RevertReport> {
-        let past = self.past_state(to)?;
-        self.store()?.revert_to(&past, None)
-    }
-
-    fn at(&self, revision: &Revision) -> Result<Self> {
-        Ok(self.past_at(revision)?.0)
-    }
-
-    fn at_schema(&self, version: &VersionId) -> Result<Self> {
-        let read_only = self.store.borrow().is_read_only();
-        let mut store =
-            Store::open_database(&self.location, KindsAtVersion::stored_at(version.clone()))?;
-        if read_only {
-            store = store.into_read_only();
-        }
-        Ok(Self::new(
-            &self.name,
-            self.location.clone(),
-            store,
-            self.origin.clone(),
-            self.author.clone(),
-        )
-        .controlled_by(self.control))
-    }
-
-    fn changes(
-        &self,
-        query: &super::ChangesQuery,
-    ) -> Result<impl Iterator<Item = Result<super::Update>> + use<'_>> {
-        Ok(super::feed::ChangeFeed::new(self, query))
-    }
-
-    fn cursor(&self) -> Result<Cursor> {
-        self.store()?.cursor()
-    }
-
-    fn log(&self, query: &LogQuery) -> Result<Page<DatabaseRevision>> {
-        let after = query.after.as_ref().map(Position::in_log).transpose()?;
-        let (entries, more) = page_of(query.limit, |limit| {
-            let limit = limit.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
-            self.origin.log(&self.name, limit, after)
-        })?;
-        let next = entries
-            .last()
-            .filter(|_| more)
-            .map(|last| Position::of_sync(&last.id));
-        Ok(Page { entries, next })
-    }
-
-    fn with_author(mut self, author: Author) -> Self {
-        // Its store writes as it from the next call, which reads the author mode first
-        self.author = Some(author);
-        self
-    }
-
-    fn batch<T, E: From<Error>>(
+    /// Runs `work`, several operations with no sync between them, and returns what it returns; then syncs once, if a sync
+    /// is due by the database's schedule, also when `work` failed. A handle opened with [`SyncControl::Manual`](crate::SyncControl::Manual) doesn't
+    /// sync then either. In a batch inside another, the outer one's end is when it syncs.
+    ///
+    /// It isn't a transaction: each write is saved by itself, other processes see it at once, and an error undoes none
+    /// ([`Items::import`] writes all its changes or none). Only this handle holds back: another one syncs as it would,
+    /// and [`Database::sync`] called in `work` syncs.
+    ///
+    /// ```
+    /// # use sidedb::{Change, FieldType, InMemoryRepository, Kind, KindSchema, Query, Repository, SchemaChange};
+    /// # let schema = SchemaChange::first().kind("task", KindSchema::new().field("title", FieldType::Scalar));
+    /// # let db = InMemoryRepository::new().create_with("tasks").schema(&schema).build()?;
+    /// let count = db.batch(|db| {
+    ///     for title in ["Design", "Build", "Test"] {
+    ///         db.items().create(&Kind::new("task"), &Change::new().set("title", title))?;
+    ///     }
+    ///     db.items().count(&Query::kind("task"))
+    /// })?;
+    /// assert_eq!(count, 3);
+    /// # Ok::<(), sidedb::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// What `work` fails with; otherwise [`Error::Storage`](crate::Error::Storage) and the like when the database can't be
+    /// read after it. A sync that fails is in [`Database::status`], as any that wasn't asked for.
+    pub fn batch<T, E: From<Error>>(
         &self,
         work: impl FnOnce(&Self) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
-        let running = RunningBatch::start(&self.batches);
-        let done = work(self);
-        drop(running);
-        let synced = self.sync_due(false);
-        // What the work failed with says more than what came after it
-        let value = done?;
-        synced?;
-        Ok(value)
+        self.engine.batch(|| work(self))
     }
 
-    fn sync_with(&self, options: &SyncOptions) -> Result<Option<SyncReport>> {
-        let mut store = self.store.borrow_mut();
-        if !options.now {
-            store.writable()?;
-            let settings = self.settle(&mut store)?;
-            let transport = |store: &Store| self.transport(store, options.message.as_deref());
-            let synced = store.sync_due_through(&settings.policy, true, Some(transport))?;
-            return Ok(synced.transpose()?);
+    /// Syncs if a sync is due, as [`Database::sync_with`] does with [`SyncOptions::new`].
+    ///
+    /// # Errors
+    /// As [`Database::sync_with`].
+    pub fn sync(&self) -> Result<Option<SyncReport>> {
+        self.sync_with(&SyncOptions::new())
+    }
+
+    /// Syncs if a sync is due, or with [`SyncOptions::now`] whether one is or not. A sync is due by the database's
+    /// policy ([`SyncPolicy`](crate::SyncPolicy)), and at once for a write no sync pushed yet, unless it backs off after a failure. `None`
+    /// when none was due, as in a repository with nothing to sync with. It works on every handle, and whatever the
+    /// database's settings: a manual one is synced by being asked.
+    ///
+    /// Documents are checked before they are merged (design §5), and what came in is indexed and derived in the same
+    /// transaction.
+    ///
+    /// # Errors
+    /// [`Error::Transport`](crate::Error::Transport) when the remote fails; [`Error::ReadOnly`](crate::Error::ReadOnly),
+    /// [`Error::NewerDocumentFormat`](crate::Error::NewerDocumentFormat) or [`Error::UnreadableSchema`](crate::Error::UnreadableSchema) for a database
+    /// this sidedb may not write; with [`SyncOptions::now`], [`Error::NoRemote`](crate::Error::NoRemote) when the
+    /// repository has nothing to sync it with.
+    pub fn sync_with(&self, options: &SyncOptions) -> Result<Option<SyncReport>> {
+        self.engine.sync_with(options)
+    }
+
+    /// How it syncs, and how syncing has gone, as its file records it; nothing is synced.
+    ///
+    /// # Errors
+    /// [`Error::Storage`](crate::Error::Storage) when its file can't be read.
+    pub fn status(&self) -> Result<DatabaseStatus> {
+        self.engine.status()
+    }
+
+    /// Its items.
+    #[must_use]
+    pub fn items(&self) -> Items<'_> {
+        Items {
+            engine: &self.engine,
         }
-        let transport =
-            self.origin
-                .transport(&self.name, store.author(), options.message.as_deref())?;
-        self.no_remote.set(transport.is_err());
-        let mut transport = transport.map_err(|remote| Error::NoRemote {
-            database: self.name.clone(),
-            remote,
-        })?;
-        Ok(Some(store.sync(&mut *transport)?))
     }
 
-    fn status(&self) -> Result<DatabaseStatus> {
-        let synced = self.origin.has_remote(&self.name)?;
-        let store = self.store.borrow();
-        let settings = store.settings()?;
-        let schedule = match (synced, settings.sync) {
-            (false, _) => SyncSchedule::Never,
-            (true, SyncMode::Manual) => SyncSchedule::WhenAsked,
-            (true, SyncMode::Scheduled) => SyncSchedule::WhenDue,
-        };
-        Ok(DatabaseStatus {
-            name: self.name.clone(),
-            schedule,
-            // When it is next due only when it syncs on its own
-            status: store.sync_status_under(
-                (schedule == SyncSchedule::WhenDue).then_some(&settings.policy),
-            )?,
-        })
+    /// Its schema (ADR-004).
+    #[must_use]
+    pub fn schema(&self) -> Schema<'_> {
+        Schema {
+            engine: &self.engine,
+        }
     }
 
-    fn items(&self) -> impl Items + '_ {
-        DatabaseItems(self)
+    /// The events its schema derives (ADR-005).
+    #[must_use]
+    pub fn events(&self) -> Events<'_> {
+        Events {
+            engine: &self.engine,
+        }
     }
 
-    fn schema(&self) -> impl Schema + '_ {
-        DatabaseSchema(self)
-    }
-
-    fn events(&self) -> impl Events + '_ {
-        DatabaseEvents(self)
-    }
-
-    fn clashes(&self) -> impl Clashes + '_ {
-        DatabaseClashes(self)
+    /// Its items' unsettled clashes (ADR-010).
+    #[must_use]
+    pub fn clashes(&self) -> Clashes<'_> {
+        Clashes {
+            engine: &self.engine,
+        }
     }
 }
 
-/// [`Database::clashes`].
-struct DatabaseClashes<'a>(&'a LoroSqliteDatabase);
-
-impl Clashes for DatabaseClashes<'_> {
-    fn list(&self, query: &ClashQuery) -> Result<Page<Clash>> {
-        self.0.store()?.clashes(query)
-    }
-
-    fn settle(&self, clash: &ClashId, value: Option<Scalar>) -> Result<()> {
-        self.0.store()?.settle(clash, value)
-    }
+/// A database's items ([`Database::items`]).
+#[derive(Debug)]
+pub struct Items<'a> {
+    engine: &'a StorageEngine,
 }
 
-/// [`Database::items`].
-struct DatabaseItems<'a>(&'a LoroSqliteDatabase);
-
-impl<'a> Items for DatabaseItems<'a> {
-    fn list(&self, query: &Query) -> Result<Page<Item>> {
-        let ids = self.0.store()?.list(query)?;
-        self.0.items_of(ids)
+impl<'a> Items<'a> {
+    /// The items the query matches, in ID order unless [`Query::order`] says another: as many as its limit, and where
+    /// the rest starts ([`Page::next`], passed to [`Query::after`]). Without a limit it's all of them, each loaded, so
+    /// give a long list one.
+    ///
+    /// ```
+    /// # use sidedb::{Change, FieldType, InMemoryRepository, Kind, KindSchema, Repository, SchemaChange};
+    /// use sidedb::{Order, Query};
+    /// # let schema = SchemaChange::first().kind("task", KindSchema::new().field("title", FieldType::Scalar));
+    /// # let db = InMemoryRepository::new().create_with("tasks").schema(&schema).build()?;
+    /// # for n in 0..5 { db.items().create(&Kind::new("task"), &Change::new().set("title", n))?; }
+    /// # let mut pages = 0;
+    /// let query = Query::kind("task").order(Order::LastUpdateNewestFirst).limit(2);
+    /// let mut page = db.items().list(&query)?;
+    /// loop {
+    ///     for task in &page.entries {
+    ///         println!("{task}");
+    ///     }
+    /// #   pages += 1;
+    ///     let Some(next) = page.next else { break };
+    ///     page = db.items().list(&query.clone().after(next))?;
+    /// }
+    /// # assert_eq!(pages, 3);
+    /// # Ok::<(), sidedb::Error>(())
+    /// ```
+    ///
+    /// Only [`Page::next`] tells the end: a page can be short and have more after it, as an item set aside while it's
+    /// read is left out.
+    ///
+    /// Each page is the list as it is when it's read. Between two pages:
+    ///
+    /// - an item edited before it's read can be missed in [`Order::LastUpdateNewestFirst`](crate::Order), as it moves to
+    ///   the start; one edited after it's read is read again in [`Order::LastUpdate`](crate::Order), as it moves to the
+    ///   end;
+    /// - an item that arrives before the position is missed, in any order: a sync brings items created earlier elsewhere.
+    ///
+    /// For one fixed set, keep every ID ([`Items::ids`] without a limit) and [`show`](Items::show) a part of it at a time; to miss no change, follow
+    /// [`Database::changes`].
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0, or a position made in another order
+    /// or in a list of events; [`Error::Storage`](crate::Error::Storage) when the index can't be read; what the first item
+    /// that can't be read fails with.
+    pub fn list(&self, query: &Query) -> Result<Page<Item>> {
+        let ids = self.ids(query)?;
+        self.engine.items_of(ids)
     }
 
-    fn ids(&self, query: &Query) -> Result<Page<ItemId>> {
-        self.0.store()?.list(query)
+    /// The IDs of the items the query matches, as [`Items::list`] matches them (the kind, the conditions, deleted items,
+    /// the order, the position and the limit), answered from the index without loading any item: a set to read a few of,
+    /// or to look things up in.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0, or a position made in another order
+    /// or in a list of events; [`Error::Storage`](crate::Error::Storage) when the index can't be read.
+    pub fn ids(&self, query: &Query) -> Result<Page<ItemId>> {
+        self.engine.store()?.list(query)
     }
 
-    fn count(&self, query: &Query) -> Result<usize> {
-        self.0.store()?.count(query)
+    /// How many items the query matches, as [`Items::list`] matches them, its position and limit too, counted by the
+    /// index without loading any item: a filter's count. How many there are over all pages is the query's count without
+    /// either.
+    ///
+    /// # Errors
+    /// As [`Items::ids`]; a limit of 0 counts 0.
+    pub fn count(&self, query: &Query) -> Result<usize> {
+        self.engine.store()?.count(query)
     }
 
-    fn count_by(&self, query: &CountQuery) -> Result<Page<ValueCount>> {
-        self.0.store()?.count_by(query)
+    /// How many of a query's items have each value of a field, counted by the index in one go: the items with each
+    /// label, or in each status, with the query's filters.
+    ///
+    /// ```
+    /// # use sidedb::{Change, FieldType, InMemoryRepository, Kind, KindSchema, Repository, SchemaChange};
+    /// use sidedb::{CountQuery, Query, Scalar};
+    /// # let kind = KindSchema::new().field("labels", FieldType::List).index("labels");
+    /// # let db = InMemoryRepository::new().create_with("tasks").schema(&SchemaChange::first().kind("task", kind)).build()?;
+    /// # let task = Kind::new("task");
+    /// # db.items().create(&task, &Change::new().push("labels", "ui").push("labels", "bug"))?;
+    /// # db.items().create(&task, &Change::new().push("labels", "ui"))?;
+    /// # db.items().create(&task, &Change::new())?;
+    /// let labels = db.items().count_by(&CountQuery::new(Query::kind("task"), "labels"))?;
+    /// let counts: Vec<_> = labels.into_iter().map(|label| (label.value, label.count)).collect();
+    /// // The last are the tasks with no label
+    /// assert_eq!(counts, [(Some(Scalar::from("bug")), 1), (Some(Scalar::from("ui")), 2), (None, 1)]);
+    /// # Ok::<(), sidedb::Error>(())
+    /// ```
+    ///
+    /// - The values come in the order of [`Order::by`](crate::Order::by), then the items with nothing in the field. A
+    ///   value no item has isn't there.
+    /// - An item counts once for each different element of its list, so the counts can add up to more than the items. One
+    ///   whose value is a map, or a list of nothing but lists and maps, counts nowhere.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a field that isn't indexed or derived; for a query
+    /// without a kind, or with a limit or a position of its own; for a limit of 0, or a position in another field's values.
+    /// [`Error::Storage`](crate::Error::Storage) when the index can't be read.
+    pub fn count_by(&self, query: &CountQuery) -> Result<Page<ValueCount>> {
+        self.engine.store()?.count_by(query)
     }
 
-    fn search(&self, query: &SearchQuery) -> Result<Page<Item>> {
-        let ids = self.0.store()?.matches(query)?;
-        self.0.items_of(ids)
+    /// The items whose searched fields match the query's text, of its kind when it has one, best match first, deleted
+    /// items left out: as many as its limit, 1,000 unless it sets one, and where the rest starts, as [`Items::list`]
+    /// gives items.
+    ///
+    /// A page starts after as many matches as were read before it. A match that's deleted, or an item that comes to
+    /// match better than those read, moves the others by one place, so one can be missed or repeated between two pages.
+    /// Every page ranks all the matches, so each costs what the first does.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a text that can't be parsed, a limit of 0, or a
+    /// position of another search or of another kind of list ([`SearchQuery::after`]); what the first item that can't be
+    /// read fails with.
+    pub fn search(&self, query: &SearchQuery) -> Result<Page<Item>> {
+        let ids = self.engine.store()?.matches(query)?;
+        self.engine.items_of(ids)
     }
 
-    fn show(&self, ids: &[ItemId]) -> Result<impl Iterator<Item = Result<Item>> + use<'a>> {
-        self.0.sync_due(false)?;
-        let db = self.0;
-        // Its own copy of the IDs: the iterator outlives the slice
+    /// The items `ids`, in that order.
+    ///
+    /// # Errors
+    /// Each entry: [`Error::ItemNotFound`](crate::Error::ItemNotFound) for an item the database doesn't have.
+    pub fn show(&self, ids: &[ItemId]) -> Result<impl Iterator<Item = Result<Item>> + use<'a>> {
+        self.engine.sync_due_now()?;
+        let engine = self.engine;
         #[allow(
             clippy::unnecessary_to_owned,
             reason = "the iterator may not borrow the slice"
         )]
         let ids = ids.to_vec().into_iter();
-        Ok(ids.map(move |id| db.item(id)))
+        Ok(ids.map(move |id| engine.item(id)))
     }
 
-    fn links(&self, id: ItemId, rel: Option<&str>, direction: Direction) -> Result<Vec<Edge>> {
-        self.0.store()?.links_of(id, rel, direction)
+    /// The item's links of relation `rel` (any relation for `None`): those it holds, those pointing to it, or both.
+    ///
+    /// # Errors
+    /// [`Error::Storage`](crate::Error::Storage) when the index can't be read.
+    pub fn links(&self, id: ItemId, rel: Option<&str>, direction: Direction) -> Result<Vec<Edge>> {
+        self.engine.store()?.links_of(id, rel, direction)
     }
 
-    fn history(&self, id: ItemId, query: &HistoryQuery) -> Result<History> {
-        self.0
+    /// The item's history: its revisions, as far back as its document keeps them, oldest first unless
+    /// [`HistoryQuery::newest_first`]; a page of them with [`HistoryQuery::limit`], all of them without.
+    ///
+    /// Each page is the history as it is when it's read: a revision a sync brings can sort before the position, and is
+    /// then missed. The item's whole document is loaded for each page, so a limit keeps the result short, and saves
+    /// little time.
+    ///
+    /// # Errors
+    /// [`Error::ItemNotFound`](crate::Error::ItemNotFound) for an item the database doesn't have;
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0, or a position from another item's
+    /// history, the other order or another kind of list.
+    pub fn history(&self, id: ItemId, query: &HistoryQuery) -> Result<History> {
+        self.engine
             .store()?
             .history(id, query)?
             .ok_or(Error::ItemNotFound(id))
     }
 
-    fn create(&self, kind: &Kind, change: &Change) -> Result<ItemId> {
-        self.0
+    /// Creates an item of `kind` with `change`'s operations, as its first revision; its ID.
+    ///
+    /// # Errors
+    /// What the schema refuses: [`Error::UnknownKind`](crate::Error::UnknownKind),
+    /// [`Error::UnknownField`](crate::Error::UnknownField), [`Error::FieldTypeMismatch`](crate::Error::FieldTypeMismatch),
+    /// [`Error::UnknownRelation`](crate::Error::UnknownRelation), [`Error::LinkTargetKind`](crate::Error::LinkTargetKind);
+    /// [`Error::UnreadableSchema`](crate::Error::UnreadableSchema) or [`Error::NewerDocumentFormat`](crate::Error::NewerDocumentFormat) for a database
+    /// this sidedb may not write. Nothing is written then.
+    pub fn create(&self, kind: &Kind, change: &Change) -> Result<ItemId> {
+        self.engine
             .store()?
             .put(change.targeting(ChangeTarget::Create(kind.clone())))
     }
 
-    fn update(&self, id: ItemId, change: &Change) -> Result<()> {
-        self.0
+    /// Writes `change` to the item `id`, as one revision.
+    ///
+    /// # Errors
+    /// [`Error::ItemNotFound`](crate::Error::ItemNotFound) for an item the database doesn't have; what the schema
+    /// refuses, as [`Items::create`], and [`Error::TextOutOfRange`](crate::Error::TextOutOfRange),
+    /// [`Error::UnknownLink`](crate::Error::UnknownLink).
+    pub fn update(&self, id: ItemId, change: &Change) -> Result<()> {
+        self.engine
             .store()?
             .put(change.targeting(ChangeTarget::Update(id)))?;
         Ok(())
     }
 
-    fn delete(&self, ids: &[ItemId], message: Option<&str>) -> Result<()> {
-        self.0
+    /// Gives the items `ids` the tombstone, one revision each with `message`, all in one transaction.
+    ///
+    /// # Errors
+    /// As [`Items::update`], for the first item refused: nothing is written then.
+    pub fn delete(&self, ids: &[ItemId], message: Option<&str>) -> Result<()> {
+        self.engine
             .write_each(ids, |id| with_message(Change::update(id).delete(), message))
     }
 
-    fn restore(&self, ids: &[ItemId], message: Option<&str>) -> Result<()> {
-        self.0.write_each(ids, |id| {
+    /// Takes the tombstone off the items `ids`, as [`Items::delete`] gives it.
+    ///
+    /// # Errors
+    /// As [`Items::delete`].
+    pub fn restore(&self, ids: &[ItemId], message: Option<&str>) -> Result<()> {
+        self.engine.write_each(ids, |id| {
             with_message(Change::update(id).restore(), message)
         })
     }
 
-    fn import(&self, changes: &mut dyn std::io::Read) -> Result<Vec<ItemId>> {
+    /// Writes the changes `changes` reads, one JSON object a line ([`Change::from_json`]; blank lines left out), in one
+    /// transaction: all of them or none. Returns each change's item, in order.
+    ///
+    /// # Errors
+    /// [`Error::MalformedChange`](crate::Error::MalformedChange) naming the line that isn't a change, nothing
+    /// written; [`Error::Io`](crate::Error::Io) when `changes` can't be read; as [`Items::create`] and
+    /// [`Items::update`] for a change the schema refuses.
+    pub fn import(&self, changes: &mut dyn std::io::Read) -> Result<Vec<ItemId>> {
         use std::io::BufRead;
         let mut parsed = Vec::new();
-        // Every line read and checked before anything is written
         for (n, line) in std::io::BufReader::new(changes).lines().enumerate() {
             let line = line?;
             if line.trim().is_empty() {
@@ -682,10 +495,18 @@ impl<'a> Items for DatabaseItems<'a> {
             }
             parsed.push(Change::from_json_at(&line, Some(n + 1))?);
         }
-        self.0.store()?.put_all(parsed)
+        self.engine.store()?.put_all(parsed)
     }
 
-    fn revert(&self, ids: &[ItemId], to: &Revision) -> Result<RevertReport> {
+    /// Sets the items `ids` back to what they were at `to`, as [`Database::revert`] does for every item: a database
+    /// revision, or one of an item's revisions ([`Revision::Item`]) for that one item alone, which undoes every later
+    /// revision, a concurrent one another replica made included.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for an item's revision with other than one item;
+    /// [`Error::ItemNotFound`](crate::Error::ItemNotFound) or [`Error::UnknownRevision`](crate::Error::UnknownRevision) for
+    /// an item's revision its item doesn't hold; as [`Database::revert`] otherwise.
+    pub fn revert(&self, ids: &[ItemId], to: &Revision) -> Result<RevertReport> {
         match to {
             Revision::Item(revision) => {
                 let [id] = ids else {
@@ -693,17 +514,19 @@ impl<'a> Items for DatabaseItems<'a> {
                         "{revision} is one item's revision: revert that item alone"
                     )));
                 };
-                self.0.store()?.revert_item(*id, *revision)
+                self.engine.store()?.revert_item(*id, *revision)
             }
-            Revision::Database(_) => {
-                let past = self.0.past_state(to)?;
-                self.0.store()?.revert_to(&past, Some(ids))
-            }
+            Revision::Database(_) => self.engine.revert(to, Some(ids)),
         }
     }
 
-    fn trim(&self, id: ItemId) -> Result<()> {
-        let mut store = self.0.store()?;
+    /// Asks the next sync to trim the item's history, as far as every replica the remote has recorded holds, never
+    /// further (design §4.2).
+    ///
+    /// # Errors
+    /// [`Error::ItemNotFound`](crate::Error::ItemNotFound) for an item the database doesn't have.
+    pub fn trim(&self, id: ItemId) -> Result<()> {
+        let mut store = self.engine.store()?;
         store.get(id)?.ok_or(Error::ItemNotFound(id))?;
         store.trim(id);
         Ok(())
@@ -717,32 +540,133 @@ fn with_message(change: Change, message: Option<&str>) -> Change {
     }
 }
 
-/// [`Database::schema`].
-struct DatabaseSchema<'a>(&'a LoroSqliteDatabase);
+/// The unsettled clashes of a database's items (ADR-010): scalar fields written on two or more replicas apart from each
+/// other, whose value now was chosen by chance. Every replica lists the same ones. Any later write of the field settles
+/// its clash, made here or with [`Items::update`], when it changes the value.
+#[derive(Debug)]
+pub struct Clashes<'a> {
+    engine: &'a StorageEngine,
+}
 
-impl Schema for DatabaseSchema<'_> {
-    fn list(&self) -> Result<impl Iterator<Item = Result<SchemaVersion>>> {
-        Ok(self.0.store()?.schema_versions()?.into_iter().map(Ok))
+impl Clashes<'_> {
+    /// The unsettled clashes the query matches, by item, then field: as many as its limit, and where the rest starts, as
+    /// [`Items::list`] gives items. A deleted item's aren't listed; they come back when it's restored. Nor are those of
+    /// an item with more than 2,000 changes written apart from others: finding them would take too long.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0, or a position from another kind of
+    /// list; [`Error::Storage`](crate::Error::Storage) when the index can't be read.
+    pub fn list(&self, query: &ClashQuery) -> Result<Page<Clash>> {
+        self.engine.store()?.clashes(query)
     }
 
-    fn show(&self, version: Option<&VersionId>) -> Result<SchemaDescription> {
-        self.0.store()?.schema_description(version)
-    }
-
-    fn update(&self, change: &SchemaChange) -> Result<VersionId> {
-        self.0.store()?.set_schema(change)
+    /// Settles the clash: writes `value`, one of its sides' or another, as the field's, or unsets it with `None`. It's a
+    /// revision of the item like any other, written also when the field has that value already.
+    ///
+    /// ```
+    /// # use sidedb::{Change, FieldType, InMemoryRepository, Kind, KindSchema, Repository, SchemaChange, SyncOptions};
+    /// use sidedb::ClashQuery;
+    /// # let schema = SchemaChange::first().kind("task", KindSchema::new().field("title", FieldType::Scalar));
+    /// # let repo = InMemoryRepository::new();
+    /// # let db = repo.create_with("tasks").schema(&schema).build()?;
+    /// # let id = db.items().create(&Kind::new("task"), &Change::new().set("title", "Sign in"))?;
+    /// # db.sync_with(&SyncOptions::new().now())?;
+    /// # let theirs = repo.replica().database("tasks")?;
+    /// # theirs.sync_with(&SyncOptions::new().now())?;
+    /// # theirs.items().update(id, &Change::new().set("title", "Log in"))?;
+    /// # theirs.sync_with(&SyncOptions::new().now())?;
+    /// # db.items().update(id, &Change::new().set("title", "Sign-in page"))?;
+    /// # db.sync_with(&SyncOptions::new().now())?;
+    /// # let mut settled = 0;
+    /// for clash in db.clashes().list(&ClashQuery::new())? {
+    ///     // A person picks one of the sides: here, the first
+    ///     db.clashes().settle(&clash.id, clash.sides[0].value.clone())?;
+    /// #   settled += 1;
+    /// }
+    /// # assert_eq!(settled, 1);
+    /// assert!(db.clashes().list(&ClashQuery::new())?.entries.is_empty());
+    /// # Ok::<(), sidedb::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// [`Error::ClashChanged`](crate::Error::ClashChanged) when the clash isn't there as `clash` names it: another side
+    /// arrived, or it's settled, so list them again; [`Error::ItemNotFound`](crate::Error::ItemNotFound) for an item the
+    /// database doesn't have; as [`Items::update`] otherwise, also
+    /// [`Error::UnknownField`](crate::Error::UnknownField) for a field the database's schema version doesn't have.
+    /// Nothing is written then.
+    pub fn settle(&self, clash: &ClashId, value: Option<Scalar>) -> Result<()> {
+        self.engine.store()?.settle(clash, value)
     }
 }
 
-/// [`Database::events`].
-struct DatabaseEvents<'a>(&'a LoroSqliteDatabase);
+/// A database's schema (ADR-004): every version it keeps, which sync to every replica.
+#[derive(Debug)]
+pub struct Schema<'a> {
+    engine: &'a StorageEngine,
+}
 
-impl Events for DatabaseEvents<'_> {
-    fn list(&self, query: &EventQuery) -> Result<Page<(ItemId, Event)>> {
-        self.0.store()?.list_events(query)
+impl Schema<'_> {
+    /// Every version the database keeps, each after its parent, with what it changed.
+    ///
+    /// # Errors
+    /// [`Error::Storage`](crate::Error::Storage) when the database's record can't be read.
+    pub fn list(&self) -> Result<impl Iterator<Item = Result<SchemaVersion>> + use<>> {
+        Ok(self.engine.store()?.schema_versions()?.into_iter().map(Ok))
     }
 
-    fn count(&self, query: &EventQuery, width: Width) -> Result<Vec<EventCount>> {
+    /// The kinds in full at `version`, or at the version the database reads and writes at: no kinds for a database
+    /// with no schema yet.
+    ///
+    /// # Errors
+    /// [`Error::UnknownSchemaVersion`](crate::Error::UnknownSchemaVersion) for a version the database doesn't keep.
+    pub fn show(&self, version: Option<&VersionId>) -> Result<SchemaDescription> {
+        self.engine.store()?.schema_description(version)
+    }
+
+    /// Adds the version `change` makes, and returns it; a version the database keeps already adds nothing, so an
+    /// application ensures its schema at each start: its first schema, then each lens with its parent
+    /// ([`SchemaChange::parent`], the version the one before returned). A lens without one applies to the head as it
+    /// is then. The database reads and writes at the head from then on; its next sync carries it to every replica.
+    ///
+    /// # Errors
+    /// [`Error::LensRefused`](crate::Error::LensRefused), [`Error::ExpressionRefused`](crate::Error::ExpressionRefused),
+    /// [`Error::SchemaMismatch`](crate::Error::SchemaMismatch), [`Error::UnknownSchemaVersion`](crate::Error::UnknownSchemaVersion),
+    /// [`Error::SeveralSchemaHeads`](crate::Error::SeveralSchemaHeads) or
+    /// [`Error::SchemaChangeRefused`](crate::Error::SchemaChangeRefused) for a change that doesn't apply.
+    pub fn update(&self, change: &SchemaChange) -> Result<VersionId> {
+        self.engine.store()?.set_schema(change)
+    }
+}
+
+/// The events a database's schema derives (ADR-005).
+#[derive(Debug)]
+pub struct Events<'a> {
+    engine: &'a StorageEngine,
+}
+
+impl Events<'_> {
+    /// The events the query matches, by time, then item, oldest first unless it asks for the
+    /// [newest](EventQuery::newest_first): as many as its limit, and where the rest starts, as [`Items::list`] gives
+    /// items.
+    ///
+    /// Each page is the list as it is when it's read: an event that comes to be before the position is missed. When an
+    /// item's events at the position's own time change between two pages, one of them can be repeated or missed.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a limit of 0, or a position made in the other
+    /// order or in a list of items ([`EventQuery::after`]); [`Error::Storage`](crate::Error::Storage) when the index can't
+    /// be read.
+    pub fn list(&self, query: &EventQuery) -> Result<Page<(ItemId, Event)>> {
+        self.engine.store()?.list_events(query)
+    }
+
+    /// How many events the query matches in each bucket of `width`, each starting at a multiple of it; only buckets
+    /// with events, by group (with [`EventQuery::by_group`]) then time.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for a query with a limit or a position, as a part of a
+    /// list has no whole buckets; [`Error::Storage`](crate::Error::Storage) when the index can't be read.
+    pub fn count(&self, query: &EventQuery, width: Width) -> Result<Vec<EventCount>> {
         if query.limit.is_some() || query.after.is_some() {
             return Err(Error::InvalidArgument(
                 "a count is of every event the query matches: it takes no limit and no position"
@@ -750,7 +674,7 @@ impl Events for DatabaseEvents<'_> {
             ));
         }
         let width = width.as_millis();
-        let store = self.0.store()?;
+        let store = self.engine.store()?;
         Ok(if query.by_group {
             store
                 .event_counts_by_group(query, width)?
@@ -777,5 +701,3 @@ impl Events for DatabaseEvents<'_> {
 
 #[cfg(test)]
 mod database_tests;
-#[cfg(test)]
-mod tests;

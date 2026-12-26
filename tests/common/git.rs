@@ -10,10 +10,7 @@ use sidedb::{
     Change, Error, FieldType, Item, ItemId, Kind, KindSchema, SchemaChange, Settings, SyncMode,
     SyncReport, Value,
 };
-use sidedb::{
-    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
-    SyncOptions,
-};
+use sidedb::{Database, GitRepository, Repository, RepositoryOptions, SyncOptions};
 
 pub const NAME: &str = "tasks";
 pub const DATA_REF: &str = "refs/sidedb/db/tasks";
@@ -94,14 +91,14 @@ impl Drop for Scratch {
 
 /// The database `name` of the repository at `clone`, made when it has none, syncing only when asked from before
 /// its first sync, with the schema of [`schema`].
-pub fn open_named(clone: &Path, name: &str) -> LoroSqliteDatabase {
+pub fn open_named(clone: &Path, name: &str) -> Database {
     let db = open_without_schema(clone, name);
     db.schema().update(&schema()).unwrap();
     db
 }
 
 /// The database `name` as [`open_named`] opens it, with no schema of its own: one whose first sync has nothing to push.
-pub fn open_without_schema(clone: &Path, name: &str) -> LoroSqliteDatabase {
+pub fn open_without_schema(clone: &Path, name: &str) -> Database {
     let repo = GitRepository::open(&RepositoryOptions::new(clone)).unwrap();
     // Made here unless the clone has it: opening one it hasn't asks the remote whether it shares it
     let db = match repo.create(name) {
@@ -114,27 +111,24 @@ pub fn open_without_schema(clone: &Path, name: &str) -> LoroSqliteDatabase {
 }
 
 /// The database `tasks` of the repository at `clone`, as [`open_named`] opens it.
-pub fn open(clone: &Path) -> LoroSqliteDatabase {
+pub fn open(clone: &Path) -> Database {
     open_named(clone, NAME)
 }
 
-pub fn sync(db: &LoroSqliteDatabase) -> SyncReport {
+pub fn sync(db: &Database) -> SyncReport {
     db.sync_with(&SyncOptions::new().now()).unwrap().unwrap()
 }
 
-pub fn create(db: &LoroSqliteDatabase, change: &Change) -> ItemId {
+pub fn create(db: &Database, change: &Change) -> ItemId {
     db.items().create(&Kind::new("task"), change).unwrap()
 }
 
-pub fn update(db: &LoroSqliteDatabase, id: ItemId, change: &Change) {
+pub fn update(db: &Database, id: ItemId, change: &Change) {
     db.items().update(id, change).unwrap();
 }
 
 /// Creates a task with each title, all in one transaction; their IDs.
-pub fn create_titled(
-    db: &LoroSqliteDatabase,
-    titles: impl IntoIterator<Item = String>,
-) -> Vec<ItemId> {
+pub fn create_titled(db: &Database, titles: impl IntoIterator<Item = String>) -> Vec<ItemId> {
     let lines = json_lines(titles.into_iter().map(|title| {
         serde_json::json!({"create": "task", "ops": [{"op": "set", "field": "title", "value": title}]})
     }));
@@ -142,7 +136,7 @@ pub fn create_titled(
 }
 
 /// Sets `field` of each item to `value`, all in one transaction.
-pub fn set_all(db: &LoroSqliteDatabase, ids: &[ItemId], field: &str, value: &str) {
+pub fn set_all(db: &Database, ids: &[ItemId], field: &str, value: &str) {
     let lines = json_lines(ids.iter().map(|id| {
         serde_json::json!({"update": id.to_string(), "ops": [{"op": "set", "field": field, "value": value}]})
     }));
@@ -155,12 +149,12 @@ pub fn json_lines(values: impl Iterator<Item = serde_json::Value>) -> String {
 }
 
 /// The item, which the database holds.
-pub fn item(db: &LoroSqliteDatabase, id: ItemId) -> Item {
+pub fn item(db: &Database, id: ItemId) -> Item {
     db.items().show(&[id]).unwrap().next().unwrap().unwrap()
 }
 
 /// Whether the database holds the item.
-pub fn holds(db: &LoroSqliteDatabase, id: ItemId) -> bool {
+pub fn holds(db: &Database, id: ItemId) -> bool {
     match db.items().show(&[id]).unwrap().next().unwrap() {
         Ok(_) => true,
         Err(Error::ItemNotFound(_)) => false,
@@ -168,7 +162,7 @@ pub fn holds(db: &LoroSqliteDatabase, id: ItemId) -> bool {
     }
 }
 
-pub fn field(db: &LoroSqliteDatabase, id: ItemId, name: &str) -> Option<Value> {
+pub fn field(db: &Database, id: ItemId, name: &str) -> Option<Value> {
     item(db, id).field(name).cloned()
 }
 

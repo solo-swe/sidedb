@@ -154,7 +154,7 @@ does the same in a program. An application gets a new version by keeping the len
 
 ```rust
 use std::num::NonZeroU64;
-use sidedb::{Database, EventQuery, Events, Items, Query, Width};
+use sidedb::{EventQuery, Query, Width};
 
 let item = db.items().show(&[task])?.next().expect("asked for one")?;
 let open = item.derived_field("open_subtasks");                    // Some(Int(1))

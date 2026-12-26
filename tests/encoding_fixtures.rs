@@ -18,10 +18,7 @@ use sidedb::{
     Change, Error, FieldType, Item, ItemId, Kind, KindSchema, Lens, Query, Scalar, SchemaChange,
     Settings, SyncMode,
 };
-use sidedb::{
-    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
-    SyncOptions,
-};
+use sidedb::{Database, GitRepository, Repository, RepositoryOptions, SyncOptions};
 
 const NAME: &str = "fixture";
 const DATA_REF: &str = "refs/sidedb/db/fixture";
@@ -125,7 +122,7 @@ impl Drop for Work {
 }
 
 /// The clone's database `fixture`, made by the first open, syncing only when asked, at the fixtures' schema
-fn open(clone: &Path) -> LoroSqliteDatabase {
+fn open(clone: &Path) -> Database {
     let repo = GitRepository::open(&RepositoryOptions::new(clone)).unwrap();
     let db = match repo.create(NAME) {
         Ok(db) => db,
@@ -137,15 +134,15 @@ fn open(clone: &Path) -> LoroSqliteDatabase {
     db
 }
 
-fn sync(db: &LoroSqliteDatabase) -> sidedb::SyncReport {
+fn sync(db: &Database) -> sidedb::SyncReport {
     db.sync_with(&SyncOptions::new().now()).unwrap().unwrap()
 }
 
-fn create(db: &LoroSqliteDatabase, change: &Change) -> ItemId {
+fn create(db: &Database, change: &Change) -> ItemId {
     db.items().create(&Kind::new("task"), change).unwrap()
 }
 
-fn get(db: &LoroSqliteDatabase, id: ItemId) -> Item {
+fn get(db: &Database, id: ItemId) -> Item {
     db.items().show(&[id]).unwrap().next().unwrap().unwrap()
 }
 
@@ -177,7 +174,7 @@ fn dump(item: &Item) -> String {
 }
 
 /// Every item of `db`, deleted ones too, in creation order
-fn dump_database(db: &LoroSqliteDatabase) -> String {
+fn dump_database(db: &Database) -> String {
     db.items()
         .list(&Query::all().with_deleted())
         .unwrap()
@@ -527,7 +524,7 @@ fn write_versioned_fixture(dir: &Path) {
 }
 
 /// Writes `<case>.loro`, the document, and `<case>.txt`, the item as `db` reads it
-fn write_case(dir: &Path, case: &str, bytes: &[u8], db: &LoroSqliteDatabase, id: ItemId) {
+fn write_case(dir: &Path, case: &str, bytes: &[u8], db: &Database, id: ItemId) {
     std::fs::write(dir.join(format!("{case}.loro")), bytes).unwrap();
     std::fs::write(dir.join(format!("{case}.txt")), dump(&get(db, id))).unwrap();
 }

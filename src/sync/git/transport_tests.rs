@@ -684,7 +684,7 @@ fn a_remote_a_later_loro_wrote_is_listed_and_never_written() {
     .unwrap();
     assert!(matches!(
         t.finish(&record(replica, true)),
-        Err(TransportError::NewerLoro { found, .. }) if found == "99.0.0"
+        Err(TransportError::NewerDocumentFormat { found, .. }) if found == "99.0.0"
     ));
     assert_eq!(t.pending.len(), 0);
     git.assert_done();

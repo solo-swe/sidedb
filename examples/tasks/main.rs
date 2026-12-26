@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use model::{Date, Due, Edit, NewTask, Project, Task, TaskFilter, TaskUpdate};
-use sidedb::{Database, Items as _, LoroSqliteDatabase, SyncOptions};
+use sidedb::{Database, SyncOptions};
 use sidedb::{HistoryQuery, ItemId, ItemRevisionId, Position, RevertReport, Revision, SyncReport};
 
 #[derive(Debug, Parser)]
@@ -176,7 +176,7 @@ fn main() -> anyhow::Result<()> {
 
 /// A line about syncing failing, when the database's syncs fail: sidedb syncs it on its own schedule, backing off
 /// while the remote fails, and keeps every change here meanwhile. Reading the status syncs nothing.
-fn sync_failure(db: &LoroSqliteDatabase) -> anyhow::Result<Option<String>> {
+fn sync_failure(db: &Database) -> anyhow::Result<Option<String>> {
     let status = db.status()?.status;
     Ok(status
         .last_failure
@@ -196,7 +196,7 @@ fn now_millis() -> i64 {
 }
 
 /// Runs a command on the tasks; the lines it prints.
-fn run(db: &LoroSqliteDatabase, command: Command) -> anyhow::Result<Vec<String>> {
+fn run(db: &Database, command: Command) -> anyhow::Result<Vec<String>> {
     let names = project_names(&model::projects(db)?);
     let short = |id| model::short_id(id);
     Ok(match command {
@@ -287,7 +287,7 @@ fn run(db: &LoroSqliteDatabase, command: Command) -> anyhow::Result<Vec<String>>
     })
 }
 
-fn add(db: &LoroSqliteDatabase, args: AddArgs) -> anyhow::Result<ItemId> {
+fn add(db: &Database, args: AddArgs) -> anyhow::Result<ItemId> {
     let project = args
         .project
         .map(|name| model::require_project(db, &name))
@@ -315,11 +315,7 @@ fn task_lines(tasks: &[Task], names: &BTreeMap<ItemId, String>, none: &str) -> V
     }
 }
 
-fn show(
-    db: &LoroSqliteDatabase,
-    id: &str,
-    names: &BTreeMap<ItemId, String>,
-) -> anyhow::Result<Vec<String>> {
+fn show(db: &Database, id: &str, names: &BTreeMap<ItemId, String>) -> anyhow::Result<Vec<String>> {
     let id = model::resolve(db, id)?;
     let task = model::get(db, id)?;
     let subtasks = model::subtasks(db, id)?;
@@ -330,7 +326,7 @@ fn show(
     Ok(details(&task, names, &subtasks, open, revisions))
 }
 
-fn project_lines(db: &LoroSqliteDatabase) -> anyhow::Result<Vec<String>> {
+fn project_lines(db: &Database) -> anyhow::Result<Vec<String>> {
     let counts = model::open_counts(db)?;
     let mut lines = vec![format!(
         "Inbox  {}",
@@ -344,18 +340,14 @@ fn project_lines(db: &LoroSqliteDatabase) -> anyhow::Result<Vec<String>> {
 }
 
 /// The task's history; `no task <id>` for an ID the database doesn't hold.
-fn history(
-    db: &LoroSqliteDatabase,
-    id: ItemId,
-    query: &HistoryQuery,
-) -> anyhow::Result<sidedb::History> {
+fn history(db: &Database, id: ItemId, query: &HistoryQuery) -> anyhow::Result<sidedb::History> {
     match db.items().history(id, query) {
         Err(sidedb::Error::ItemNotFound(_)) => anyhow::bail!("no task {id}"),
         history => Ok(history?),
     }
 }
 
-fn history_lines(db: &LoroSqliteDatabase, id: &str, page: PageArgs) -> anyhow::Result<Vec<String>> {
+fn history_lines(db: &Database, id: &str, page: PageArgs) -> anyhow::Result<Vec<String>> {
     let id = model::resolve(db, id)?;
     let mut query = HistoryQuery::new().limit(page.limit);
     if let Some(position) = page.after {
@@ -385,7 +377,7 @@ fn history_lines(db: &LoroSqliteDatabase, id: &str, page: PageArgs) -> anyhow::R
 }
 
 /// The task's revision before its last, in history order: what `undo` goes back to.
-fn before_last(db: &LoroSqliteDatabase, id: ItemId) -> anyhow::Result<ItemRevisionId> {
+fn before_last(db: &Database, id: ItemId) -> anyhow::Result<ItemRevisionId> {
     let last_two = history(db, id, &HistoryQuery::new().newest_first().limit(2))?;
     match last_two.revisions.entries.get(1) {
         Some(revision) => Ok(revision.id),
@@ -412,7 +404,7 @@ fn revert_lines(report: &RevertReport, to: &str) -> Vec<String> {
     lines
 }
 
-fn log_lines(db: &LoroSqliteDatabase, args: PageArgs) -> anyhow::Result<Vec<String>> {
+fn log_lines(db: &Database, args: PageArgs) -> anyhow::Result<Vec<String>> {
     let (done, next) = model::completions(db, args.limit, args.after)?;
     if done.is_empty() {
         return Ok(vec!["nothing completed yet".to_owned()]);
@@ -443,7 +435,7 @@ fn due_filter(text: &str) -> anyhow::Result<Due> {
     })
 }
 
-fn list_filter(db: &LoroSqliteDatabase, args: &ListArgs) -> anyhow::Result<TaskFilter> {
+fn list_filter(db: &Database, args: &ListArgs) -> anyhow::Result<TaskFilter> {
     Ok(TaskFilter {
         project: args
             .project
@@ -461,7 +453,7 @@ fn list_filter(db: &LoroSqliteDatabase, args: &ListArgs) -> anyhow::Result<TaskF
     })
 }
 
-fn task_update(db: &LoroSqliteDatabase, args: UpdateArgs) -> anyhow::Result<TaskUpdate> {
+fn task_update(db: &Database, args: UpdateArgs) -> anyhow::Result<TaskUpdate> {
     let project = match args.project.as_deref() {
         None => Edit::Keep,
         Some("none") => Edit::Clear,

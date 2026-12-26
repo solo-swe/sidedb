@@ -831,10 +831,10 @@ Loro's docs state no promise that 1.x stays able to read what an earlier 1.x wro
   fails when the pinned version has none. An upgrade writes its own with the ignored
   `write_fixtures_for_the_pinned_loro`, which never rewrites a folder, and commits them.
 - **The local store** records the Loro version in its `meta` table (set at open when it's this one's or earlier). One
-  a later Loro wrote opens, and reads, queries and searches work. A write or a sync is refused with `Error::NewerLoro`.
-  The index may still be rebuilt from the documents, since it's derived.
+  a later Loro wrote opens, and reads, queries and searches work. A write or a sync is refused with
+  `Error::NewerDocumentFormat`. The index may still be rebuilt from the documents, since it's derived.
 - **The git ref:** a `store.json` naming a later Loro (or one that doesn't parse) lets a sync pull. Its push is refused
-  with `TransportError::NewerLoro`, and nothing is committed, not even the replica's record. The change stays in the
+  with `TransportError::NewerDocumentFormat`, and nothing is committed, not even the replica's record. The change stays in the
   local store.
 - **The schema versions** (§2.6) are in the documents too: the `schema` map. A document without one reads as
   recording none.
@@ -886,7 +886,7 @@ and the position `--after` takes (ADR-009). A user works with a database and its
   it), when it syncs next and whether writes wait. It syncs nothing: it reads what the database's file records (a
   `DatabaseStatus`: the `SyncStatus` and the database's `SyncSchedule`). A failure the backoff keeps quiet shows here.
   It names no remote, ref or path of its own; git's message may, as `sidedb sync`'s does.
-- **The same database an application opens:** the command opens a `LoroSqliteDatabase` at the database's schema head,
+- **The same database an application opens:** the command opens a `Database` at the database's schema head,
   as any program does, so it indexes, derives and settles clashes by the schema's rules (§2.5, §3.3). No git merge
   driver is involved: the documents merge as any sync merges them.
 - **The clone's databases** (§3.6): `sidedb db list [--include-deleted]` (`Repository::databases`) prints each by
@@ -1141,7 +1141,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     item is read through it.
     - The engine's own types (the store, the schema given in code, the transport, the sync limits) are visible only to
       sidedb's tests and to the fuzzer: cargo-fuzz builds with `--cfg fuzzing`, which alone has the hidden module
-      `sidedb::fuzzing`. No other build has them, and the public API is the traits.
+      `sidedb::fuzzing`. No other build has them (§6).
     - `import_document` takes one document of any bytes, seeded with the encoding fixtures.
     - `pull` takes up to 16 documents, each listed under any ID and version, sometimes with small limits.
     - `schema_record` (CR-25) takes a database record holding the fuzzer's schema changes (made as any replica may)
@@ -1242,7 +1242,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
   kinds.
 - **Its API** ([ADR-006](adr/ADR-006-one-shape-for-the-api-and-the-command.md)), all at the crate root (`sidedb::X`),
   one tree with the `sidedb` command's (§4.4):
-  - **The traits:** `Repository`, databases by name (`databases`, `database(name)`, `default_database`, `set_default`,
+  - **The types:** `Repository`, a trait, databases by name (`databases`, `database(name)`, `default_database`, `set_default`,
     `show_default`, `clear_default`, `create(name)`, `sync`, `sync_with(&SyncOptions)`, `status`; and `database_with(name)`,
     `default_database_with` and `create_with(name)`, builders for `SyncControl` and the first `SchemaChange`; ADR-012);
     `Database` (`show`, `update(&Settings)`, `delete`, `restore`, `revert(&Revision)`, `at(&Revision)`,
@@ -1255,9 +1255,9 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `update(&SchemaChange)`); `Events` (`list(&EventQuery)`, `count(&EventQuery, Width)`). A list of
     items, IDs, events or clashes, a search, a history and a log come as a `Page` (ADR-009); the others as an iterator, each
     entry loading as it's reached.
-  - **The implementations:** `GitRepository::open(&RepositoryOptions::new(path))`, a git clone (§4.1, ADR-002), and
+  - **The repositories:** `GitRepository::open(&RepositoryOptions::new(path))`, a git clone (§4.1, ADR-002), and
     `InMemoryRepository::new()`, for unit tests (`.replica()` gives another replica syncing in memory), both handing
-    out `LoroSqliteDatabase`.
+    out `Database`.
   - **The schema:** `SchemaChange::first().kind("task", KindSchema::new()...)` for a first schema, and
     `SchemaChange::new(Lens::new()...)` for a lens from the head (`SchemaChange::parent`, `SchemaChange::from_json`);
     `KindSchema` (`derived`, `event`, `resolve`, `aggregate`), `FieldType`, `Lens`, `Mapping`, `EventRule`,
@@ -1276,10 +1276,12 @@ on real git: a revert synced to a second replica that edited concurrently, both 
   - **The command's arguments:** the `cli` module, one argument type per subcommand converted into the domain types
     the methods take.
   - **Errors:** `Error` and `TransportError`, among them `DatabaseNotFound`, `NoDefaultDatabase`, `DatabaseExists`,
-    `DatabaseDeleted`, `DatabaseNotDeleted`, `NoRemote`, `ReadOnly`, `UnreadableSchema`, `NewerLoro`, `LensRefused`,
-    `ExpressionRefused` and the others a schema change is refused with (§2.6).
-  - **Not public:** the store, the transport and the sync limits are the engine's, visible only to sidedb's tests and
-    to the fuzzer (§5). An application needn't sync a database itself: every method syncs first when one is due by
+    `DatabaseDeleted`, `DatabaseNotDeleted`, `NoRemote`, `ReadOnly`, `UnreadableSchema`, `NewerDocumentFormat`,
+    `LensRefused`, `ExpressionRefused` and the others a schema change is refused with (§2.6), and `Storage`, whose
+    `StorageError` says why a database can't be read or written, and no more.
+  - **Not public** ([ADR-014](adr/ADR-014-the-storage-engine-is-private.md)): the storage engine a `Database` runs on,
+    and that it is Loro and SQLite: no public type names either. The store, the transport and the sync limits are the
+    engine's, visible only to sidedb's tests and to the fuzzer (§5). An application needn't sync a database itself: every method syncs first when one is due by
     the schedule, unless its handle was opened to sync only when asked (§3.5).
 - **Documented** for others: the model, the merge, the trimming rule and the encoding caveat (§4.3).
 

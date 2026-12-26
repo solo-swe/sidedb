@@ -175,7 +175,7 @@ fn a_folder_that_holds_no_store_or_cant_be_made_is_refused() {
     write_junk(&path);
     assert!(matches!(
         Store::open(&path, schema()),
-        Err(Error::Sqlite(_))
+        Err(Error::Storage(_))
     ));
     // A folder below a file can't be made
     let file = dir.join("a-file");
@@ -230,7 +230,7 @@ fn a_read_only_open_refuses_what_it_cant_read_as_is() {
     let missing = dir.join("missing");
     assert!(matches!(
         Store::open_read_only(&missing),
-        Err(Error::Sqlite(_))
+        Err(Error::Storage(_))
     ));
     assert!(!missing.exists());
     // Another format than this sidedb's
@@ -256,7 +256,7 @@ fn a_read_only_open_refuses_what_it_cant_read_as_is() {
     write_junk(&junk);
     assert!(matches!(
         Store::open_read_only(&junk),
-        Err(Error::Sqlite(_))
+        Err(Error::Storage(_))
     ));
     std::fs::remove_dir_all(dir).unwrap();
 }

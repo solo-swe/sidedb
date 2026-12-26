@@ -38,8 +38,8 @@ use crate::schema::{Combination, Schema};
 use crate::store::loro_document::LoroVersion;
 use crate::store::storage::{AggregateKey, EventRow};
 use crate::{
-    Author, Clash, ClashId, ClashSide, DerivedData, Event, EventQuery, FieldType, Item, ItemId,
-    Kind, KindSchema, Result, Scalar, Value,
+    Author, Clash, ClashId, ClashSide, DerivedData, Error, Event, EventQuery, FieldType, Item,
+    ItemId, Kind, KindSchema, Result, Scalar, Value,
 };
 
 /// The index's own format: a change to its tables or to what it stores bumps it, and every index is rebuilt.
@@ -1437,7 +1437,21 @@ pub(super) fn search(
     limit: Option<u64>,
 ) -> Result<Vec<ItemId>> {
     let (sql, args) = search_statement(query, skipped, limit);
-    ids(conn, sql, args)
+    let mut stmt = conn.prepare_cached(sql)?;
+    ids_of(&mut stmt, args).map_err(|error| match error {
+        rusqlite::Error::SqliteFailure(failure, Some(reason))
+            if failure.extended_code.get() == rusqlite::ffi::SQLITE_ERROR
+                && finds_a_valid_text(conn) =>
+        {
+            Error::InvalidArgument(format!("the search text can't be parsed: {reason}"))
+        }
+        error => error.into(),
+    })
+}
+
+fn finds_a_valid_text(conn: &Connection) -> bool {
+    let (sql, args) = search_statement(&SearchQuery::new("valid"), 0, Some(1));
+    ids(conn, sql, args).is_ok()
 }
 
 fn search_statement(
@@ -1470,6 +1484,13 @@ mod database_tests;
 
 fn ids(conn: &Connection, sql: &str, args: Vec<SqlValue>) -> Result<Vec<ItemId>> {
     let mut stmt = conn.prepare_cached(sql)?;
+    Ok(ids_of(&mut stmt, args)?)
+}
+
+fn ids_of(
+    stmt: &mut rusqlite::Statement<'_>,
+    args: Vec<SqlValue>,
+) -> rusqlite::Result<Vec<ItemId>> {
     let rows = stmt.query_map(params_from_iter(args), |r| r.get::<_, String>(0))?;
     let mut ids = Vec::new();
     for row in rows {

@@ -9,14 +9,14 @@ use sidedb::{InMemoryRepository, Repository};
 
 /// The tasks of `repo`, made there, at the example's schema version. They sync only when a test says `sync`, so what
 /// each command pulls and pushes is the test's to say.
-fn tasks_of(repo: &InMemoryRepository) -> LoroSqliteDatabase {
+fn tasks_of(repo: &InMemoryRepository) -> Database {
     let db = repo.create(model::NAME).unwrap();
     db.update(&Settings::new().sync(SyncMode::Manual)).unwrap();
     model::at_own_version(&db).unwrap()
 }
 
 /// A repository in memory, kept while its tasks are used, and its tasks.
-fn store() -> (InMemoryRepository, LoroSqliteDatabase) {
+fn store() -> (InMemoryRepository, Database) {
     let repo = InMemoryRepository::new();
     let db = tasks_of(&repo);
     (repo, db)
@@ -26,7 +26,7 @@ fn date(text: &str) -> Date {
     text.parse().unwrap()
 }
 
-fn add(db: &LoroSqliteDatabase, title: &str) -> ItemId {
+fn add(db: &Database, title: &str) -> ItemId {
     model::add(
         db,
         NewTask {
@@ -118,13 +118,13 @@ fn a_history_is_read_oldest_first_a_page_at_a_time() {
     fails(&db, &["history", &other, "--after", next]);
 }
 
-fn lines(db: &LoroSqliteDatabase, args: &[&str]) -> Vec<String> {
+fn lines(db: &Database, args: &[&str]) -> Vec<String> {
     let mut argv = vec!["tasks"];
     argv.extend(args);
     run(db, Cli::try_parse_from(argv).unwrap().command).unwrap()
 }
 
-fn fails(db: &LoroSqliteDatabase, args: &[&str]) -> String {
+fn fails(db: &Database, args: &[&str]) -> String {
     let mut argv = vec!["tasks"];
     argv.extend(args);
     format!(
@@ -659,7 +659,7 @@ fn two_replicas_sync_and_report_what_both_changed() {
 }
 
 /// What an earlier build of the example wrote: labels as typed.
-fn add_as_typed(db: &LoroSqliteDatabase, title: &str, labels: &[&str]) -> ItemId {
+fn add_as_typed(db: &Database, title: &str, labels: &[&str]) -> ItemId {
     db.items()
         .create(
             &Kind::new(model::TASK),
@@ -675,7 +675,7 @@ fn add_as_typed(db: &LoroSqliteDatabase, title: &str, labels: &[&str]) -> ItemId
         .unwrap()
 }
 
-fn labels_of(db: &LoroSqliteDatabase, id: ItemId) -> Vec<String> {
+fn labels_of(db: &Database, id: ItemId) -> Vec<String> {
     model::get(db, id).unwrap().labels
 }
 
@@ -705,7 +705,7 @@ fn a_task_an_older_build_wrote_reads_with_lower_case_labels_and_lists_by_them() 
         lines(&new, &["labels"]),
         ["@bills  1", "@home  1", "@reading  1"]
     );
-    let found = |db: &LoroSqliteDatabase, label: &str| lines(db, &["list", "--label", label]).len();
+    let found = |db: &Database, label: &str| lines(db, &["list", "--label", label]).len();
     assert_eq!(found(&new, "Bills"), 1, "a label is looked up as it's kept");
     assert_eq!(found(&new, "@HOME"), 1);
     // What the current build writes is in lower case from the start

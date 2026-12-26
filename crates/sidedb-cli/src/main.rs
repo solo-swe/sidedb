@@ -21,10 +21,7 @@ use sidedb::{
     Change, ClashId, ClashQuery, Error, Event, EventQuery, HistoryQuery, ItemId, Kind, LogQuery,
     Position, Query, Revision, Scalar, SchemaChange, SearchQuery, Settings, SyncReport,
 };
-use sidedb::{
-    ChangesQuery, Clashes, Database, Events, GitRepository, Items, Repository, RepositoryOptions,
-    Schema, SyncOptions,
-};
+use sidedb::{ChangesQuery, GitRepository, Repository, RepositoryOptions, SyncOptions};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -192,7 +189,9 @@ fn synced(
 ) -> sidedb::Result<SyncReport> {
     match report {
         Err(
-            error @ (Error::Transport(_) | Error::NewerLoro { .. } | Error::UnreadableSchema(_)),
+            error @ (Error::Transport(_)
+            | Error::NewerDocumentFormat { .. }
+            | Error::UnreadableSchema(_)),
         ) if if_due => {
             eprintln!("not synced: {name}: {error}");
             Ok(SyncReport::default())

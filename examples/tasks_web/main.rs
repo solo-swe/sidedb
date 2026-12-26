@@ -83,7 +83,7 @@ fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
 }
 
 fn answer(
-    db: &sidedb::LoroSqliteDatabase,
+    db: &sidedb::Database,
     state: &Mutex<watch::WatchState>,
     port: u16,
     mut request: Request,

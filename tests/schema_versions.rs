@@ -13,9 +13,7 @@ use sidedb::{
     Change, Error, FieldType, HistoryQuery, ItemId, Kind, KindSchema, Lens, Query, SchemaChange,
     Settings, SyncMode, Value, VersionId,
 };
-use sidedb::{
-    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
-};
+use sidedb::{Database, GitRepository, Repository, RepositoryOptions};
 
 const WRITER_ENV: &str = "SIDEDB_VERSIONS_WRITER";
 const ITEM_ENV: &str = "SIDEDB_VERSIONS_ITEM";
@@ -43,7 +41,7 @@ fn version_2(from: VersionId) -> SchemaChange {
 }
 
 /// The database `tasks` of the clone, made by the first open, syncing only when asked
-fn database(clone: &Path) -> LoroSqliteDatabase {
+fn database(clone: &Path) -> Database {
     let repo = GitRepository::open(&RepositoryOptions::new(clone)).unwrap();
     let db = match repo.create(NAME) {
         Ok(db) => db,
@@ -55,14 +53,14 @@ fn database(clone: &Path) -> LoroSqliteDatabase {
 }
 
 /// The database as version 1 of the application opens it: its chain ensured, at its own version; and that version
-fn open_1(clone: &Path) -> (LoroSqliteDatabase, VersionId) {
+fn open_1(clone: &Path) -> (Database, VersionId) {
     let db = database(clone);
     let v1 = db.schema().update(&version_1()).unwrap();
     (db.at_schema(&v1).unwrap(), v1)
 }
 
 /// The database as version 2 opens it: its chain ensured, at its own version, the head
-fn open_2(clone: &Path) -> LoroSqliteDatabase {
+fn open_2(clone: &Path) -> Database {
     let db = database(clone);
     let v1 = db.schema().update(&version_1()).unwrap();
     let v2 = db.schema().update(&version_2(v1)).unwrap();
@@ -87,7 +85,7 @@ fn scalar(text: &str) -> Value {
     Value::Scalar(text.into())
 }
 
-fn count(db: &LoroSqliteDatabase, query: &Query) -> usize {
+fn count(db: &Database, query: &Query) -> usize {
     db.items().list(query).unwrap().entries.len()
 }
 
@@ -108,7 +106,7 @@ fn a_database_version_1_wrote_is_read_at_version_2_and_never_rewritten() {
             .collect();
         (db.items().import(&mut changes.as_bytes()).unwrap(), v1)
     };
-    let histories = |db: &LoroSqliteDatabase| -> Vec<usize> {
+    let histories = |db: &Database| -> Vec<usize> {
         ids.iter()
             .map(|id| db.items().history(*id, &HistoryQuery::new()).unwrap())
             .map(|history| history.revisions.entries.len())

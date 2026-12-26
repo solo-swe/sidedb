@@ -76,7 +76,7 @@ impl Store {
     /// fail the call: [`SyncStatus::last_failure`] says what the transport said.
     ///
     /// # Errors
-    /// The store's own errors: [`Error::Sqlite`], [`Error::Loro`], [`Error::MalformedDocument`].
+    /// The store's own errors: [`Error::Storage`], [`Error::MalformedDocument`].
     #[cfg(test)]
     pub(crate) fn changes(&mut self, since: Since, timeout: Duration) -> Result<Changes> {
         let status = self.sync_status()?;

@@ -60,7 +60,7 @@ fn a_call_with_nothing_to_sync_through_reads_no_schedule() {
     let syncing: Option<NoTransport> = Some(|_| Ok(None));
     assert!(matches!(
         store.sync_due_through(&policy, true, syncing),
-        Err(Error::Sqlite(_))
+        Err(Error::Storage(_))
     ));
 }
 

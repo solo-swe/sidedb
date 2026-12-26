@@ -23,7 +23,7 @@ impl Store {
     ///
     /// # Errors
     /// - [`Error::Io`](crate::Error::Io) when the folder can't be created;
-    /// - [`Error::Sqlite`](crate::Error::Sqlite) when the store can't be opened or what the folder holds isn't one;
+    /// - [`Error::Storage`](crate::Error::Storage) when the store can't be opened or what the folder holds isn't one;
     /// - [`Error::NewerStoreFormat`](crate::Error::NewerStoreFormat) when a later sidedb wrote it in a format this one
     ///   doesn't know;
     /// - [`Error::LensRefused`](crate::Error::LensRefused) for a lens of the schema's that doesn't apply, or holds an
@@ -65,7 +65,7 @@ impl Store {
     /// A store in memory, gone when it is dropped: for the engine's tests and the fuzzer.
     ///
     /// # Errors
-    /// [`Error::Sqlite`](crate::Error::Sqlite) when SQLite can't create it.
+    /// [`Error::Storage`](crate::Error::Storage) when SQLite can't create it.
     #[cfg(any(test, fuzzing))]
     pub fn in_memory(schema: Schema) -> Result<Self> {
         Self::on(Box::new(SqliteStorage::in_memory()?), schema)
@@ -77,7 +77,7 @@ impl Store {
     /// [`Error::ReadOnly`](crate::Error::ReadOnly).
     ///
     /// # Errors
-    /// - [`Error::Sqlite`](crate::Error::Sqlite) when the folder holds no store, or it can't be opened;
+    /// - [`Error::Storage`](crate::Error::Storage) when the folder holds no store, or it can't be opened;
     /// - [`Error::NewerStoreFormat`](crate::Error::NewerStoreFormat) or
     ///   [`Error::OlderStoreFormat`](crate::Error::OlderStoreFormat) for a store in another format than this sidedb's.
     #[cfg(any(test, fuzzing))]

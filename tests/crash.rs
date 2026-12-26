@@ -12,9 +12,7 @@ use std::process::{Command, Stdio};
 use sidedb::{
     Change, Error, FieldType, ItemId, Kind, KindSchema, SchemaChange, Settings, SyncMode,
 };
-use sidedb::{
-    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
-};
+use sidedb::{Database, GitRepository, Repository, RepositoryOptions};
 
 const WRITER_ENV: &str = "SIDEDB_CRASH_WRITER";
 const ROUNDS: u32 = 20;
@@ -23,7 +21,7 @@ const WROTE: &str = "sidedb-crash-wrote";
 const NAME: &str = "notes";
 
 /// The database `notes` of the clone, made by the first open, with its schema; it has nothing to sync with.
-fn open(clone: &Path) -> LoroSqliteDatabase {
+fn open(clone: &Path) -> Database {
     let repo = GitRepository::open(&RepositoryOptions::new(clone)).unwrap();
     let db = match repo.create(NAME) {
         Ok(db) => db,

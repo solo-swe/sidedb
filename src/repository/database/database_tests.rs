@@ -1,9 +1,8 @@
 use crate::clock::FakeClock;
 use crate::{
-    Author, Change, CountQuery, Database, Direction, Error, EventQuery, EventRule, Events,
-    FieldType, HistoryQuery, InMemoryRepository, Item, ItemId, Items, Kind, KindSchema, LogQuery,
-    LoroSqliteDatabase, Order, Query, Repository, Scalar, Schema, SchemaChange, SearchQuery,
-    SyncOptions, SyncSchedule, Value, Width,
+    Author, Change, CountQuery, Database, Direction, Error, EventQuery, EventRule, FieldType,
+    HistoryQuery, InMemoryRepository, Item, ItemId, Kind, KindSchema, LogQuery, Order, Query,
+    Repository, Scalar, SchemaChange, SearchQuery, SyncOptions, SyncSchedule, Value, Width,
 };
 use crate::{AuthorMode, Lens, SchemaVersion, Settings, SyncMode, SyncPolicy, VersionId};
 use std::sync::Arc;
@@ -50,7 +49,7 @@ fn titles(items: impl Iterator<Item = crate::Result<Item>>) -> Vec<String> {
 }
 
 /// The ID of the database's latest sync.
-fn last_sync(db: &LoroSqliteDatabase) -> String {
+fn last_sync(db: &Database) -> String {
     let log = db.log(&LogQuery::new().limit(1)).unwrap();
     log.entries[0].id.clone()
 }

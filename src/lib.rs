@@ -8,7 +8,7 @@
 //!
 //! A [`Repository`] keeps databases by name. Each is a [`Database`], whose items, clashes, schema and events are
 //! handles of their own: [`Database::items`] ([`Items`]), [`Database::clashes`] ([`Clashes`]), [`Database::schema`]
-//! ([`Schema`]) and [`Database::events`] ([`Events`]). Two repositories hand out the same [`LoroSqliteDatabase`]:
+//! ([`Schema`]) and [`Database::events`] ([`Events`]). Two repositories hand out the same [`Database`]:
 //!
 //! - [`GitRepository`], a git clone: sidedb keeps each database in the clone's git folder, out of the working tree, and
 //!   syncs it through the clone's remote. Where, and in what form, is sidedb's own and changes between releases: read
@@ -21,7 +21,7 @@
 //!
 //! ```
 //! use sidedb::{
-//!     Change, Database, FieldType, InMemoryRepository, Items, Kind, KindSchema, Repository, SchemaChange, Value,
+//!     Change, FieldType, InMemoryRepository, Kind, KindSchema, Repository, SchemaChange, Value,
 //! };
 //!
 //! let schema = SchemaChange::first().kind(
@@ -100,8 +100,7 @@
 //!
 //! ```
 //! use sidedb::{
-//!     Change, ChangesQuery, Database, FieldType, InMemoryRepository, Items, Kind, KindSchema, Repository,
-//!     SchemaChange, Update,
+//!     Change, ChangesQuery, FieldType, InMemoryRepository, Kind, KindSchema, Repository, SchemaChange, Update,
 //! };
 //!
 //! let schema = SchemaChange::first().kind("task", KindSchema::new().field("title", FieldType::Scalar));
@@ -134,7 +133,7 @@
 //!
 //! - Documents written by each pinned version are kept as test fixtures, and every later sidedb must read them.
 //! - The database and the git ref record the Loro version that wrote them. A sidedb with an older Loro reads them,
-//!   and refuses to write with [`Error::NewerLoro`] (or [`TransportError::NewerLoro`]) until it's upgraded.
+//!   and refuses to write with [`Error::NewerDocumentFormat`] (or [`TransportError::NewerDocumentFormat`]) until it's upgraded.
 //!
 //! # Deleting a database
 //!
@@ -197,7 +196,7 @@ pub use changes::{ChangeSource, Cursor, MalformedCursor, SyncFailure, SyncPolicy
 pub use clash::{Clash, ClashId, ClashSide, MalformedClashId};
 pub(crate) use derive::{DerivedData, Neighbor};
 pub use derive::{Event, EventQuery, Width};
-pub use error::{Error, Result};
+pub use error::{Error, Result, StorageError};
 pub use history::{History, ItemRevision, ItemRevisionId, MalformedItemRevisionId, Revision};
 pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
 pub use page::{MalformedPosition, Page, Position};
@@ -207,8 +206,8 @@ pub use query::{
 };
 pub use repository::{
     ChangesQuery, Clashes, Database, DatabaseBuilder, DatabaseInfo, DatabaseStatus, EventCount,
-    Events, GitRepository, InMemoryRepository, Items, LoroSqliteDatabase, NewDatabaseBuilder,
-    Repository, RepositoryOptions, Schema, SyncControl, SyncOptions, Update, ValueCount,
+    Events, GitRepository, InMemoryRepository, Items, NewDatabaseBuilder, Repository,
+    RepositoryOptions, Schema, SyncControl, SyncOptions, Update, ValueCount,
 };
 pub use schema::{
     Aggregate, EventRule, FieldType, Kind, KindSchema, Lens, MalformedVersionId, Mapping,

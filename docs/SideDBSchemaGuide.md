@@ -61,7 +61,7 @@ Choose a type for how the field should merge, not only for what it holds:
 In an application, the first version is the kinds the code declares, a `SchemaChange::first()`:
 
 ```rust
-use sidedb::{Database, FieldType, KindSchema, Repository, Schema, SchemaChange};
+use sidedb::{FieldType, KindSchema, Repository, SchemaChange};
 
 fn schema() -> SchemaChange {
     SchemaChange::first()
@@ -156,9 +156,9 @@ A change is a lens. There are two ways to make one, and both give the same versi
 the first version to its own, and opens the database at its own.
 
 ```rust
-use sidedb::{Database, FieldType, Lens, LoroSqliteDatabase, Scalar, Schema, SchemaChange};
+use sidedb::{Database, FieldType, Lens, Scalar, SchemaChange};
 
-fn at_own_version(db: &LoroSqliteDatabase) -> sidedb::Result<LoroSqliteDatabase> {
+fn at_own_version(db: &Database) -> sidedb::Result<Database> {
     let v1 = db.schema().update(&schema())?;
     // Version 2
     let rename = Lens::new().rename_field("task", "status", "state");

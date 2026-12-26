@@ -10,10 +10,7 @@ use sidedb::{
     Change, Error, FieldType, ItemId, Kind, KindSchema, Query, Scalar, SchemaChange, Settings,
     SyncMode, Value,
 };
-use sidedb::{
-    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
-    SyncOptions,
-};
+use sidedb::{Database, GitRepository, Repository, RepositoryOptions, SyncOptions};
 
 const NAME: &str = "tasks";
 const DATA_REF: &str = "refs/sidedb/db/tasks";
@@ -136,7 +133,7 @@ fn task_schema() -> SchemaChange {
 }
 
 /// The database `name` of a clone, made when the clone has none.
-fn open(clone: &Path, name: &str) -> LoroSqliteDatabase {
+fn open(clone: &Path, name: &str) -> Database {
     let repo = GitRepository::open(&RepositoryOptions::new(clone)).unwrap();
     match repo.database(name) {
         Ok(db) => db,
@@ -146,7 +143,7 @@ fn open(clone: &Path, name: &str) -> LoroSqliteDatabase {
 }
 
 /// The application in a clone: its database `name`, with its schema.
-fn app(clone: &Path, name: &str) -> LoroSqliteDatabase {
+fn app(clone: &Path, name: &str) -> Database {
     let db = open(clone, name);
     db.schema().update(&task_schema()).unwrap();
     db
@@ -154,7 +151,7 @@ fn app(clone: &Path, name: &str) -> LoroSqliteDatabase {
 
 /// The application's database `name`, syncing only when asked from before its first sync: what it writes stays in
 /// the clone.
-fn manual(clone: &Path, name: &str) -> LoroSqliteDatabase {
+fn manual(clone: &Path, name: &str) -> Database {
     let db = open(clone, name);
     db.update(&Settings::new().sync(SyncMode::Manual)).unwrap();
     db.schema().update(&task_schema()).unwrap();
@@ -162,7 +159,7 @@ fn manual(clone: &Path, name: &str) -> LoroSqliteDatabase {
 }
 
 /// Adds tasks with these titles to `db`; their IDs.
-fn add(db: &LoroSqliteDatabase, titles: &[&str]) -> Vec<ItemId> {
+fn add(db: &Database, titles: &[&str]) -> Vec<ItemId> {
     titles
         .iter()
         .map(|title| {
@@ -174,14 +171,14 @@ fn add(db: &LoroSqliteDatabase, titles: &[&str]) -> Vec<ItemId> {
 }
 
 /// The application's sync of the database `name`, through the clone's `origin`, with `message`.
-fn sync(clone: &Path, name: &str, message: &str) -> LoroSqliteDatabase {
+fn sync(clone: &Path, name: &str, message: &str) -> Database {
     let db = app(clone, name);
     db.sync_with(&SyncOptions::new().now().message(message))
         .unwrap();
     db
 }
 
-fn titles_in(db: &LoroSqliteDatabase) -> Vec<String> {
+fn titles_in(db: &Database) -> Vec<String> {
     let mut titles: Vec<String> = db
         .items()
         .list(&Query::kind("task"))

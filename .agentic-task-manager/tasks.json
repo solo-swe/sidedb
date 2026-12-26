@@ -5,7 +5,7 @@
     "description": "A local-first item store synced with Loro CRDTs over git refs",
     "key": "SDB",
     "format": 2,
-    "next_number": 92,
+    "next_number": 93,
     "id": "820732ab",
     "repository": "https://github.com/solo-swe/sidedb",
     "sprints": [
@@ -7183,7 +7183,7 @@
       "number": 89,
       "name": "Unit test the store's rules on the fake storage",
       "type": "test",
-      "status": "in_progress",
+      "status": "in_review",
       "description": "Writes, merge, sync, clashes, authors, deletion, revert, deriving, schema versions, the change log and the schedule are tested on `FakeStorage`, without a database. Tests that check the rules move over where they can; those that check what SQLite does stay database tests.\n\n## Tests\nEach of these files has at least 99% of its lines run by unit tests alone: happy paths, each refusal, and each class of input.",
       "priority": "P1",
       "labels": [
@@ -7204,7 +7204,7 @@
         "src/store/changes.rs"
       ],
       "created_at": "2026-12-25T00:01:34Z",
-      "updated_at": "2026-12-25T20:32:10Z",
+      "updated_at": "2026-12-25T22:17:19Z",
       "created_by": "claude:b9df1f9d",
       "updated_by": "claude:b9df1f9d",
       "sprint": "anywhere",
@@ -7223,7 +7223,24 @@
       "worker": {
         "who": "claude:b9df1f9d",
         "since": "2026-12-25T20:32:10Z"
-      }
+      },
+      "commit": "309f4b08ba8768e21460eea876b65d54baf6dcab",
+      "code_reviews": [
+        {
+          "id": "01a2af47-a80c-7699-9451-be4fedfd18c9",
+          "ref": "CR-81"
+        }
+      ],
+      "review_requested_at": "2026-12-25T22:17:19Z",
+      "notes": [
+        {
+          "at": "2026-12-25T22:17:19Z",
+          "kind": "review",
+          "text": "CR-81: Unit test the store's rules on the fake storage",
+          "by": "claude:b9df1f9d"
+        }
+      ],
+      "review_state": "waiting"
     },
     {
       "id": "01a2aa80-c2b0-779b-8511-d7c176b9c67e",
@@ -7297,6 +7314,47 @@
           "from": "2026-12-25T00:01:34Z"
         }
       ]
+    },
+    {
+      "id": "01a2afd8-a133-75a6-a1ea-662b252dd077",
+      "number": 92,
+      "name": "Hide the storage engine from the public API",
+      "type": "refactor",
+      "status": "in_progress",
+      "description": "`LoroSqliteDatabase` is public and names our implementation. Applications should name only `Database`.\n\n## Change\n- Rename `LoroSqliteDatabase` to `StorageEngine`, `pub(crate)`, in `src/repository/storage_engine.rs`: not exported, not in the docs.\n- `Database`, `Items`, `Clashes`, `Schema` and `Events` become structs holding the engine in a private field, with the methods the traits had. `Repository` stays a trait and loses `type Database`.\n- `Error::Sqlite`, `Error::Loro` and `Error::LoroExport` become one `Error::Storage`, which keeps the message and hides the library types. `Error::NewerLoro` becomes `Error::NewerDocumentFormat`. A search text FTS5 can't parse is `Error::InvalidArgument`.\n- Update the command, the examples, tests, benchmarks and the compose replica.\n\n## Docs\nADR-014, replacing that part of ADR-006; the README, the design, the guides and the changelog.\n\n## Checks\n`cargo make check`; the fuzz targets and the compose replica build; the generated docs don't name `StorageEngine`; no public type carries a `rusqlite` or `loro` type. Behavior, stored data and the command's output stay the same, except the error messages named above.",
+      "priority": "P1",
+      "dependencies": [],
+      "requirements": [],
+      "use_cases": [],
+      "files": [
+        "src/repository.rs",
+        "src/repository/database.rs",
+        "src/repository/storage_engine.rs",
+        "src/error.rs",
+        "src/lib.rs",
+        "docs/adr/ADR-014-the-storage-engine-is-private.md"
+      ],
+      "created_at": "2026-12-26T00:55:39Z",
+      "updated_at": "2026-12-26T00:55:53Z",
+      "created_by": "claude:b9df1f9d",
+      "updated_by": "claude:b9df1f9d",
+      "sprint": "anywhere",
+      "sprint_history": [
+        {
+          "sprint": "anywhere",
+          "from": "2026-12-26T00:55:39Z"
+        }
+      ],
+      "started_at": "2026-12-26T00:55:53Z",
+      "started_by": "claude:b9df1f9d",
+      "started_by_person": {
+        "name": "Hakan Serce",
+        "email": "hakanserce@gmail.com"
+      },
+      "worker": {
+        "who": "claude:b9df1f9d",
+        "since": "2026-12-26T00:55:53Z"
+      }
     }
   ]
 }

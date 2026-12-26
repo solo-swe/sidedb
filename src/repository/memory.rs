@@ -7,10 +7,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::Connection;
 
-use super::database::Origin;
-use super::{
-    Database, DatabaseStatus, LoroSqliteDatabase, Repository, Schema, SyncControl, SyncOptions,
-};
+use super::storage_engine::{Origin, StorageEngine};
+use super::{Database, DatabaseStatus, Repository, SyncControl, SyncOptions};
 use crate::schema::Schema as KindsAtVersion;
 use crate::store::Store;
 use crate::sync::RemoteHandle;
@@ -41,7 +39,7 @@ pub(crate) fn forget_default(default: &DefaultName, name: &str) {
 }
 
 /// A repository with nothing on disk: no file, no git, no process, no network (ADR-006). The repository unit tests
-/// use, sidedb's and an application's: its databases are the same [`LoroSqliteDatabase`] a [`GitRepository`] gives,
+/// use, sidedb's and an application's: its databases are the same [`Database`] a [`GitRepository`] gives,
 /// so a test runs the real merge, index and expressions.
 ///
 /// [`InMemoryRepository::replica`] makes another repository that syncs with it, as a second clone of one remote
@@ -82,7 +80,7 @@ impl InMemoryRepository {
     }
 
     /// Opens the database `name`, which it keeps, or makes when it doesn't.
-    fn open(&self, name: &str) -> Result<LoroSqliteDatabase> {
+    fn open(&self, name: &str) -> Result<StorageEngine> {
         let kept = self
             .databases
             .borrow()
@@ -99,7 +97,7 @@ impl InMemoryRepository {
             uri
         };
         let store = Store::open_named_database(&uri, name, KindsAtVersion::stored())?;
-        Ok(LoroSqliteDatabase::new(
+        Ok(StorageEngine::new(
             name,
             uri.into(),
             store,
@@ -131,8 +129,6 @@ impl InMemoryRepository {
 }
 
 impl Repository for InMemoryRepository {
-    type Database = LoroSqliteDatabase;
-
     fn databases(
         &self,
         include_deleted: bool,
@@ -154,11 +150,11 @@ impl Repository for InMemoryRepository {
         Ok(found.into_iter())
     }
 
-    fn open_database(&self, name: &str, sync: SyncControl) -> Result<LoroSqliteDatabase> {
+    fn open_database(&self, name: &str, sync: SyncControl) -> Result<Database> {
         if !self.kept(name) && !self.shared(name) {
             return Err(Error::DatabaseNotFound(name.to_owned()));
         }
-        Ok(self.open(name)?.controlled_by(sync))
+        Ok(Database::on(self.open(name)?.controlled_by(sync)))
     }
 
     fn set_default(&self, name: &str) -> Result<()> {
@@ -183,12 +179,12 @@ impl Repository for InMemoryRepository {
         name: &str,
         schema: Option<&SchemaChange>,
         sync: SyncControl,
-    ) -> Result<LoroSqliteDatabase> {
+    ) -> Result<Database> {
         super::check_database_name(name)?;
         if self.kept(name) {
             return Err(Error::DatabaseExists(name.to_owned()));
         }
-        let database = self.open(name)?.controlled_by(sync);
+        let database = Database::on(self.open(name)?.controlled_by(sync));
         let refused = schema.and_then(|change| database.schema().update(change).err());
         if let Some(refused) = refused {
             // Nothing is created then

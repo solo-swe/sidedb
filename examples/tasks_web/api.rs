@@ -6,8 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
-use sidedb::ItemId;
-use sidedb::LoroSqliteDatabase;
+use sidedb::{Database, ItemId};
 
 use crate::json::Json;
 use crate::model::{self, Date, Due, Edit, NewTask, Task, TaskFilter, TaskUpdate};
@@ -121,7 +120,7 @@ pub fn read_body(reader: impl Read) -> std::io::Result<Option<Vec<u8>>> {
 
 /// Answers one request. `url` is the path and query as the request line gives them; `now` is the time in
 /// milliseconds since the epoch, for a completion.
-pub fn handle(db: &LoroSqliteDatabase, method: &str, url: &str, body: &[u8], now: i64) -> Response {
+pub fn handle(db: &Database, method: &str, url: &str, body: &[u8], now: i64) -> Response {
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     let answer = match (method, segments.as_slice()) {
@@ -208,7 +207,7 @@ fn query_pairs(query: &str) -> BTreeMap<String, String> {
 }
 
 /// The task a path names: 400 for text that isn't an ID, 404 for no such task.
-fn task_id(db: &LoroSqliteDatabase, text: &str) -> Result<ItemId, Refusal> {
+fn task_id(db: &Database, text: &str) -> Result<ItemId, Refusal> {
     let id: ItemId = text
         .parse()
         .map_err(|_| bad(format!("{text:?} is no task ID")))?;
@@ -216,7 +215,7 @@ fn task_id(db: &LoroSqliteDatabase, text: &str) -> Result<ItemId, Refusal> {
     Ok(id)
 }
 
-fn task_json(db: &LoroSqliteDatabase, task: &Task) -> Result<Json, Refusal> {
+fn task_json(db: &Database, task: &Task) -> Result<Json, Refusal> {
     Ok(Json::object([
         ("id", task.id.to_string().into()),
         ("short", model::short_id(task.id).into()),
@@ -234,7 +233,7 @@ fn task_json(db: &LoroSqliteDatabase, task: &Task) -> Result<Json, Refusal> {
     ]))
 }
 
-fn tasks_json(db: &LoroSqliteDatabase, tasks: &[Task]) -> Result<Json, Refusal> {
+fn tasks_json(db: &Database, tasks: &[Task]) -> Result<Json, Refusal> {
     let tasks = tasks
         .iter()
         .map(|task| task_json(db, task))
@@ -243,7 +242,7 @@ fn tasks_json(db: &LoroSqliteDatabase, tasks: &[Task]) -> Result<Json, Refusal> 
 }
 
 /// `GET /api/tasks?view=inbox|today|upcoming|all&project=&label=&q=&done=true`
-fn list(db: &LoroSqliteDatabase, query: &BTreeMap<String, String>) -> Answer {
+fn list(db: &Database, query: &BTreeMap<String, String>) -> Answer {
     for key in query.keys() {
         if !["view", "project", "label", "q", "done"].contains(&key.as_str()) {
             return Err(bad(format!("unknown parameter {key:?}")));
@@ -279,7 +278,7 @@ fn list(db: &LoroSqliteDatabase, query: &BTreeMap<String, String>) -> Answer {
 }
 
 /// `GET /api/tasks/<id>`: the task, with its subtasks.
-fn show(db: &LoroSqliteDatabase, id: ItemId) -> Answer {
+fn show(db: &Database, id: ItemId) -> Answer {
     let task = model::get(db, id)?;
     let Json::Object(mut members) = task_json(db, &task)? else {
         unreachable!("a task is an object")
@@ -294,9 +293,9 @@ fn show(db: &LoroSqliteDatabase, id: ItemId) -> Answer {
 
 /// Runs an action on the task, then answers with the task as it is after.
 fn act(
-    db: &LoroSqliteDatabase,
+    db: &Database,
     id: ItemId,
-    action: impl FnOnce(&LoroSqliteDatabase, ItemId) -> anyhow::Result<()>,
+    action: impl FnOnce(&Database, ItemId) -> anyhow::Result<()>,
 ) -> Answer {
     action(db, id)?;
     Ok(Response::json(200, &task_json(db, &model::get(db, id)?)?))
@@ -357,7 +356,7 @@ fn date(text: &str) -> Result<Date, Refusal> {
 }
 
 /// A project's ID, which must name a project: 400 otherwise.
-fn project_id(db: &LoroSqliteDatabase, text: &str) -> Result<ItemId, Refusal> {
+fn project_id(db: &Database, text: &str) -> Result<ItemId, Refusal> {
     let id: ItemId = text
         .parse()
         .map_err(|_| bad(format!("{text:?} is no project ID")))?;
@@ -382,7 +381,7 @@ fn edit<T>(
 }
 
 /// `POST /api/tasks`
-fn add(db: &LoroSqliteDatabase, body: &[u8]) -> Answer {
+fn add(db: &Database, body: &[u8]) -> Answer {
     let body = object(
         body,
         &[
@@ -416,7 +415,7 @@ fn add(db: &LoroSqliteDatabase, body: &[u8]) -> Answer {
 
 /// `POST /api/quick-add`: `text` as the quick-add bar reads it ([`quick::parse`]). `project`, `due` and `parent` are
 /// the view's defaults (the project shown, today in Today, the task being edited); what the text names wins.
-fn quick_add(db: &LoroSqliteDatabase, body: &[u8]) -> Answer {
+fn quick_add(db: &Database, body: &[u8]) -> Answer {
     let body = object(body, &["text", "project", "due", "parent"])?;
     let written = quick::parse(&string(&body, "text")?.unwrap_or_default())?;
     let project = match &written.project {
@@ -454,7 +453,7 @@ fn quick_add(db: &LoroSqliteDatabase, body: &[u8]) -> Answer {
 }
 
 /// `PATCH /api/tasks/<id>`: `labels` is the whole new list.
-fn update(db: &LoroSqliteDatabase, id: ItemId, body: &[u8]) -> Answer {
+fn update(db: &Database, id: ItemId, body: &[u8]) -> Answer {
     let body = object(
         body,
         &[
@@ -484,7 +483,7 @@ fn update(db: &LoroSqliteDatabase, id: ItemId, body: &[u8]) -> Answer {
 }
 
 /// `GET /api/projects`: each with its open tasks, and the inbox's.
-fn projects(db: &LoroSqliteDatabase) -> Answer {
+fn projects(db: &Database) -> Answer {
     let counts = model::open_counts(db)?;
     let projects = model::projects(db)?
         .into_iter()
@@ -512,7 +511,7 @@ fn is_color(text: &str) -> bool {
 }
 
 /// `POST /api/projects`
-fn add_project(db: &LoroSqliteDatabase, body: &[u8]) -> Answer {
+fn add_project(db: &Database, body: &[u8]) -> Answer {
     let body = object(body, &["name", "color"])?;
     let name = string(&body, "name")?.unwrap_or_default();
     let color = string(&body, "color")?.unwrap_or_else(|| DEFAULT_COLOR.to_owned());
@@ -536,7 +535,7 @@ fn add_project(db: &LoroSqliteDatabase, body: &[u8]) -> Answer {
 }
 
 /// `GET /api/labels`: each label on an open task, with how many carry it.
-fn labels_list(db: &LoroSqliteDatabase) -> Answer {
+fn labels_list(db: &Database) -> Answer {
     let labels = model::labels(db)?
         .into_iter()
         .map(|(name, open)| Json::object([("name", name.into()), ("open", open.into())]))

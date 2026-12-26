@@ -89,14 +89,12 @@ pub enum Error {
     },
     #[error("item {0}'s document has no valid ID or kind")]
     MalformedDocument(ItemId),
-    #[error("Loro refused the change: {0}")]
-    Loro(#[from] loro::LoroError),
-    #[error("Loro couldn't export a document: {0}")]
-    LoroExport(#[from] loro::LoroEncodeError),
     #[error(transparent)]
     Transport(#[from] crate::TransportError),
-    #[error("the store's file: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    /// The database couldn't be read or written: a full disk, a file that isn't a database, another process that held
+    /// it too long, or a document it can't take.
+    #[error(transparent)]
+    Storage(StorageError),
     #[error(
         "the store's file is in format {found}, written by a later sidedb: this one reads format {supported}"
     )]
@@ -106,7 +104,7 @@ pub enum Error {
     #[error(
         "the store was written with Loro {found}, later than this sidedb's {supported}: it's read, never written; upgrade sidedb to write to it"
     )]
-    NewerLoro { found: String, supported: String },
+    NewerDocumentFormat { found: String, supported: String },
     /// A write or a sync of a database read as it was ([`Database::at`](crate::Database::at)).
     #[error("the store was opened read-only")]
     ReadOnly,
@@ -151,4 +149,69 @@ pub enum Error {
     Io(#[from] std::io::Error),
 }
 
+/// Why a database couldn't be read or written, as its message says. What the storage is made of is sidedb's own and
+/// changes between releases, so nothing else is told.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct StorageError(StorageFailure);
+
+#[derive(Debug, thiserror::Error)]
+enum StorageFailure {
+    #[error("the store's file: {0}")]
+    File(rusqlite::Error),
+    #[error("Loro refused the change: {0}")]
+    Document(loro::LoroError),
+    #[error("Loro couldn't export a document: {0}")]
+    Export(loro::LoroEncodeError),
+}
+
+#[doc(hidden)]
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Storage(StorageError(StorageFailure::File(error)))
+    }
+}
+
+#[doc(hidden)]
+impl From<loro::LoroError> for Error {
+    fn from(error: loro::LoroError) -> Self {
+        Self::Storage(StorageError(StorageFailure::Document(error)))
+    }
+}
+
+#[doc(hidden)]
+impl From<loro::LoroEncodeError> for Error {
+    fn from(error: loro::LoroEncodeError) -> Self {
+        Self::Storage(StorageError(StorageFailure::Export(error)))
+    }
+}
+
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_storage_failure_gives_its_message_and_not_the_librarys_error() {
+        let failures: [(Error, &str); 3] = [
+            (
+                rusqlite::Error::InvalidQuery.into(),
+                "the store's file: Query is not read-only",
+            ),
+            (
+                loro::LoroError::NotFoundError("a".into()).into(),
+                "Loro refused the change: Cannot find (a)",
+            ),
+            (
+                loro::LoroEncodeError::FrontiersNotFound("0@1".into()).into(),
+                "Loro couldn't export a document: The frontiers are not found in this doc: 0@1",
+            ),
+        ];
+        for (error, message) in failures {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none(), "{message}");
+            assert!(matches!(error, Error::Storage(_)), "{message}");
+        }
+    }
+}

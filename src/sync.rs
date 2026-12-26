@@ -203,7 +203,7 @@ pub enum TransportError {
     #[error(
         "the remote store was written with Loro {found}, later than this sidedb's {supported}: it's read, never written; upgrade sidedb to push"
     )]
-    NewerLoro { found: String, supported: String },
+    NewerDocumentFormat { found: String, supported: String },
     /// A git command failed: its arguments and what it printed on stderr, never item text.
     #[error("git {command}: {stderr}")]
     Git { command: String, stderr: String },

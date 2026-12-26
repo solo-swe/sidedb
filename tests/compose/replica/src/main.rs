@@ -7,10 +7,7 @@ use std::process::Command;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use sidedb::{
-    Database, GitRepository, Items, LoroSqliteDatabase, Repository, RepositoryOptions, Schema,
-    SyncOptions,
-};
+use sidedb::{Database, GitRepository, Repository, RepositoryOptions, SyncOptions};
 use sidedb::{
     Change, Error, FieldType, ItemId, Kind, KindSchema, Lens, Mapping, Query, SchemaChange,
     Settings, SyncMode, Value, VersionId,
@@ -61,7 +58,7 @@ enum Action {
 /// 1 is a task with an owner; 2 renames it the assignee; 3 makes it a list, the assignees. Each is ensured in turn, its
 /// parent the one before, so a lens made elsewhere never comes between them; the last is the version the replica
 /// works at.
-fn ensure_schema(db: &LoroSqliteDatabase, version: u32) -> sidedb::Result<VersionId> {
+fn ensure_schema(db: &Database, version: u32) -> sidedb::Result<VersionId> {
     let task = KindSchema::new()
         .field("title", FieldType::Scalar)
         .field("status", FieldType::Scalar)
@@ -123,7 +120,7 @@ fn clone(case: &str, remote: &str) -> anyhow::Result<PathBuf> {
 
 /// The case's database, made in this clone by its first command; it syncs only when told, so what each command pushes
 /// and pulls is the driver's to say
-fn open(clone: &Path, case: &str) -> anyhow::Result<LoroSqliteDatabase> {
+fn open(clone: &Path, case: &str) -> anyhow::Result<Database> {
     let repo = GitRepository::open(&RepositoryOptions::new(clone)).context("opening the clone")?;
     let db = match repo.create(case) {
         Ok(db) => db,

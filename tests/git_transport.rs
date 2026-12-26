@@ -12,10 +12,10 @@ use common::{
     open_without_schema, remote_head, sync, update,
 };
 use sidedb::{Change, Error, ItemId, LogQuery, Query, RevisionRefusal, TransportError, Value};
-use sidedb::{Database, GitRepository, Items, Repository, RepositoryOptions, SyncOptions};
+use sidedb::{Database, GitRepository, Repository, RepositoryOptions, SyncOptions};
 
 /// The tasks the database holds.
-fn count(db: &sidedb::LoroSqliteDatabase) -> usize {
+fn count(db: &Database) -> usize {
     let page = db.items().list(&Query::kind("task")).unwrap();
     page.entries.len()
 }
@@ -706,7 +706,7 @@ fn a_remote_store_a_later_loro_wrote_is_pulled_from_and_never_pushed_to() {
     update(&b, id, &Change::new().set("status", "kept here"));
     let error = b.sync_with(&SyncOptions::new().now()).unwrap_err();
     assert!(
-        matches!(&error, Error::Transport(TransportError::NewerLoro { found, .. }) if found == "99.0.0"),
+        matches!(&error, Error::Transport(TransportError::NewerDocumentFormat { found, .. }) if found == "99.0.0"),
         "{error}"
     );
     assert_eq!(remote_head(&bare), commit);

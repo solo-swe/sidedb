@@ -1,7 +1,7 @@
 //! The web app's JSON, its checks and its API on a database in memory (`cargo test --example tasks_web`). The built
 //! server, called over HTTP, is in `tests/example_tasks_web.rs`.
 
-use sidedb::{InMemoryRepository, LoroSqliteDatabase, Repository};
+use sidedb::{Database, InMemoryRepository, Repository};
 
 use crate::api::{self, Response};
 use crate::json::Json;
@@ -11,7 +11,7 @@ use crate::watch::WatchState;
 const NOW: i64 = 1_765_000_000_000;
 
 /// A repository in memory, kept while its tasks are used, and its tasks at the example's schema version.
-fn store() -> (InMemoryRepository, LoroSqliteDatabase) {
+fn store() -> (InMemoryRepository, Database) {
     let repo = InMemoryRepository::new();
     let db = repo.create(model::NAME).unwrap();
     let db = model::at_own_version(&db).unwrap();
@@ -19,14 +19,14 @@ fn store() -> (InMemoryRepository, LoroSqliteDatabase) {
 }
 
 /// Calls the API, and returns the status and the body parsed
-fn call(db: &LoroSqliteDatabase, method: &str, url: &str, body: &str) -> (u16, Json) {
+fn call(db: &Database, method: &str, url: &str, body: &str) -> (u16, Json) {
     let response = api::handle(db, method, url, body.as_bytes(), NOW);
     let parsed = Json::parse(&response.body)
         .unwrap_or_else(|e| panic!("{method} {url}: {e}: {}", response.body));
     (response.status, parsed)
 }
 
-fn ok(db: &LoroSqliteDatabase, method: &str, url: &str, body: &str) -> Json {
+fn ok(db: &Database, method: &str, url: &str, body: &str) -> Json {
     let (status, json) = call(db, method, url, body);
     assert!(
         status == 200 || status == 201,
@@ -36,7 +36,7 @@ fn ok(db: &LoroSqliteDatabase, method: &str, url: &str, body: &str) -> Json {
 }
 
 /// The error a refused call answers, with its status
-fn refused(db: &LoroSqliteDatabase, method: &str, url: &str, body: &str) -> (u16, String) {
+fn refused(db: &Database, method: &str, url: &str, body: &str) -> (u16, String) {
     let (status, json) = call(db, method, url, body);
     assert!(status >= 400, "{method} {url} {body}: {status} {json}");
     let message = json.get("error").and_then(Json::as_str).unwrap();
@@ -222,7 +222,7 @@ fn tasks_are_added_listed_by_view_and_found() {
     );
     let home_id = field(&home, "id").to_owned();
     let today = Date::today();
-    let add = |store: &LoroSqliteDatabase, body: String| ok(store, "POST", "/api/tasks", &body);
+    let add = |store: &Database, body: String| ok(store, "POST", "/api/tasks", &body);
     let rent = add(
         &store,
         format!(
@@ -256,7 +256,7 @@ fn tasks_are_added_listed_by_view_and_found() {
     assert_eq!(field(&rent, "short").len(), 8);
     assert_eq!(field(&sub, "parent"), field(&rent, "id"));
 
-    let list = |store: &LoroSqliteDatabase, query: &str| {
+    let list = |store: &Database, query: &str| {
         titles(&ok(store, "GET", &format!("/api/tasks{query}"), ""))
     };
     // By due date, none last; then priority; then creation
@@ -711,7 +711,7 @@ fn the_page_loads_nothing_from_elsewhere_and_shows_task_text_as_text() {
 
 #[test]
 fn the_live_view_counts_changes_keeps_the_last_status_and_numbers_its_notices() {
-    use sidedb::{ChangesQuery, Database, Update};
+    use sidedb::{ChangesQuery, Update};
     use sidedb::{Refusal, RefusedItem, SyncStatus};
 
     let (_repo, store) = store();

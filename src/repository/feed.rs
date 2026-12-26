@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
-use super::LoroSqliteDatabase;
+use super::storage_engine::StorageEngine;
 use crate::changes::{ChangeSource, Cursor, SyncFailure};
 use crate::{Clash, Item, ItemId, Kind, RefusedItem, Result};
 
@@ -125,7 +125,7 @@ impl Update {
 /// The feed [`Database::changes`](super::Database::changes) returns: it reads the database as it is iterated.
 #[derive(Debug)]
 pub(crate) struct ChangeFeed<'a> {
-    database: &'a LoroSqliteDatabase,
+    engine: &'a StorageEngine,
     query: ChangesQuery,
     /// Where it reads from next; `None` for every item, after a reset.
     since: Option<Cursor>,
@@ -138,9 +138,9 @@ pub(crate) struct ChangeFeed<'a> {
 }
 
 impl<'a> ChangeFeed<'a> {
-    pub(crate) fn new(database: &'a LoroSqliteDatabase, query: &ChangesQuery) -> Self {
+    pub(super) fn new(engine: &'a StorageEngine, query: &ChangesQuery) -> Self {
         Self {
-            database,
+            engine,
             since: query.since,
             query: query.clone(),
             pending: VecDeque::new(),
@@ -155,7 +155,7 @@ impl<'a> ChangeFeed<'a> {
 
     /// Reads until it has something to hand out, or it ends.
     fn read(&mut self) -> Result<()> {
-        let started = self.database.now();
+        let started = self.engine.now();
         loop {
             let Some(after) = self.since else {
                 self.reset()?;
@@ -164,12 +164,12 @@ impl<'a> ChangeFeed<'a> {
                 return Ok(());
             };
             // Each sync the database's schedule says is due, then a wait for a change until the next is due
-            self.database.sync_due_now()?;
-            let now = self.database.now();
+            self.engine.sync_due_now()?;
+            let now = self.engine.now();
             let quiet = self.query.timeout.map(|timeout| {
                 started.saturating_add(i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX))
             });
-            let until = match (self.query.follow, self.database.next_due()?, quiet) {
+            let until = match (self.query.follow, self.engine.next_due()?, quiet) {
                 (false, _, quiet) => quiet.unwrap_or(now),
                 (true, Some(due), Some(quiet)) => due.min(quiet),
                 (true, Some(due), None) => due,
@@ -180,7 +180,7 @@ impl<'a> ChangeFeed<'a> {
             let wait = Duration::from_millis(u64::try_from(until - now).unwrap_or(0));
             // The sync above may have failed or recovered already: the wait ends at once when it isn't as last said
             let said = self.failure.as_deref();
-            let changes = self.database.changes_after(after, wait, said)?;
+            let changes = self.engine.changes_after(after, wait, said)?;
             if !changes.complete {
                 self.since = None;
                 continue;
@@ -191,7 +191,7 @@ impl<'a> ChangeFeed<'a> {
                     continue;
                 }
                 let id = change.id;
-                let Some(item) = self.database.item_now(id)? else {
+                let Some(item) = self.engine.item_now(id)? else {
                     // Its clashes went with it
                     self.pending.push_back(Update::Removed { cursor, id });
                     continue;
@@ -232,7 +232,7 @@ impl<'a> ChangeFeed<'a> {
             }
             self.since = Some(cursor);
             // Without following, one read is all; following, it ends once its timeout passed with nothing new
-            let now = self.database.now();
+            let now = self.engine.now();
             self.ended = !self.query.follow
                 || (self.pending.is_empty() && quiet.is_some_and(|quiet| now >= quiet));
             if self.ended || !self.pending.is_empty() {
@@ -244,7 +244,7 @@ impl<'a> ChangeFeed<'a> {
     /// Every item as it is now, after a reset, from a cursor taken first: what changes while they are read comes after
     /// it, again.
     fn reset(&mut self) -> Result<()> {
-        let (cursor, items, clashes) = self.database.every_item()?;
+        let (cursor, items, clashes) = self.engine.every_item()?;
         self.pending.push_back(Update::Reset { cursor });
         let mut clashes_of: BTreeMap<ItemId, Vec<Clash>> = BTreeMap::new();
         for clash in clashes {

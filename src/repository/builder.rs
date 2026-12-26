@@ -1,6 +1,6 @@
 //! How a repository's database is opened or made with options (ADR-012).
 
-use super::Repository;
+use super::{Database, Repository};
 use crate::{Error, Result, SchemaChange};
 
 /// Who decides when one handle on a database syncs. It is the handle's alone: it changes no setting, and other handles
@@ -45,7 +45,7 @@ impl<'a, R: Repository + ?Sized> DatabaseBuilder<'a, R> {
     ///
     /// # Errors
     /// As [`Repository::database`] and [`Repository::default_database`].
-    pub fn build(self) -> Result<R::Database> {
+    pub fn build(self) -> Result<Database> {
         let name = match self.name {
             Some(name) => name,
             None => self
@@ -93,7 +93,7 @@ impl<'a, R: Repository + ?Sized> NewDatabaseBuilder<'a, R> {
     ///
     /// # Errors
     /// As [`Repository::create`]; as [`Schema::update`](super::Schema::update) for the schema.
-    pub fn build(self) -> Result<R::Database> {
+    pub fn build(self) -> Result<Database> {
         self.repository
             .create_database(&self.name, self.schema.as_ref(), self.sync)
     }

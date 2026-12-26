@@ -6,7 +6,8 @@
   [ADR-005](ADR-005-derived-fields-as-expressions-in-the-schema.md)), and so is the last hook left.
   [ADR-010](ADR-010-unsettled-clashes.md) changes §5: where unsettled clashes are kept, and that a rule's choice is
   always written. [ADR-012](ADR-012-opening-creating-and-syncing-a-database.md) changes how a database is opened, created
-  and synced
+  and synced. [ADR-014](ADR-014-the-storage-engine-is-private.md) replaces §2's traits for a database and its handles
+  with types, and `LoroSqliteDatabase` with a private engine
 - **Design:** §2.5, §3.3, §3.6, §6
 
 ## Context

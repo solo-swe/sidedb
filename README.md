@@ -77,7 +77,7 @@ sidedb = "0.7"
 
 ```rust
 use sidedb::{
-    Change, Database, FieldType, GitRepository, Items, Kind, KindSchema, Repository, RepositoryOptions, SchemaChange,
+    Change, FieldType, GitRepository, Kind, KindSchema, Repository, RepositoryOptions, SchemaChange,
 };
 
 let schema = SchemaChange::first().kind(
@@ -157,7 +157,7 @@ the database itself sync only when asked, for all of them.
 What changed, whoever changed it (a write here, one another process made, one a sync pulled), comes from one feed:
 
 ```rust
-use sidedb::{ChangesQuery, Database, Update};
+use sidedb::{ChangesQuery, Update};
 
 // A long-running application (a server, an editor), on a thread of its own: this is the whole loop
 for update in db.changes(&ChangesQuery::new().follow())? {
@@ -199,7 +199,7 @@ before it. Say version 1 of a task manager gives a task one owner, and version 2
 Some people upgrade today, some next week.
 
 ```rust
-use sidedb::{Database, FieldType, Lens, Mapping, Scalar, Schema, SchemaChange};
+use sidedb::{FieldType, Lens, Mapping, Scalar, SchemaChange};
 
 let version_2 = SchemaChange::new(
     Lens::new()
@@ -242,7 +242,7 @@ follow from the tasks, so the schema says how, in [CEL](https://cel.dev), and si
 and every merge, for each item that changed and the items linked to it.
 
 ```rust
-use sidedb::{Database, EventQuery, EventRule, Events, FieldType, Items, KindSchema, Query, Repository, SchemaChange};
+use sidedb::{EventQuery, EventRule, FieldType, KindSchema, Query, Repository, SchemaChange};
 
 let schema = SchemaChange::first().kind(
     "task",
