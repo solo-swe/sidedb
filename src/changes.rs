@@ -218,7 +218,8 @@ impl SyncPolicy {
         self
     }
 
-    /// How long after a write it syncs, in a store that stays open: at most the interval.
+    /// How long after a write it syncs, in a store that stays open: at most the interval. The call that syncs waits for
+    /// the remote, so a longer delay makes fewer calls wait.
     #[must_use]
     pub fn after_write(mut self, delay: Duration) -> Self {
         self.after_write = delay;

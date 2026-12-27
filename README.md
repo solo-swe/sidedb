@@ -151,6 +151,10 @@ db.sync()?;                                                             // if a 
 db.sync_with(&SyncOptions::new().now())?;                               // due or not, for a "sync" button
 ```
 
+A call that syncs waits for the remote, and so does dropping a database with writes not pushed yet. An application that
+can't wait, such as a server or an editor, opens the databases it reads and writes as `Manual`, and follows the changes
+feed below with a managed one on a thread of its own: that one syncs for all of them.
+
 Other handles and processes sync the same database as before. `db.update(&Settings::new().sync(SyncMode::Manual))` makes
 the database itself sync only when asked, for all of them.
 

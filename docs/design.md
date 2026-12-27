@@ -545,6 +545,12 @@ for update in db.changes(&ChangesQuery::new().follow())? { // waits for each nex
 - **A long-running application** follows the feed (`ChangesQuery::follow`), on a thread of its choosing. **sidedb
   starts no threads:** no `spawn`, no `stop`, no channel lifetimes; the caller's thread waits. Writes made through
   another handle or another process on the same database come through the feed like its own (below).
+- **Local work that can't wait for the remote** ([ADR-015](adr/ADR-015-local-work-does-not-wait-for-a-sync.md)): the call
+  that finds a sync due runs it, and waits for the fetch and the push; so does dropping a managed handle with writes no
+  sync pushed. An application that can't wait follows the feed with a managed handle on a thread of its own, which
+  syncs, and reads and writes through manual handles, which never do. No lock is held while a sync waits.
+  **Proposed there, not built:** a managed handle called during another one's sync goes on without a sync of its own;
+  today it starts the same sync again when a write is pending.
 - **A failed sync doesn't fail the call:** a `TransportError` (offline, a rejected push, a remote refusing) is recorded
   in the database's status (`Database::status`, a `DatabaseStatus` holding its `SyncStatus`) and comes out of the feed
   as `Update::SyncFailed`; local changes still come. Only the database's own errors are `Err` (SQLite, a malformed

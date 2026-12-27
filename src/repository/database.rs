@@ -19,6 +19,10 @@ use crate::{
 /// ([`SyncControl::Manual`](crate::SyncControl::Manual)). One with writes no sync pushed yet pushes them when it is
 /// dropped, by the same rule.
 ///
+/// The call that syncs, or the drop, waits for the remote. An application that can't wait reads and writes through
+/// [`Manual`](crate::SyncControl::Manual) handles, and syncs with a managed one that follows
+/// [`Database::changes`] on a thread of its own.
+///
 /// Every repository hands out the same type: only where a database is kept and how it syncs differ. Several processes
 /// may open one database: a write is one transaction, and waits up to 5 seconds for another process's.
 #[derive(Debug)]
