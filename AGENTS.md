@@ -24,8 +24,7 @@ sidedb is written in American English: its API, errors, docs, code and tests (co
 - **No state-wrapper newtypes.** Never wrap a boolean or a status flag in a type named after an adjective
   (`struct Synced(bool)`). Use `Result`, `Option`, or an enum that names the outcomes.
 - **Past participles only for typestate markers:** zero-sized types used only as generic parameters.
-- **No tautological doc comments.** A doc comment says what the name can't: an invariant, a lifecycle constraint,
-  non-obvious behavior.
+- No comments other than public APIs, code explains itself: Ideally code will not have any comments, code should explain itself with good structure and names.
 
 ## Security
 - **No AI attribution in a commit message:** no `Co-Authored-By` naming an assistant, no session trailer or link.
