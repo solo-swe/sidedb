@@ -1,6 +1,6 @@
 # ADR-015: Local work doesn't wait for a sync
 
-- **Status:** proposed, 2026-12-27 (SDB-95). Adds to
+- **Status:** accepted, 2026-12-27 (Hakan, in CR-84), but for points 4 and 5, changed since and proposed (SDB-95). Adds to
   [ADR-012](ADR-012-opening-creating-and-syncing-a-database.md); keeps sidedb without threads of its own (design §8,
   decision 4)
 - **Design:** §3.5
@@ -41,9 +41,25 @@ the store file is in WAL mode, and no transaction is open while a sync waits for
    - `Database::sync`, and dropping a managed handle, sync during another's only for such a write, so a command still
      pushes its own write before it exits. Two pushes at once are settled as today: the one refused pulls and pushes again.
    - `SyncOptions::now` always syncs.
-4. **A sync that never ended** (its process was killed) counts as under way until the interval has passed since it
-   started, when a sync is due anyway. Until then its writes wait, 66 s at most by the default schedule.
-5. **What a failure is stays as it is:** recorded in the status, said by the feed, and backed off from.
+4. **A sync is under way while it shows signs of life,** however long it takes. The process that runs it renews its mark
+   in the store file every 5 s. Without a renewal for 15 s, its process was killed: the mark counts for nothing, and its
+   writes are due again.
+   - Between its own steps, a merge of pulled items among them, it renews once 5 s have passed.
+   - While git runs, it waits for it 5 s at a time and renews. A thread reads git's output meanwhile and ends with the
+     command, as the one that writes git's input does today. sidedb still has no thread between calls.
+   - A sync shorter than 5 s, as most are, never renews.
+   - 15 s is the longest gap a live sync should leave, with room to spare: 5 s between renewals, and up to 5 s waiting for
+     another process's write. Taking a live sync for dead costs a duplicate sync, nothing more. The gap is measured, not
+     guessed, before the number is final: a sync of 10,000 items while another process writes.
+5. **A git that hangs fails.** Renewals say that the process lives, not that the remote answers, so git gives up on a
+   connection that has gone silent, and the sync fails as any does. The call that syncs no longer hangs for it either.
+   - Over HTTPS: `http.lowSpeedLimit` and `http.lowSpeedTime`, unless the user's git config sets them. A server that is
+     busy but alive sends keepalives, which count.
+   - Over ssh: `ServerAliveInterval` and `ServerAliveCountMax` in the ssh command sidedb gives git, which it does only
+     when the user has none.
+   - With an ssh command of the user's own, those are theirs to set, so a sync stops renewing after 10 minutes, and others
+     no longer hold back for it.
+6. **What a failure is stays as it is:** recorded in the status, said by the feed, and backed off from.
 
 ## Alternatives
 
@@ -52,19 +68,26 @@ the store file is in WAL mode, and no transaction is open while a sync waits for
   over the two handles, by choice.
 - **Syncing in steps on the caller's thread,** the store free between them: the caller waits as long.
 - **A longer delay after a write** (`Settings::sync_after_write`, up to the interval): fewer calls wait, each as long.
+- **A mark that expires with the sync interval,** 66 s by default, with no renewals: simpler, but writes wait that long
+  after a kill, and a healthy sync that takes longer is taken for dead.
+- **A lock of the operating system's on a file,** held while syncing: gone the moment its process is, with no number to
+  choose. It needs a second file beside the store, its behavior checked on three platforms and on network folders, and
+  something else for a database in memory: too much to save 15 s after a kill.
 - **Clearing the pending write as a sync starts:** a sync that fails, or a process that is killed, would lose track of it.
 
 ## Consequences
 
 - A managed handle's call still waits when it is the one that syncs. That is its contract: simple, for commands and
   scripts.
-- The store file gets a column, so its format goes up: an older sidedb refuses the file. It is this clone's own and is
+- The store file gets two columns, the log row and the last renewal, so its format goes up: an older sidedb refuses the file. It is this clone's own and is
   upgraded as it's opened; nothing that syncs changes.
 - SDB-94 (sharing a `Database` across threads) can share a manual handle: a sync no longer has to fit under its lock.
 - atm's part: open the handles that serve requests as `Manual`, and let the handle that follows the feed sync.
 
 ## Implementation, once accepted
 
-One task, points 3 and 4: the column and its upgrade, `next_due`, and the storage contract. Its tests: a call, a feed and
-a drop during another handle's sync, with and without a write made since it started; a sync that fails; one that never
-ended, before and after the interval; `SyncOptions::now` during another.
+1. **Points 3 and 4:** the columns and their upgrade, `next_due`, the renewals, and the storage contract. Its tests, by the
+   fake clock: a call, a feed and a drop during another handle's sync, with and without a write made since it started; a
+   sync that fails; one that is long and renews; one that stops renewing, before and after 15 s; `SyncOptions::now`
+   during another. The gap between renewals is measured by a benchmark, by hand.
+2. **Point 5:** git's limits, and the settings of the user's that win over them; design §5 says what they protect from.
