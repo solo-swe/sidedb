@@ -386,6 +386,109 @@ fn an_index_or_search_operation_that_doesnt_apply_is_refused() {
     ]);
 }
 
+fn keys(names: &[&str]) -> Vec<SortKey> {
+    names
+        .iter()
+        .map(|name| match name.strip_suffix(":desc") {
+            Some(field) => SortKey::descending(field),
+            None => (*name).into(),
+        })
+        .collect()
+}
+
+#[test]
+fn an_index_over_several_fields_is_refused_past_its_limits_or_by_what_has_no_order() {
+    let nine = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    for (names, why) in [
+        (&[][..], "an index by 0 fields: it takes 1 to 8"),
+        (&nine, "an index by 9 fields: it takes 1 to 8"),
+        (&["title", "title:desc"], "an index by title twice"),
+        (&["tags"], "an index by tags, which isn't"),
+        (&["notes"], "an index by notes, which isn't"),
+        (&["absent"], "an index by absent, which isn't"),
+    ] {
+        let refused = task().index_by(keys(names)).check_indexes().unwrap_err();
+        assert!(refused.starts_with(why), "{names:?}: {refused}");
+    }
+    let taken = task()
+        .index("votes")
+        .index_by(keys(&["title:desc", "summary", "votes"]));
+    assert_eq!(taken.check_indexes(), Ok(()));
+
+    let with_fields = |count: usize, indexes: usize| {
+        (0..count).fold(KindSchema::new(), |kind, n| {
+            let field = format!("f{n}");
+            let kind = kind.field(&field, FieldType::Scalar).index(&field);
+            if n < indexes {
+                kind.index_by([field])
+            } else {
+                kind
+            }
+        })
+    };
+    assert_eq!(
+        with_fields(MAX_COLUMNS, MAX_INDEXES).check_indexes(),
+        Ok(())
+    );
+    let indexes = with_fields(MAX_INDEXES + 1, MAX_INDEXES + 1).check_indexes();
+    assert_eq!(
+        indexes.unwrap_err(),
+        format!(
+            "{} indexes over several fields, over the limit of {MAX_INDEXES}",
+            MAX_INDEXES + 1
+        )
+    );
+    let columns = with_fields(MAX_COLUMNS + 1, 0).check_indexes();
+    assert_eq!(
+        columns.unwrap_err(),
+        format!(
+            "{} indexed and derived fields, over the limit of {MAX_COLUMNS}",
+            MAX_COLUMNS + 1
+        )
+    );
+}
+
+#[test]
+fn a_lens_adds_drops_and_renames_an_indexs_keys() {
+    let by_title = || Lens::new().index_by("task", keys(&["title:desc", "summary"]));
+    let indexes = |lens: Lens| {
+        let schema = after(first(), lens).unwrap();
+        schema.get(&Kind::new("task")).unwrap().indexes.clone()
+    };
+    assert_eq!(
+        indexes(by_title()),
+        BTreeSet::from([keys(&["title:desc", "summary"])])
+    );
+    assert_eq!(
+        indexes(by_title().rename_field("task", "title", "name")),
+        BTreeSet::from([keys(&["name:desc", "summary"])])
+    );
+    let dropped = by_title().unindex_by("task", keys(&["title:desc", "summary"]));
+    assert_eq!(indexes(dropped), BTreeSet::new());
+    assert_refused(vec![
+        (
+            by_title().index_by("task", keys(&["title:desc", "summary"])),
+            "the index by title:desc, summary is there",
+        ),
+        (
+            Lens::new().unindex_by("task", ["title"]),
+            "kind task has no index by title",
+        ),
+    ]);
+}
+
+#[test]
+fn the_index_signature_names_each_index_and_a_table_is_a_kinds_with_a_column() {
+    let signature = |kind: KindSchema| Schema::new().kind("task", kind).index_signature();
+    let indexed = signature(task().index_by(keys(&["title:desc", "summary"])));
+    assert!(indexed.contains(";b2,10:title:desc,7:summary"), "{indexed}");
+    assert!(!signature(task()).contains(";b"));
+
+    let schema = first().kind("note", KindSchema::new().field("text", FieldType::Scalar));
+    let tables: Vec<&str> = schema.tables().map(|(kind, _)| kind.as_str()).collect();
+    assert_eq!(tables, ["task"]);
+}
+
 /// Each lens is refused at its last operation, for that reason
 fn assert_refused(cases: Vec<(Lens, &str)>) {
     for (lens, reason) in cases {

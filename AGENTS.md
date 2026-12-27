@@ -71,19 +71,23 @@ From the repository root:
 - **The store's rules are tested on `FakeStorage`** (ADR-013), a `Storage` in memory. All SQL is in
   `src/store/sqlite.rs` and `src/store/sqlite/`; a rule takes a `StorageView` or a `StorageTransaction`. What a rule
   relies on of the storage is checked in `src/store/storage/contract.rs`, which runs on the fake and on SQLite: a new
-  storage method gets its check there. A query's answer is scripted, never worked out by the fake.
+  storage method gets its check there. A query's answer is scripted, never worked out by the fake. A repository opens
+  its storages through a `StorageDriver`: a unit test gives it `FakeDriver`
+  (`InMemoryRepository::on`, `GitRepository::with_git`).
 - **A clean machine, wherever the tests run:** `cargo make` runs every test with no system or global git config
   (`GIT_CONFIG_NOSYSTEM`, and `GIT_CONFIG_GLOBAL` set to the empty `tests/global.gitconfig`): no git user, no
   credential helper, no line-ending conversion. What a test needs (a git user for its own commit, a hostile setting)
   it sets in its own repository, so a test never passes only on the developer's machine. The suites run with
   `--no-fail-fast`, so one failure doesn't hide another.
-- **Coverage counts unit tests only,** and until SDB-91 the `database_tests` too, while the store's rules can't be
-  tested without a database: a line only a test in `tests/`, a doctest, a property test or the fuzzer runs is
-  uncovered. Coverage stays close to 100%: `cargo make coverage` (cargo-llvm-cov, and the toolchain's `llvm-tools`)
-  lists the lines none of them runs and fails below `COVERAGE_MIN_LINES` (99) percent; `check` runs it on Linux. Left out: the tests, and
-  `src/sync/git/command_line.rs`, the one place the git transport starts a process. A line left uncovered is one no
-  unit test can reach without injecting a fault (a failed SQLite write in a transaction) or breaking an invariant
-  sidedb keeps; anything else gets a test.
+- **Coverage is two checks,** each at least `COVERAGE_MIN_LINES` (99) percent of lines, and each listing the lines it
+  finds uncovered. `cargo make coverage` runs both (cargo-llvm-cov, and the toolchain's `llvm-tools`), and `check` does
+  on Linux.
+  - `coverage-unit`: the unit tests alone, over everything but the SQLite adapter. A line only a database test, a test
+    in `tests/`, a doctest, a property test or the fuzzer runs is uncovered.
+  - `coverage-sqlite`: the adapter (`src/store/sqlite.rs` and `src/store/sqlite/`), by the `database_tests`. How it fails
+    is tested on a damaged store (`src/store/sqlite/database_tests.rs`): a new statement is an operation in its table.
+  - Left out of both: the tests, and `src/sync/git/command_line.rs`, the one place the git transport starts a process. A
+    line left uncovered is one no test can reach without breaking an invariant sidedb keeps; anything else gets a test.
 - **Time budgets:** all unit tests together run in about 1 s, and all integration tests and doctests together in
   10 s at most, 5 s as the aim. `cargo make unit` and `cargo make integration` time each suite, leaving the build out,
   and warn past `UNIT_BUDGET_MS` (1,500: cargo's own start counts) or `INTEGRATION_BUDGET_MS` (10,000); `cargo make

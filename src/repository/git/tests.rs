@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::*;
+use crate::store::FakeDriver;
 use crate::sync::git::scripted::{Answer, ScriptedGit, prints};
 use crate::{ItemId, TransportError};
 
@@ -24,7 +25,8 @@ pub(super) fn expect_git_dir(git: &ScriptedGit, dir: &Path, n: usize) {
 /// A repository writing as Ada, so opening a database reads no configuration.
 pub(super) fn repository(git: &ScriptedGit, dir: &Path) -> GitRepository {
     expect_git_dir(git, dir, 1);
-    GitRepository::with_git(Arc::new(git.clone()), Some(Author::new("Ada"))).unwrap()
+    let driver = Arc::new(FakeDriver::default());
+    GitRepository::with_git(Arc::new(git.clone()), driver, Some(Author::new("Ada"))).unwrap()
 }
 
 #[test]
@@ -32,7 +34,11 @@ fn a_folder_outside_a_clone_is_refused_at_once() {
     let git = ScriptedGit::default();
     git.expect(&GIT_DIR, Answer::Fails("fatal: not a git repository"));
     assert!(matches!(
-        GitRepository::with_git(Arc::new(git.clone()), None),
+        GitRepository::with_git(
+            Arc::new(git.clone()),
+            Arc::new(FakeDriver::default()),
+            None
+        ),
         Err(Error::Transport(TransportError::Git { command, .. })) if command == "rev-parse"
     ));
     git.assert_done();

@@ -28,7 +28,9 @@
    fails a test that scripted none. It is not a second query engine.
 5. **One contract, checked on both** (`src/store/storage/contract.rs`): a unit test runs it on the fake, a database test
    on SQLite, with two stores open on the same file. A behavior a rule relies on is added there first.
-6. **The traits are the crate's own.** An application can't bring a storage, and nothing public changes.
+6. **A `StorageDriver` opens a storage at a location** (SDB-91), and each repository has one: `SqliteDriver`, or a test's
+   `FakeDriver`, so the repositories, `Database` and the changes feed are unit tested without a database too.
+7. **The traits are the crate's own.** An application can't bring a storage, and nothing public changes.
 
 ## Alternatives
 

@@ -1,11 +1,12 @@
 //! [`GitRepository`]: a git clone's databases, kept in its git folder and synced over its remotes (ADR-002).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::storage_engine::{Origin, StorageEngine};
 use super::{Database, DatabaseStatus, Repository, SyncControl, SyncOptions};
 use crate::schema::Schema as KindsAtVersion;
-use crate::store::{Store, summaries_in};
+use crate::store::{StorageDriver, StoragePlace, Store, database_in, summaries_in};
 use crate::sync::git::{
     Git, GitConfig, GitHandle, clone_user, shared_databases, store_folder, stores_folder,
 };
@@ -45,14 +46,24 @@ pub(crate) fn forget_default(git: &dyn Git, name: &str) -> Result<()> {
 #[derive(Debug)]
 pub struct GitRepository {
     git: GitHandle,
+    driver: Arc<dyn StorageDriver>,
     /// The author the options gave, over the clone's git user.
     author: Option<Author>,
 }
 
 impl GitRepository {
-    /// [`GitRepository::open`] (in the git transport's one edge with the system), running `git`.
-    pub(crate) fn with_git(git: GitHandle, author: Option<Author>) -> Result<Self> {
-        let repository = Self { git, author };
+    /// [`GitRepository::open`] (in the git transport's one edge with the system), running `git`, its databases' files
+    /// opened by `driver`.
+    pub(crate) fn with_git(
+        git: GitHandle,
+        driver: Arc<dyn StorageDriver>,
+        author: Option<Author>,
+    ) -> Result<Self> {
+        let repository = Self {
+            git,
+            driver,
+            author,
+        };
         // A folder that isn't in a clone is refused here, not at the first database
         repository.stores()?;
         Ok(repository)
@@ -65,13 +76,15 @@ impl GitRepository {
     /// The database `name`'s folder, and whether it is kept there.
     fn folder(&self, name: &str) -> Result<(PathBuf, bool)> {
         let folder = store_folder(&*self.git, name)?;
-        let kept = crate::store::database_in(&folder).is_file();
+        let kept = database_in(&folder).is_file();
         Ok((folder, kept))
     }
 
     /// Opens the database `name` kept in `folder`, creating it there when it isn't.
     fn open_at(&self, folder: &std::path::Path, name: &str) -> Result<StorageEngine> {
-        let store = Store::open_named(folder, name, KindsAtVersion::stored())?;
+        std::fs::create_dir_all(folder)?;
+        let place = StoragePlace::new(self.driver.clone(), database_in(folder));
+        let store = Store::open_at(&place, name, KindsAtVersion::stored())?;
         // The clone's git user, whole: the database's author mode says how much of it a write records
         let author = match &self.author {
             Some(author) => Some(author.clone()),
@@ -79,7 +92,7 @@ impl GitRepository {
         };
         Ok(StorageEngine::new(
             name,
-            crate::store::database_in(folder),
+            place,
             store,
             Origin::Git(self.git.clone()),
             author,
@@ -88,7 +101,7 @@ impl GitRepository {
 
     /// Its databases by name, deleted ones too.
     fn kept_names(&self) -> Result<Vec<String>> {
-        Ok(summaries_in(&self.stores()?)?
+        Ok(summaries_in(&self.stores()?, &*self.driver)?
             .into_iter()
             .map(|summary| summary.name)
             .collect())
@@ -100,7 +113,7 @@ impl Repository for GitRepository {
         &self,
         include_deleted: bool,
     ) -> Result<impl Iterator<Item = Result<DatabaseSummary>>> {
-        let kept = summaries_in(&self.stores()?)?;
+        let kept = summaries_in(&self.stores()?, &*self.driver)?;
         let names: Vec<String> = kept.iter().map(|summary| summary.name.clone()).collect();
         let mut found: Vec<Result<DatabaseSummary>> = kept
             .into_iter()
@@ -199,6 +212,6 @@ impl Repository for GitRepository {
 }
 
 #[cfg(test)]
-mod database_tests;
+mod repository_tests;
 #[cfg(test)]
 mod tests;

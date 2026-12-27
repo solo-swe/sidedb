@@ -1,10 +1,11 @@
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::super::storage_engine::{Origin, StorageEngine};
+use super::super::tests::repository_without_sqlite;
 use super::{ChangesQuery, Update};
 use crate::clock::{Clock, FakeClock};
+use crate::store::{FakeDriver, StoragePlace, Store};
 use crate::sync::git::scripted::{Answer, ScriptedGit, prints};
 use crate::sync::{MemoryRemote, RemoteHandle};
 use crate::{
@@ -46,7 +47,7 @@ fn shapes(updates: &[Update]) -> Vec<(&'static str, Option<ItemId>)> {
 
 #[test]
 fn without_a_cursor_the_feed_is_every_item_after_a_reset_at_one_cursor() {
-    let repo = InMemoryRepository::new();
+    let repo = repository_without_sqlite();
     let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let items = db.items();
     let a = items.create(&Kind::new("task"), &titled("A")).unwrap();
@@ -74,7 +75,7 @@ fn without_a_cursor_the_feed_is_every_item_after_a_reset_at_one_cursor() {
 
 #[test]
 fn from_a_cursor_the_feed_is_what_changed_since_each_at_the_cursor_after_it() {
-    let repo = InMemoryRepository::new();
+    let repo = repository_without_sqlite();
     let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let items = db.items();
     let a = items.create(&Kind::new("task"), &titled("A")).unwrap();
@@ -113,7 +114,7 @@ fn from_a_cursor_the_feed_is_what_changed_since_each_at_the_cursor_after_it() {
 
 #[test]
 fn a_cursor_the_database_lost_track_of_starts_again_with_a_reset() {
-    let repo = InMemoryRepository::new();
+    let repo = repository_without_sqlite();
     let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let other = repo.create_with("other").schema(&schema()).build().unwrap();
     let a = db.items().create(&Kind::new("task"), &titled("A")).unwrap();
@@ -125,7 +126,7 @@ fn a_cursor_the_database_lost_track_of_starts_again_with_a_reset() {
 
 #[test]
 fn a_feed_carries_what_others_wrote_the_clashes_no_rule_settled_and_what_a_deletion_removed() {
-    let repo = InMemoryRepository::new();
+    let repo = repository_without_sqlite();
     let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let a = db.items().create(&Kind::new("task"), &titled("A")).unwrap();
     db.sync_with(&SyncOptions::new().now()).unwrap();
@@ -162,7 +163,7 @@ fn a_feed_carries_what_others_wrote_the_clashes_no_rule_settled_and_what_a_delet
 
 #[test]
 fn a_feed_gives_an_items_clashes_whole_whenever_they_change_and_after_every_item_at_a_reset() {
-    let repo = InMemoryRepository::new();
+    let repo = repository_without_sqlite();
     let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let items = db.items();
     let plain = items.create(&Kind::new("task"), &titled("A")).unwrap();
@@ -230,7 +231,7 @@ fn ranked() -> SchemaChange {
 
 #[test]
 fn the_cursor_moves_with_each_change_and_a_feed_reads_on_from_it() {
-    let repo = InMemoryRepository::new();
+    let repo = repository_without_sqlite();
     let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let items = db.items();
     let mut last = db.cursor().unwrap();
@@ -268,7 +269,7 @@ fn the_cursor_moves_with_each_change_and_a_feed_reads_on_from_it() {
 
 #[test]
 fn the_cursor_moves_with_what_a_sync_brings_and_not_with_one_that_brings_nothing() {
-    let repo = InMemoryRepository::new();
+    let repo = repository_without_sqlite();
     let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let a = db.items().create(&Kind::new("task"), &titled("A")).unwrap();
     db.sync_with(&SyncOptions::new().now()).unwrap();
@@ -316,15 +317,14 @@ fn the_cursor_moves_with_another_handles_write() {
     assert_eq!(db.cursor().unwrap(), other.cursor().unwrap());
 }
 
-fn memory() -> PathBuf {
-    PathBuf::from(crate::repository::memory::memory_uri())
+fn memory() -> StoragePlace {
+    let uri = crate::repository::memory::memory_uri();
+    StoragePlace::new(Arc::new(FakeDriver::default()), uri)
 }
 
-/// A handle of the database "tasks" in the store at `location`, syncing with `origin`.
-fn handle(location: &Path, origin: Origin) -> Database {
-    let schema = crate::schema::Schema::stored();
-    let store = crate::store::Store::open_named_database(location, "tasks", schema).unwrap();
-    let engine = StorageEngine::new("tasks", location.to_owned(), store, origin, None);
+fn handle(place: &StoragePlace, origin: Origin) -> Database {
+    let store = Store::open_at(place, "tasks", crate::schema::Schema::stored()).unwrap();
+    let engine = StorageEngine::new("tasks", place.clone(), store, origin, None);
     Database::on(engine)
 }
 
@@ -374,7 +374,7 @@ fn a_feed_carries_what_a_sync_refused() {
 
 #[test]
 fn a_followed_feed_with_no_sync_due_and_no_timeout_hands_out_what_changed() {
-    let repo = InMemoryRepository::new();
+    let repo = repository_without_sqlite();
     let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     db.update(&crate::Settings::new().sync(crate::SyncMode::Manual))
         .unwrap();
@@ -388,7 +388,7 @@ fn a_followed_feed_with_no_sync_due_and_no_timeout_hands_out_what_changed() {
 
 #[test]
 fn a_followed_feed_reads_on_until_its_timeout_passes_with_nothing_new() {
-    let repo = InMemoryRepository::new();
+    let repo = repository_without_sqlite();
     let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let a = db.items().create(&Kind::new("task"), &titled("A")).unwrap();
     // Every item, then what changed, then nothing for its timeout: it ends
@@ -506,7 +506,7 @@ fn a_sync_asked_for_that_fails_is_an_error_and_none_is_due_while_it_backs_off() 
 
 #[test]
 fn a_manual_handle_syncs_only_when_asked_and_hears_of_what_another_synced() {
-    let repo = InMemoryRepository::new();
+    let repo = repository_without_sqlite();
     let managed = repo.create_with("tasks").schema(&schema()).build().unwrap();
     managed.sync_with(&SyncOptions::new().now()).unwrap();
     let theirs = repo.replica().database("tasks").unwrap();
@@ -584,7 +584,7 @@ fn synced_at(db: &Database) -> Option<i64> {
 
 #[test]
 fn a_batch_syncs_once_after_it_when_a_sync_is_due_and_never_in_it() {
-    let repo = InMemoryRepository::new();
+    let repo = repository_without_sqlite();
     let (db, clock) = overdue(&repo, SyncControl::Managed);
     let last = synced_at(&db);
     let add = |db: &Database| db.items().create(&Kind::new("task"), &titled("A"));
@@ -649,7 +649,7 @@ impl From<crate::Error> for Failure {
 
 #[test]
 fn a_batch_that_fails_or_panics_leaves_its_writes_and_a_database_that_syncs() {
-    let repo = InMemoryRepository::new();
+    let repo = repository_without_sqlite();
     let (db, clock) = overdue(&repo, SyncControl::Managed);
     let last = synced_at(&db);
     // Its error, of the application's own type, and the sync after it all the same
@@ -680,7 +680,7 @@ fn a_batch_that_fails_or_panics_leaves_its_writes_and_a_database_that_syncs() {
 
 #[test]
 fn a_batch_on_a_manual_handle_syncs_nothing_after_it() {
-    let repo = InMemoryRepository::new();
+    let repo = repository_without_sqlite();
     let (db, _) = overdue(&repo, SyncControl::Manual);
     let last = synced_at(&db);
     db.batch(|db| db.items().create(&Kind::new("task"), &titled("A")))

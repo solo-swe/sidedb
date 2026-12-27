@@ -1,7 +1,6 @@
 //! [`StorageEngine`]: a database's copy in one repository, Loro documents indexed in SQLite.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -11,7 +10,7 @@ use super::memory::DefaultName;
 use super::{DatabaseInfo, DatabaseStatus, SyncControl, SyncOptions};
 use crate::page::page_of;
 use crate::schema::Schema as KindsAtVersion;
-use crate::store::{DatabaseSettings, Store};
+use crate::store::{DatabaseSettings, StoragePlace, Store};
 use crate::sync::git::{
     GitConfig, GitHandle, GitRepository as GitReader, database_transport, synced_remote,
 };
@@ -29,8 +28,7 @@ use crate::{
 #[derive(Debug)]
 pub(crate) struct StorageEngine {
     name: String,
-    /// Where its store is: a file, or one of SQLite's `file:` URIs in memory.
-    location: PathBuf,
+    place: StoragePlace,
     store: RefCell<Store>,
     origin: Origin,
     /// Who it writes as, whole: its writes record as much of it as its author mode says.
@@ -175,17 +173,17 @@ fn lock(remote: &RemoteHandle) -> std::sync::MutexGuard<'_, MemoryRemote> {
 }
 
 impl StorageEngine {
-    /// The database `name` kept in `store`, which opened at `location`, writing as `author` as its author mode says.
+    /// The database `name` kept in `store`, which opened at `place`, writing as `author` as its author mode says.
     pub(crate) fn new(
         name: &str,
-        location: PathBuf,
+        place: StoragePlace,
         store: Store,
         origin: Origin,
         author: Option<Author>,
     ) -> Self {
         Self {
             name: name.to_owned(),
-            location,
+            place,
             store: RefCell::new(store),
             origin,
             author,
@@ -206,10 +204,9 @@ impl StorageEngine {
     fn past(&self, documents: Vec<(ItemId, Vec<u8>)>) -> Result<(Self, Vec<crate::RefusedItem>)> {
         let remote: RemoteHandle =
             Arc::new(Mutex::new(MemoryRemote::holding(&self.name, documents)));
-        let location = PathBuf::from(super::memory::memory_uri());
+        let place = self.place.with_location(super::memory::memory_uri());
         let mut store =
-            Store::open_named_database(&location, &self.name, KindsAtVersion::stored())?
-                .without_rules();
+            Store::open_at(&place, &self.name, KindsAtVersion::stored())?.without_rules();
         // Every document at once, each checked (its size, its header, that it is the item it's stored as): the clone
         // holds them all already, as the past state read them before (design §5)
         let limits = SyncLimits {
@@ -225,7 +222,7 @@ impl StorageEngine {
             default: DefaultName::default(),
         };
         Ok((
-            Self::new(&self.name, location, store.into_read_only(), origin, None),
+            Self::new(&self.name, place, store.into_read_only(), origin, None),
             refused,
         ))
     }
@@ -462,14 +459,14 @@ impl StorageEngine {
 
     pub(super) fn at_schema(&self, version: &VersionId) -> Result<Self> {
         let read_only = self.store.borrow().is_read_only();
-        let mut store =
-            Store::open_database(&self.location, KindsAtVersion::stored_at(version.clone()))?;
+        let schema = KindsAtVersion::stored_at(version.clone());
+        let mut store = Store::on(self.place.storage()?, schema)?;
         if read_only {
             store = store.into_read_only();
         }
         Ok(Self::new(
             &self.name,
-            self.location.clone(),
+            self.place.clone(),
             store,
             self.origin.clone(),
             self.author.clone(),

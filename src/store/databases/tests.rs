@@ -1,37 +1,63 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::{DatabaseSummary, summaries_in};
 use crate::changes::Since;
 use crate::schema::Schema;
-use crate::store::Store;
 use crate::store::memory_transport_tests::SharedTransport;
+use crate::store::{FakeDriver, StoragePlace, Store, database_in};
 use crate::{Change, Error, FieldType, KindSchema};
 
 fn schema() -> Schema {
     Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar))
 }
 
-fn tempdir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "sidedb-databases-{}-{}",
-        std::process::id(),
-        crate::ItemId::generate()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+struct StoresFolder {
+    path: PathBuf,
+    driver: Arc<FakeDriver>,
 }
 
-/// A store named `name` in a folder of its own under `stores`, with `items` items.
-fn named(stores: &Path, folder: &str, name: &str, items: usize) -> (PathBuf, Store) {
-    let folder = stores.join(folder);
-    let mut store = Store::open_named(&folder, name, schema()).unwrap();
-    for n in 0..items {
-        store
-            .put(Change::create("task").set("title", format!("task {n}")))
-            .unwrap();
+impl StoresFolder {
+    fn new() -> Self {
+        let name = format!("sidedb-databases-{}", crate::ItemId::generate());
+        let path = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        Self {
+            path,
+            driver: Arc::default(),
+        }
     }
-    (folder, store)
+
+    fn place(&self, folder: &str) -> StoragePlace {
+        let folder = self.path.join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        StoragePlace::new(self.driver.clone(), database_in(&folder))
+    }
+
+    fn open(&self, folder: &str, name: &str) -> Store {
+        Store::open_at(&self.place(folder), name, schema()).unwrap()
+    }
+
+    fn open_with_items(&self, folder: &str, name: &str, items: usize) -> Store {
+        let mut store = self.open(folder, name);
+        for n in 0..items {
+            store
+                .put(Change::create("task").set("title", format!("task {n}")))
+                .unwrap();
+        }
+        store
+    }
+
+    fn summaries(&self) -> Vec<DatabaseSummary> {
+        summaries_in(&self.path, &*self.driver).unwrap()
+    }
+}
+
+impl Drop for StoresFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 fn summary(name: &str, items: usize, deleted: bool, restorable: usize) -> DatabaseSummary {
@@ -50,31 +76,32 @@ fn tasks(store: &Store) -> usize {
 
 #[test]
 fn the_named_stores_are_listed_by_name_and_anything_else_is_left_out() {
-    let stores = tempdir();
-    assert_eq!(summaries_in(&stores.join("missing")).unwrap(), Vec::new());
-    named(&stores, "b", "notes", 0);
-    named(&stores, "a", "tasks", 2);
-    // A store without a name, a folder without a store, one with junk, and a stray file
-    Store::open(stores.join("c"), schema()).unwrap();
-    std::fs::create_dir_all(stores.join("d")).unwrap();
-    std::fs::create_dir_all(stores.join("e")).unwrap();
-    std::fs::write(super::database_in(&stores.join("e")), b"not a database").unwrap();
-    std::fs::write(stores.join("versions-0123"), b"").unwrap();
+    let stores = StoresFolder::new();
+    let missing = summaries_in(&stores.path.join("missing"), &*stores.driver);
+    assert_eq!(missing.unwrap(), []);
+    stores.open("b", "notes");
+    stores.open_with_items("a", "tasks", 2);
+    let without_a_name = stores.place("c").storage().unwrap();
+    Store::on(without_a_name, schema()).unwrap();
+    let without_a_store = stores.path.join("d");
+    std::fs::create_dir_all(without_a_store).unwrap();
+    let junk = stores.path.join("e");
+    std::fs::create_dir_all(&junk).unwrap();
+    std::fs::write(database_in(&junk), b"not a database").unwrap();
+    std::fs::write(stores.path.join("versions-0123"), b"").unwrap();
     assert_eq!(
-        summaries_in(&stores).unwrap(),
-        vec![summary("notes", 0, false, 0), summary("tasks", 2, false, 0)]
+        stores.summaries(),
+        [summary("notes", 0, false, 0), summary("tasks", 2, false, 0)]
     );
-    // A store keeps the name it was last opened by
-    named(&stores, "b", "renamed", 0);
-    assert_eq!(summaries_in(&stores).unwrap()[0].name, "renamed");
-    std::fs::remove_dir_all(stores).unwrap();
+    stores.open("b", "renamed");
+    assert_eq!(stores.summaries()[0].name, "renamed");
 }
 
 #[test]
 fn a_database_is_deleted_and_restored_and_another_store_on_it_sees_both() {
-    let stores = tempdir();
-    let (folder, mut store) = named(&stores, "a", "tasks", 3);
-    let mut other = Store::open_named(&folder, "tasks", schema()).unwrap();
+    let stores = StoresFolder::new();
+    let mut store = stores.open_with_items("a", "tasks", 3);
+    let mut other = stores.open("a", "tasks");
     let since = other.changes(Since::Now, Duration::ZERO).unwrap().cursor;
 
     assert_eq!(store.delete_database("tasks").unwrap(), 3);
@@ -84,17 +111,13 @@ fn a_database_is_deleted_and_restored_and_another_store_on_it_sees_both() {
         store.delete_database("tasks"),
         Err(Error::DatabaseDeleted(name)) if name == "tasks"
     ));
-    // The other store on the file hears of it
     let changes = other.changes(Since::After(since), Duration::ZERO).unwrap();
     assert_eq!(changes.items.len(), 3);
     assert!(changes.items.iter().all(|c| c.deleted));
 
     assert_eq!(store.restore_database("tasks").unwrap(), 3);
     assert_eq!(tasks(&store), 3);
-    assert_eq!(
-        summaries_in(&stores).unwrap(),
-        vec![summary("tasks", 3, false, 0)]
-    );
+    assert_eq!(stores.summaries(), [summary("tasks", 3, false, 0)]);
     let back = other
         .changes(Since::After(changes.cursor), Duration::ZERO)
         .unwrap();
@@ -104,15 +127,12 @@ fn a_database_is_deleted_and_restored_and_another_store_on_it_sees_both() {
         store.restore_database("tasks"),
         Err(Error::DatabaseNotDeleted(name)) if name == "tasks"
     ));
-    drop((store, other));
-    std::fs::remove_dir_all(stores).unwrap();
 }
 
 #[test]
 fn a_store_that_may_not_write_deletes_and_restores_nothing() {
-    let stores = tempdir();
-    let (_, store) = named(&stores, "a", "tasks", 1);
-    let mut store = store.into_read_only();
+    let stores = StoresFolder::new();
+    let mut store = stores.open_with_items("a", "tasks", 1).into_read_only();
     assert!(matches!(
         store.delete_database("tasks"),
         Err(Error::ReadOnly)
@@ -122,48 +142,39 @@ fn a_store_that_may_not_write_deletes_and_restores_nothing() {
         Err(Error::ReadOnly)
     ));
     assert_eq!(tasks(&store), 1);
-    drop(store);
-    std::fs::remove_dir_all(stores).unwrap();
 }
 
 #[test]
 fn a_deleted_database_is_opened_empty_and_a_restore_comes_back_at_the_next_open() {
-    let stores = tempdir();
-    let (folder, mut store) = named(&stores, "a", "tasks", 2);
+    let stores = StoresFolder::new();
+    let mut store = stores.open_with_items("a", "tasks", 2);
     store.delete_database("tasks").unwrap();
     drop(store);
-    let mut store = Store::open_named(&folder, "tasks", schema()).unwrap();
+    let mut store = stores.open("a", "tasks");
     assert_eq!(tasks(&store), 0);
     store.restore_database("tasks").unwrap();
     drop(store);
-    let store = Store::open_named(&folder, "tasks", schema()).unwrap();
-    assert_eq!(tasks(&store), 2);
-    drop(store);
-    std::fs::remove_dir_all(stores).unwrap();
+    assert_eq!(tasks(&stores.open("a", "tasks")), 2);
 }
 
 #[test]
 fn a_deletion_and_a_restore_sync_and_the_other_replica_follows() {
-    let stores = tempdir();
+    let stores = StoresFolder::new();
     let remote = SharedTransport::default();
-    let (_, mut there) = named(&stores, "elsewhere", "tasks", 2);
+    let mut there = stores.open_with_items("elsewhere", "tasks", 2);
     there.sync(&mut remote.clone()).unwrap();
-    let (_, mut here) = named(&stores, "here", "tasks", 0);
+    let mut here = stores.open("here", "tasks");
     here.sync(&mut remote.clone()).unwrap();
     assert_eq!(tasks(&here), 2);
 
-    // Deleted there: the sync sets the items aside here, out of the index
     there.delete_database("tasks").unwrap();
     there.sync(&mut remote.clone()).unwrap();
     here.sync(&mut remote.clone()).unwrap();
-    assert!(summaries_in(&stores).unwrap()[1].deleted);
+    assert!(stores.summaries().iter().all(|summary| summary.deleted));
     assert_eq!(tasks(&here), 0);
 
-    // Restored there: the sync brings them back
     there.restore_database("tasks").unwrap();
     there.sync(&mut remote.clone()).unwrap();
     here.sync(&mut remote.clone()).unwrap();
     assert_eq!(tasks(&here), 2);
-    drop((there, here));
-    std::fs::remove_dir_all(stores).unwrap();
 }

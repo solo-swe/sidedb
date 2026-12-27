@@ -289,4 +289,4 @@ impl Iterator for ChangeFeed<'_> {
 }
 
 #[cfg(test)]
-mod database_tests;
+mod tests;

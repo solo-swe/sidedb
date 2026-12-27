@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::loro_document::{LoroSnapshot, LoroUpdate, LoroVersion, StoredDocument};
 use crate::changes::{ChangeSource, Schedule, SyncFailure};
@@ -141,6 +143,34 @@ pub(crate) trait Storage: StorageView + Debug {
 
     #[cfg(test)]
     fn connection(&self) -> &rusqlite::Connection;
+}
+
+pub(crate) trait StorageDriver: Debug + Send + Sync {
+    fn open(&self, location: &Path) -> Result<Box<dyn Storage + Send>>;
+    fn open_read_only(&self, location: &Path) -> Result<Box<dyn Storage + Send>>;
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoragePlace {
+    driver: Arc<dyn StorageDriver>,
+    location: PathBuf,
+}
+
+impl StoragePlace {
+    pub(crate) fn new(driver: Arc<dyn StorageDriver>, location: impl Into<PathBuf>) -> Self {
+        Self {
+            driver,
+            location: location.into(),
+        }
+    }
+
+    pub(crate) fn with_location(&self, location: impl Into<PathBuf>) -> Self {
+        Self::new(self.driver.clone(), location)
+    }
+
+    pub(crate) fn storage(&self) -> Result<Box<dyn Storage + Send>> {
+        self.driver.open(&self.location)
+    }
 }
 
 /// Dropped before [`StorageTransaction::commit`], it writes nothing.

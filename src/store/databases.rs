@@ -3,8 +3,7 @@
 use std::path::Path;
 
 use super::deletion::{self, DeletionRecord};
-use super::sqlite::SqliteStorage;
-use super::storage::StorageView;
+use super::storage::{StorageDriver, StorageView};
 use super::{Store, database_in};
 use crate::{Error, ItemId, Result};
 
@@ -44,7 +43,10 @@ impl DatabaseSummary {
 
 /// The databases in `folder`, the clone's folder of stores, by name: a store that records no name, or that isn't one
 /// this sidedb reads, isn't listed. A missing folder holds none.
-pub(crate) fn summaries_in(folder: &Path) -> Result<Vec<DatabaseSummary>> {
+pub(crate) fn summaries_in(
+    folder: &Path,
+    driver: &dyn StorageDriver,
+) -> Result<Vec<DatabaseSummary>> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Ok(Vec::new());
     };
@@ -54,16 +56,15 @@ pub(crate) fn summaries_in(folder: &Path) -> Result<Vec<DatabaseSummary>> {
         if !database.is_file() {
             continue;
         }
-        if let Ok(Some(summary)) = summary_of(&database) {
+        let summary = driver
+            .open_read_only(&database)
+            .and_then(|storage| summary_in(&*storage));
+        if let Ok(Some(summary)) = summary {
             found.push(summary);
         }
     }
     found.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(found)
-}
-
-fn summary_of(database: &Path) -> Result<Option<DatabaseSummary>> {
-    summary_in(&SqliteStorage::open_read_only(database)?)
 }
 
 /// The summary of the database `view` shows; `None` for one that records no name.
@@ -132,4 +133,4 @@ pub enum SyncSchedule {
 }
 
 #[cfg(test)]
-mod database_tests;
+mod tests;

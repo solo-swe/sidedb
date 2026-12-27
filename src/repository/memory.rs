@@ -5,12 +5,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rusqlite::Connection;
-
 use super::storage_engine::{Origin, StorageEngine};
 use super::{Database, DatabaseStatus, Repository, SyncControl, SyncOptions};
 use crate::schema::Schema as KindsAtVersion;
-use crate::store::Store;
+use crate::store::{SqliteDriver, Storage, StorageDriver, StoragePlace, Store};
 use crate::sync::RemoteHandle;
 use crate::{Author, DatabaseSummary, Error, Result, SchemaChange, SyncReport};
 
@@ -46,14 +44,25 @@ pub(crate) fn forget_default(default: &DefaultName, name: &str) {
 /// would. Its databases live as long as it does.
 ///
 /// [`GitRepository`]: super::GitRepository
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct InMemoryRepository {
     remote: RemoteHandle,
-    /// Its databases by name: the URI each opens by, and a connection that keeps it in memory while the repository
-    /// lives.
-    databases: RefCell<BTreeMap<String, (String, Connection)>>,
+    driver: Arc<dyn StorageDriver>,
+    databases: RefCell<BTreeMap<String, KeptDatabase>>,
     default: DefaultName,
     author: Option<Author>,
+}
+
+#[derive(Debug)]
+struct KeptDatabase {
+    place: StoragePlace,
+    _open_storage_keeping_it_in_memory: Box<dyn Storage + Send>,
+}
+
+impl Default for InMemoryRepository {
+    fn default() -> Self {
+        Self::on(Arc::new(SqliteDriver))
+    }
 }
 
 impl InMemoryRepository {
@@ -62,13 +71,23 @@ impl InMemoryRepository {
         Self::default()
     }
 
+    pub(crate) fn on(driver: Arc<dyn StorageDriver>) -> Self {
+        Self {
+            remote: RemoteHandle::default(),
+            driver,
+            databases: RefCell::default(),
+            default: DefaultName::default(),
+            author: None,
+        }
+    }
+
     /// Another repository syncing with this one, as another clone of its remote: it holds none of its databases
     /// until it syncs.
     #[must_use]
     pub fn replica(&self) -> Self {
         Self {
             remote: self.remote.clone(),
-            ..Self::default()
+            ..Self::on(self.driver.clone())
         }
     }
 
@@ -85,21 +104,24 @@ impl InMemoryRepository {
             .databases
             .borrow()
             .get(name)
-            .map(|(uri, _)| uri.clone());
-        let uri = if let Some(uri) = kept {
-            uri
+            .map(|database| database.place.clone());
+        let place = if let Some(place) = kept {
+            place
         } else {
-            let uri = memory_uri();
-            let keeper = Connection::open(&uri)?;
+            let place = StoragePlace::new(self.driver.clone(), memory_uri());
+            let database = KeptDatabase {
+                place: place.clone(),
+                _open_storage_keeping_it_in_memory: place.storage()?,
+            };
             self.databases
                 .borrow_mut()
-                .insert(name.to_owned(), (uri.clone(), keeper));
-            uri
+                .insert(name.to_owned(), database);
+            place
         };
-        let store = Store::open_named_database(&uri, name, KindsAtVersion::stored())?;
+        let store = Store::open_at(&place, name, KindsAtVersion::stored())?;
         Ok(StorageEngine::new(
             name,
-            uri.into(),
+            place,
             store,
             Origin::Memory {
                 remote: self.remote.clone(),
@@ -219,27 +241,4 @@ impl Repository for InMemoryRepository {
 }
 
 #[cfg(test)]
-mod database_tests;
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_new_repository_has_no_database_and_guesses_none() {
-        let repo = InMemoryRepository::new();
-        assert_eq!(repo.databases(true).unwrap().count(), 0);
-        assert!(matches!(
-            repo.database("tasks"),
-            Err(Error::DatabaseNotFound(name)) if name == "tasks"
-        ));
-        assert!(matches!(
-            repo.default_database(),
-            Err(Error::NoDefaultDatabase)
-        ));
-        assert_eq!(repo.status().unwrap().count(), 0);
-        assert_eq!(
-            repo.sync_with(&SyncOptions::new().now()).unwrap().count(),
-            0
-        );
-    }
-}
+mod tests;

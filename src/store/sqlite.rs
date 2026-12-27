@@ -30,7 +30,7 @@ use rusqlite::{
 use super::loro_document::{LoroSnapshot, LoroUpdate, LoroVersion, StoredDocument};
 use super::storage::{
     AggregateKey, EventRow, ItemState, LOG_ROWS, LogBounds, LogEntry, LogRow, Storage,
-    StorageTransaction, StorageView, SyncRecord,
+    StorageDriver, StorageTransaction, StorageView, SyncRecord,
 };
 use crate::changes::{ChangeSource, Schedule, SyncFailure};
 use crate::expression::PartValue;
@@ -189,6 +189,19 @@ impl SqliteStorage {
                 current: FORMAT,
             }),
         }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SqliteDriver;
+
+impl StorageDriver for SqliteDriver {
+    fn open(&self, location: &Path) -> Result<Box<dyn Storage + Send>> {
+        Ok(Box::new(SqliteStorage::open(location)?))
+    }
+
+    fn open_read_only(&self, location: &Path) -> Result<Box<dyn Storage + Send>> {
+        Ok(Box::new(SqliteStorage::open_read_only(location)?))
     }
 }
 
@@ -783,23 +796,4 @@ fn assert_in_a_database_test() {
 }
 
 #[cfg(test)]
-mod database_tests {
-    use super::SqliteStorage;
-    use crate::ItemId;
-    use crate::store::storage::contract::CONTRACT;
-
-    #[test]
-    fn it_keeps_the_storage_contract() {
-        for (name, keeps) in CONTRACT {
-            println!("{name}");
-            let dir = std::env::temp_dir().join(format!("sidedb-storage-{}", ItemId::generate()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let open = || SqliteStorage::open(&dir.join("0")).unwrap();
-            let (one, other) = (open(), open());
-            keeps(&one, &other);
-            // Windows doesn't delete an open file
-            drop((one, other));
-            std::fs::remove_dir_all(&dir).unwrap();
-        }
-    }
-}
+mod database_tests;

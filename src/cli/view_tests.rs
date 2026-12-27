@@ -1,10 +1,11 @@
 use super::tests::command;
 use super::*;
+use crate::store::FakeDriver;
 use crate::{FieldType, InMemoryRepository, KindSchema, Scalar};
 
 #[test]
 fn a_view_opens_the_database_named_or_the_default_at_a_revision_and_a_schema_version() {
-    let repo = InMemoryRepository::new();
+    let repo = InMemoryRepository::on(std::sync::Arc::new(FakeDriver::default()));
     let first =
         SchemaChange::first().kind("task", KindSchema::new().field("title", FieldType::Scalar));
     let db = repo.create_with("tasks").schema(&first).build().unwrap();

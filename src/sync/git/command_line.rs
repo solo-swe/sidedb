@@ -130,6 +130,7 @@ impl crate::GitRepository {
     pub fn open(options: &crate::RepositoryOptions) -> crate::Result<Self> {
         Self::with_git(
             std::sync::Arc::new(GitCommandLine::new(options.repo.clone())),
+            std::sync::Arc::new(crate::store::SqliteDriver),
             options.author.clone(),
         )
     }

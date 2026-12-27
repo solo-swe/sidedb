@@ -233,25 +233,6 @@ pub mod fuzzing {
 }
 
 #[cfg(test)]
-mod database_tests {
-    #[test]
-    fn bundled_sqlite_has_fts5() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch(
-            "CREATE VIRTUAL TABLE t USING fts5(body);
-             INSERT INTO t(body) VALUES ('an item synced over git');",
-        )
-        .unwrap();
-        let hits: i64 = db
-            .query_row("SELECT count(*) FROM t WHERE t MATCH 'synced'", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(hits, 1);
-    }
-}
-
-#[cfg(test)]
 mod tests {
     #[test]
     fn loro_is_pinned_at_an_exact_version() {

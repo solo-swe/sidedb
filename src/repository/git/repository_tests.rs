@@ -1,11 +1,9 @@
-//! [`GitRepository`]'s databases, in SQLite files in a folder of the test's own, against a scripted git
-//! (`sync::git::scripted`).
-
 use std::path::Path;
 use std::sync::Arc;
 
 use super::tests::{expect_git_dir, git_dir, repository};
 use super::*;
+use crate::store::FakeDriver;
 use crate::sync::git::scripted::{Answer, ScriptedGit, prints};
 use crate::{Change, FieldType, Kind, KindSchema, Lens};
 
@@ -96,7 +94,8 @@ fn a_repository_with_no_author_of_its_own_writes_as_the_clones_git_user_or_as_no
         let git = ScriptedGit::default();
         let dir = git_dir();
         expect_git_dir(&git, &dir, 1);
-        let repo = GitRepository::with_git(Arc::new(git.clone()), None).unwrap();
+        let driver = Arc::new(FakeDriver::default());
+        let repo = GitRepository::with_git(Arc::new(git.clone()), driver, None).unwrap();
         // Its folder, the author the configuration names, then the due sync its schema's write makes
         expect_git_dir(&git, &dir, 1);
         git.expect(&CONFIG, prints(config));

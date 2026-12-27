@@ -76,7 +76,8 @@ The rules in [AGENTS.md](../../AGENTS.md) (Naming and types), as they apply in R
 
 ## Tests
 
-- **Every case, not a coverage number** (AGENTS.md, Testing conventions). Coverage is a guardrail, not the goal.
+- **Every case, not a coverage number** (AGENTS.md, Testing conventions). Coverage is a guardrail, not the goal: the unit
+  tests alone reach 99% of the lines outside the SQLite adapter, and the database tests 99% of the adapter's.
 - **Unit tests stay with the code they test,** in a `#[cfg(test)] mod tests` at the bottom of its file, while the file
   reads well as a whole; when they hurt its readability, they move to `foo/tests.rs`, declared with
   `#[cfg(test)] mod tests;`.

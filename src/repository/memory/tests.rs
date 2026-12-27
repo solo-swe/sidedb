@@ -1,4 +1,5 @@
 use super::*;
+use crate::repository::tests::repository_without_sqlite;
 use crate::{Change, FieldType, Kind, KindSchema, Lens, Query, Scalar, SyncSchedule, Value};
 
 fn tasks() -> SchemaChange {
@@ -28,8 +29,27 @@ fn title(item: &crate::Item) -> Option<String> {
 }
 
 #[test]
-fn a_database_is_created_once_and_a_refused_schema_creates_none() {
+fn a_new_repository_has_no_database_and_guesses_none() {
     let repo = InMemoryRepository::new();
+    assert_eq!(repo.databases(true).unwrap().count(), 0);
+    assert!(matches!(
+        repo.database("tasks"),
+        Err(Error::DatabaseNotFound(name)) if name == "tasks"
+    ));
+    assert!(matches!(
+        repo.default_database(),
+        Err(Error::NoDefaultDatabase)
+    ));
+    assert_eq!(repo.status().unwrap().count(), 0);
+    assert_eq!(
+        repo.sync_with(&SyncOptions::new().now()).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn a_database_is_created_once_and_a_refused_schema_creates_none() {
+    let repo = repository_without_sqlite();
     let db = repo.create_with("tasks").schema(&tasks()).build().unwrap();
     assert_eq!(db.name(), "tasks");
     drop(db);
@@ -54,7 +74,7 @@ fn a_database_is_created_once_and_a_refused_schema_creates_none() {
 
 #[test]
 fn the_default_database_is_one_it_keeps_until_cleared() {
-    let repo = InMemoryRepository::new();
+    let repo = repository_without_sqlite();
     assert!(matches!(
         repo.set_default("tasks"),
         Err(Error::DatabaseNotFound(_))
@@ -80,7 +100,7 @@ fn the_default_database_is_one_it_keeps_until_cleared() {
 
 #[test]
 fn a_database_made_or_opened_as_manual_is_never_synced_by_its_handle() {
-    let repo = InMemoryRepository::new();
+    let repo = repository_without_sqlite();
     let made = repo
         .create_with("tasks")
         .schema(&tasks())
@@ -108,7 +128,7 @@ fn a_database_made_or_opened_as_manual_is_never_synced_by_its_handle() {
 
 #[test]
 fn a_replica_lists_what_the_other_shared_and_takes_it_in_at_first_use() {
-    let ours = InMemoryRepository::new();
+    let ours = repository_without_sqlite();
     let db = ours.create_with("tasks").schema(&tasks()).build().unwrap();
     let id = db
         .items()
@@ -132,7 +152,7 @@ fn a_replica_lists_what_the_other_shared_and_takes_it_in_at_first_use() {
 
 #[test]
 fn a_repositorys_sync_takes_every_database_it_keeps_or_its_remote_shares() {
-    let ours = InMemoryRepository::new();
+    let ours = repository_without_sqlite();
     let theirs = ours.replica();
     ours.create_with("tasks").schema(&tasks()).build().unwrap();
     theirs
@@ -172,7 +192,7 @@ fn a_repositorys_sync_takes_every_database_it_keeps_or_its_remote_shares() {
 
 #[test]
 fn a_deleted_database_is_listed_only_when_asked_for_until_restored() {
-    let repo = InMemoryRepository::new();
+    let repo = repository_without_sqlite();
     let db = repo.create_with("tasks").schema(&tasks()).build().unwrap();
     db.items()
         .create(&Kind::new("task"), &Change::new().set("title", "T"))
@@ -191,7 +211,7 @@ fn a_deleted_database_is_listed_only_when_asked_for_until_restored() {
 
 #[test]
 fn deleting_the_default_database_clears_the_default_and_another_leaves_it() {
-    let repo = InMemoryRepository::new();
+    let repo = repository_without_sqlite();
     let tasks = repo.create("tasks").unwrap();
     let notes = repo.create("notes").unwrap();
     repo.set_default("tasks").unwrap();
@@ -206,7 +226,7 @@ fn deleting_the_default_database_clears_the_default_and_another_leaves_it() {
 
 #[test]
 fn a_repositorys_author_writes_its_databases_items() {
-    let repo = InMemoryRepository::new().with_author(Author::new("Ada"));
+    let repo = repository_without_sqlite().with_author(Author::new("Ada"));
     let db = repo.create_with("tasks").schema(&tasks()).build().unwrap();
     let id = db
         .items()

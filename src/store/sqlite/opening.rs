@@ -2,16 +2,17 @@
 
 use std::path::Path;
 
+#[cfg(any(test, fuzzing))]
 use super::SqliteStorage;
-use crate::Result;
-use crate::schema::Schema;
-use crate::store::Store;
+#[cfg(any(test, fuzzing))]
+use crate::{Result, schema::Schema, store::Store};
 
 /// The database in a store's folder. Its name says nothing on purpose: the folder's contents are sidedb's own.
 pub(crate) fn database_in(folder: &Path) -> std::path::PathBuf {
     folder.join("0")
 }
 
+#[cfg(any(test, fuzzing))]
 impl Store {
     /// Opens the store kept in `folder`, creating both when there are none: the engine alone, for its tests and the
     /// fuzzer. Applications open a [`Database`](crate::Database) through a [`Repository`](crate::Repository).
@@ -32,29 +33,10 @@ impl Store {
     ///   that is refused (ADR-005);
     /// - [`Error::SchemaChangeRefused`](crate::Error::SchemaChangeRefused) for a schema whose first version isn't the
     ///   database's: a schema changes by a lens.
-    #[cfg(any(test, fuzzing))]
     pub fn open(folder: impl AsRef<Path>, schema: Schema) -> Result<Self> {
         let folder = folder.as_ref();
         std::fs::create_dir_all(folder)?;
         Self::open_database(database_in(folder), schema)
-    }
-
-    /// [`Store::open`], recording the name its application opens it by: how the `sidedb` command finds it (design
-    /// §3.6).
-    pub(crate) fn open_named(folder: &Path, name: &str, schema: Schema) -> Result<Self> {
-        std::fs::create_dir_all(folder)?;
-        Self::open_named_database(database_in(folder), name, schema)
-    }
-
-    /// [`Store::open_named`] of the database itself: a path, or one of SQLite's `file:` URIs.
-    pub(crate) fn open_named_database(
-        database: impl AsRef<Path>,
-        name: &str,
-        schema: Schema,
-    ) -> Result<Self> {
-        let store = Self::open_database(database, schema)?;
-        store.record_name(name)?;
-        Ok(store)
     }
 
     /// [`Store::open`] of the database itself: a path, or one of SQLite's `file:` URIs.
@@ -66,7 +48,6 @@ impl Store {
     ///
     /// # Errors
     /// [`Error::Storage`](crate::Error::Storage) when SQLite can't create it.
-    #[cfg(any(test, fuzzing))]
     pub fn in_memory(schema: Schema) -> Result<Self> {
         Self::on(Box::new(SqliteStorage::in_memory()?), schema)
     }
@@ -80,7 +61,6 @@ impl Store {
     /// - [`Error::Storage`](crate::Error::Storage) when the folder holds no store, or it can't be opened;
     /// - [`Error::NewerStoreFormat`](crate::Error::NewerStoreFormat) or
     ///   [`Error::OlderStoreFormat`](crate::Error::OlderStoreFormat) for a store in another format than this sidedb's.
-    #[cfg(any(test, fuzzing))]
     pub fn open_read_only(folder: impl AsRef<Path>) -> Result<Self> {
         let database = database_in(folder.as_ref());
         Self::read_only_on(Box::new(SqliteStorage::open_read_only(&database)?))

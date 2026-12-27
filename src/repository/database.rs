@@ -705,3 +705,7 @@ impl Events<'_> {
 
 #[cfg(test)]
 mod database_tests;
+#[cfg(test)]
+mod fixture_tests;
+#[cfg(test)]
+mod tests;

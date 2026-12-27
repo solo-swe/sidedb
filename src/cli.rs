@@ -1172,6 +1172,6 @@ impl TryFrom<&ChangesArgs> for ChangesQuery {
 }
 
 #[cfg(test)]
-mod database_tests;
-#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod view_tests;

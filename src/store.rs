@@ -27,9 +27,12 @@ mod versions;
 
 pub(crate) use databases::summaries_in;
 pub use databases::{DatabaseSummary, SyncSchedule};
+#[cfg(test)]
+pub(crate) use fake_storage::FakeDriver;
 pub use revert::RevertReport;
 pub(crate) use settings::DatabaseSettings;
-pub(crate) use sqlite::database_in;
+pub(crate) use sqlite::{SqliteDriver, database_in};
+pub(crate) use storage::{Storage, StorageDriver, StoragePlace};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
@@ -37,7 +40,7 @@ use std::sync::Arc;
 
 use loro::{LoroDoc, UpdateOptions};
 
-use self::storage::{Storage, StorageTransaction, StorageView};
+use self::storage::{StorageTransaction, StorageView};
 use crate::author::{CREATED, Stamp, UPDATED};
 use crate::change::{ChangeTarget, FieldOp};
 use crate::changes::ChangeSource;
@@ -209,6 +212,13 @@ impl Store {
         self.schema = schema;
         self.followed = Some(record);
         Ok(())
+    }
+
+    /// Records the name its application opens it by: how the `sidedb` command finds it (design §3.6).
+    pub(crate) fn open_at(place: &StoragePlace, name: &str, schema: Schema) -> Result<Self> {
+        let store = Self::on(place.storage()?, schema)?;
+        store.record_name(name)?;
+        Ok(store)
     }
 
     #[cfg(test)]

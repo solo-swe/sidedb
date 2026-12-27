@@ -4,13 +4,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::Store;
 use super::loro_document::{LoroSnapshot, LoroUpdate, LoroVersion, StoredDocument};
 use super::storage::{
     AggregateKey, EventRow, ItemState, LOG_ROWS, LogBounds, LogEntry, LogRow, Storage,
-    StorageTransaction, StorageView, SyncRecord,
+    StorageDriver, StorageTransaction, StorageView, SyncRecord,
 };
 use crate::changes::{ChangeSource, Schedule, SyncFailure};
 use crate::expression::PartValue;
@@ -21,11 +22,48 @@ use crate::{Clash, DerivedData, EventQuery, Item, ItemId, Kind, KindSchema, Resu
 
 /// Each given once, in turn.
 #[derive(Debug, Clone, Default)]
-pub(super) struct ScriptedAnswers {
-    pub(super) lists: VecDeque<Vec<(ItemId, SortPlace)>>,
-    pub(super) value_counts: VecDeque<Vec<(IndexValue, u64)>>,
-    pub(super) searches: VecDeque<Vec<ItemId>>,
-    pub(super) event_counts: VecDeque<Vec<(String, i64, u64)>>,
+pub(crate) struct ScriptedAnswers {
+    pub(crate) lists: VecDeque<Vec<(ItemId, SortPlace)>>,
+    pub(crate) value_counts: VecDeque<Vec<(IndexValue, u64)>>,
+    pub(crate) searches: VecDeque<Vec<ItemId>>,
+    pub(crate) event_counts: VecDeque<Vec<(String, i64, u64)>>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct FakeDriver {
+    storages: Mutex<BTreeMap<PathBuf, FakeStorage>>,
+    answers: Arc<Mutex<ScriptedAnswers>>,
+}
+
+impl FakeDriver {
+    pub(crate) fn script(&self, script: impl FnOnce(&mut ScriptedAnswers)) {
+        script(&mut self.answers.lock().unwrap());
+    }
+}
+
+impl StorageDriver for FakeDriver {
+    fn open(&self, location: &Path) -> Result<Box<dyn Storage + Send>> {
+        let mut storages = self.storages.lock().unwrap();
+        let in_a_folder = location.parent().is_some_and(Path::is_dir);
+        if in_a_folder && !location.exists() {
+            storages.remove(location);
+            std::fs::write(location, "")?;
+        }
+        let storage = storages.entry(location.to_owned()).or_insert_with(|| {
+            FakeStorage::on(FakeData {
+                answers: self.answers.clone(),
+                ..FakeData::default()
+            })
+        });
+        Ok(Box::new(storage.another_on_the_same_data()))
+    }
+
+    fn open_read_only(&self, location: &Path) -> Result<Box<dyn Storage + Send>> {
+        match self.storages.lock().unwrap().get(location) {
+            Some(storage) => Ok(Box::new(storage.another_on_the_same_data())),
+            None => Err(std::io::Error::from(std::io::ErrorKind::NotFound).into()),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

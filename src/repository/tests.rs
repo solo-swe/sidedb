@@ -1,10 +1,15 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use super::*;
 use crate::Error;
+use crate::store::FakeDriver;
 
-/// Names a database can have.
-pub(super) const NAMES: [&str; 10] = [
+pub(super) fn repository_without_sqlite() -> InMemoryRepository {
+    InMemoryRepository::on(Arc::new(FakeDriver::default()))
+}
+
+const NAMES: [&str; 10] = [
     "tasks",
     "main",
     "HEAD",
@@ -42,7 +47,8 @@ fn a_sync_runs_when_due_unless_told_now_with_sidedbs_message_unless_another() {
 #[test]
 fn a_database_is_named_by_one_git_ref_component_in_every_repository() {
     for name in NAMES {
-        assert_eq!(check_database_name(name).ok(), Some(()), "{name:?}");
+        let created = repository_without_sqlite().create(name).unwrap();
+        assert_eq!(created.name(), name);
     }
     let refusals = [
         ("", "at least one character"),

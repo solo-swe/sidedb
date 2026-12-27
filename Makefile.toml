@@ -100,14 +100,19 @@ if greater_than ${took} ${INTEGRATION_BUDGET_MS}
 end
 '''
 
-# Test coverage (AGENTS.md, Testing conventions): the tests in src/, those that open a database too until SDB-91, so a
-# line only a test in `tests/`, a doctest, a property test or the fuzzer runs is uncovered. `--lib` builds and runs the library's own test binary
-# alone: no `tests/`, no doctests (llvm-cov counts them only with `--doctests`), and `fuzz/` is another workspace. Left out: the tests themselves, and `sync/git/command_line.rs`, where the git transport starts git (no
-# unit test starts a process; the git integration tests run it). Fails below COVERAGE_MIN_LINES percent of lines.
-# Needs cargo-llvm-cov, a tool, not a crate dependency.
+# Test coverage (AGENTS.md, Testing conventions), in two checks, each failing below COVERAGE_MIN_LINES percent of
+# lines: the unit tests alone, over everything but the SQLite adapter; and the adapter (`store/sqlite.rs` and
+# `store/sqlite/`) by the tests that open a database. `--lib` builds and runs the library's own test binary alone, so a
+# line only a test in `tests/`, a doctest, a property test or the fuzzer runs is uncovered. Left out: the tests
+# themselves, and `sync/git/command_line.rs`, where the git transport starts git (no unit test starts a process; the
+# git integration tests run it). Needs cargo-llvm-cov, a tool, not a crate dependency.
 [tasks.coverage]
-description = "Unit-test line coverage, failing below COVERAGE_MIN_LINES"
+description = "Line coverage of the unit tests, then of the SQLite adapter, failing below COVERAGE_MIN_LINES"
 clear = true # cargo-make's own coverage task runs tarpaulin or kcov
+dependencies = ["coverage-unit", "coverage-sqlite"]
+
+[tasks.coverage-unit]
+description = "Line coverage of the unit tests alone, the SQLite adapter left out"
 install_crate = { crate_name = "cargo-llvm-cov", binary = "cargo", test_arg = ["llvm-cov", "--version"] }
 command = "cargo"
 args = [
@@ -115,12 +120,33 @@ args = [
     "--lib",
     "--quiet",
     "--ignore-filename-regex",
-    "(command_line|contract|fake_contents|fake_storage|merge_props|plan_tests|transport_tests|scripted|tests)\\.rs$",
+    "src/store/sqlite|(command_line|contract|fake_contents|fake_storage|merge_props|plan_tests|transport_tests|scripted|tests)\\.rs$",
     "--show-missing-lines",
     "--fail-under-lines",
     "${COVERAGE_MIN_LINES}",
     "--",
-    # The property tests don't count: a line only they reach is uncovered
+    "--skip",
+    "database_tests::",
+    "--skip",
+    "merge_props",
+]
+
+[tasks.coverage-sqlite]
+description = "Line coverage of the SQLite adapter by the tests that open a database"
+install_crate = { crate_name = "cargo-llvm-cov", binary = "cargo", test_arg = ["llvm-cov", "--version"] }
+command = "cargo"
+args = [
+    "llvm-cov",
+    "--lib",
+    "--quiet",
+    # llvm-cov only leaves files out: this names every path but src/store/sqlite.rs and src/store/sqlite/
+    "--ignore-filename-regex",
+    "src/([^s]|s[^t]|st[^o]|store\\.rs|store/([^s]|s[^q]))|tests\\.rs$",
+    "--show-missing-lines",
+    "--fail-under-lines",
+    "${COVERAGE_MIN_LINES}",
+    "--",
+    "database_tests::",
     "--skip",
     "merge_props",
 ]
