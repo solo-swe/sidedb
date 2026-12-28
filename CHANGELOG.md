@@ -3,7 +3,7 @@
 What each release of sidedb and sidedb-cli changed. Before 1.0, a release may break the API and the data an earlier one
 wrote (the design's §4.3); each break is named here under **Breaking**.
 
-## Unreleased
+## 0.8.0 (2026-12-28)
 
 ### Breaking
 - **`Database` is a type, and what it runs on is private** (ADR-014). `Database`, `Items`, `Clashes`, `Schema` and `Events`
