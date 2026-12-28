@@ -371,9 +371,11 @@ fn an_update_writes_what_it_names_and_leaves_the_rest() {
         },
     )
     .unwrap();
+    let read = model::get(&store, id).unwrap();
     model::update(
         &store,
         id,
+        &read.version,
         TaskUpdate {
             title: Some(" Paint the fence ".into()),
             description: Some("White.".into()),
@@ -406,6 +408,7 @@ fn an_update_writes_what_it_names_and_leaves_the_rest() {
     model::update(
         &store,
         id,
+        &task.version,
         TaskUpdate {
             project: model::Edit::Clear,
             due: model::Edit::Clear,
@@ -432,11 +435,13 @@ fn an_update_writes_what_it_names_and_leaves_the_rest() {
 fn what_isnt_allowed_is_refused_saying_why() {
     let (_repo, store) = store();
     let id = add(&store, "T");
+    let read = model::get(&store, id).unwrap();
     let message = |result: anyhow::Result<()>| format!("{:#}", result.unwrap_err());
     assert_eq!(
         message(model::update(
             &store,
             id,
+            &read.version,
             TaskUpdate {
                 priority: Some(5),
                 ..TaskUpdate::default()
@@ -448,6 +453,7 @@ fn what_isnt_allowed_is_refused_saying_why() {
         message(model::update(
             &store,
             id,
+            &read.version,
             TaskUpdate {
                 title: Some("  ".into()),
                 ..TaskUpdate::default()
@@ -727,9 +733,11 @@ fn a_task_an_older_build_wrote_reads_with_lower_case_labels_and_lists_by_them() 
     lines(&new, &["sync"]);
     lines(&old, &["sync"]);
     assert_eq!(labels_of(&old, mixed), ["bills", "urgent"]);
+    let read = model::item(&old, mixed).unwrap().unwrap();
     old.items()
         .update(
             mixed,
+            read.version(),
             &Change::new().set(
                 "labels",
                 Scalar::List(vec![Scalar::from("bills"), Scalar::from("Later")]),

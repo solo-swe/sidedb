@@ -7,6 +7,7 @@ with the others when it can. This page says what that buys you, what it costs, a
 - [The short version](#the-short-version)
 - [Writes merge, and every copy ends the same](#writes-merge-and-every-copy-ends-the-same)
 - [Transactions are local](#transactions-are-local)
+- [Claiming something, without a lock](#claiming-something-without-a-lock)
 - [No uniqueness across devices](#no-uniqueness-across-devices)
 - [Counting](#counting)
 - [Reads are local and eventually consistent](#reads-are-local-and-eventually-consistent)
@@ -50,7 +51,7 @@ own change, which syncs like any other. See the [schema guide](SideDBSchemaGuide
 lists each with both values and who wrote them, and the changes feed says when an item's change (`Update::Clashes`).
 Show them to someone who can decide, and write what they choose with `Clashes::settle`, which refuses a choice made
 before a third value arrived. Any other later write of the field settles it too, on a device that held both values.
-Saving a form that leaves the field as it was writes nothing, so it settles nothing.
+Saving a form that leaves the field as it was read writes nothing, so it settles nothing, and undoes nobody's change.
 
 **A scalar is kept whole.** A JSON object or array stored in a scalar field merges as one value: one side's whole
 object wins. Fields that both sides change apart should be fields of their own, or a list or text.
@@ -69,10 +70,15 @@ several items is one transaction. A write is kept once the call returns, with or
 loss, the device may lose its last moments of writes: SQLite runs with `synchronous = NORMAL` in WAL mode. The file is
 never left half written.)
 
+**An update names the version of the item it was made from** (`Item::version`, `Items::update`), so on one device nobody
+overwrites what they didn't see. If the item changed since, sidedb merges the two as it would two devices' changes, and
+refuses the update (`Error::Conflict`) only when they disagree: one field given two values. Read the item again, and
+decide.
+
 Nothing is atomic **across devices**. There is no distributed transaction, no lock, and no compare-and-set against
 another device's copy. Two devices can each make a change the other would have refused, and both are kept.
 
-Design for it the way you would design for a DynamoDB table with no conditional writes:
+Design for it the way you would design for a DynamoDB table with no conditional writes across regions:
 - Make each write make sense on its own, whatever other devices write meanwhile. "Increment the votes" merges well;
   "set the votes to what I read plus one" doesn't (two devices both write `n + 1`, and one vote is lost).
 - Put what must change together in one item. Two items changed in one local transaction usually reach another
@@ -80,6 +86,23 @@ Design for it the way you would design for a DynamoDB table with no conditional 
   refuses stays behind. A device can see one change before the other.
 - When a rule must hold across items, check it where it matters (when you read, or in a derived field), not only when
   you write.
+
+## Claiming something, without a lock
+
+One of several agents is to take a task. Each writes who it is into a field of the task, say `owner`. A status alone
+won't do: two that both write `"started"` agree, and both go on.
+
+- **On one device,** the second one's update is refused.
+- **Between devices,** sync at once after the claim, with `SyncOptions::now`. The remote takes one push at a time: the
+  other's sync pulls first, and reports the clash. **The task is yours when that sync succeeded, pushed the task
+  (`SyncReport::pushed`) and reported no clash of the field (`SyncReport::clashes`).**
+- **Otherwise back off:** settle the clash with the other's value (`Clashes::settle`), and sync.
+
+Don't start before that. Until the second one has backed off, the field can read as either, and if it is stopped before
+that the clash stays listed. Put no rule on this field (`KindSchema::resolve`): a rule can't know who came first. An
+agent that is offline can't claim anything.
+
+`tests/claim.rs` in the repository is this in full.
 
 ## No uniqueness across devices
 
@@ -159,8 +182,8 @@ show it shows when the device last synced (`SyncStatus::last_success`) instead.
 | Index | Global secondary index | Index (`KindSchema::index`), and full-text search (`KindSchema::search`), local on each copy |
 | Transaction | `TransactWriteItems` | A local transaction: atomic on the device only |
 | Unique constraint | Conditional write | None: [check after a sync](#no-uniqueness-across-devices) |
-| Row lock, `SELECT … FOR UPDATE` | Optimistic locking with a version attribute | None: changes merge |
-| Last write wins on an `UPDATE` | Last write wins on a `PutItem` | A scalar: one value kept, the clash settled by a rule or listed until a person does; text, lists, links and counters merge |
+| Row lock, `SELECT … FOR UPDATE` | Optimistic locking with a version attribute | No lock. An update names the version it was made from: a late one is merged, and refused only when it disagrees, on its device. Between devices, changes merge |
+| Last write wins on an `UPDATE` | Last write wins on a `PutItem` | Between devices, a scalar: one value kept, the clash settled by a rule or listed until a person does; text, lists, links and counters merge |
 | Trigger, generated column, view | Stream and a Lambda | Derived fields and events, in the schema, computed on every copy ([ADR-005](adr/ADR-005-derived-fields-as-expressions-in-the-schema.md)) |
 | Binlog, change data capture | DynamoDB Streams | The changes feed (`Database::changes`) |
 | Read replica, replication lag | Eventually consistent read | Every read; a device's own writes at once |

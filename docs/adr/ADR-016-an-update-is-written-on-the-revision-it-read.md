@@ -1,7 +1,6 @@
 # ADR-016: An update is written on the version of the item it read
 
-- **Status:** proposed, 2026-12-28 (SDB-98). That every update names the version it read, and fails on a conflict, is
-  decided (Hakan, 2026-12-28). Adds to [ADR-010](ADR-010-unsettled-clashes.md) (clashes) and changes `Items::update`
+- **Status:** accepted, 2026-12-28 (Hakan, in CR-86); built in SDB-102. Adds to [ADR-010](ADR-010-unsettled-clashes.md) (clashes) and changes `Items::update`
   ([ADR-006](ADR-006-one-shape-for-the-api-and-the-command.md))
 - **Design:** §2.4, §3.3, §3.4, §6
 
@@ -24,7 +23,8 @@ sidedb has what solves both without a lock: Loro merges writes made apart, and A
 1. **An item says which version of it was read,** `Item::version()`, an `ItemVersion`: the last revisions of its history
    that no other follows, one, or more after a merge. It is opaque, with a text form, so it can go to a web page and come
    back with the form. Reading it costs no extra read: every item is read from its document.
-2. **Every update names the version it was made from,** and returns the one it wrote, for the next:
+2. **Every update names the version it was made from,** and returns the one it wrote, for the next. After a merge that
+   version knows the update alone, not what it was merged with, which its caller never saw:
 
    ```rust
    let task = db.items().show(&[id])?.next().unwrap()?;
@@ -101,6 +101,8 @@ setting only a status isn't enough, as two that write one value agree.
 - **The API breaks,** in 0.8.0: `Items::update` takes a version and returns one, and so does the command. A script reads an
   item before it changes it, also to raise a counter.
 - **What is stored doesn't change:** a late write is what two devices make today, and an older sidedb reads it.
+- **A late write costs three ordinary ones:** 0.40 ms beside 0.13 ms (SDB-102, `cargo bench --bench index`, small items
+  written several times). An update from the latest version costs what it did.
 - **Each late write adds a peer** to the item's version, and counts as a change made apart, of which the search for clashes
   takes 2,000 in one item (ADR-010). A trim folds them away.
 - **An item with 2,000 changes written apart lists no clashes** (ADR-010), so there a late write that disagrees isn't

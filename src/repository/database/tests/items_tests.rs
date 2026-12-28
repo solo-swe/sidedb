@@ -32,8 +32,10 @@ fn an_item_the_database_lacks_is_refused_where_it_is_named() {
         Err(Error::ItemNotFound(_))
     ));
     assert!(matches!(items.trim(missing), Err(Error::ItemNotFound(_))));
+    let other = items.create(&task(), &titled("Other")).unwrap();
+    let read = items.show(&[other]).unwrap().next().unwrap().unwrap();
     assert!(matches!(
-        items.update(missing, &titled("T")),
+        items.update(missing, read.version(), &titled("T")),
         Err(Error::ItemNotFound(_))
     ));
     assert!(matches!(

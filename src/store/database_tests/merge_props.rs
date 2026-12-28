@@ -88,15 +88,22 @@ fn position(at: f64, len: usize) -> usize {
 
 fn apply(store: &mut Store, id: ItemId, targets: &[ItemId], edit: &Edit) {
     let item = store.get(id).unwrap().unwrap();
-    let change = Change::update(id);
-    let change = match edit {
+    if let Some(change) = change_of(&item, targets, edit) {
+        store.put(change).unwrap();
+    }
+}
+
+/// The edit as a change to `item`; `None` for the removal of a link it doesn't have.
+fn change_of(item: &Item, targets: &[ItemId], edit: &Edit) -> Option<Change> {
+    let change = Change::update(item.id());
+    Some(match edit {
         Edit::Set(field, value) => change.set(*field, STATUSES[*value]),
         Edit::Unset(field) => change.unset(*field),
         Edit::InsertText { at, text } => {
-            change.insert_text("description", position(*at, text_len(&item)), text.clone())
+            change.insert_text("description", position(*at, text_len(item)), text.clone())
         }
         Edit::DeleteText { at, len } => {
-            let total = text_len(&item);
+            let total = text_len(item);
             let from = position(*at, total);
             change.delete_text("description", from, (*len).min(total - from))
         }
@@ -105,15 +112,11 @@ fn apply(store: &mut Store, id: ItemId, targets: &[ItemId], edit: &Edit) {
         Edit::Link(target) => change.link("depends_on", targets[*target]),
         Edit::Unlink(n) => {
             let links: Vec<LinkId> = item.links().map(|(link, _)| link).collect();
-            match links.get(*n) {
-                Some(link) => change.unlink(*link),
-                None => return,
-            }
+            change.unlink(*links.get(*n)?)
         }
         Edit::Delete => change.delete(),
         Edit::Restore => change.restore(),
-    };
-    store.put(change).unwrap();
+    })
 }
 
 /// The index's answers for the item agree with its document: its status, its votes, its links and its tombstone.
@@ -290,6 +293,15 @@ proptest! {
     #[test]
     fn a_revert_with_concurrent_edits_converges((before, at, after, whole) in revert_case()) {
         reverted_while_others_edit(&before, at, &after, whole)?;
+    }
+
+    #[test]
+    fn a_late_update_gives_what_the_same_write_on_another_replica_would(
+        before in prop::collection::vec(edit(), 0..4),
+        meanwhile in prop::collection::vec(edit(), 0..6),
+        late in edit(),
+    ) {
+        written_late_and_apart(&before, &meanwhile, &late)?;
     }
 
     #[test]
@@ -500,6 +512,79 @@ fn reverted_while_others_edit(
     for store in &stores {
         prop_assert_eq!(&store.get(id).unwrap(), &first);
         assert_index_agrees(store, id, &targets);
+    }
+    Ok(())
+}
+
+// A late update (ADR-016): made from the version the item had before other writes, on the replica that has them all.
+// Beside it, the same change on a replica that has none of them, whose document the first then merges.
+
+/// What the item holds, whatever peers wrote it: characters and entries put in one place apart come in their peers'
+/// order, which are drawn at random, so a text and a list are here without theirs; and each link by its target.
+fn content(item: &Item) -> (Vec<(String, String)>, Vec<ItemId>) {
+    let fields = item.fields().map(|(field, value)| {
+        let mut parts: Vec<String> = match value {
+            Value::Text(text) => text.chars().map(String::from).collect(),
+            Value::List(entries) => entries.iter().map(|e| format!("{e:?}")).collect(),
+            Value::Scalar(_) | Value::Counter(_) => vec![format!("{value:?}")],
+        };
+        parts.sort();
+        (field.to_owned(), parts.join(" "))
+    });
+    let mut targets: Vec<ItemId> = item.links().map(|(_, link)| link.target).collect();
+    targets.sort();
+    (fields.collect(), targets)
+}
+
+fn written_late_and_apart(
+    before: &[Edit],
+    meanwhile: &[Edit],
+    late: &Edit,
+) -> Result<(), TestCaseError> {
+    let targets = [ItemId::generate(), ItemId::generate()];
+    let (mut stores, id) = replicas(1);
+    let store = &mut stores[0];
+    for edit in before {
+        apply(store, id, &targets, edit);
+    }
+    let read = store.get(id).unwrap().unwrap();
+    let mut apart = Store::in_memory(schema()).unwrap();
+    apart.merge(id, &store.snapshot(id)).unwrap().unwrap();
+    for edit in meanwhile {
+        apply(store, id, &targets, edit);
+    }
+    let mut merged = Store::in_memory(schema()).unwrap();
+    merged.merge(id, &store.snapshot(id)).unwrap().unwrap();
+
+    let Some(change) = change_of(&read, &targets, late) else {
+        return Ok(());
+    };
+    apart.put(change.clone()).unwrap();
+    merged.merge(id, &apart.snapshot(id)).unwrap().unwrap();
+    let there = merged.get(id).unwrap().unwrap();
+    let doc = loro::LoroDoc::new();
+    doc.import(&merged.snapshot(id)).unwrap();
+    let kind = schema();
+    let clashes = crate::clash::unsettled(&doc, &there, kind.get(there.kind())).unwrap();
+
+    let was = store.snapshot(id);
+    match store.update(id, read.version(), &change) {
+        Ok(_) => {
+            prop_assert_eq!(&clashes, &[]);
+            let here = store.get(id).unwrap().unwrap();
+            prop_assert_eq!(content(&here), content(&there));
+            assert_index_agrees(store, id, &targets);
+        }
+        Err(crate::Error::Conflict {
+            clashes: refused, ..
+        }) => {
+            let fields = |clashes: &[crate::Clash]| -> Vec<String> {
+                clashes.iter().map(|clash| clash.field.clone()).collect()
+            };
+            prop_assert_eq!(fields(&refused), fields(&clashes));
+            prop_assert_eq!(store.snapshot(id), was);
+        }
+        Err(other) => return Err(TestCaseError::fail(other.to_string())),
     }
     Ok(())
 }

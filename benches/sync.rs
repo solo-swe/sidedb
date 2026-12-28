@@ -71,11 +71,14 @@ fn create(db: &Database, count: usize) -> Vec<ItemId> {
 
 /// Sets each item's status in one transaction
 fn set_status(db: &Database, ids: &[ItemId], status: &str) {
-    let lines: String = ids
-        .iter()
-        .map(|id| {
+    let items = db.items().show(ids).unwrap();
+    let lines: String = items
+        .map(|item| {
+            let item = item.unwrap();
             let ops = serde_json::json!([{"op": "set", "field": "status", "value": status}]);
-            serde_json::json!({"update": id.to_string(), "ops": ops}).to_string() + "\n"
+            let update =
+                serde_json::json!({"update": item.id(), "read_at": item.version(), "ops": ops});
+            update.to_string() + "\n"
         })
         .collect();
     db.items().import(&mut lines.as_bytes()).unwrap();

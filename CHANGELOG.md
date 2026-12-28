@@ -25,6 +25,19 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
   | `Error::Sqlite` for a search text that can't be parsed | `Error::InvalidArgument` |
   | `Error::NewerLoro`, `TransportError::NewerLoro` | `Error::NewerDocumentFormat`, `TransportError::NewerDocumentFormat` |
 
+- **An update names the version of the item it was made from** (ADR-016). Two processes that read an item and each set one
+  field no longer overwrite one another: a late update is merged with what changed since, and refused, nothing written,
+  only when the two give one field different values.
+
+  | 0.7 | 0.8 |
+  |---|---|
+  | `items.update(id, &change)?` | `items.update(id, item.version(), &change)?`, which returns the version it wrote |
+  | `sidedb item update <ID> --set …` | `sidedb item update <ID> --read-at <VERSION> --set …`; the version is in `item show` and `--json` |
+  | `{"update": "<ID>", "ops": […]}` in an import | `{"update": "<ID>", "read_at": "<VERSION>", "ops": […]}` |
+
+  - New: `Item::version`, `ItemVersion` (with a text form, for a page's form), `Error::Conflict`, `Error::UnknownVersion`.
+  - What is stored doesn't change. An item's JSON has one more field, `version`.
+
 ### Added
 - **A sync failure has a kind:** `SyncFailure::kind`, and `TransportError::failure_kind` for a sync asked for:
   `Unreachable` (offline, or no repository there), `Refused` (the remote declined: a login, a permission, a hook, a host

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{FieldType, ItemId, Kind, LinkId, Scalar};
+use crate::{FieldType, ItemId, ItemVersion, Kind, LinkId, Scalar};
 
 /// A change to one item, written as one revision of it: either every operation in it or none.
 ///
@@ -23,7 +23,12 @@ pub struct Change {
 #[derive(Debug, Clone)]
 pub(crate) enum ChangeTarget {
     Create(Kind),
-    Update(ItemId),
+    Update {
+        id: ItemId,
+        /// The version the change was made from (ADR-016); `None` for a change that says itself what it replaces, made
+        /// from the latest.
+        read_at: Option<ItemVersion>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -104,7 +109,7 @@ impl Change {
     /// A change to the item `id`, which must exist.
     #[must_use]
     pub fn update(id: ItemId) -> Self {
-        Self::with_target(ChangeTarget::Update(id))
+        Self::with_target(ChangeTarget::Update { id, read_at: None })
     }
 
     /// A change whose item [`Items::create`](crate::Items::create) or [`Items::update`](crate::Items::update)
@@ -236,8 +241,9 @@ impl Change {
         self
     }
 
-    /// The change `json` writes: an item to create (`"create"`, its kind) or update (`"update"`, its ID), its
-    /// operations in order as the schema's lens writes its own, each named by `"op"`, and a message:
+    /// The change `json` writes: an item to create (`"create"`, its kind) or update (`"update"`, its ID, and
+    /// `"read_at"`, the [`ItemVersion`] it was made from), its operations in order as the schema's lens writes its own,
+    /// each named by `"op"`, and a message:
     /// ```json
     /// {"create": "task", "ops": [{"op": "set", "field": "title", "value": "Sign-in page"},
     ///                            {"op": "link", "rel": "depends_on", "target": "<an item's ID>"}],
@@ -249,7 +255,7 @@ impl Change {
     ///
     /// # Errors
     /// [`Error::MalformedChange`](crate::Error::MalformedChange) for JSON that isn't a change: neither or both of
-    /// `create` and `update`, an operation it doesn't know, a malformed ID.
+    /// `create` and `update`, an update without `read_at`, an operation it doesn't know, a malformed ID or version.
     pub fn from_json(json: &str) -> crate::Result<Self> {
         Self::from_json_at(json, None)
     }
@@ -281,6 +287,7 @@ mod json {
     pub(super) struct ChangeJson {
         create: Option<String>,
         update: Option<String>,
+        read_at: Option<String>,
         #[serde(default)]
         ops: Vec<OpJson>,
         message: Option<String>,
@@ -333,15 +340,30 @@ mod json {
 
     impl ChangeJson {
         pub(super) fn change(self) -> Result<Change, String> {
-            let target = match (self.create, self.update) {
-                (Some(kind), None) => ChangeTarget::Create(Kind::new(kind)),
-                (None, Some(id)) => ChangeTarget::Update(item_id(&id)?),
-                _ => {
-                    return Err(
-                        "a change either creates (\"create\") or updates (\"update\")".into(),
+            let target =
+                match (self.create, self.update, self.read_at) {
+                    (Some(kind), None, None) => ChangeTarget::Create(Kind::new(kind)),
+                    (None, Some(id), Some(version)) => ChangeTarget::Update {
+                        id: item_id(&id)?,
+                        read_at: Some(version.parse().map_err(
+                            |e: crate::MalformedItemVersion| format!("{version} is {e}"),
+                        )?),
+                    },
+                    (None, Some(_), None) => {
+                        return Err(
+                        "an update names the version of the item it was made from (\"read_at\")"
+                            .into(),
                     );
-                }
-            };
+                    }
+                    (Some(_), None, Some(_)) => {
+                        return Err("a new item was read at no version (\"read_at\")".into());
+                    }
+                    _ => {
+                        return Err(
+                            "a change either creates (\"create\") or updates (\"update\")".into(),
+                        );
+                    }
+                };
             let ops = self
                 .ops
                 .into_iter()

@@ -167,7 +167,9 @@ fn every_endpoint_answers_over_http_and_refuses_what_it_should() {
     assert_eq!(status, 200);
     assert!(list.contains("Pay rent"), "{list}");
     assert_eq!(server.get(&url).0, 200);
-    let (status, updated) = server.json("PATCH", &url, r#"{"title": "Pay the rent"}"#);
+    let read_at = string_field(&task, "version");
+    let change = format!(r#"{{"read_at": "{read_at}", "title": "Pay the rent"}}"#);
+    let (status, updated) = server.json("PATCH", &url, &change);
     assert_eq!(
         (status, string_field(&updated, "title").as_str()),
         (200, "Pay the rent")

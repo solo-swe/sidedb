@@ -340,14 +340,16 @@ fn an_item_is_a_line_of_its_scalars_or_in_full_every_field_link_and_derived_fiel
     assert_eq!(
         format!("{item:#}"),
         format!(
-            "id: {id}\nkind: task\nschema version: {}\ncreated: -\nlast updated: -\nfields:\n  note\\u{{7}}: \"line\\nbreak\"\n  status: 3\n  tags: [\"a\"]\n  title: \"Tab\\there\"\n  votes: 1.5\nlinks:\n  {link}\tblocks\t{other}\t{{\"weight\":2}}\nderived:\n  open: 1",
+            "id: {id}\nkind: task\nversion: {}\nschema version: {}\ncreated: -\nlast updated: -\nfields:\n  note\\u{{7}}: \"line\\nbreak\"\n  status: 3\n  tags: [\"a\"]\n  title: \"Tab\\there\"\n  votes: 1.5\nlinks:\n  {link}\tblocks\t{other}\t{{\"weight\":2}}\nderived:\n  open: 1",
+            item.version(),
             item.schema_version().unwrap()
         )
     );
     assert_eq!(
         json(&item),
         format!(
-            r#"{{"id":"{id}","kind":"task","deleted":false,"schema_version":"{}","created_by":null,"created_at":null,"last_updated_by":null,"last_updated_at":null,"fields":{{"note\u0007":"line\nbreak","status":3,"tags":["a"],"title":"Tab\there","votes":1.5}},"links":[{{"id":"{link}","rel":"blocks","target":"{other}","attrs":{{"weight":2}}}}],"derived":{{"open":1}}}}"#,
+            r#"{{"id":"{id}","kind":"task","deleted":false,"version":"{}","schema_version":"{}","created_by":null,"created_at":null,"last_updated_by":null,"last_updated_at":null,"fields":{{"note\u0007":"line\nbreak","status":3,"tags":["a"],"title":"Tab\there","votes":1.5}},"links":[{{"id":"{link}","rel":"blocks","target":"{other}","attrs":{{"weight":2}}}}],"derived":{{"open":1}}}}"#,
+            item.version(),
             item.schema_version().unwrap()
         )
     );
@@ -370,7 +372,8 @@ fn a_bare_item_shows_who_wrote_it_and_that_it_is_deleted() {
     assert_eq!(
         format!("{item:#}"),
         format!(
-            "id: {id}\nkind: task\ndeleted: yes\nschema version: none recorded\ncreated: 2026-12-18 12:00:00 UTC by Ada <ada@example.com>\nlast updated: 2026-12-18 12:00:01 UTC by Ada <ada@example.com>"
+            "id: {id}\nkind: task\ndeleted: yes\nversion: {}\nschema version: none recorded\ncreated: 2026-12-18 12:00:00 UTC by Ada <ada@example.com>\nlast updated: 2026-12-18 12:00:01 UTC by Ada <ada@example.com>",
+            item.version()
         )
     );
 }

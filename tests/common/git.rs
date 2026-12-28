@@ -124,7 +124,8 @@ pub fn create(db: &Database, change: &Change) -> ItemId {
 }
 
 pub fn update(db: &Database, id: ItemId, change: &Change) {
-    db.items().update(id, change).unwrap();
+    let read = item(db, id);
+    db.items().update(id, read.version(), change).unwrap();
 }
 
 /// Creates a task with each title, all in one transaction; their IDs.
@@ -137,8 +138,13 @@ pub fn create_titled(db: &Database, titles: impl IntoIterator<Item = String>) ->
 
 /// Sets `field` of each item to `value`, all in one transaction.
 pub fn set_all(db: &Database, ids: &[ItemId], field: &str, value: &str) {
-    let lines = json_lines(ids.iter().map(|id| {
-        serde_json::json!({"update": id.to_string(), "ops": [{"op": "set", "field": field, "value": value}]})
+    let lines = json_lines(db.items().show(ids).unwrap().map(|read| {
+        let read = read.unwrap();
+        serde_json::json!({
+            "update": read.id(),
+            "read_at": read.version(),
+            "ops": [{"op": "set", "field": field, "value": value}],
+        })
     }));
     db.items().import(&mut lines.as_bytes()).unwrap();
 }

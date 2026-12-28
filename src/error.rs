@@ -37,6 +37,24 @@ pub enum Error {
         item: ItemId,
         revision: crate::ItemRevisionId,
     },
+    /// An update of an item changed since the version it names ([`Items::update`](crate::Items::update)), where the two
+    /// disagree: nothing was written. `clashes` has each field both wrote, by its sides: what is there now, and what the
+    /// update would have written. They are listed nowhere, and there is nothing to settle: read the item again, and
+    /// write from what it is now.
+    #[error("item {item} was changed since it was read, and the update disagrees on {}: read it again", fields_of(.clashes))]
+    Conflict {
+        item: ItemId,
+        clashes: Vec<crate::Clash>,
+    },
+    /// A version of an item it doesn't hold: another copy's that hasn't arrived here, or one dropped by a trim (design
+    /// §4.2). Read the item again.
+    #[error(
+        "item {item} has no version {version} here (a trim may have dropped it): read it again"
+    )]
+    UnknownVersion {
+        item: ItemId,
+        version: crate::ItemVersion,
+    },
     /// A lens (ADR-004) whose operation number `op`, from 0, doesn't apply to the version before it, as `reason` says.
     #[error("schema version {version}: the lens's operation {op} is refused: {reason}")]
     LensRefused {
@@ -147,6 +165,12 @@ pub enum Error {
     /// Creating a store's folder, or writing the export, failed.
     #[error("{0}")]
     Io(#[from] std::io::Error),
+}
+
+/// The clashes' fields, as a message names them.
+fn fields_of(clashes: &[crate::Clash]) -> String {
+    let fields: Vec<&str> = clashes.iter().map(|clash| clash.field.as_str()).collect();
+    fields.join(", ")
 }
 
 /// Why a database couldn't be read or written, as its message says. What the storage is made of is sidedb's own and

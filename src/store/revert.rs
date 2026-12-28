@@ -156,7 +156,7 @@ pub(super) fn revert(
             continue;
         }
         let change = Change {
-            target: ChangeTarget::Update(id),
+            target: ChangeTarget::Update { id, read_at: None },
             ops,
             message: Some(message.to_owned()),
         };

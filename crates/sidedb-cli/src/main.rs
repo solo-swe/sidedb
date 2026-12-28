@@ -18,8 +18,8 @@ use sidedb::cli::{
     LinkQuery, SchemaCommand,
 };
 use sidedb::{
-    Change, ClashId, ClashQuery, Error, Event, EventQuery, HistoryQuery, ItemId, Kind, LogQuery,
-    Position, Query, Revision, Scalar, SchemaChange, SearchQuery, Settings, SyncReport,
+    Change, ClashId, ClashQuery, Error, Event, EventQuery, HistoryQuery, ItemId, ItemVersion, Kind,
+    LogQuery, Position, Query, Revision, Scalar, SchemaChange, SearchQuery, Settings, SyncReport,
 };
 use sidedb::{ChangesQuery, GitRepository, Repository, RepositoryOptions, SyncOptions};
 
@@ -313,9 +313,9 @@ fn item(
             print.line(&db.items().create(&kind, &change)?)?;
         }
         ItemCommand::Update(args) => {
-            let (id, change) = <(ItemId, Change)>::try_from(args)?;
+            let (id, read_at, change) = <(ItemId, ItemVersion, Change)>::try_from(args)?;
             let db = DatabaseView::from(&args.db).open(repo)?;
-            db.items().update(id, &change)?;
+            print.line(&db.items().update(id, &read_at, &change)?)?;
         }
         ItemCommand::Delete(args) => {
             let ids = Vec::<ItemId>::try_from(args)?;

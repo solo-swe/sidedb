@@ -304,7 +304,7 @@ translates items between its versions when it reads them, never rewriting them.
   backwards default; a key the version doesn't know passed through as it is (§2.3). An item of a kind the version
   doesn't have reads as the document holds it.
 - **Write** (`Items::create`, `Items::update`): the change is checked against the writer's version and applied to the
-  physical keys.
+  physical keys. An update is made from the version of the item it names, not from the latest (§3.3).
 - **The index** is built by the database's version's names; the version is part of its signature, so a database
   opened at another version rebuilds it.
 - **Concurrent writes** (§3.3) are reported by the reader's names; a converted field's older keys aren't reported
@@ -491,6 +491,15 @@ one, with the same `ClashId`, and one that only pulled a merged document too. No
 writes each choice as this replica's own change, also when the merge kept that value: only a write settles a clash for
 every replica. Text and lists have none of these: they merge.
 
+**Two writers on one device** ([ADR-016](adr/ADR-016-an-update-is-written-on-the-revision-it-read.md)): an update names
+the version of the item it was made from (`Item::version`, an `ItemVersion`: the last revisions of its history). When
+that isn't the latest, `Items::update` checks the document out at it, writes there as a new peer, and merges, all in one
+transaction, so the history says what the writer knew. The merge is searched for clashes as a pulled one is: a rule
+settles what it can, and when the write is a side of any other, nothing is written and `Error::Conflict` has them. The
+version an update returns knows its own write, and not what it was merged with. A version the document doesn't hold is
+refused (`Error::UnknownVersion`). `create`, `delete`, `restore`, `revert` and `Clashes::settle` name none: they say what
+they replace, or replace nothing.
+
 **Every blob is checked before its import:** `LoroDoc::decode_import_blob_meta(bytes, true)` reads a blob's header and
 checksum without a document, and refused every bad blob the spike gave it; an import that fails leaves the document as
 it was.
@@ -498,7 +507,8 @@ it was.
 ### 3.4 Peers
 
 A Loro peer ID is a random 64-bit number. Two writers sharing one corrupts a document. Each process that writes takes a
-fresh random peer ID: never stored, never shared. Many short-lived peers make each document's version vector longer,
+fresh random peer ID: never stored, never shared. An update made from an earlier version than the latest (§3.3) takes one
+of its own: the process's may have written since that version, and one peer can't write twice from one point. Many short-lived peers make each document's version vector longer,
 which history trimming (§4.2) shortens.
 
 ### 3.5 What changed, and when to sync
@@ -1228,6 +1238,10 @@ on real git: a revert synced to a second replica that edited concurrently, both 
   that many into an item hides its clashes, and could have written the field itself. A clash's values and a side's
   author are data, as its writer claimed. A `ClashId` may come from outside, as a command's argument: its text is parsed
   strictly, one text for each clash, and `Clashes::settle` looks it up among the clashes there are.
+- **An item's version** (ADR-016, §3.3) comes from outside, as a page's form or a command's argument. Its text is parsed
+  strictly, one text for each version and at most 64 KiB, and it's looked up in the item's own history: one that isn't
+  there is refused. It is neither signed nor secret. Naming one that wasn't read only makes the update a later or an
+  earlier one, which anyone who may write can make.
 - **Aggregates' expressions** (ADR-008, §2.5) are such expressions too, with the same checks and limits; each reads
   `item`, the linking item, never `neighbors`, and `Schema::update` refuses one naming its kind, relation or name
   wrongly. Each item gives at most one part per aggregate and per item it links to, so the parts table grows with the
@@ -1265,7 +1279,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `at_schema(&VersionId)`, `log(&LogQuery)`, `changes(&ChangesQuery)`, `cursor()`, `with_author`, `batch(work)`, `sync`, `sync_with(&SyncOptions)`, `status`, and its
     handles `items()`, `clashes()`, `schema()` and `events()`); `Items` (`list(&Query)`; `ids(&Query)` and
     `count(&Query)`, answered from the index without loading an item; `search(&SearchQuery)`, `show(&[ItemId])`, `links`,
-    `history(id, &HistoryQuery)`, `create(&Kind, &Change)`, `update(id, &Change)`, `delete`, `restore`, `import`,
+    `history(id, &HistoryQuery)`, `create(&Kind, &Change)`, `update(id, &ItemVersion, &Change)`, `delete`, `restore`, `import`,
     `revert(ids, &Revision)`, `trim`); `Clashes` (`list(&ClashQuery)`, `settle(&ClashId, Option<Scalar>)`; ADR-010);
     `Schema`, the schema handle (`list`, `show(Option<&VersionId>)`,
     `update(&SchemaChange)`); `Events` (`list(&EventQuery)`, `count(&EventQuery, Width)`). A list of
@@ -1280,7 +1294,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `Aggregate` (`count`, `sum`, `when`; ADR-008), `VersionId`,
     `SchemaVersion`, `SchemaDescription` (§2.3, §2.5, §2.6).
   - **Writes and reads:** `Change::new().set(..).set_text(..)` and the other operations, given to `Items::create` or
-    `Items::update`; `Query`, `CountQuery`, `ValueCount`, `SearchQuery`, `Order`, `SortKey`, `Page`, `Position`, `Direction`, `Edge`; `Item`, `ItemId`, `Kind`, `Link`, `LinkId`, `Scalar`,
+    `Items::update`; `Query`, `CountQuery`, `ValueCount`, `SearchQuery`, `Order`, `SortKey`, `Page`, `Position`, `Direction`, `Edge`; `Item`, `ItemId`, `ItemVersion`, `Kind`, `Link`, `LinkId`, `Scalar`,
     `Value`, `Author`; `History`, `HistoryQuery`, `LogQuery`, `ItemRevision`, `ItemRevisionId` and `Revision` (§2.1, §2.4, §4.5).
   - **The changes feed:** `Database::changes(&ChangesQuery)` yields `Update`s (`Reset`, `Item`, `Removed`, `Clashes`,
     `Refused`, `SyncFailed`, `SyncRecovered`), each with a `Cursor`; `ChangesQuery::new().since(cursor).kind(k).follow().timeout(d)`

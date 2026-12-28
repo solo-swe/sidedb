@@ -170,6 +170,29 @@ fn add(db: &Database, titles: &[&str]) -> Vec<ItemId> {
         .collect()
 }
 
+fn rename(db: &Database, id: ItemId, title: &str) {
+    let read = db.items().show(&[id]).unwrap().next().unwrap().unwrap();
+    db.items()
+        .update(id, read.version(), &Change::new().set("title", title))
+        .unwrap();
+}
+
+/// The version `item show` gives the item of the database `tasks`.
+fn version(clone: &Path, id: &str) -> String {
+    let shown = ok(clone, &["item", "show", "--db", NAME, "--json", id]);
+    json_lines(&shown)[0]["version"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// `item update` of the item as it is now, in the database `tasks`; what it prints.
+fn update(clone: &Path, id: &str, flags: &[&str]) -> String {
+    let read_at = version(clone, id);
+    let update = ["item", "update", "--db", NAME, id, "--read-at", &read_at];
+    ok(clone, &[&update[..], flags].concat())
+}
+
 /// The application's sync of the database `name`, through the clone's `origin`, with `message`.
 fn sync(clone: &Path, name: &str, message: &str) -> Database {
     let db = app(clone, name);
@@ -343,14 +366,10 @@ fn synced_history(name: &str) -> SyncedHistory {
     db.sync_with(&SyncOptions::new().now().message("first sync"))
         .unwrap();
     let b = add(&db, &["B1"])[0];
-    db.items()
-        .update(a, &Change::new().set("title", "A2"))
-        .unwrap();
+    rename(&db, a, "A2");
     db.sync_with(&SyncOptions::new().now().message("second sync"))
         .unwrap();
-    db.items()
-        .update(b, &Change::new().set("title", "B2"))
-        .unwrap();
+    rename(&db, b, "B2");
     db.sync_with(&SyncOptions::new().now().message("third sync"))
         .unwrap();
     drop(db);
@@ -783,14 +802,10 @@ fn each_clone_writes_as_its_git_user_and_history_shows_who_changed_what() {
         shown.contains("\nauthor mode: writes record the author's name only\n"),
         "{shown}"
     );
-    ok(
+    update(
         &b,
+        &id.to_string(),
         &[
-            "item",
-            "update",
-            "--db",
-            NAME,
-            &id.to_string(),
             "--set",
             "title=one, renamed",
             "--message",
@@ -847,10 +862,7 @@ fn a_clash_is_listed_the_same_in_every_clone_and_settled_from_any() {
     ok(&b, &["sync", "--db", NAME]);
     ok(&b, &["db", "update", "--db", NAME, "--sync", "manual"]);
     for (clone, title) in [(&a, "title=by Ada"), (&b, "title=by Bob")] {
-        ok(
-            clone,
-            &["item", "update", "--db", NAME, &id, "--set", title],
-        );
+        update(clone, &id, &["--set", title]);
     }
     ok(&a, &["sync", "--db", NAME]);
     assert_eq!(
@@ -1171,10 +1183,7 @@ fn a_limited_item_history_prints_where_the_rest_starts() {
     let id = create(&solo, &["--set", "title=1"]);
     for title in ["2", "3"] {
         let (set, message) = (format!("title={title}"), format!("to {title}"));
-        ok(
-            &solo,
-            &["item", "update", &id, "--set", &set, "--message", &message],
-        );
+        update(&solo, &id, &["--set", &set, "--message", &message]);
     }
     let history = |flags: &[&str]| ok(&solo, &[&["item", "history", &id], flags].concat());
     let whole = history(&[]);
@@ -1248,18 +1257,7 @@ fn item_commands_write_link_query_and_delete_through_their_methods() {
         ok(&solo, &["item", "links", &page, "--direction", "out"]),
         ""
     );
-    ok(
-        &solo,
-        &[
-            "item",
-            "update",
-            &form,
-            "--unlink",
-            &link,
-            "--set",
-            "status=done",
-        ],
-    );
+    update(&solo, &form, &["--unlink", &link, "--set", "status=done"]);
     assert_eq!(ok(&solo, &["item", "links", &page]), "");
 
     assert_eq!(
@@ -1304,12 +1302,55 @@ fn item_commands_write_link_query_and_delete_through_their_methods() {
 }
 
 #[test]
+fn an_update_names_the_version_it_read_and_is_refused_when_the_two_disagree() {
+    let scratch = Scratch::new("read-at");
+    let solo = items_repository(&scratch);
+    let id = create(&solo, &["--set", "title=Sign-in"]);
+    let read_at = version(&solo, &id);
+    let update_from = |version: &str, set: &str| {
+        sidedb(
+            &solo,
+            &["item", "update", &id, "--read-at", version, "--set", set],
+        )
+    };
+    let written = update_from(&read_at, "title=Log-in");
+    assert!(written.status.success(), "{}", stderr(&written));
+    // What it prints is the version it wrote, for the next one
+    assert_eq!(stdout(&written).trim(), version(&solo, &id));
+    let full = ok(&solo, &["item", "show", &id]);
+    assert!(
+        full.contains(&format!("\nversion: {}", stdout(&written))),
+        "{full}"
+    );
+
+    let refused = update_from(&read_at, "title=Enter");
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(
+        stderr(&refused),
+        format!(
+            "Error: item {id} was changed since it was read, and the update disagrees on title: read it again\n"
+        )
+    );
+    assert!(update_from(&read_at, "status=done").status.success());
+    let shown = ok(&solo, &["item", "show", "--json", &id]);
+    assert_eq!(
+        json_lines(&shown)[0]["fields"],
+        serde_json::json!({"status": "done", "title": "Log-in"})
+    );
+
+    assert!(stderr(&update_from("1:2", "title=x")).contains("has no version 1:2 here"));
+    let without = sidedb(&solo, &["item", "update", &id, "--set", "title=x"]);
+    assert_eq!(without.status.code(), Some(2));
+    assert!(stderr(&without).contains("--read-at"));
+}
+
+#[test]
 fn item_history_import_and_the_changes_feed_go_through_their_methods() {
     let scratch = Scratch::new("history-import");
     let solo = items_repository(&scratch);
     let page = create(&solo, &["--set", "title=Sign-in page"]);
     let form = create(&solo, &["--set", "title=Sign-in form"]);
-    ok(&solo, &["item", "update", &form, "--set", "status=done"]);
+    update(&solo, &form, &["--set", "status=done"]);
 
     // Set back to its first commit, by the ID its history gives
     let history = ok(&solo, &["item", "history", &form]);
@@ -1331,10 +1372,11 @@ fn item_history_import_and_the_changes_feed_go_through_their_methods() {
     ok(&solo, &["item", "trim", &form]);
 
     // Changes as JSON lines, all in one transaction
+    let read_at = version(&solo, &page);
     let changes = scratch.file(
         "changes.jsonl",
         &format!(
-            "{{\"create\": \"task\", \"ops\": [{{\"op\": \"set\", \"field\": \"title\", \"value\": \"Imported\"}}]}}\n\n{{\"update\": \"{page}\", \"ops\": [{{\"op\": \"set\", \"field\": \"status\", \"value\": \"done\"}}]}}\n"
+            "{{\"create\": \"task\", \"ops\": [{{\"op\": \"set\", \"field\": \"title\", \"value\": \"Imported\"}}]}}\n\n{{\"update\": \"{page}\", \"read_at\": \"{read_at}\", \"ops\":[{{\"op\": \"set\", \"field\": \"status\", \"value\": \"done\"}}]}}\n"
         ),
     );
     let imported = ok(&solo, &["item", "import", &changes]);
@@ -1354,7 +1396,7 @@ fn item_history_import_and_the_changes_feed_go_through_their_methods() {
     assert_eq!(feed[0]["update"], "reset");
     assert_eq!(feed.len(), 4);
     let cursor = feed[3]["cursor"].as_str().unwrap().to_owned();
-    ok(&solo, &["item", "update", &page, "--set", "title=Renamed"]);
+    update(&solo, &page, &["--set", "title=Renamed"]);
     let after = json_lines(&ok(&solo, &["changes", "--json", "--since", &cursor]));
     assert_eq!(after.len(), 1);
     assert_eq!(after[0]["update"], "item");

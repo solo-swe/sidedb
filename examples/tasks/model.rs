@@ -17,8 +17,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use sidedb::{
-    Change, CountQuery, Direction, Error, EventQuery, EventRule, FieldType, Item, ItemId, Kind,
-    KindSchema, Order, Position, Query, Scalar, SchemaChange, SearchQuery, Value,
+    Change, CountQuery, Direction, Error, EventQuery, EventRule, FieldType, Item, ItemId,
+    ItemVersion, Kind, KindSchema, Order, Position, Query, Scalar, SchemaChange, SearchQuery,
+    Value,
 };
 use sidedb::{Database, GitRepository, Repository, RepositoryOptions};
 
@@ -228,6 +229,8 @@ impl FromStr for Date {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Task {
     pub id: ItemId,
+    /// What [`update`] takes: which state of the task this is.
+    pub version: ItemVersion,
     pub title: String,
     pub description: String,
     pub project: Option<ItemId>,
@@ -258,6 +261,7 @@ impl Task {
         };
         Some(Self {
             id: item.id(),
+            version: item.version().clone(),
             title: text(item, "title"),
             description: text(item, "description"),
             project,
@@ -551,8 +555,14 @@ pub fn open_subtasks(db: &Database, id: ItemId) -> anyhow::Result<i64> {
     })
 }
 
-/// Writes the update: one commit.
-pub fn update(db: &Database, id: ItemId, update: TaskUpdate) -> anyhow::Result<()> {
+/// Writes the update, one commit, made from the version `read_at` of the task: what changed since is kept, and an update
+/// that disagrees with it is refused ([`Error::Conflict`]).
+pub fn update(
+    db: &Database,
+    id: ItemId,
+    read_at: &ItemVersion,
+    update: TaskUpdate,
+) -> anyhow::Result<()> {
     let task = get(db, id)?;
     let mut change = Change::new().message("update");
     if let Some(title) = update.title {
@@ -588,15 +598,16 @@ pub fn update(db: &Database, id: ItemId, update: TaskUpdate) -> anyhow::Result<(
         labels.extend(update.add_labels);
         change = change.set("labels", label_list(&clean_labels(&labels)));
     }
-    db.items().update(id, &change)?;
+    db.items().update(id, read_at, &change)?;
     Ok(())
 }
 
 /// Marks the task done at `now` (milliseconds since the epoch).
 pub fn complete(db: &Database, id: ItemId, now: i64) -> anyhow::Result<()> {
-    get(db, id)?;
+    let task = get(db, id)?;
     db.items().update(
         id,
+        &task.version,
         &Change::new()
             .set("done", true)
             .set("completed_at", now)
@@ -606,9 +617,10 @@ pub fn complete(db: &Database, id: ItemId, now: i64) -> anyhow::Result<()> {
 }
 
 pub fn reopen(db: &Database, id: ItemId) -> anyhow::Result<()> {
-    get(db, id)?;
+    let task = get(db, id)?;
     db.items().update(
         id,
+        &task.version,
         &Change::new()
             .set("done", false)
             .unset("completed_at")

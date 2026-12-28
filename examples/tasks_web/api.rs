@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
-use sidedb::{Database, ItemId};
+use sidedb::{Database, Error, ItemId, ItemVersion};
 
 use crate::json::Json;
 use crate::model::{self, Date, Due, Edit, NewTask, Task, TaskFilter, TaskUpdate};
@@ -71,10 +71,20 @@ fn not_found(message: impl Into<String>) -> Refusal {
     }
 }
 
-/// The model refuses what a request asked for (an empty title, a priority out of range): the client's error.
+/// The model refuses what a request asked for (an empty title, a priority out of range): the client's error; 409 when
+/// the task changed since the page read it, and the two disagree.
 impl From<anyhow::Error> for Refusal {
     fn from(e: anyhow::Error) -> Self {
-        bad(format!("{e:#}"))
+        match e.downcast_ref() {
+            Some(Error::Conflict { clashes, .. }) => {
+                let fields: Vec<&str> = clashes.iter().map(|c| c.field.as_str()).collect();
+                Self {
+                    status: 409,
+                    message: format!("someone else changed the {} meanwhile", fields.join(", ")),
+                }
+            }
+            _ => bad(format!("{e:#}")),
+        }
     }
 }
 
@@ -218,6 +228,7 @@ fn task_id(db: &Database, text: &str) -> Result<ItemId, Refusal> {
 fn task_json(db: &Database, task: &Task) -> Result<Json, Refusal> {
     Ok(Json::object([
         ("id", task.id.to_string().into()),
+        ("version", task.version.to_string().into()),
         ("short", model::short_id(task.id).into()),
         ("title", task.title.as_str().into()),
         ("description", task.description.as_str().into()),
@@ -452,11 +463,12 @@ fn quick_add(db: &Database, body: &[u8]) -> Answer {
     Ok(Response::json(201, &task_json(db, &model::get(db, id)?)?))
 }
 
-/// `PATCH /api/tasks/<id>`: `labels` is the whole new list.
+/// `PATCH /api/tasks/<id>`: `read_at` is the `version` of the task the page showed; `labels` is the whole new list.
 fn update(db: &Database, id: ItemId, body: &[u8]) -> Answer {
     let body = object(
         body,
         &[
+            "read_at",
             "title",
             "description",
             "project",
@@ -465,6 +477,9 @@ fn update(db: &Database, id: ItemId, body: &[u8]) -> Answer {
             "labels",
         ],
     )?;
+    let read_at: ItemVersion = string(&body, "read_at")?
+        .and_then(|version| version.parse().ok())
+        .ok_or_else(|| bad("read_at must be the version of the task the change is made from"))?;
     let current = model::get(db, id)?;
     let mut update = TaskUpdate {
         title: string(&body, "title")?,
@@ -478,7 +493,7 @@ fn update(db: &Database, id: ItemId, body: &[u8]) -> Answer {
         update.remove_labels.clone_from(&current.labels);
         update.add_labels = labels;
     }
-    model::update(db, id, update)?;
+    model::update(db, id, &read_at, update)?;
     Ok(Response::json(200, &task_json(db, &model::get(db, id)?)?))
 }
 

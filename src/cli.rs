@@ -18,8 +18,8 @@ pub use change::{ChangeArgs, Operation};
 
 use crate::{
     AuthorMode, Change, ClashId, ClashQuery, CountQuery, Direction, Error, EventQuery,
-    HistoryQuery, ItemId, Kind, LogQuery, Query, Result, Revision, Scalar, SchemaChange,
-    SearchQuery, Settings, SyncMode, VersionId, Width,
+    HistoryQuery, ItemId, ItemVersion, Kind, LogQuery, Query, Result, Revision, Scalar,
+    SchemaChange, SearchQuery, Settings, SyncMode, VersionId, Width,
 };
 use crate::{ChangesQuery, Database, Repository, RepositoryOptions, SyncOptions};
 
@@ -670,17 +670,25 @@ pub struct ItemUpdateArgs {
     pub db: DbArgs,
     /// The item, by ID
     pub id: String,
+    /// The version of the item the change is made from, as item show prints it. A change made since is merged with; when
+    /// the two disagree, nothing is written
+    #[arg(long, value_name = "VERSION")]
+    pub read_at: String,
     #[command(flatten)]
     pub change: ChangeArgs,
 }
 
-impl TryFrom<&ItemUpdateArgs> for (ItemId, Change) {
+impl TryFrom<&ItemUpdateArgs> for (ItemId, ItemVersion, Change) {
     type Error = Error;
 
     /// # Errors
-    /// [`Error::InvalidArgument`] for an ID that isn't one; as [`Change::try_from`].
+    /// [`Error::InvalidArgument`] for an ID or a version that isn't one; as [`Change::try_from`].
     fn try_from(args: &ItemUpdateArgs) -> Result<Self> {
-        Ok((parse::item_id(&args.id)?, Change::try_from(&args.change)?))
+        Ok((
+            parse::item_id(&args.id)?,
+            parse::item_version(&args.read_at)?,
+            Change::try_from(&args.change)?,
+        ))
     }
 }
 
@@ -712,8 +720,8 @@ impl TryFrom<&ItemIdsArgs> for Vec<ItemId> {
 pub struct ItemImportArgs {
     #[command(flatten)]
     pub db: DbArgs,
-    /// A file of changes, one JSON object a line: {"create": KIND} or {"update": ID}, with "ops" and "message"; - for
-    /// the standard input
+    /// A file of changes, one JSON object a line: `{"create": KIND}` or `{"update": ID, "read_at": VERSION}`, with "ops"
+    /// and "message"; - for the standard input
     pub file: PathBuf,
 }
 

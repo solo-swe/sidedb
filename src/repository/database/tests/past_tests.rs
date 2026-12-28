@@ -18,7 +18,9 @@ fn the_past_is_read_as_a_sync_left_it_and_never_written() {
         .unwrap();
     db.sync_with(&SyncOptions::new().now()).unwrap();
     let first: crate::Revision = last_sync(&db)[..8].parse().unwrap();
-    db.items().update(page, &titled("Page, again")).unwrap();
+    db.items()
+        .update_latest(page, &titled("Page, again"))
+        .unwrap();
     db.items().create(&task(), &titled("Form")).unwrap();
     db.sync_with(&SyncOptions::new().now()).unwrap();
 

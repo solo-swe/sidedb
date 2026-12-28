@@ -152,7 +152,7 @@ fn version_1_writer() {
     let read = db.items().show(&[id]).unwrap().next().unwrap().unwrap();
     println!("read owner {:?}", read.field("owner"));
     db.items()
-        .update(id, &Change::new().set("owner", "cy"))
+        .update(id, read.version(), &Change::new().set("owner", "cy"))
         .unwrap();
     println!("written");
 }
@@ -188,8 +188,9 @@ fn two_processes_at_two_versions_share_one_file() {
     };
     // Version 2 opens the database and writes the item by its own name; version 1 reads that write by its name
     let db = open_2(&clone);
+    let read = db.items().show(&[id]).unwrap().next().unwrap().unwrap();
     db.items()
-        .update(id, &Change::new().set("assignee", "bob"))
+        .update(id, read.version(), &Change::new().set("assignee", "bob"))
         .unwrap();
     let printed = run_version_1(&clone, id);
     assert!(

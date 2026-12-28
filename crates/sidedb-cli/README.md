@@ -13,7 +13,7 @@ sidedb item create task --set title=Sign-in --set status=open
 sidedb item list --eq status=open --order created:desc
 sidedb item search sign-in --json
 sidedb item show 0190f0e0-…                         # an item in full: fields, links, derived fields
-sidedb item update 0190f0e0-… --set status=done --message 'shipped'
+sidedb item update 0190f0e0-… --read-at 7:12 --set status=done --message 'shipped'   # the version `show` gave
 sidedb item history 0190f0e0-…                      # its revisions: ID, time, who, fields, message
 sidedb schema update rename.json                    # a new schema version, from a lens
 sidedb event count --width 7d --by-group            # what the schema's events count, a week each
@@ -43,7 +43,7 @@ fails, saying so: it never guesses. `--author 'Name <email>'` writes as someone 
 | `item ids`, `item count` | what `item list` lists, as IDs or a number, without reading the items |
 | `item count --kind <KIND> --by <FIELD>` | how many of them have each value of an indexed or derived field, or each element of a list |
 | `item show <ID>...`, `item links <ID>` | items in full; the links to and from one |
-| `item create <kind>`, `item update <ID>` | writes, with `--set`, `--unset`, `--set-text`, `--insert-text`, `--delete-text`, `--push`, `--increment`, `--link`, `--unlink`, `--message`, applied in order |
+| `item create <kind>`, `item update <ID> --read-at <VERSION>` | writes, with `--set`, `--unset`, `--set-text`, `--insert-text`, `--delete-text`, `--push`, `--increment`, `--link`, `--unlink`, `--message`, applied in order |
 | `item delete <ID>...`, `item restore <ID>...` | deletes items, or brings them back |
 | `item import <file or ->` | changes as JSON lines, all in one transaction |
 | `item history <ID>`, `item revert <ID> --to <revision>`, `item trim <ID>` | an item's revisions, oldest first (or `--newest-first`); sets it back to one; drops its history |
@@ -53,6 +53,11 @@ fails, saying so: it never guesses. `--author 'Name <email>'` writes as someone 
 | `sync [--if-due] [--message M]`, `status` | syncs now, or only when a sync is due; how syncing goes |
 | `log` | the database's syncs, newest first |
 | `changes [--since CURSOR]` | the items, then each change, until stopped |
+
+An update names the version of the item it was made from, which `item show` and an item's JSON give as `version`. What
+changed since is merged with it; when the two give one field different values, nothing is written and the command
+fails: read the item again. It prints the version it wrote, for the next update. In a file for `item import`, an update
+is `{"update": "<ID>", "read_at": "<VERSION>", "ops": […]}`.
 
 Reads take `--at <sync or tag>` to read the past, and `--schema-version <V>` to read at an older schema. A value
 starting with `-` is written `--at=<value>`. `sidedb <command> --help` lists every flag.
@@ -109,7 +114,7 @@ every replica.
 
 ## What it prints
 
-- An item's JSON has its ID, kind, fields, links, who created and last updated it and when (UTC milliseconds), and
+- An item's JSON has its ID, kind, version, fields, links, who created and last updated it and when (UTC milliseconds), and
   `"derived"`: what its schema's expressions derive for it. A clone writes as its git `user.name` and `user.email`;
   `sidedb db update --author-mode name-only` keeps the email out, since what goes in a database syncs to every replica
   and can't be purged. It is what the writer's git said: a claim, not a proof.

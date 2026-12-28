@@ -49,6 +49,11 @@ fn field<'a>(json: &'a Json, key: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no {key} in {json}"))
 }
 
+/// The body of a change to `task` as the page read it, with these members.
+fn change(task: &Json, members: &str) -> String {
+    format!(r#"{{"read_at": "{}", {members}}}"#, field(task, "version"))
+}
+
 fn titles(json: &Json) -> Vec<String> {
     let Some(Json::Array(tasks)) = json.get("tasks") else {
         panic!("no tasks in {json}")
@@ -326,9 +331,12 @@ fn a_task_is_updated_completed_reopened_removed_and_restored() {
         &store,
         "PATCH",
         &url,
-        &format!(
-            r#"{{"title": "Final", "description": "more", "project": "{}", "labels": ["b", "c"], "priority": 2}}"#,
-            field(&work, "id")
+        &change(
+            &task,
+            &format!(
+                r#""title": "Final", "description": "more", "project": "{}", "labels": ["b", "c"], "priority": 2"#,
+                field(&work, "id")
+            ),
         ),
     );
     assert_eq!(field(&updated, "title"), "Final");
@@ -343,7 +351,7 @@ fn a_task_is_updated_completed_reopened_removed_and_restored() {
         &store,
         "PATCH",
         &url,
-        r#"{"due": null, "project": null, "labels": []}"#,
+        &change(&updated, r#""due": null, "project": null, "labels": []"#),
     );
     assert_eq!(cleared.get("due"), Some(&Json::Null));
     assert_eq!(cleared.get("project"), Some(&Json::Null));
@@ -374,6 +382,23 @@ fn a_task_is_updated_completed_reopened_removed_and_restored() {
     let restored = ok(&store, "POST", &format!("{url}/restore"), "");
     assert_eq!(restored.get("removed"), Some(&Json::Bool(false)));
     assert_eq!(titles(&ok(&store, "GET", "/api/tasks", "")), ["Final"]);
+}
+
+#[test]
+fn a_change_from_an_older_page_is_kept_unless_someone_else_changed_the_same_field() {
+    let (_repo, store) = store();
+    let task = ok(&store, "POST", "/api/tasks", r#"{"title": "Draft"}"#);
+    let url = format!("/api/tasks/{}", field(&task, "id"));
+    let patch = |members: &str| call(&store, "PATCH", &url, &change(&task, members));
+    assert_eq!(patch(r#""title": "Theirs""#).0, 200);
+    let (status, merged) = patch(r#""priority": 1"#);
+    assert_eq!((status, field(&merged, "title")), (200, "Theirs"));
+    let (status, refused) = patch(r#""title": "Ours""#);
+    assert_eq!(
+        (status, field(&refused, "error")),
+        (409, "someone else changed the title meanwhile")
+    );
+    assert_eq!(field(&ok(&store, "GET", &url, ""), "title"), "Theirs");
 }
 
 #[test]
@@ -516,12 +541,26 @@ fn what_isnt_allowed_is_refused_with_its_status_and_why() {
             "no task",
         ),
         ("PATCH", &url, r#"{"done": true}"#, 400, "unknown field"),
-        ("PATCH", &url, r#"{"title": ""}"#, 400, "needs a title"),
-        ("PATCH", &url, r#"{"due": 1}"#, 400, "string or null"),
+        ("PATCH", &url, r#"{"title": "x"}"#, 400, "read_at must be"),
+        ("PATCH", &url, r#"{"read_at": "x"}"#, 400, "read_at must be"),
         (
             "PATCH",
             &url,
-            r#"{"project": "abc"}"#,
+            &change(&task, r#""title": """#),
+            400,
+            "needs a title",
+        ),
+        (
+            "PATCH",
+            &url,
+            &change(&task, r#""due": 1"#),
+            400,
+            "string or null",
+        ),
+        (
+            "PATCH",
+            &url,
+            &change(&task, r#""project": "abc""#),
             400,
             "is no project ID",
         ),

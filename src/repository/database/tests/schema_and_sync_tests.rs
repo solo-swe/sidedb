@@ -22,7 +22,7 @@ fn a_revert_sets_every_item_or_some_back_to_a_sync_or_an_items_commit() {
     db.sync_with(&SyncOptions::new().now()).unwrap();
     let first = crate::Revision::Database(last_sync(&db));
     clock.advance(Duration::from_millis(1));
-    items.update(page, &titled("Page, again")).unwrap();
+    items.update_latest(page, &titled("Page, again")).unwrap();
     let form = items.create(&task(), &titled("Form")).unwrap();
     db.sync_with(&SyncOptions::new().now()).unwrap();
     let second = crate::Revision::Database(last_sync(&db));
@@ -81,7 +81,9 @@ fn a_database_opens_at_a_schema_version_it_keeps_and_reads_and_writes_through_th
         Some(first.clone())
     );
     assert_eq!(titles(old.items().show(&[page]).unwrap()), ["Page"]);
-    old.items().update(page, &titled("Page, renamed")).unwrap();
+    old.items()
+        .update_latest(page, &titled("Page, renamed"))
+        .unwrap();
     // The head reads it under its own name; the database stays at its head
     let item = db.items().show(&[page]).unwrap().next().unwrap().unwrap();
     assert_eq!(
@@ -104,7 +106,7 @@ fn a_database_opens_at_a_schema_version_it_keeps_and_reads_and_writes_through_th
         ["Page, renamed"]
     );
     assert!(matches!(
-        past.items().update(page, &titled("No")),
+        past.items().update_latest(page, &titled("No")),
         Err(Error::ReadOnly)
     ));
 }

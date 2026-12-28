@@ -224,7 +224,8 @@ fn run(db: &Database, command: Command) -> anyhow::Result<Vec<String>> {
         Command::Update(args) => {
             let id = model::resolve(db, &args.id)?;
             let update = task_update(db, args)?;
-            model::update(db, id, update)?;
+            let read_at = model::get(db, id)?.version;
+            model::update(db, id, &read_at, update)?;
             vec![format!("updated {}", short(id))]
         }
         Command::Complete { id } => {

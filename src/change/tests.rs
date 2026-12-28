@@ -44,8 +44,13 @@ fn a_change_in_json_creates_or_updates_with_each_operation_in_order() {
     assert!(matches!(&ops[10], FieldOp::Restore));
 
     // An update, with no operation and no message
-    let update = Change::from_json(&format!(r#"{{"update": "{target}"}}"#)).unwrap();
-    assert!(matches!(update.target, ChangeTarget::Update(id) if id == target));
+    let json = format!(r#"{{"update": "{target}", "read_at": "3:4+7:12"}}"#);
+    let update = Change::from_json(&json).unwrap();
+    assert!(matches!(
+        update.target,
+        ChangeTarget::Update { id, read_at: Some(version) }
+            if id == target && version.to_string() == "3:4+7:12"
+    ));
     assert!(update.ops.is_empty() && update.message.is_none());
 }
 
@@ -59,7 +64,22 @@ fn json_that_isnt_a_change_is_refused_with_why() {
             &*format!(r#"{{"create": "task", "update": "{id}"}}"#),
             "either creates",
         ),
-        (r#"{"update": "nobody"}"#, "nobody is not an item's ID"),
+        (
+            r#"{"update": "nobody", "read_at": "1:2"}"#,
+            "nobody is not an item's ID",
+        ),
+        (
+            &*format!(r#"{{"update": "{id}"}}"#),
+            "an update names the version",
+        ),
+        (
+            &*format!(r#"{{"update": "{id}", "read_at": "latest"}}"#),
+            "latest is not an item's version",
+        ),
+        (
+            r#"{"create": "task", "read_at": "1:2"}"#,
+            "a new item was read at no version",
+        ),
         (r#"{"create": "task", "color": "red"}"#, "unknown field"),
         (
             r#"{"create": "task", "ops": [{"op": "paint", "field": "title"}]}"#,

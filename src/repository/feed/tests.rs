@@ -136,9 +136,9 @@ fn a_feed_carries_what_others_wrote_the_clashes_no_rule_settled_and_what_a_delet
     let start = updates(&db, &ChangesQuery::new())[0].cursor();
 
     // Both write the title; theirs lands first, so this sync finds the clash
-    theirs.items().update(a, &titled("Theirs")).unwrap();
+    theirs.items().update_latest(a, &titled("Theirs")).unwrap();
     theirs.sync_with(&SyncOptions::new().now()).unwrap();
-    db.items().update(a, &titled("Ours")).unwrap();
+    db.items().update_latest(a, &titled("Ours")).unwrap();
     db.sync_with(&SyncOptions::new().now()).unwrap();
     let read = updates(&db, &ChangesQuery::new().since(start));
     assert_eq!(shapes(&read), [("item", Some(a)), ("clashes", Some(a))]);
@@ -174,8 +174,8 @@ fn a_feed_gives_an_items_clashes_whole_whenever_they_change_and_after_every_item
     let theirs = replica.database("tasks").unwrap();
     theirs.sync_with(&SyncOptions::new().now()).unwrap();
     for id in [task, note] {
-        theirs.items().update(id, &titled("Theirs")).unwrap();
-        items.update(id, &titled("Ours")).unwrap();
+        theirs.items().update_latest(id, &titled("Theirs")).unwrap();
+        items.update_latest(id, &titled("Ours")).unwrap();
     }
     theirs.sync_with(&SyncOptions::new().now()).unwrap();
     db.sync_with(&SyncOptions::new().now()).unwrap();
@@ -192,7 +192,7 @@ fn a_feed_gives_an_items_clashes_whole_whenever_they_change_and_after_every_item
 
     // A change that leaves them says nothing of them; settled, there are none
     let mut cursor = read[0].cursor();
-    items.update(plain, &titled("B")).unwrap();
+    items.update_latest(plain, &titled("B")).unwrap();
     let clash = db.clashes().list(&ClashQuery::new().item(task)).unwrap();
     db.clashes()
         .settle(&clash.entries[0].id, Some("Both".into()))
@@ -281,7 +281,7 @@ fn the_cursor_moves_with_what_a_sync_brings_and_not_with_one_that_brings_nothing
     assert_eq!(db.cursor().unwrap(), last);
 
     // Another replica's write, then its schema change
-    theirs.items().update(a, &titled("Theirs")).unwrap();
+    theirs.items().update_latest(a, &titled("Theirs")).unwrap();
     theirs.sync_with(&SyncOptions::new().now()).unwrap();
     db.sync_with(&SyncOptions::new().now()).unwrap();
     assert_ne!(db.cursor().unwrap(), last);
@@ -408,7 +408,7 @@ fn a_followed_feed_reads_on_until_its_timeout_passes_with_nothing_new() {
     db.sync_with(&SyncOptions::new().now()).unwrap();
     let theirs = repo.replica().database("tasks").unwrap();
     theirs.sync_with(&SyncOptions::new().now()).unwrap();
-    theirs.items().update(a, &titled("Theirs")).unwrap();
+    theirs.items().update_latest(a, &titled("Theirs")).unwrap();
     theirs.sync_with(&SyncOptions::new().now()).unwrap();
     let cursor = read[0].cursor();
     // Not due yet, and a zero timeout: nothing comes in
@@ -554,7 +554,7 @@ fn a_manual_handle_syncs_only_when_asked_and_hears_of_what_another_synced() {
     // A managed handle pushes it when a sync is due, and what that brings is in the manual one's feed
     let db = manual();
     let start = db.cursor().unwrap();
-    theirs.items().update(b, &titled("Theirs")).unwrap();
+    theirs.items().update_latest(b, &titled("Theirs")).unwrap();
     theirs.sync_with(&SyncOptions::new().now()).unwrap();
     clock.sleep(Duration::from_secs(3_600));
     managed.set_clock(clock);
@@ -659,7 +659,7 @@ fn a_batch_that_fails_or_panics_leaves_its_writes_and_a_database_that_syncs() {
     });
     assert_eq!(failed.unwrap_err().0, "no more");
     let missing = db.batch(|db| {
-        db.items().update(ItemId::generate(), &titled("None"))?;
+        db.items().delete(&[ItemId::generate()], None)?;
         Ok::<_, Failure>(())
     });
     assert!(missing.unwrap_err().0.contains("no item"));

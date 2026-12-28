@@ -9,7 +9,7 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use sidedb::{Database, GitRepository, Repository, RepositoryOptions, SyncOptions};
 use sidedb::{
-    Change, Error, FieldType, ItemId, Kind, KindSchema, Lens, Mapping, Query, SchemaChange,
+    Change, Error, FieldType, Item, ItemId, Kind, KindSchema, Lens, Mapping, Query, SchemaChange,
     Settings, SyncMode, Value, VersionId,
 };
 
@@ -131,6 +131,11 @@ fn open(clone: &Path, case: &str) -> anyhow::Result<Database> {
     Ok(db)
 }
 
+fn item(db: &Database, id: ItemId) -> anyhow::Result<Item> {
+    let mut shown = db.items().show(&[id])?;
+    Ok(shown.next().with_context(|| format!("no item {id}"))??)
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let clone = clone(&cli.case, &cli.remote)?;
@@ -152,14 +157,16 @@ fn main() -> anyhow::Result<()> {
             let id = items.create(&Kind::new("task"), &Change::new().set("status", status))?;
             println!("{id}");
         }
-        Action::Set { id, field, value } => items.update(id, &Change::new().set(field, value))?,
-        Action::Push { id, field, value } => items.update(id, &Change::new().push(field, value))?,
+        Action::Set { id, field, value } => {
+            let change = Change::new().set(field, value);
+            items.update(id, item(&db, id)?.version(), &change)?;
+        }
+        Action::Push { id, field, value } => {
+            let change = Change::new().push(field, value);
+            items.update(id, item(&db, id)?.version(), &change)?;
+        }
         Action::Get { id, field } => {
-            let item = items
-                .show(&[id])?
-                .next()
-                .with_context(|| format!("no item {id}"))??;
-            match item.field(&field) {
+            match item(&db, id)?.field(&field) {
                 Some(Value::Scalar(value)) => println!("{value:?}"),
                 Some(Value::List(values)) => println!("{values:?}"),
                 _ => println!("none"),

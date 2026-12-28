@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use crate::schema::JsonScalar;
 use crate::{
-    Author, ClashId, Direction, Error, ItemId, LinkId, Order, Position, Result, Scalar, SortKey,
+    Author, ClashId, Direction, Error, ItemId, ItemVersion, LinkId, Order, Position, Result,
+    Scalar, SortKey,
 };
 
 fn invalid(what: &str, text: &str) -> Error {
@@ -158,6 +159,12 @@ pub(crate) fn field_values(text: &str) -> Result<(String, Vec<Scalar>)> {
 pub(crate) fn item_id(text: &str) -> Result<ItemId> {
     text.parse()
         .map_err(|_| invalid("expected an item's ID, a UUID", text))
+}
+
+/// An item's version, as reading the item prints it.
+pub(crate) fn item_version(text: &str) -> Result<ItemVersion> {
+    text.parse()
+        .map_err(|_| invalid("expected an item's version, as item show gives it", text))
 }
 
 /// A link's ID.

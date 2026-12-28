@@ -89,7 +89,7 @@ Everything the page does goes through this API (`api.rs`). Requests and answers 
 | `POST /api/tasks` | adds a task from its fields |
 | `POST /api/quick-add` | adds a task from the bar's text (`{"text": "Call the plumber p1 #Home tomorrow"}`), with the view's project, due date or parent as defaults |
 | `GET /api/tasks/<id>` | one task, with its subtasks |
-| `PATCH /api/tasks/<id>` | changes its fields; `null` clears one |
+| `PATCH /api/tasks/<id>` | changes its fields; `null` clears one. `read_at` is the `version` of the task the page showed; 409 when someone else changed the same field since |
 | `DELETE /api/tasks/<id>` | deletes it; `POST /api/tasks/<id>/restore` undoes that |
 | `POST /api/tasks/<id>/complete`, `/reopen` | completes it, or opens it again |
 | `GET /api/projects`, `POST /api/projects` | lists the projects, or adds one |

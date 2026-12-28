@@ -210,6 +210,7 @@ impl Item {
         if self.is_deleted() {
             f.write_str("\ndeleted: yes")?;
         }
+        write!(f, "\nversion: {}", self.version())?;
         match self.schema_version() {
             Some(version) => write!(f, "\nschema version: {version}")?,
             None => f.write_str("\nschema version: none recorded")?,
@@ -510,14 +511,15 @@ fn number<S: Serializer>(x: f64, serializer: S) -> Result<S::Ok, S::Error> {
     }
 }
 
-/// The item as the export format has it (design §4.4): `id`, `kind`, `deleted`, `schema_version`, who created it and
-/// last updated it and when, its `fields` by name, its `links`, and its `derived` fields by name.
+/// The item as the export format has it (design §4.4): `id`, `kind`, `deleted`, `version`, `schema_version`, who created
+/// it and last updated it and when, its `fields` by name, its `links`, and its `derived` fields by name.
 impl Serialize for Item {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut item = serializer.serialize_struct("Item", 11)?;
+        let mut item = serializer.serialize_struct("Item", 12)?;
         item.serialize_field("id", &self.id())?;
         item.serialize_field("kind", self.kind())?;
         item.serialize_field("deleted", &self.is_deleted())?;
+        item.serialize_field("version", self.version())?;
         item.serialize_field("schema_version", &self.schema_version())?;
         item.serialize_field("created_by", &self.created_by())?;
         item.serialize_field("created_at", &self.created_at())?;

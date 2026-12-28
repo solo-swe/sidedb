@@ -60,7 +60,8 @@
 //!   [The schema guide](https://github.com/solo-swe/sidedb/blob/main/docs/SideDBSchemaGuide.md) has every operation,
 //!   what each reader sees, recommendations and examples.
 //! - **A [`Change`]** is one revision of its item: its fields, links and an optional message, kept in the item's
-//!   [`History`].
+//!   [`History`]. An update names the version of the item it was made from ([`Item::version`]): what changed since is
+//!   merged with it, and it's refused only when the two disagree ([`Items::update`], ADR-016).
 //! - **Derived data** (ADR-005): fields and [`Event`]s computed from an item and its linked neighbors, after every
 //!   write and merge, by CEL expressions the schema holds ([`KindSchema::derived`], [`KindSchema::event`]), which
 //!   sidedb evaluates wherever the database is opened. They're stored in the index, never in the document, so every
@@ -155,9 +156,10 @@
 //! An [`Item`] serializes as one JSON object, which is what the command prints with `--json`, one line per item:
 //!
 //! ```json
-//! {"id":"…","kind":"task","deleted":false,"schema_version":"0750c76c61e0ee80aea174a8425203e0","created_by":{"name":"Ada Lovelace","email":"ada@example.com"},"created_at":1765843200000,"last_updated_by":{"name":"Bob","email":null},"last_updated_at":1765843260000,"fields":{"title":"…","votes":2.0},"links":[{"id":"…","rel":"depends_on","target":"…","attrs":{}}],"derived":{"open_subtasks":1}}
+//! {"id":"…","kind":"task","deleted":false,"version":"7261094856013:12","schema_version":"0750c76c61e0ee80aea174a8425203e0","created_by":{"name":"Ada Lovelace","email":"ada@example.com"},"created_at":1765843200000,"last_updated_by":{"name":"Bob","email":null},"last_updated_at":1765843260000,"fields":{"title":"…","votes":2.0},"links":[{"id":"…","rel":"depends_on","target":"…","attrs":{}}],"derived":{"open_subtasks":1}}
 //! ```
 //!
+//! - `version` is the state of the item this is ([`Item::version`]), which an update names.
 //! - `created_by` and `last_updated_by` are who wrote the item first and last ([`Author`], [`Database::with_author`]):
 //!   `email` is `null` when the author gave none or the database records names only ([`AuthorMode`]), and the whole
 //!   is `null` when the item records none. `created_at` and `last_updated_at` are their times, UTC milliseconds since
@@ -180,6 +182,7 @@ mod error;
 mod expression;
 mod history;
 mod item;
+mod item_version;
 mod output;
 mod page;
 mod query;
@@ -201,6 +204,7 @@ pub use derive::{Event, EventQuery, Width};
 pub use error::{Error, Result, StorageError};
 pub use history::{History, ItemRevision, ItemRevisionId, MalformedItemRevisionId, Revision};
 pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
+pub use item_version::{ItemVersion, MalformedItemVersion};
 pub use page::{MalformedPosition, Page, Position};
 pub use query::{
     ClashQuery, CountQuery, Direction, Edge, HistoryQuery, LogQuery, Order, Query, SearchQuery,

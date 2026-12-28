@@ -124,6 +124,26 @@ restores them (`sidedb db delete`, `sidedb db restore`: changes like any other, 
 `sidedb sync` brings the databases its remote shares. A deletion sets items aside and never removes them, so it can be
 undone; nothing in sidedb purges data, which only rewriting the git history of every replica and remote could.
 
+## Updating an item someone else may have changed
+
+An update names the version of the item it was made from: what its writer read, and decided from
+([ADR-016](docs/adr/ADR-016-an-update-is-written-on-the-revision-it-read.md)). There are no locks, and nothing is
+overwritten unseen.
+
+```rust
+let task = db.items().show(&[id])?.next().unwrap()?;
+// … a person edits it, and meanwhile another process writes
+match db.items().update(id, task.version(), &Change::new().set("owner", "ada")) {
+    Ok(version) => { /* written, and merged with what changed since */ }
+    Err(Error::Conflict { clashes, .. }) => { /* someone gave the owner another value: read it again, and decide */ }
+    Err(other) => return Err(other),
+}
+```
+
+- **Being late is no failure.** A change of another field, elsewhere in a text or to a list is merged.
+- **Only a disagreement is refused:** one field given two values. Then nothing is written.
+- **A version is text** (`Display`, `FromStr`), so a web page can keep it in a form and send it back.
+
 ## Syncing, and knowing what changed
 
 Sync is sidedb's. Every method syncs first when a sync is due by the database's schedule (every minute, soon after a
@@ -134,8 +154,9 @@ write is saved by itself.
 
 ```rust
 let left = db.batch(|db| {
-    for id in &ids {
-        db.items().update(*id, &Change::new().set("status", "done"))?;
+    for task in db.items().show(&ids)? {
+        let task = task?;
+        db.items().update(task.id(), task.version(), &Change::new().set("status", "done"))?;
     }
     db.items().count(&Query::kind("task").eq("status", "todo"))
 })?;

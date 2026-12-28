@@ -9,9 +9,9 @@ use super::{
 use crate::change::ChangeTarget;
 use crate::{
     Author, Change, Clash, ClashId, ClashQuery, CountQuery, Cursor, DatabaseRevision, Direction,
-    Edge, Error, Event, EventQuery, History, HistoryQuery, Item, ItemId, Kind, LogQuery, Page,
-    Query, Result, RevertReport, Revision, Scalar, SchemaChange, SchemaDescription, SchemaVersion,
-    SearchQuery, Settings, SyncReport, VersionId, Width,
+    Edge, Error, Event, EventQuery, History, HistoryQuery, Item, ItemId, ItemVersion, Kind,
+    LogQuery, Page, Query, Result, RevertReport, Revision, Scalar, SchemaChange, SchemaDescription,
+    SchemaVersion, SearchQuery, Settings, SyncReport, VersionId, Width,
 };
 
 /// One database of a repository. Each method syncs first when a sync is due, by the database's schedule: the
@@ -450,17 +450,63 @@ impl<'a> Items<'a> {
             .put(change.targeting(ChangeTarget::Create(kind.clone())))
     }
 
-    /// Writes `change` to the item `id`, as one revision.
+    /// Writes `change` to the item `id`, as one revision, made from the version `read_at` of it
+    /// ([`Item::version`](crate::Item::version)): what the caller read, and decided from (ADR-016). Returns the version it
+    /// wrote, for the caller's next update.
+    ///
+    /// The item may have changed since. The change is then merged with what is there, as two replicas' are: a write of
+    /// another field, an edit elsewhere in a text and an entry of a list are all kept. Only when the two disagree, one
+    /// field given two values, is the update refused, for the caller to read the item again and decide. A field the
+    /// change sets to what it read as is no write of it: the other's value stays.
+    ///
+    /// ```
+    /// # use sidedb::{FieldType, InMemoryRepository, Kind, KindSchema, Repository, SchemaChange};
+    /// use sidedb::{Change, Error};
+    /// # let kind = KindSchema::new().field("owner", FieldType::Scalar).field("status", FieldType::Scalar);
+    /// # let db = InMemoryRepository::new().create_with("tasks").schema(&SchemaChange::first().kind("task", kind)).build()?;
+    /// # let id = db.items().create(&Kind::new("task"), &Change::new())?;
+    /// let items = db.items();
+    /// let task = items.show(&[id])?.next().unwrap()?;
+    /// // Meanwhile, someone else takes the task
+    /// items.update(id, task.version(), &Change::new().set("owner", "grace"))?;
+    ///
+    /// // Another field: both are kept
+    /// items.update(id, task.version(), &Change::new().set("status", "doing"))?;
+    /// // The same one, with another value: nothing is written
+    /// let refused = items.update(id, task.version(), &Change::new().set("owner", "ada"));
+    /// let Err(Error::Conflict { clashes, .. }) = refused else { panic!("{refused:?}") };
+    /// assert_eq!(clashes[0].field, "owner");
+    /// # Ok::<(), sidedb::Error>(())
+    /// ```
+    ///
+    /// - A clash a rule of the schema settles ([`KindSchema::resolve`](crate::KindSchema::resolve)) refuses nothing: the
+    ///   rule decides, as in a sync.
+    /// - It is refused only against what this copy of the database holds: writes made apart on two devices clash when a
+    ///   sync brings them together ([`Database::clashes`]).
+    /// - After an update that was merged, the version it returns still doesn't know what it was merged with, as the caller
+    ///   doesn't: an update from it can be refused for that too. Reading the item again gives the version that does.
     ///
     /// # Errors
+    /// [`Error::Conflict`](crate::Error::Conflict) when the change disagrees with one made since `read_at`;
+    /// [`Error::UnknownVersion`](crate::Error::UnknownVersion) for a version this copy of the item doesn't hold;
     /// [`Error::ItemNotFound`](crate::Error::ItemNotFound) for an item the database doesn't have; what the schema
     /// refuses, as [`Items::create`], and [`Error::TextOutOfRange`](crate::Error::TextOutOfRange),
-    /// [`Error::UnknownLink`](crate::Error::UnknownLink).
-    pub fn update(&self, id: ItemId, change: &Change) -> Result<()> {
-        self.engine
-            .store()?
-            .put(change.targeting(ChangeTarget::Update(id)))?;
-        Ok(())
+    /// [`Error::UnknownLink`](crate::Error::UnknownLink), both against the item as it was at `read_at`. Nothing is
+    /// written then.
+    pub fn update(
+        &self,
+        id: ItemId,
+        read_at: &ItemVersion,
+        change: &Change,
+    ) -> Result<ItemVersion> {
+        self.engine.store()?.update(id, read_at, change)
+    }
+
+    /// [`Items::update`] from the item as it is now.
+    #[cfg(test)]
+    pub(crate) fn update_latest(&self, id: ItemId, change: &Change) -> Result<ItemVersion> {
+        let read_at = self.engine.item(id)?.version().clone();
+        self.update(id, &read_at, change)
     }
 
     /// Gives the items `ids` the tombstone, one revision each with `message`, all in one transaction.
@@ -483,7 +529,9 @@ impl<'a> Items<'a> {
     }
 
     /// Writes the changes `changes` reads, one JSON object a line ([`Change::from_json`]; blank lines left out), in one
-    /// transaction: all of them or none. Returns each change's item, in order.
+    /// transaction: all of them or none. Returns each change's item, in order. An update names the version of the item it
+    /// was made from (`"read_at"`), and is merged or refused as [`Items::update`] does; two updates of one item from one
+    /// version are two made apart, so put what belongs together in one.
     ///
     /// # Errors
     /// [`Error::MalformedChange`](crate::Error::MalformedChange) naming the line that isn't a change, nothing
@@ -577,9 +625,10 @@ impl Clashes<'_> {
     /// # db.sync_with(&SyncOptions::new().now())?;
     /// # let theirs = repo.replica().database("tasks")?;
     /// # theirs.sync_with(&SyncOptions::new().now())?;
-    /// # theirs.items().update(id, &Change::new().set("title", "Log in"))?;
+    /// # let read_at = db.items().show(&[id])?.next().unwrap()?.version().clone();
+    /// # theirs.items().update(id, &read_at, &Change::new().set("title", "Log in"))?;
     /// # theirs.sync_with(&SyncOptions::new().now())?;
-    /// # db.items().update(id, &Change::new().set("title", "Sign-in page"))?;
+    /// # db.items().update(id, &read_at, &Change::new().set("title", "Sign-in page"))?;
     /// # db.sync_with(&SyncOptions::new().now())?;
     /// # let mut settled = 0;
     /// for clash in db.clashes().list(&ClashQuery::new())? {

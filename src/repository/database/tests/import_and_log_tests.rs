@@ -8,10 +8,12 @@ fn an_import_writes_every_line_in_one_transaction_or_none() {
     let db = repo.create_with("tasks").schema(&schema()).build().unwrap();
     let items = db.items();
     let page = items.create(&task(), &titled("Sign-in page")).unwrap();
+    let read = items.show(&[page]).unwrap().next().unwrap().unwrap();
+    let read_at = read.version();
     let lines = format!(
         "{{\"create\": \"task\", \"ops\": [{{\"op\": \"set\", \"field\": \"title\", \"value\": \"Form\"}}, {{\"op\": \"link\", \"rel\": \"depends_on\", \"target\": \"{page}\"}}]}}
 
-{{\"update\": \"{page}\", \"ops\": [{{\"op\": \"set\", \"field\": \"status\", \"value\": \"done\"}}], \"message\": \"shipped\"}}
+{{\"update\": \"{page}\", \"read_at\": \"{read_at}\", \"ops\":[{{\"op\": \"set\", \"field\": \"status\", \"value\": \"done\"}}], \"message\": \"shipped\"}}
 "
     );
     let ids = items.import(&mut lines.as_bytes()).unwrap();
@@ -34,6 +36,12 @@ fn an_import_writes_every_line_in_one_transaction_or_none() {
     ));
     let refused = "{\"create\": \"task\"}\n{\"create\": \"bug\"}\n";
     assert!(items.import(&mut refused.as_bytes()).is_err());
+    // Nor when an update disagrees with what was written since the version it names
+    let late = lines.replace("done", "todo");
+    assert!(matches!(
+        items.import(&mut late.as_bytes()),
+        Err(Error::Conflict { item, .. }) if item == page
+    ));
     assert_eq!(items.list(&Query::all()).unwrap().entries.len(), before);
     // What can't be read
     assert!(matches!(items.import(&mut Unreadable), Err(Error::Io(_))));

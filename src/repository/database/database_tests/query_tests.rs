@@ -20,7 +20,7 @@ fn items_are_written_read_listed_searched_and_linked() {
         )
         .unwrap();
     items
-        .update(
+        .update_latest(
             page,
             &Change::new().set("status", "done").message("finish it"),
         )
@@ -130,7 +130,7 @@ fn ids_and_a_count_are_of_what_the_list_lists_answered_from_the_index() {
         })
         .collect();
     items
-        .update(created[0], &Change::new().set("status", "done"))
+        .update_latest(created[0], &Change::new().set("status", "done"))
         .unwrap();
     items.delete(&[created[4]], None).unwrap();
     for query in &queries {

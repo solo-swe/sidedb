@@ -474,7 +474,11 @@ pub(crate) fn merge_document(
 
 /// Settles the clashes the item's kind has a rule for (ADR-006): the changes that write each choice, also one the merge
 /// kept already, as only a write settles a clash (ADR-010); and the clashes left unsettled.
-fn settle(schema: &Schema, item: &Item, clashes: Vec<FoundClash>) -> (Vec<Change>, Vec<Clash>) {
+pub(super) fn settle(
+    schema: &Schema,
+    item: &Item,
+    clashes: Vec<FoundClash>,
+) -> (Vec<Change>, Vec<Clash>) {
     let rules = schema.rules(item.kind());
     let mut resolutions = Vec::new();
     let mut unsettled = Vec::new();

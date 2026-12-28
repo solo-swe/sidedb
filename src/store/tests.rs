@@ -1,5 +1,6 @@
 pub(super) mod author_tests;
 mod clash_tests;
+mod late_write_tests;
 mod page_tests;
 
 use std::collections::{BTreeMap, BTreeSet};

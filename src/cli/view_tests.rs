@@ -16,7 +16,7 @@ fn a_view_opens_the_database_named_or_the_default_at_a_revision_and_a_schema_ver
     db.sync_with(&SyncOptions::new().now()).unwrap();
     let synced = db.log(&LogQuery::new()).unwrap().entries.remove(0).id;
     db.items()
-        .update(id, &Change::new().set("title", "b"))
+        .update_latest(id, &Change::new().set("title", "b"))
         .unwrap();
     let v1 = db.schema().show(None).unwrap().version.unwrap();
     db.schema()
@@ -60,7 +60,7 @@ fn a_view_opens_the_database_named_or_the_default_at_a_revision_and_a_schema_ver
         Some(&crate::Value::Scalar(Scalar::from("a")))
     );
     assert!(matches!(
-        past.items().update(id, &Change::new()),
+        past.items().update_latest(id, &Change::new()),
         Err(Error::ReadOnly)
     ));
 

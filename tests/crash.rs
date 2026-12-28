@@ -59,9 +59,11 @@ fn crash_writer() {
         if let Some(previous) = last {
             change = change.link("after", previous);
             // And an update, so pending updates and folds are killed midway too
+            let read = items.show(&[previous]).unwrap().next().unwrap().unwrap();
             items
                 .update(
                     previous,
+                    read.version(),
                     &Change::new().insert_text("body", 0, "edited ").set("n", -n),
                 )
                 .unwrap();

@@ -425,6 +425,7 @@ fn write_fixtures(dir: &Path) {
     a.items()
         .update(
             every,
+            get(&a, every).version(),
             &Change::new()
                 .insert_text("description", 0, "Edited. ")
                 .increment("votes", -1.0),
@@ -443,6 +444,7 @@ fn write_fixtures(dir: &Path) {
     a.items()
         .update(
             concurrent,
+            get(&a, concurrent).version(),
             &Change::new()
                 .set("status", "a")
                 .insert_text("description", 0, "A. "),
@@ -451,6 +453,7 @@ fn write_fixtures(dir: &Path) {
     b.items()
         .update(
             concurrent,
+            get(&b, concurrent).version(),
             &Change::new().set("status", "b").push("notes", "from b"),
         )
         .unwrap();
@@ -517,7 +520,11 @@ fn write_versioned_fixture(dir: &Path) {
             .message("created at version 2"),
     );
     db.items()
-        .update(id, &Change::new().set("status", "todo"))
+        .update(
+            id,
+            get(&db, id).version(),
+            &Change::new().set("status", "todo"),
+        )
         .unwrap();
     sync(&db);
     write_case(dir, "versioned", &document_in(&bare, id), &db, id);

@@ -7,11 +7,12 @@
 use std::hint::black_box;
 use std::num::NonZeroU64;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use serde_json::{Value, json};
 use sidedb::{
     Aggregate, Change, CountQuery, Direction, EventQuery, EventRule, FieldType, HistoryQuery,
-    ItemId, Kind, KindSchema, Order, Query, Scalar, SchemaChange, SearchQuery, SortKey, Width,
+    ItemId, ItemVersion, Kind, KindSchema, Order, Query, Scalar, SchemaChange, SearchQuery,
+    SortKey, Width,
 };
 use sidedb::{Database, InMemoryRepository, Repository};
 
@@ -44,6 +45,12 @@ fn database(schema: &SchemaChange) -> Database {
 fn import(db: &Database, changes: impl Iterator<Item = Value>) -> Vec<ItemId> {
     let lines: String = changes.map(|change| change.to_string() + "\n").collect();
     db.items().import(&mut lines.as_bytes()).unwrap()
+}
+
+/// The item's version now, for a write from it
+fn version(db: &Database, id: ItemId) -> ItemVersion {
+    let item = db.items().show(&[id]).unwrap().next().unwrap().unwrap();
+    item.version().clone()
 }
 
 /// 10,000 tasks, each with 40 words of text, all but the first depending on the first
@@ -342,13 +349,20 @@ fn writes(c: &mut Criterion) {
         c.bench_function(
             &format!("a {field} change of a task in a sprint of 2,000: {name}"),
             |b| {
-                b.iter(|| {
+                let read = || {
                     let (task, done) = next.next().unwrap();
-                    let value = if done { "done" } else { "todo" };
-                    items
-                        .update(task, &Change::new().set(field, value))
-                        .unwrap();
-                });
+                    (version(&db, task), task, done)
+                };
+                b.iter_batched(
+                    read,
+                    |(read_at, task, done)| {
+                        let value = if done { "done" } else { "todo" };
+                        items
+                            .update(task, &read_at, &Change::new().set(field, value))
+                            .unwrap();
+                    },
+                    BatchSize::PerIteration,
+                );
             },
         );
     }
@@ -457,13 +471,20 @@ fn calls(c: &mut Criterion) {
         let mut next =
             (0..).map(|n: usize| (ids[n % ids.len()], (n / ids.len()).is_multiple_of(2)));
         c.bench_function(&format!("a write of one item, of {size}"), |b| {
-            b.iter(|| {
+            let read = || {
                 let (id, done) = next.next().unwrap();
-                let value = if done { "done" } else { "todo" };
-                items
-                    .update(id, &Change::new().set("status", value))
-                    .unwrap();
-            });
+                (version(&db, id), id, done)
+            };
+            b.iter_batched(
+                read,
+                |(read_at, id, done)| {
+                    let value = if done { "done" } else { "todo" };
+                    items
+                        .update(id, &read_at, &Change::new().set("status", value))
+                        .unwrap();
+                },
+                BatchSize::PerIteration,
+            );
         });
         // The database's record names every item a deletion set aside, restored or not
         db.delete().unwrap();
@@ -496,7 +517,7 @@ fn rewritten(c: &mut Criterion) {
             &db,
             ids.iter().map(|id| {
                 let status = format!("s{round}");
-                json!({"update": id.to_string(), "ops": [{"op": "set", "field": "status", "value": status}]})
+                json!({"update": id, "read_at": version(&db, *id), "ops": [{"op": "set", "field": "status", "value": status}]})
             }),
         );
     }
@@ -511,12 +532,55 @@ fn rewritten(c: &mut Criterion) {
     });
     let mut n = 0;
     c.bench_function("a write of one item, written 10 times or more", |b| {
-        b.iter(|| {
+        let read = || {
             n += 1;
-            let change = Change::new().set("status", format!("w{}", n % 7));
-            items.update(ids[n % ids.len()], &change).unwrap();
-        });
+            let id = ids[n % ids.len()];
+            (id, version(&db, id), n)
+        };
+        b.iter_batched(
+            read,
+            |(id, read_at, n)| {
+                let change = Change::new().set("status", format!("w{}", n % 7));
+                items.update(id, &read_at, &change).unwrap();
+            },
+            BatchSize::PerIteration,
+        );
     });
+}
+
+/// A write from the version before the latest, merged with it, beside one from the latest (ADR-016)
+fn late_writes(c: &mut Criterion) {
+    for (name, late) in [("the latest", false), ("the version before", true)] {
+        let db = database(
+            &SchemaChange::first().kind(
+                "task",
+                KindSchema::new()
+                    .field("status", FieldType::Scalar)
+                    .field("owner", FieldType::Scalar),
+            ),
+        );
+        let ids = import(&db, (0..1_000).map(|_| json!({"create": "task"})));
+        let items = db.items();
+        let mut n = 0;
+        c.bench_function(&format!("a write of one item from {name}"), |b| {
+            let read = || {
+                n += 1;
+                let id = ids[n % ids.len()];
+                let before = version(&db, id);
+                let change = Change::new().set("status", format!("s{n}"));
+                let latest = items.update(id, &before, &change).unwrap();
+                (id, if late { before } else { latest }, n)
+            };
+            b.iter_batched(
+                read,
+                |(id, read_at, n)| {
+                    let change = Change::new().set("owner", format!("o{n}"));
+                    items.update(id, &read_at, &change).unwrap();
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
 }
 
 /// An item's history of 100 to 3,000 revisions: its cost grows with its length, no faster (SDB-65)
@@ -531,14 +595,13 @@ fn histories(c: &mut Criterion) {
             .create(&Kind::new("task"), &Change::new().set("title", "0"))
             .unwrap();
         // Each with its own message, so no two are one revision
-        import(
-            &db,
-            (1..revisions).map(|n| {
-                json!({"update": id.to_string(), "message": format!("write {n}"), "ops": [
-                    {"op": "set", "field": "title", "value": format!("title {n}")},
-                ]})
-            }),
-        );
+        let mut read_at = version(&db, id);
+        for n in 1..revisions {
+            let change = Change::new()
+                .set("title", format!("title {n}"))
+                .message(format!("write {n}"));
+            read_at = items.update(id, &read_at, &change).unwrap();
+        }
         let read = |query: &HistoryQuery| {
             let history = items.history(id, query).unwrap();
             history.revisions.entries.len()
@@ -558,6 +621,15 @@ fn histories(c: &mut Criterion) {
 }
 
 criterion_group!(
-    benches, queries, labels, ordered, writes, events, calls, rewritten, histories
+    benches,
+    queries,
+    labels,
+    ordered,
+    writes,
+    events,
+    calls,
+    rewritten,
+    late_writes,
+    histories
 );
 criterion_main!(benches);

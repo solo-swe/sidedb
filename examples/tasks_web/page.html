@@ -663,9 +663,10 @@ function closePanel() {
   setTimeout(() => { if (!state.editing) $("panel").hidden = true; }, 250);
 }
 
-async function patch(id, body) {
-  const updated = await run(() => api("PATCH", `/api/tasks/${id}`, body));
-  if (updated) await afterChange();
+// Refused when someone else changed the same field since the panel read the task: the panel then shows what it is now
+async function patch(task, body) {
+  await run(() => api("PATCH", `/api/tasks/${task.id}`, { read_at: task.version, ...body }));
+  await afterChange();
 }
 
 async function loadPanel(id) {
@@ -674,30 +675,30 @@ async function loadPanel(id) {
   const panel = $("panel");
 
   const title = el("input", { class: "title-input", value: task.title, "aria-label": "Title" });
-  title.addEventListener("change", () => patch(id, { title: title.value }));
+  title.addEventListener("change", () => patch(task, { title: title.value }));
   title.addEventListener("keydown", (e) => { if (e.key === "Enter") title.blur(); });
   const description = el("textarea", { placeholder: "Description", "aria-label": "Description" });
   description.value = task.description;
-  description.addEventListener("change", () => patch(id, { description: description.value }));
+  description.addEventListener("change", () => patch(task, { description: description.value }));
 
   const project = el("select", { id: "f-project" }, [
     el("option", { value: "", text: "Inbox" }),
     ...state.projects.map((p) => el("option", { value: p.id, text: p.name, selected: p.id === task.project })),
   ]);
-  project.addEventListener("change", () => patch(id, { project: project.value || null }));
+  project.addEventListener("change", () => patch(task, { project: project.value || null }));
 
   const priorities = el("div", { class: "priorities", role: "group", "aria-label": "Priority" },
     [1, 2, 3, 4].map((p) => el("button", {
       type: "button", class: `p${p}`, "aria-pressed": String(task.priority === p),
-      onclick: () => patch(id, { priority: p }),
+      onclick: () => patch(task, { priority: p }),
     }, [icon("flag"), `P${p}`])));
 
   const due = el("input", { id: "f-due", type: "date", value: task.due || "" });
-  due.addEventListener("change", () => patch(id, { due: due.value || null }));
-  const clearDue = el("button", { class: "button", type: "button", text: "None", onclick: () => patch(id, { due: null }) });
+  due.addEventListener("change", () => patch(task, { due: due.value || null }));
+  const clearDue = el("button", { class: "button", type: "button", text: "None", onclick: () => patch(task, { due: null }) });
 
   const labels = el("input", { id: "f-labels", type: "text", value: task.labels.join(", "), placeholder: "home, errands" });
-  labels.addEventListener("change", () => patch(id, {
+  labels.addEventListener("change", () => patch(task, {
     labels: [...new Set(labels.value.split(",").map((l) => l.trim().replace(/^@/, "")).filter(Boolean))],
   }));
 

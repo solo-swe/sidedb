@@ -22,7 +22,7 @@ use loro::{LoroDoc, LoroValue};
 use uuid::Uuid;
 
 use crate::author::{CREATED, Stamp, UPDATED};
-use crate::{Author, Error, Kind, Result, Scalar, Value, VersionId};
+use crate::{Author, Error, ItemVersion, Kind, Result, Scalar, Value, VersionId};
 
 pub(crate) const ITEM: &str = "item";
 pub(crate) const FIELDS: &str = "fields";
@@ -109,6 +109,7 @@ pub struct Item {
     deleted: bool,
     fields: BTreeMap<String, Value>,
     links: BTreeMap<LinkId, Link>,
+    read_at: ItemVersion,
     version: Option<VersionId>,
     created: Option<Stamp>,
     updated: Option<Stamp>,
@@ -163,6 +164,13 @@ impl Item {
         self.updated.as_ref().map(|s| s.at)
     }
 
+    /// Which state of the item this is, for [`Items::update`](crate::Items::update) to write from (ADR-016): every write
+    /// and every merge gives it another.
+    #[must_use]
+    pub fn version(&self) -> &ItemVersion {
+        &self.read_at
+    }
+
     /// The schema version its last write was made under (ADR-004); `None` for an item that records none.
     #[must_use]
     pub fn schema_version(&self) -> Option<&VersionId> {
@@ -174,11 +182,12 @@ impl Item {
         &self.fields
     }
 
-    /// The item without who wrote it and when: what tests compare when a later write sets an item back.
+    /// The item without who wrote it and when, nor its version: what tests compare when a later write sets an item back.
     #[cfg(test)]
     pub(crate) fn without_stamps(mut self) -> Self {
         self.created = None;
         self.updated = None;
+        self.read_at = ItemVersion::of(&LoroDoc::new());
         self
     }
 
@@ -284,6 +293,7 @@ impl Item {
             deleted,
             fields,
             links,
+            read_at: ItemVersion::of(doc),
             version,
             created,
             updated,

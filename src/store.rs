@@ -38,23 +38,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use loro::{LoroDoc, UpdateOptions};
+use loro::{LoroDoc, UpdateOptions, VersionVector};
 
 use self::storage::{StorageTransaction, StorageView};
 use crate::author::{CREATED, Stamp, UPDATED};
 use crate::change::{ChangeTarget, FieldOp};
 use crate::changes::ChangeSource;
+use crate::clash;
 use crate::clock::{Clock, SystemClock};
 use crate::item::{
     self, COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, Link, SCHEMA, TEXT_PREFIX, VERSION,
 };
+use crate::item_version::merge_back;
 use crate::page::page_of;
 use crate::query::{ClashQuery, CountQuery, Direction, Edge, HistoryQuery, Query, SearchQuery};
 use crate::schema::{FieldSpec, Schema, held};
 use crate::sync::PastState;
 use crate::{
-    Author, Change, Clash, ClashId, Error, FieldType, Item, ItemId, Kind, KindSchema, Page,
-    Position, Result, Scalar, SchemaChange, Value, ValueCount, VersionId,
+    Author, Change, Clash, ClashId, Error, FieldType, Item, ItemId, ItemVersion, Kind, KindSchema,
+    Page, Position, Result, Scalar, SchemaChange, Value, ValueCount, VersionId,
 };
 
 /// A replica's items, kept where sidedb chooses ([`Store::open_in_repository`]).
@@ -520,12 +522,36 @@ impl Store {
     /// # Errors
     /// As [`Store::put`], for the first change refused.
     pub fn put_all(&mut self, changes: impl IntoIterator<Item = Change>) -> Result<Vec<ItemId>> {
+        let states = self.write_all(changes)?;
+        Ok(states.into_iter().map(|state| state.id).collect())
+    }
+
+    /// Writes `change` to the item `id` as it was at `read_at` (ADR-016), merged with what was written since, and
+    /// returns the version it wrote.
+    ///
+    /// # Errors
+    /// [`Error::Conflict`] when it disagrees with what was written since; [`Error::UnknownVersion`] for a version the
+    /// item doesn't hold; as [`Store::put`] otherwise. Nothing is written then.
+    pub(crate) fn update(
+        &mut self,
+        id: ItemId,
+        read_at: &ItemVersion,
+        change: &Change,
+    ) -> Result<ItemVersion> {
+        let mut states = self.write_all([change.targeting(ChangeTarget::Update {
+            id,
+            read_at: Some(read_at.clone()),
+        })])?;
+        Ok(states.remove(0).version)
+    }
+
+    fn write_all(&mut self, changes: impl IntoIterator<Item = Change>) -> Result<Vec<ItemState>> {
         self.writable()?;
         // Immediate: the items are read and written under the write lock, so another process's write to one can't
         // land in between and be folded away
         let tx = self.storage.begin()?;
         self.publish_versions(&*tx, ChangeSource::Write)?;
-        let ids = put_in_all(
+        let states = put_in_all(
             &*tx,
             &self.schema,
             (self.committer(), ChangeSource::Write),
@@ -533,7 +559,7 @@ impl Store {
         )?;
         tx.commit()?;
         self.unpublished.clear();
-        Ok(ids)
+        Ok(states)
     }
 
     /// Sets items back to what they were in `past` (design §4.5): each item in `ids`, or every item when `None`, gets
@@ -830,14 +856,14 @@ fn put_in_all(
     schema: &Schema,
     by: (Committer, ChangeSource),
     changes: impl IntoIterator<Item = Change>,
-) -> Result<Vec<ItemId>> {
+) -> Result<Vec<ItemState>> {
     let mut touched = derive::ChangedItems::default();
-    let mut ids = Vec::new();
+    let mut states = Vec::new();
     for change in changes {
-        ids.push(put_in(tx, schema, by, change, &mut touched)?);
+        states.push(put_in(tx, schema, by, change, &mut touched)?);
     }
     derive::refresh(tx, schema, &touched)?;
-    Ok(ids)
+    Ok(states)
 }
 
 /// Writes one change; adds to `changed` the item, and the items it linked to before.
@@ -847,96 +873,49 @@ fn put_in(
     (committer, source): (Committer, ChangeSource),
     change: Change,
     changed: &mut derive::ChangedItems,
-) -> Result<ItemId> {
-    let (id, doc, kind, held_before, before) = match &change.target {
-        ChangeTarget::Create(kind) => {
-            (ItemId::generate(), LoroDoc::new(), kind.clone(), None, None)
-        }
-        ChangeTarget::Update(id) => {
-            let doc = documents::load(tx, *id)?.ok_or(Error::ItemNotFound(*id))?;
-            let raw = Item::read(*id, &doc)?;
-            let before = schema.translate(raw.clone());
-            (*id, doc, before.kind().clone(), Some(raw), Some(before))
-        }
-    };
+) -> Result<ItemState> {
+    let WritableDocument {
+        id,
+        doc,
+        kind,
+        made_from,
+        latest,
+        late_peer,
+    } = WritableDocument::open(tx, schema, &change.target)?;
     let kind_schema = schema
         .get(&kind)
         .ok_or_else(|| Error::UnknownKind(kind.clone()))?;
     check(tx, id, &kind, kind_schema, &doc, &change.ops)?;
-    let loaded = matches!(change.target, ChangeTarget::Update(_)).then(|| doc.oplog_vv());
+    let creates = latest.is_none();
 
-    doc.set_peer_id(committer.peer)?;
-    if matches!(change.target, ChangeTarget::Create(_)) {
+    if late_peer.is_none() {
+        doc.set_peer_id(committer.peer)?;
+    }
+    if creates {
         let meta = doc.get_map(ITEM);
         meta.insert("id", id.to_string())?;
         meta.insert("kind", schema.physical_kind(&kind).as_str())?;
     }
-    // A converted field the change writes is first set, under the key this version writes, to its latest value: an
-    // older replica may have written only an older key since (ADR-004)
-    let mut converted: Vec<&FieldSpec> = Vec::new();
-    for (field, _) in change.ops.iter().filter_map(FieldOp::field) {
-        if let Some(spec) = kind_schema.spec(field)
-            && !spec.lineage.is_empty()
-            && !converted.contains(&spec)
-        {
-            converted.push(spec);
-        }
-    }
-    if let Some(raw) = &held_before {
-        for spec in &converted {
-            let latest = spec.read(raw.raw_fields());
-            let held = held(raw.raw_fields(), &spec.key, spec.ty);
-            if latest != held {
-                write_key(&doc, &spec.key, spec.ty, held.as_ref(), latest.as_ref())?;
-            }
-        }
-    }
-    // The keys of the fields it settles a clash of
-    let mut settled = BTreeSet::new();
-    for op in change.ops {
-        if let FieldOp::Settle(field, _) = &op
-            && let Some(spec) = kind_schema.spec(field)
-        {
-            settled.insert(spec.key.clone());
-        }
-        let op = match op.field().and_then(|(field, _)| kind_schema.spec(field)) {
-            Some(spec) => op.on_key(&spec.key.clone()),
-            None => op,
-        };
-        apply(&doc, op)?;
-    }
-    // ...then its older keys get its new value, mapped back, so replicas on older versions read it
-    if !converted.is_empty() {
-        let raw = Item::read(id, &doc)?;
-        for spec in converted {
-            let value = held(raw.raw_fields(), &spec.key, spec.ty);
-            for (step, older) in spec.older_values(value) {
-                let held = held(raw.raw_fields(), &step.key, step.ty);
-                if step.ty == FieldType::Scalar && settled.contains(&spec.key) {
-                    // The older key clashes too, for replicas that read it: written whatever it holds
-                    write_key(&doc, &step.key, step.ty, held.as_ref(), None)?;
-                    if older.is_some() {
-                        write_key(&doc, &step.key, step.ty, None, older.as_ref())?;
-                    }
-                } else if held != older {
-                    write_key(&doc, &step.key, step.ty, held.as_ref(), older.as_ref())?;
-                }
-            }
-        }
-    }
+    write_operations(&doc, id, kind_schema, made_from.as_ref(), change.ops)?;
     if let Some(version) = schema.version() {
         doc.get_map(SCHEMA).insert(VERSION, version.as_str())?;
     }
     // Who wrote it and when: the item's latest change, and its first when it creates it
     let stamp = committer.stamp().value();
     let meta = doc.get_map(ITEM);
-    if matches!(change.target, ChangeTarget::Create(_)) {
+    if creates {
         meta.insert(CREATED, stamp.clone())?;
     }
     meta.insert(UPDATED, stamp)?;
     committer.prepare(&doc, change.message.as_deref());
     doc.commit();
+    // Before a late write is merged: what its writer knows, and the merge's other changes aren't among it
+    let version = ItemVersion::of(&doc);
+    let merge = late_peer
+        .map(|peer| LateMerge::of(schema, kind_schema, id, &doc, peer))
+        .transpose()?;
     let item = schema.read(id, &doc)?;
+    let (loaded, before) = latest.map(|known| (known.version, known.item)).unzip();
     let former_targets = documents::write(
         tx,
         &documents::ItemRow {
@@ -946,12 +925,181 @@ fn put_in(
             schema: Some(kind_schema),
             source,
             time: committer.millis,
-            clashes: None,
+            clashes: merge.as_ref().map(|merge| &*merge.unsettled),
         },
     )?;
     changed.wrote(id, before);
     changed.alone.extend(former_targets);
-    Ok(id)
+    for resolution in merge.into_iter().flat_map(|merge| merge.resolutions) {
+        let by_rule = (committer, ChangeSource::Resolve);
+        put_in(tx, schema, by_rule, resolution, changed)?;
+    }
+    Ok(ItemState { id, version })
+}
+
+/// Writes the operations to `doc`, under the keys `kind` gives their fields; `made_from` is the item they were made
+/// from.
+fn write_operations(
+    doc: &LoroDoc,
+    id: ItemId,
+    kind: &KindSchema,
+    made_from: Option<&Item>,
+    ops: Vec<FieldOp>,
+) -> Result<()> {
+    // A converted field the change writes is first set, under the key this version writes, to its latest value: an
+    // older replica may have written only an older key since (ADR-004)
+    let mut converted: Vec<&FieldSpec> = Vec::new();
+    for (field, _) in ops.iter().filter_map(FieldOp::field) {
+        if let Some(spec) = kind.spec(field)
+            && !spec.lineage.is_empty()
+            && !converted.contains(&spec)
+        {
+            converted.push(spec);
+        }
+    }
+    if let Some(raw) = made_from {
+        for spec in &converted {
+            let latest = spec.read(raw.raw_fields());
+            let held = held(raw.raw_fields(), &spec.key, spec.ty);
+            if latest != held {
+                write_key(doc, &spec.key, spec.ty, held.as_ref(), latest.as_ref())?;
+            }
+        }
+    }
+    // The keys of the fields it settles a clash of
+    let mut settled = BTreeSet::new();
+    for op in ops {
+        if let FieldOp::Settle(field, _) = &op
+            && let Some(spec) = kind.spec(field)
+        {
+            settled.insert(spec.key.clone());
+        }
+        let op = match op.field().and_then(|(field, _)| kind.spec(field)) {
+            Some(spec) => op.on_key(&spec.key.clone()),
+            None => op,
+        };
+        apply(doc, op)?;
+    }
+    // ...then its older keys get its new value, mapped back, so replicas on older versions read it
+    if !converted.is_empty() {
+        let raw = Item::read(id, doc)?;
+        for spec in converted {
+            let value = held(raw.raw_fields(), &spec.key, spec.ty);
+            for (step, older) in spec.older_values(value) {
+                let held = held(raw.raw_fields(), &step.key, step.ty);
+                if step.ty == FieldType::Scalar && settled.contains(&spec.key) {
+                    // The older key clashes too, for replicas that read it: written whatever it holds
+                    write_key(doc, &step.key, step.ty, held.as_ref(), None)?;
+                    if older.is_some() {
+                        write_key(doc, &step.key, step.ty, None, older.as_ref())?;
+                    }
+                } else if held != older {
+                    write_key(doc, &step.key, step.ty, held.as_ref(), older.as_ref())?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An item as a write left it.
+struct ItemState {
+    id: ItemId,
+    version: ItemVersion,
+}
+
+/// An item's latest state, before a write.
+struct LatestState {
+    version: VersionVector,
+    item: Item,
+}
+
+/// The document a change is written to.
+struct WritableDocument {
+    id: ItemId,
+    doc: LoroDoc,
+    kind: Kind,
+    /// The item the change was made from, its fields by physical key; `None` for a new one.
+    made_from: Option<Item>,
+    /// `None` for a new item.
+    latest: Option<LatestState>,
+    /// The peer that writes a change made from an earlier version than the latest, `doc` taken back to it (ADR-016).
+    late_peer: Option<u64>,
+}
+
+impl WritableDocument {
+    fn open(tx: &dyn StorageTransaction, schema: &Schema, target: &ChangeTarget) -> Result<Self> {
+        let (id, read_at) = match target {
+            ChangeTarget::Create(kind) => {
+                return Ok(Self {
+                    id: ItemId::generate(),
+                    doc: LoroDoc::new(),
+                    kind: kind.clone(),
+                    made_from: None,
+                    latest: None,
+                    late_peer: None,
+                });
+            }
+            ChangeTarget::Update { id, read_at } => (*id, read_at),
+        };
+        let doc = documents::load(tx, id)?.ok_or(Error::ItemNotFound(id))?;
+        let mut made_from = Item::read(id, &doc)?;
+        let latest = LatestState {
+            version: doc.oplog_vv(),
+            item: schema.translate(made_from.clone()),
+        };
+        let late_peer = match read_at {
+            Some(version) => version.check_out(id, &doc)?,
+            None => None,
+        };
+        if late_peer.is_some() {
+            made_from = Item::read(id, &doc)?;
+        }
+        Ok(Self {
+            id,
+            doc,
+            kind: latest.item.kind().clone(),
+            made_from: Some(made_from),
+            latest: Some(latest),
+            late_peer,
+        })
+    }
+}
+
+/// What merging a late write leaves to settle (ADR-016).
+struct LateMerge {
+    resolutions: Vec<Change>,
+    unsettled: Vec<Clash>,
+}
+
+impl LateMerge {
+    /// Merges what `peer` wrote to `doc`, the item `id`'s, with what was written since the version it wrote from.
+    ///
+    /// # Errors
+    /// [`Error::Conflict`] with the clashes the write is a side of, but those a rule settles.
+    fn of(
+        schema: &Schema,
+        kind: &KindSchema,
+        id: ItemId,
+        doc: &LoroDoc,
+        peer: u64,
+    ) -> Result<Self> {
+        merge_back(doc)?;
+        let item = schema.read(id, doc)?;
+        let found = clash::find(doc, &item, Some(kind))?;
+        let (resolutions, unsettled) = sync::settle(schema, &item, found);
+        let (clashes, unsettled): (Vec<_>, Vec<_>) = unsettled
+            .into_iter()
+            .partition(|clash| clash.sides.iter().any(|side| side.revision.peer == peer));
+        if clashes.is_empty() {
+            Ok(Self {
+                resolutions,
+                unsettled,
+            })
+        } else {
+            Err(Error::Conflict { item: id, clashes })
+        }
+    }
 }
 
 fn check(

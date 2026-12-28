@@ -301,7 +301,7 @@ pub(crate) fn changed_in(
 
 /// Whether a trim dropped the state at `version`: Loro's own rule for a version it can no longer show, which it
 /// checks inside `LoroDoc::diff` and doesn't export.
-fn is_trimmed_away(doc: &LoroDoc, version: &Frontiers) -> bool {
+pub(crate) fn is_trimmed_away(doc: &LoroDoc, version: &Frontiers) -> bool {
     if !doc.is_shallow() {
         return false;
     }

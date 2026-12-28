@@ -568,19 +568,40 @@ fn each_item_subcommands_arguments_convert_into_what_its_method_takes() {
         ..args
     };
     refused(LinkQuery::try_from(&both), "expected a direction");
+}
 
-    let Command::Item(ItemCommand::Update(args)) =
-        command(&["item", "update", &sid, "--set", "a=1", "--db", "tasks"])
-    else {
-        panic!()
+#[test]
+fn each_item_writing_subcommands_arguments_convert_into_what_its_method_takes() {
+    let id = ItemId::generate();
+    let sid = id.to_string();
+    let update = |id: &str, read_at: &str| {
+        let flags = [
+            "item",
+            "update",
+            id,
+            "--read-at",
+            read_at,
+            "--set",
+            "a=1",
+            "--db",
+            "tasks",
+        ];
+        match command(&flags) {
+            Command::Item(ItemCommand::Update(args)) => args,
+            other => panic!("{other:?}"),
+        }
     };
+    let args = update(&sid, "7:3");
     assert_eq!(args.db.db.as_deref(), Some("tasks"));
-    let (updated, change) = <(ItemId, Change)>::try_from(&args).unwrap();
+    let (updated, read_at, change) = <(ItemId, ItemVersion, Change)>::try_from(&args).unwrap();
     assert_eq!((updated, change.ops.len()), (id, 1));
-    let Command::Item(ItemCommand::Update(bad)) = command(&["item", "update", "x"]) else {
-        panic!()
-    };
-    refused(<(ItemId, Change)>::try_from(&bad), "an item's ID");
+    assert_eq!(read_at.to_string(), "7:3");
+    for (bad, why) in [
+        (update("x", "7:3"), "an item's ID"),
+        (update(&sid, "latest"), "an item's version"),
+    ] {
+        refused(<(ItemId, ItemVersion, Change)>::try_from(&bad), why);
+    }
     let Command::Item(ItemCommand::Create(bad)) =
         command(&["item", "create", "task", "--set", "x"])
     else {
