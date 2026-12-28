@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use loro::{ExportMode, LoroDoc, VersionVector};
 
 use super::changes::SyncPulse;
-use super::deletion::{self, DeletionRecord};
+use super::deletion;
 use super::storage::StorageTransaction;
 use super::{Committer, Store, derive, documents, put_in_all};
 use crate::changes::ChangeSource;
@@ -170,58 +170,22 @@ impl Store {
             .into_iter()
             .map(|item| (item.id, item.version))
             .collect();
-        let local: HashMap<ItemId, VersionVector> = documents::synced_versions(&*self.storage)?
-            .into_iter()
-            .collect();
-
-        let mut pull: Vec<_> = remote
-            .iter()
-            .filter(|(id, theirs)| {
-                local
-                    .get(id)
-                    .is_none_or(|ours| !ours.includes_vv(&theirs.0))
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        // In ID order, which puts the database's record (the nil ID) first: what it says applies before any item it
-        // names is merged
-        pull.sort();
-        let mut set_aside = DeletionRecord::read(&*self.storage)?.set_aside();
-        let mut fetched = 0_usize;
-        for id in pull {
+        let mut room = PullRoom {
+            document_bytes: limits.document_bytes,
+            left: limits.pull_bytes,
+        };
+        for id in self.behind_on(&remote)? {
             self.beat(pulse);
             let bytes = transport.fetch(id)?;
-            if bytes.len() > limits.document_bytes {
-                report.refused.push(RefusedItem {
-                    item: id,
-                    reason: Refusal::TooLarge {
-                        bytes: bytes.len(),
-                        limit: limits.document_bytes,
-                    },
-                });
-                continue;
-            }
-            if fetched.saturating_add(bytes.len()) > limits.pull_bytes {
-                report.deferred.push(id);
-                continue;
-            }
-            fetched += bytes.len();
-            if id == ItemId::DATABASE || set_aside.contains(&id) {
-                self.pull_set_aside(id, &bytes, &mut report)?;
-                if id == ItemId::DATABASE {
-                    set_aside = DeletionRecord::read(&*self.storage)?.set_aside();
-                }
-                continue;
-            }
-            let tx = self.storage.begin()?;
-            let by_rules = self.settles_by_rules;
-            match merge_document(&*tx, &self.schema, id, &bytes, self.committer(), by_rules)? {
-                Ok(clashes) => {
-                    tx.commit()?;
-                    report.pulled.push(id);
-                    report.clashes.extend(clashes);
-                }
-                Err(reason) => report.refused.push(RefusedItem { item: id, reason }),
+            self.pull_document(id, &bytes, &mut room, &mut report)?;
+        }
+        let strays = transport.strays().into_iter();
+        let strays: HashMap<_, _> = strays.map(|item| (item.id, item.version)).collect();
+        if !strays.is_empty() {
+            for id in self.behind_on(&strays)? {
+                self.beat(pulse);
+                let bytes = transport.fetch_stray(id)?;
+                self.pull_document(id, &bytes, &mut room, &mut report)?;
             }
         }
 
@@ -245,6 +209,61 @@ impl Store {
             )?;
         }
         Ok((report, merged_all))
+    }
+
+    /// The items of `theirs` that have changes this store lacks. In ID order, which puts the database's record (the nil
+    /// ID) first: what it says applies before any item it names is merged.
+    fn behind_on(&self, theirs: &HashMap<ItemId, Version>) -> Result<Vec<ItemId>> {
+        let ours: HashMap<ItemId, VersionVector> = documents::synced_versions(&*self.storage)?
+            .into_iter()
+            .collect();
+        let mut behind: Vec<ItemId> = theirs
+            .iter()
+            .filter(|(id, theirs)| ours.get(id).is_none_or(|ours| !ours.includes_vv(&theirs.0)))
+            .map(|(id, _)| *id)
+            .collect();
+        behind.sort();
+        Ok(behind)
+    }
+
+    /// Merges a pulled document, unless it is too large or the sync has no room left for it.
+    fn pull_document(
+        &mut self,
+        id: ItemId,
+        bytes: &[u8],
+        room: &mut PullRoom,
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        if bytes.len() > room.document_bytes {
+            report.refused.push(RefusedItem {
+                item: id,
+                reason: Refusal::TooLarge {
+                    bytes: bytes.len(),
+                    limit: room.document_bytes,
+                },
+            });
+            return Ok(());
+        }
+        let Some(left) = room.left.checked_sub(bytes.len()) else {
+            report.deferred.push(id);
+            return Ok(());
+        };
+        room.left = left;
+        let record = self.record.get(&*self.storage)?;
+        if id == ItemId::DATABASE || record.set_aside.contains(&id) {
+            return self.pull_set_aside(id, bytes, report);
+        }
+        let tx = self.storage.begin()?;
+        let by_rules = self.settles_by_rules;
+        match merge_document(&*tx, &self.schema, id, bytes, self.committer(), by_rules)? {
+            Ok(clashes) => {
+                tx.commit()?;
+                report.pulled.push(id);
+                report.clashes.extend(clashes);
+            }
+            Err(reason) => report.refused.push(RefusedItem { item: id, reason }),
+        }
+        Ok(())
     }
 
     /// Pushes the document `id`, at the version `ours` here, when the transport lacks changes of it: trimmed first where a
@@ -356,6 +375,12 @@ impl Store {
         tx.commit()?;
         Ok(Some(trimmed))
     }
+}
+
+/// How much a sync still takes in (design §5).
+struct PullRoom {
+    document_bytes: usize,
+    left: usize,
 }
 
 /// The document trimmed (design §4.2) as far as every replica the transport recorded holds: a shallow snapshot at the

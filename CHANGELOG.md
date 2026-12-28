@@ -46,9 +46,14 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
   documents give, and data a later sidedb wrote; and a warning for links to items that aren't here, a sync that fails and
   clashes to settle. The database is checked as it is: not opened, changed or synced. `sidedb doctor` finds a damaged
   database that `db list` leaves out.
+- **A database syncs also where the host takes only branches and tags** (ADR-018). When the remote refuses sidedb's ref, the
+  same sync pushes to a branch, `sidedb/db/<name>`, and every clone follows it by itself. An application has nothing to do.
+  `git config sidedb.<name>.place branch` uses the branch from the start; `ref` never makes one.
+  - **Upgrade every clone of such a database:** 0.7 and older don't see the branch. What they still push to the ref is
+    merged into the branch, but they see none of what others write there.
 - **A sync failure has a kind:** `SyncFailure::kind`, and `TransportError::failure_kind` for a sync asked for:
-  `Unreachable` (offline, or no repository there), `Refused` (the remote declined: a login, a permission, a hook, a host
-  that takes only branches and tags) or `Other`. `--json` has it as `kind`.
+  `Unreachable` (offline, or no repository there), `Refused` (the remote declined: a login, a permission, a hook)
+  or `Other`. `--json` has it as `kind`.
 - **The store file's format goes to 10** as it is opened: an older sidedb refuses the file after that. What syncs doesn't
   change.
 

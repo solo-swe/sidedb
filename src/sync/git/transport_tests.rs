@@ -10,6 +10,7 @@ use super::*;
 
 const REMOTE: &str = "origin";
 const DATA_REF: &str = "refs/sidedb-test/data";
+const BRANCH: &str = "refs/heads/sidedb-test/data";
 const C1: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
 const C2: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
 const TREE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
@@ -59,34 +60,59 @@ fn store_json(loro: &str) -> Vec<u8> {
 
 /// The start of a list: the remote query, the tracking ref, and what follows from them up to the tree.
 fn expect_list(git: &ScriptedGit, t: &GitTransport, remote: Option<&str>, tracking: Option<&str>) {
+    expect_places(git, t, [remote, None], [tracking, None]);
+}
+
+/// [`expect_list`], of what is at the ref and on the branch.
+fn expect_places(
+    git: &ScriptedGit,
+    t: &GitTransport,
+    remote: [Option<&str>; 2],
+    tracking: [Option<&str>; 2],
+) {
+    let places = [Place::Ref, Place::Branch].map(|place| t.places.at(place));
     // Another ref of the remote, with our ref's name as a prefix, is no answer
-    let decoy = format!("{C2}\t{DATA_REF}-old\n");
+    let mut on_the_remote = format!("{C2}\t{DATA_REF}-old\n");
+    let mut in_the_clone = String::new();
+    let mut moved = Vec::new();
+    let mut gone = Vec::new();
+    for ((place, remote), tracking) in places.iter().zip(remote).zip(tracking) {
+        if let Some(commit) = remote {
+            writeln!(on_the_remote, "{commit}\t{}", place.name).unwrap();
+        }
+        if let Some(commit) = tracking {
+            writeln!(in_the_clone, "{commit} {}", place.tracking).unwrap();
+        }
+        match remote {
+            None if tracking.is_some() => gone.push(&place.tracking),
+            Some(_) if remote != tracking => {
+                moved.push(format!("+{}:{}", place.name, place.tracking));
+            }
+            _ => {}
+        }
+    }
     git.expect(
-        &["ls-remote", "--", REMOTE, DATA_REF],
-        prints(&match remote {
-            Some(commit) => format!("{decoy}{commit}\t{DATA_REF}\n"),
-            None => decoy,
-        }),
+        &["ls-remote", "--", REMOTE, DATA_REF, BRANCH],
+        prints(&on_the_remote),
     );
-    let tracking_rev = format!("{}^{{commit}}", t.tracking_ref);
     git.expect(
-        &["rev-parse", "--verify", "--quiet", &tracking_rev],
-        tracking.map_or(Answer::Fails(""), |commit| prints(&format!("{commit}\n"))),
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "--",
+            &places[0].tracking,
+            &places[1].tracking,
+        ],
+        prints(&in_the_clone),
     );
-    match (remote, tracking) {
-        (None, Some(_)) => git.expect(&["update-ref", "-d", &t.tracking_ref], prints("")),
-        (Some(remote), tracking) if tracking != Some(remote) => git.expect(
-            &[
-                "fetch",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--",
-                REMOTE,
-                &format!("+{DATA_REF}:{}", t.tracking_ref),
-            ],
-            prints(""),
-        ),
-        _ => {}
+    for tracking in gone {
+        git.expect(&["update-ref", "-d", tracking], prints(""));
+    }
+    if !moved.is_empty() {
+        let fetch = ["fetch", "--no-tags", "--no-write-fetch-head", "--", REMOTE];
+        let moved = moved.iter().map(String::as_str);
+        let fetch: Vec<&str> = fetch.into_iter().chain(moved).collect();
+        git.expect(&fetch, prints(""));
     }
 }
 
@@ -170,23 +196,15 @@ fn imported(git: &ScriptedGit) -> ImportedStream {
     ImportedStream::read(git.last("fast-import").input.as_deref().unwrap())
 }
 
-fn push_args(commit: &str) -> Vec<String> {
-    [
-        "push",
-        "--porcelain",
-        // The clone's hooks don't run on sidedb's data ref
-        "--no-verify",
-        "--",
-        REMOTE,
-        &format!("{commit}:{DATA_REF}"),
-    ]
-    .map(str::to_owned)
-    .to_vec()
+fn expect_push(git: &ScriptedGit, commit: &str, answer: Answer) {
+    expect_push_to(git, commit, DATA_REF, answer);
 }
 
-fn expect_push(git: &ScriptedGit, commit: &str, answer: Answer) {
-    let args = push_args(commit);
-    git.expect(&args.iter().map(String::as_str).collect::<Vec<_>>(), answer);
+fn expect_push_to(git: &ScriptedGit, commit: &str, name: &str, answer: Answer) {
+    let refspec = format!("{commit}:{name}");
+    // The clone's hooks don't run on sidedb's data ref
+    let push = ["push", "--porcelain", "--no-verify", "--", REMOTE, &refspec];
+    git.expect(&push, answer);
 }
 
 fn input_text(call: &Call) -> String {
@@ -365,7 +383,11 @@ fn a_database_syncs_through_a_ref_named_after_it_with_the_remote_git_config_name
             .unwrap()
             .unwrap();
         git.assert_done();
-        assert_eq!(t.data_ref, "refs/sidedb/db/tasks");
+        assert_eq!(t.places.at(Place::Ref).name, "refs/sidedb/db/tasks");
+        assert_eq!(
+            t.places.at(Place::Branch).name,
+            "refs/heads/sidedb/db/tasks"
+        );
         t.remote
     };
     let origin = ("remote.origin.url", "/srv/repo.git");
@@ -415,8 +437,18 @@ fn a_database_syncs_through_a_ref_named_after_it_with_the_remote_git_config_name
     ));
 }
 
+/// How a remote is asked for every database it shares.
+const EVERY_SHARED: [&str; 6] = [
+    "ls-remote",
+    "--refs",
+    "--",
+    "origin",
+    "refs/sidedb/db/*",
+    "refs/heads/sidedb/db/*",
+];
+
 #[test]
-fn the_databases_origin_shares_are_its_refs_named_after_them() {
+fn the_databases_origin_shares_are_its_refs_and_branches_named_after_them() {
     // No origin: none, and no network
     let git = ScriptedGit::default();
     git.expect(
@@ -435,16 +467,16 @@ fn the_databases_origin_shares_are_its_refs_named_after_them() {
     };
     let git = with_origin();
     git.expect(
-        &["ls-remote", "--refs", "--", "origin", "refs/sidedb/db/*"],
+        &EVERY_SHARED,
         prints(&format!(
-            "{C1}\trefs/sidedb/db/tasks\n{C2}\trefs/sidedb/db/notes\n{C2}\trefs/sidedb/other\nnot a line\n"
+            "{C1}\trefs/sidedb/db/tasks\n{C2}\trefs/heads/sidedb/db/notes\n{C2}\trefs/sidedb/other\nnot a line\n"
         )),
     );
     assert_eq!(shared_databases(&git).unwrap(), ["notes", "tasks"]);
     git.assert_done();
     let git = with_origin();
     git.expect(
-        &["ls-remote", "--refs", "--", "origin", "refs/sidedb/db/*"],
+        &EVERY_SHARED,
         Answer::Fails("fatal: could not read from remote repository"),
     );
     assert!(matches!(
@@ -513,17 +545,25 @@ fn each_remote_has_its_own_tracking_ref_outside_the_data_ref() {
     let backup = GitTransport::with_git(Box::new(git), "backup".into(), DATA_REF.into()).unwrap();
     for t in [&origin, &backup] {
         assert!(
-            t.tracking_ref.starts_with("refs/sidedb/"),
+            t.places.at(Place::Ref).tracking.starts_with("refs/sidedb/"),
             "{}",
-            t.tracking_ref
+            t.places.at(Place::Ref).tracking
         );
         assert!(
-            t.tracking_ref.ends_with("/sidedb-test/data"),
+            t.places
+                .at(Place::Ref)
+                .tracking
+                .ends_with("/sidedb-test/data"),
             "{}",
-            t.tracking_ref
+            t.places.at(Place::Ref).tracking
         );
     }
-    assert_ne!(origin.tracking_ref, backup.tracking_ref);
+    for place in [Place::Ref, Place::Branch] {
+        assert_ne!(
+            origin.places.at(place).tracking,
+            backup.places.at(place).tracking
+        );
+    }
     assert_ne!(origin.cache_path(), backup.cache_path());
 }
 
@@ -739,7 +779,7 @@ fn a_failing_remote_query_fails_the_list_with_what_git_said() {
     let git = ScriptedGit::default();
     let mut t = open(&git, &dir);
     git.expect(
-        &["ls-remote", "--", REMOTE, DATA_REF],
+        &["ls-remote", "--", REMOTE, DATA_REF, BRANCH],
         Answer::Fails("fatal: could not read from remote repository\n"),
     );
     let Err(TransportError::Git { command, stderr }) = t.list() else {
@@ -803,7 +843,15 @@ fn a_sync_beats_while_git_reaches_the_remote_or_reads_or_writes_blobs() {
         .unwrap();
     expect_commit(&git, C2);
     expect_push(&git, C2, prints(""));
-    git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+    git.expect(
+        &[
+            "update-ref",
+            &t.places.at(Place::Ref).tracking.clone(),
+            C2,
+            C1,
+        ],
+        prints(""),
+    );
     // Lent, as a store lends its transport
     let mut lent: &mut dyn Transport = &mut t;
     Transport::finish_beating(&mut lent, &record(ReplicaId::generate(), true), &beat).unwrap();
@@ -825,7 +873,15 @@ fn a_finish_commits_the_stores_on_the_listed_commit_and_pushes_without_force() {
     t.store(id, &doc, &version_of_blob(&doc), None).unwrap();
     expect_commit(&git, C2);
     expect_push(&git, C2, prints(""));
-    git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+    git.expect(
+        &[
+            "update-ref",
+            &t.places.at(Place::Ref).tracking.clone(),
+            C2,
+            C1,
+        ],
+        prints(""),
+    );
     assert_eq!(t.finish(&record(replica, true)).unwrap(), NO_REPLICA);
     git.assert_done();
     assert_eq!(t.last_revision().as_deref(), Some(C2));
@@ -913,7 +969,12 @@ fn a_first_push_to_an_empty_remote_starts_from_an_empty_tree() {
     expect_commit(&git, C1);
     expect_push(&git, C1, prints(""));
     git.expect(
-        &["update-ref", &t.tracking_ref.clone(), C1, ZERO_OID],
+        &[
+            "update-ref",
+            &t.places.at(Place::Ref).tracking.clone(),
+            C1,
+            ZERO_OID,
+        ],
         prints(""),
     );
     let replica = ReplicaId::generate();
@@ -952,7 +1013,15 @@ fn a_replicas_first_sync_records_it_with_a_commit_of_its_own_and_lets_a_failed_o
         expect_commit(&git, C2);
         expect_push(&git, C2, push);
         if recorded {
-            git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+            git.expect(
+                &[
+                    "update-ref",
+                    &t.places.at(Place::Ref).tracking.clone(),
+                    C2,
+                    C1,
+                ],
+                prints(""),
+            );
         }
         let finished = t.finish(&record(ReplicaId::generate(), true));
         assert_eq!(finished.unwrap(), NO_REPLICA);
@@ -997,7 +1066,9 @@ fn a_push_that_lost_a_race_is_a_conflict_and_any_other_refusal_an_error() {
     ];
     for (answer, conflict) in cases {
         let dir = GitDir::new();
-        let (mut t, git) = listed(&dir, &[], None);
+        let (t, git) = listed(&dir, &[], None);
+        // Never a branch: a refusal is the ref's alone
+        let mut t = t.choosing(Some(Place::Ref));
         let doc = document(1, 1);
         t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
             .unwrap();
@@ -1020,6 +1091,301 @@ fn a_push_that_lost_a_race_is_a_conflict_and_any_other_refusal_an_error() {
     }
 }
 
+// The branch (ADR-018)
+
+const REFUSED: Answer = Answer::Fails("! C2:refs/x [remote rejected] (only branches and tags)");
+
+fn store_new(t: &mut GitTransport) -> ItemId {
+    let id = ItemId::generate();
+    let doc = document(1, 1);
+    t.store(id, &doc, &version_of_blob(&doc), None).unwrap();
+    id
+}
+
+/// The commit's parents, as the last push wrote them, and its message.
+fn parents_and_message(git: &ScriptedGit) -> (Vec<String>, String) {
+    let stream = imported(git);
+    let parents = stream
+        .commit
+        .into_iter()
+        .filter(|line| line.starts_with("from ") || line.starts_with("merge "));
+    let message = String::from_utf8(stream.message).unwrap();
+    (parents.collect(), message)
+}
+
+#[test]
+fn a_remote_that_refuses_the_ref_gets_the_same_push_on_a_branch() {
+    for listed_at_the_ref in [None, Some(C1)] {
+        let dir = GitDir::new();
+        let git = ScriptedGit::default();
+        let mut t = open(&git, &dir);
+        expect_list(&git, &t, listed_at_the_ref, listed_at_the_ref);
+        if listed_at_the_ref.is_some() {
+            let json = git.object(&store_json(LORO_VERSION));
+            git.expect(&ls_tree_args(C1), tree(&[("store.json", &json)]));
+            git.expect(&["cat-file", "--batch"], Answer::Objects);
+        }
+        t.list().unwrap();
+        store_new(&mut t);
+        expect_commit(&git, C2);
+        expect_push(&git, C2, REFUSED);
+        expect_commit(&git, C2);
+        expect_push_to(&git, C2, BRANCH, prints(""));
+        let tracking = t.places.at(Place::Branch).tracking.clone();
+        git.expect(&["update-ref", &tracking, C2, ZERO_OID], prints(""));
+        t.finish(&record(ReplicaId::generate(), true)).unwrap();
+        git.assert_done();
+        // The database's history goes on, and CI is told to leave it alone
+        let from = listed_at_the_ref.map(|commit| format!("from {commit}"));
+        let (parents, message) = parents_and_message(&git);
+        assert_eq!(parents, Vec::from_iter(from));
+        assert_eq!(message, "sidedb sync\n\n[skip ci]\n");
+        assert_eq!(t.last_revision().as_deref(), Some(C2));
+    }
+}
+
+#[test]
+fn a_branch_refused_too_fails_with_what_the_remote_said_of_the_ref_and_one_just_made_is_a_conflict()
+{
+    let taken = "! C2:refs/x [remote rejected] (failed to update ref)\nremote: error: cannot lock ref \
+                 'refs/heads/sidedb/db/x': 'refs/heads/sidedb' exists; cannot create 'refs/heads/sidedb/db/x'";
+    for (answer, conflict) in [
+        (Answer::Fails("[remote rejected] (protected)"), false),
+        (Answer::Fails(taken), false),
+        (Answer::Fails("[remote rejected] (refname conflict)"), false),
+        (Answer::Unstartable, false),
+        (Answer::Fails("! C2:refs/x [rejected] (fetch first)"), true),
+    ] {
+        let dir = GitDir::new();
+        let (mut t, git) = listed(&dir, &[], None);
+        store_new(&mut t);
+        expect_commit(&git, C2);
+        expect_push(&git, C2, REFUSED);
+        expect_commit(&git, C2);
+        expect_push_to(&git, C2, BRANCH, answer);
+        let finished = t.finish(&record(ReplicaId::generate(), true));
+        git.assert_done();
+        match finished {
+            Err(TransportError::Conflict) => assert!(conflict),
+            Err(TransportError::Git { stderr, .. }) => {
+                assert!(!conflict);
+                assert!(stderr.contains("only branches and tags"), "{stderr}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_branch_isnt_made_for_a_login_that_fails_or_a_replicas_record_alone() {
+    let denied = "fatal: unable to access 'https://h/x/': The requested URL returned error: 403";
+    let dir = GitDir::new();
+    let (mut t, git) = listed(&dir, &[], None);
+    store_new(&mut t);
+    expect_commit(&git, C2);
+    expect_push(&git, C2, Answer::Fails(denied));
+    let failed = t.finish(&record(ReplicaId::generate(), true)).unwrap_err();
+    assert_eq!(failed.failure_kind(), SyncFailureKind::Refused);
+    git.assert_done();
+
+    let dir = GitDir::new();
+    let (mut t, git) = listed(&dir, &[], None);
+    expect_commit(&git, C2);
+    expect_push(&git, C2, REFUSED);
+    t.finish(&record(ReplicaId::generate(), true)).unwrap();
+    git.assert_done();
+}
+
+#[test]
+fn a_branch_chosen_is_made_at_the_first_push_and_keeps_the_refs_history() {
+    let dir = GitDir::new();
+    let (t, git) = listed(&dir, &[], None);
+    let mut t = t.choosing(Some(Place::Branch));
+    store_new(&mut t);
+    expect_commit(&git, C2);
+    expect_push_to(&git, C2, BRANCH, prints(""));
+    let tracking = t.places.at(Place::Branch).tracking.clone();
+    git.expect(&["update-ref", &tracking, C2, ZERO_OID], prints(""));
+    t.finish(&record(ReplicaId::generate(), true)).unwrap();
+    git.assert_done();
+    assert_eq!(parents_and_message(&git).0, [format!("from {C1}")]);
+}
+
+/// What the ref holds that the branch doesn't.
+#[derive(Clone, Copy)]
+struct RefContent<'a> {
+    items: &'a [(ItemId, Vec<u8>)],
+    replicas: &'a str,
+}
+
+/// A transport that listed `C1` on the branch; at the ref, `C2`, with this content when the branch doesn't hold it.
+fn listed_on_the_branch(
+    dir: &GitDir,
+    items: &[(ItemId, Vec<u8>)],
+    strays: Option<RefContent>,
+) -> (GitTransport, ScriptedGit) {
+    let git = ScriptedGit::default();
+    let mut t = open(&git, dir);
+    expect_places(&git, &t, [Some(C2), Some(C1)], [Some(C2), None]);
+    let expect_tree = |commit: &str, items: &[(ItemId, Vec<u8>)], replicas: &str| {
+        let json = git.object(&store_json(LORO_VERSION));
+        let mut entries = vec![("store.json".to_owned(), json)];
+        entries.push(("replicas".to_owned(), git.object(replicas.as_bytes())));
+        for (id, bytes) in items {
+            entries.push((path_of_item(*id), git.object(bytes)));
+        }
+        let entries: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|(path, oid)| (path.as_str(), oid.as_str()))
+            .collect();
+        git.expect(&ls_tree_args(commit), tree(&entries));
+        git.expect(&["cat-file", "--batch"], Answer::Objects);
+    };
+    expect_tree(C1, items, "");
+    let held = match strays {
+        Some(_) => Answer::Fails(""),
+        None => prints(""),
+    };
+    git.expect(&["merge-base", "--is-ancestor", C2, C1], held);
+    if let Some(RefContent { items, replicas }) = strays {
+        expect_tree(C2, items, replicas);
+    }
+    t.list().unwrap();
+    git.assert_done();
+    (t, git)
+}
+
+#[test]
+fn a_database_on_a_branch_is_read_and_pushed_there_and_the_ref_it_holds_isnt_read() {
+    let dir = GitDir::new();
+    let (mut t, git) = listed_on_the_branch(&dir, &[], None);
+    assert_eq!(t.strays().len(), 0);
+    assert_eq!(t.last_revision().as_deref(), Some(C1));
+    store_new(&mut t);
+    expect_commit(&git, C2);
+    expect_push_to(&git, C2, BRANCH, prints(""));
+    let tracking = t.places.at(Place::Branch).tracking.clone();
+    git.expect(&["update-ref", &tracking, C2, C1], prints(""));
+    t.finish(&record(ReplicaId::generate(), true)).unwrap();
+    git.assert_done();
+    assert_eq!(parents_and_message(&git).0, [format!("from {C1}")]);
+}
+
+#[test]
+fn what_the_ref_holds_alone_is_listed_apart_and_held_once_all_of_it_is_merged() {
+    let (both, stray) = (ItemId::generate(), ItemId::generate());
+    let (here, there) = (document(1, 1), document(2, 2));
+    let (old, ours) = (ReplicaId::generate(), ReplicaId::generate());
+    let recorded = format!("{old} {C2} 500\n");
+    for merged_all in [true, false] {
+        let dir = GitDir::new();
+        let strays = [(both, there.clone()), (stray, there.clone())];
+        let (mut t, git) = listed_on_the_branch(
+            &dir,
+            &[(both, here.clone())],
+            Some(RefContent {
+                items: &strays,
+                replicas: &recorded,
+            }),
+        );
+        let listed: Vec<ItemId> = t.listed.keys().copied().collect();
+        assert_eq!(listed, [both]);
+        let mut lent: &mut dyn Transport = &mut t;
+        let found = Transport::strays(&lent);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].version, version_of_blob(&there));
+        assert_eq!(Transport::fetch_stray(&mut lent, stray).unwrap(), there);
+        assert_eq!(t.fetch(both).unwrap(), here);
+        assert!(matches!(
+            t.fetch_stray(ItemId::generate()),
+            Err(TransportError::Git { command, .. }) if command == "fetch"
+        ));
+
+        // With nothing to store, it's recorded all the same: no replica reads the ref again until it moves
+        if merged_all {
+            expect_commit(&git, C2);
+            expect_push_to(&git, C2, BRANCH, prints(""));
+            let tracking = t.places.at(Place::Branch).tracking.clone();
+            git.expect(&["update-ref", &tracking, C2, C1], prints(""));
+        }
+        t.finish(&record(ours, merged_all)).unwrap();
+        git.assert_done();
+        if merged_all {
+            let parents = [format!("from {C1}"), format!("merge {C2}")];
+            assert_eq!(parents_and_message(&git).0, parents);
+            // The replica recorded at the ref alone holds trims back still
+            let replicas = parse_replicas(&imported(&git).file("replicas").1);
+            assert_eq!(replicas[&old].commit, C2);
+            assert_eq!(replicas[&ours].commit, C1);
+        }
+    }
+}
+
+#[test]
+fn a_replica_both_places_record_is_as_it_was_recorded_last() {
+    let replica = ReplicaId::generate();
+    let dir = GitDir::new();
+    let recorded = format!("{replica} {C2} 500\n");
+    let strays = RefContent {
+        items: &[],
+        replicas: &recorded,
+    };
+    let (mut t, _) = listed_on_the_branch(&dir, &[], Some(strays));
+    for (time, commit) in [(400, C2), (500, TREE), (600, TREE)] {
+        let line = ReplicaLine {
+            commit: TREE.to_owned(),
+            time,
+        };
+        t.replicas.insert(replica, line);
+        assert_eq!(t.recorded_replicas()[&replica].commit, commit, "{time}");
+    }
+}
+
+#[test]
+fn a_ref_a_later_loro_wrote_keeps_the_branch_from_being_written() {
+    let dir = GitDir::new();
+    let strays = RefContent {
+        items: &[],
+        replicas: "",
+    };
+    let (mut t, git) = listed_on_the_branch(&dir, &[], Some(strays));
+    t.stray_tree.as_mut().unwrap().newer_loro = Some("99.0.0".to_owned());
+    store_new(&mut t);
+    assert!(matches!(
+        t.finish(&record(ReplicaId::generate(), true)),
+        Err(TransportError::NewerDocumentFormat { found, .. }) if found == "99.0.0"
+    ));
+    git.assert_done();
+}
+
+#[test]
+fn a_branch_of_the_databases_name_that_holds_none_is_never_written_over() {
+    let dir = GitDir::new();
+    let git = ScriptedGit::default();
+    let mut t = open(&git, &dir);
+    expect_places(&git, &t, [None, Some(C1)], [None, None]);
+    git.expect(&ls_tree_args(C1), tree(&[]));
+    assert!(matches!(
+        t.list(),
+        Err(TransportError::Revision { rev, reason: RevisionRefusal::NoStore }) if rev == BRANCH
+    ));
+    git.assert_done();
+}
+
+#[test]
+fn a_branch_deleted_since_drops_its_tracking_ref_and_the_ref_is_the_place_again() {
+    let dir = GitDir::new();
+    let git = ScriptedGit::default();
+    let mut t = open(&git, &dir);
+    expect_places(&git, &t, [Some(C1), None], [Some(C1), Some(C2)]);
+    let json = git.object(&store_json(LORO_VERSION));
+    git.expect(&ls_tree_args(C1), tree(&[("store.json", &json)]));
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    t.list().unwrap();
+    git.assert_done();
+    assert_eq!(t.listed_place, Place::Ref);
+}
+
 #[test]
 fn a_commit_is_authored_by_the_clones_git_user() {
     type Case<'a> = (&'a [(&'a str, &'a str)], (&'a str, &'a str));
@@ -1040,7 +1406,15 @@ fn a_commit_is_authored_by_the_clones_git_user() {
             .unwrap();
         expect_commit_by(&git, C2, config);
         expect_push(&git, C2, prints(""));
-        git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+        git.expect(
+            &[
+                "update-ref",
+                &t.places.at(Place::Ref).tracking.clone(),
+                C2,
+                C1,
+            ],
+            prints(""),
+        );
         t.finish(&record(ReplicaId::generate(), true)).unwrap();
         git.assert_done();
         // Committed by sidedb all the same
@@ -1066,7 +1440,15 @@ fn a_commit_is_authored_by_the_author_its_database_gave_without_reading_the_conf
     git.expect(&FAST_IMPORT, Answer::Imports(commit_static(C2)));
     git.expect(&["update-ref", "-d", ANY, C2], prints(""));
     expect_push(&git, C2, prints(""));
-    git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+    git.expect(
+        &[
+            "update-ref",
+            &t.places.at(Place::Ref).tracking.clone(),
+            C2,
+            C1,
+        ],
+        prints(""),
+    );
     t.finish(&record(ReplicaId::generate(), true)).unwrap();
     git.assert_done();
     assert_eq!(imported(&git).commit[2], "author Bob <bob@example.com> now");
@@ -1114,6 +1496,7 @@ fn a_stream_frames_every_document_and_the_message_by_length() {
             documents: &documents,
             files: &[("store.json", b"{}\n"), ("replicas", b"")],
             parent: Some(C1),
+            merged: None,
             push_ref: "refs/sidedb/push/x",
             author: "Ada <ada@example.com>",
             committer: "sidedb <sidedb@sidedb.invalid>",
@@ -1191,7 +1574,15 @@ fn a_push_keeps_what_it_wrote_so_the_next_transport_doesnt_read_it_back() {
     t.store(b, &doc_b, &version_of_blob(&doc_b), None).unwrap();
     expect_commit(&git, C2);
     expect_push(&git, C2, prints(""));
-    git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+    git.expect(
+        &[
+            "update-ref",
+            &t.places.at(Place::Ref).tracking.clone(),
+            C2,
+            C1,
+        ],
+        prints(""),
+    );
     t.finish(&record(ReplicaId::generate(), true)).unwrap();
     git.assert_done();
     drop(t);
@@ -1237,7 +1628,15 @@ fn a_version_cache_that_cant_be_written_after_a_push_leaves_the_push_standing() 
         .unwrap();
     expect_commit(&git, C2);
     expect_push(&git, C2, prints(""));
-    git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+    git.expect(
+        &[
+            "update-ref",
+            &t.places.at(Place::Ref).tracking.clone(),
+            C2,
+            C1,
+        ],
+        prints(""),
+    );
     assert_eq!(
         t.finish(&record(ReplicaId::generate(), true)).unwrap(),
         NO_REPLICA
@@ -1262,7 +1661,15 @@ fn a_push_ref_that_cant_be_dropped_doesnt_stop_the_push() {
         Answer::Fails("fatal: locked"),
     );
     expect_push(&git, C2, prints(""));
-    git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+    git.expect(
+        &[
+            "update-ref",
+            &t.places.at(Place::Ref).tracking.clone(),
+            C2,
+            C1,
+        ],
+        prints(""),
+    );
     t.finish(&record(ReplicaId::generate(), true)).unwrap();
     git.assert_done();
     assert_eq!(t.last_revision().as_deref(), Some(C2));
@@ -1440,7 +1847,15 @@ fn replicas_unseen_since_forget_before_are_dropped_except_this_one() {
         .unwrap();
     expect_commit(&git, C2);
     expect_push(&git, C2, prints(""));
-    git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+    git.expect(
+        &[
+            "update-ref",
+            &t.places.at(Place::Ref).tracking.clone(),
+            C2,
+            C1,
+        ],
+        prints(""),
+    );
     let finished = t.finish(&ReplicaRecord {
         replica: ours,
         time: 1_000,

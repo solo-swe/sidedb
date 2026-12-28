@@ -82,6 +82,7 @@ fn a_clones_database_reads_its_past_from_the_last_sync() {
             "-z",
             "--raw",
             "--root",
+            "--diff-merges=first-parent",
             "--no-renames",
             "--no-relative",
             "--no-follow",

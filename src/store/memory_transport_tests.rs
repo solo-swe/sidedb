@@ -12,6 +12,8 @@ use crate::{ItemId, ReplicaId, TransportError};
 #[derive(Default)]
 pub(crate) struct MemoryTransport {
     pub items: BTreeMap<ItemId, (Vec<u8>, Version)>,
+    /// What replicas store in a place the database moved away from
+    pub strays: BTreeMap<ItemId, (Vec<u8>, Version)>,
     pub lists: usize,
     pub fetches: usize,
     pub stores: usize,
@@ -35,25 +37,35 @@ pub(crate) struct MemoryTransport {
     pub while_pushing: Vec<Box<dyn FnOnce() + Send>>,
 }
 
+fn remote_items(items: &BTreeMap<ItemId, (Vec<u8>, Version)>) -> Vec<RemoteItem> {
+    let items = items.iter().map(|(id, (_, version))| RemoteItem {
+        id: *id,
+        version: version.clone(),
+    });
+    items.collect()
+}
+
 impl Transport for MemoryTransport {
     fn list(&mut self) -> Result<Vec<RemoteItem>, TransportError> {
         self.lists += 1;
         if self.failing {
             return Err(std::io::Error::other("offline").into());
         }
-        Ok(self
-            .items
-            .iter()
-            .map(|(id, (_, version))| RemoteItem {
-                id: *id,
-                version: version.clone(),
-            })
-            .collect())
+        Ok(remote_items(&self.items))
     }
 
     fn fetch(&mut self, id: ItemId) -> Result<Vec<u8>, TransportError> {
         self.fetches += 1;
         Ok(self.items[&id].0.clone())
+    }
+
+    fn strays(&self) -> Vec<RemoteItem> {
+        remote_items(&self.strays)
+    }
+
+    fn fetch_stray(&mut self, id: ItemId) -> Result<Vec<u8>, TransportError> {
+        self.fetches += 1;
+        Ok(self.strays[&id].0.clone())
     }
 
     fn store(

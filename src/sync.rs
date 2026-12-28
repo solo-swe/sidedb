@@ -83,6 +83,21 @@ pub trait Transport {
     /// What the transport can't read, also an item it doesn't hold.
     fn fetch(&mut self, id: ItemId) -> Result<Vec<u8>, TransportError>;
 
+    /// The documents the last `list` found in a place the database moved away from, stored there by replicas that
+    /// don't know (ADR-018): a sync merges them, and stores nothing there. An item may be in both lists. None by
+    /// default.
+    fn strays(&self) -> Vec<RemoteItem> {
+        Vec::new()
+    }
+
+    /// A stray's document, as [`Transport::fetch`] gives an item's.
+    ///
+    /// # Errors
+    /// As [`Transport::fetch`].
+    fn fetch_stray(&mut self, id: ItemId) -> Result<Vec<u8>, TransportError> {
+        self.fetch(id)
+    }
+
     /// Replaces the item's document, only if its version there is still `expected` (`None`: it holds no such item).
     ///
     /// # Errors
@@ -161,6 +176,14 @@ impl<T: Transport + ?Sized> Transport for &mut T {
 
     fn fetch(&mut self, id: ItemId) -> Result<Vec<u8>, TransportError> {
         (**self).fetch(id)
+    }
+
+    fn strays(&self) -> Vec<RemoteItem> {
+        (**self).strays()
+    }
+
+    fn fetch_stray(&mut self, id: ItemId) -> Result<Vec<u8>, TransportError> {
+        (**self).fetch_stray(id)
     }
 
     fn store(

@@ -6,6 +6,7 @@ use super::super::scripted::{Answer, ScriptedGit, prints, tree};
 use super::*;
 use crate::Change;
 use crate::store::document_of;
+use crate::sync::git::places::Place;
 
 const C1: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
 const C2: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
@@ -149,7 +150,30 @@ fn the_copies_read_are_where_a_transport_syncing_with_the_remote_keeps_them() {
         "refs/app/data".into(),
     )
     .unwrap();
-    assert_eq!(transport.tracking_ref, format!("{SYNCED}/app/data"));
+    for (place, name) in [(Place::Ref, "app/data"), (Place::Branch, "heads/app/data")] {
+        let tracking = &transport.places.at(place).tracking;
+        assert_eq!(*tracking, format!("{SYNCED}/{name}"));
+    }
+}
+
+#[test]
+fn a_database_is_read_on_its_branch_once_it_has_one() {
+    let git = ScriptedGit::default();
+    let (data_ref, branch) = ("refs/sidedb/db/tasks", "refs/heads/sidedb/db/tasks");
+    for (refs, commit) in [
+        (vec![(C1, data_ref)], C1),
+        (vec![(C2, branch)], C2),
+        (vec![(C2, branch), (C1, data_ref)], C2),
+    ] {
+        expect_synced(&git, &refs);
+        for (commit, _) in &refs {
+            expect_store(&git, commit, STORE_JSON);
+        }
+        git.expect(&["cat-file", "--batch"], Answer::Objects);
+        let found = repository(&git).database("tasks").unwrap().unwrap();
+        assert_eq!(found.commit(), commit);
+        git.assert_done();
+    }
 }
 
 #[test]
@@ -222,6 +246,7 @@ fn log_args(commit: &str, limit: usize) -> Vec<String> {
         "-z",
         "--raw",
         "--root",
+        "--diff-merges=first-parent",
         "--no-renames",
         "--no-relative",
         "--no-follow",
@@ -282,7 +307,7 @@ fn a_log_lists_each_commit_newest_first_with_the_items_it_changed() {
         ],
     );
     // A merge commit, with no files, then the first commit
-    out.extend(logged(C2, 1_800_000_001, "merge", &[]));
+    out.extend(logged(C2, 1_800_000_001, "merge\n\n[skip ci]", &[]));
     out.extend(logged(
         C1,
         1_800_000_000,

@@ -352,7 +352,13 @@ fn failing_sync(git: &ScriptedGit, why: &'static str) {
         prints("/srv/clone/.git\n"),
     );
     git.expect(
-        &["ls-remote", "--", "origin", "refs/sidedb/db/tasks"],
+        &[
+            "ls-remote",
+            "--",
+            "origin",
+            "refs/sidedb/db/tasks",
+            "refs/heads/sidedb/db/tasks",
+        ],
         Answer::Fails(why),
     );
 }

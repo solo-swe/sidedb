@@ -602,6 +602,80 @@ fn items_past_the_pull_limit_wait_for_the_next_sync() {
     assert!(ids.iter().all(|id| b.get(*id).unwrap().is_some()));
 }
 
+/// A transport whose database moved, with a store that knows it, and one that goes on where the database was.
+fn moved_away_from() -> (MemoryTransport, Store, Store) {
+    let mut transport = MemoryTransport::default();
+    let mut knows = store_at_now();
+    task(&mut knows, "shared");
+    knows.sync(&mut transport).unwrap();
+    let mut left_behind = store_at_now();
+    left_behind.sync(&mut transport).unwrap();
+    (transport, knows, left_behind)
+}
+
+/// Syncs the store that was left behind: what it stores are strays.
+fn sync_left_behind(transport: &mut MemoryTransport, left_behind: &mut Store) {
+    let mut old_place = MemoryTransport {
+        items: transport.items.clone(),
+        ..MemoryTransport::default()
+    };
+    left_behind.sync(&mut old_place).unwrap();
+    transport.strays = old_place.items;
+}
+
+#[test]
+fn strays_are_merged_beside_the_listed_items_and_pushed_with_them() {
+    let (mut transport, mut knows, mut left_behind) = moved_away_from();
+    let shared = left_behind.query(&crate::Query::kind("task")).unwrap()[0];
+    let title = Change::update(shared).set("title", "from the old place");
+    left_behind.put(title).unwrap();
+    let new = task(&mut left_behind, "new");
+    knows
+        .put(Change::update(shared).set("status", "done"))
+        .unwrap();
+    knows.sync(&mut transport).unwrap();
+    sync_left_behind(&mut transport, &mut left_behind);
+
+    let report = knows.sync(&mut transport).unwrap();
+    let mut both = vec![shared, new];
+    both.sort();
+    assert_eq!((&report.pulled, &report.pushed), (&both, &both));
+    assert!(transport.records.last().unwrap().merged_all);
+    let title = scalar(&knows, shared, "title");
+    assert_eq!(title, Some("from the old place".into()));
+    assert_eq!(scalar(&knows, shared, "status"), Some("done".into()));
+
+    let fetches = transport.fetches;
+    assert_eq!(knows.sync(&mut transport).unwrap().pulled.len(), 0);
+    assert_eq!(transport.fetches, fetches, "strays it holds are not read");
+}
+
+#[test]
+fn a_stray_past_the_pull_limit_or_refused_is_reported_and_not_recorded_as_merged() {
+    let (mut transport, mut knows, mut left_behind) = moved_away_from();
+    let new = task(&mut left_behind, "new");
+    sync_left_behind(&mut transport, &mut left_behind);
+    let size = transport.strays[&new].0.len();
+    let limits = |document_bytes, pull_bytes| SyncLimits {
+        document_bytes,
+        pull_bytes,
+        ..SyncLimits::default()
+    };
+
+    let small_pull = limits(usize::MAX, size - 1);
+    let report = knows.sync_with(&mut transport, small_pull).unwrap();
+    assert_eq!((report.pulled.len(), &report.deferred[..]), (0, &[new][..]));
+    assert!(!transport.records.last().unwrap().merged_all);
+
+    let small_documents = limits(size - 1, usize::MAX);
+    let report = knows.sync_with(&mut transport, small_documents).unwrap();
+    assert_eq!((report.pulled.len(), report.refused[0].item), (0, new));
+    assert!(!transport.records.last().unwrap().merged_all);
+
+    assert_eq!(knows.sync(&mut transport).unwrap().pulled, [new]);
+    assert!(transport.records.last().unwrap().merged_all);
+}
+
 #[test]
 fn a_store_another_replica_beat_waits_for_the_next_sync() {
     let mut transport = MemoryTransport::default();

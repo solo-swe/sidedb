@@ -1,5 +1,6 @@
 //! The git-ref transport (design §3.2): every item's document as a blob in one ref's tree, outside `refs/heads/`, so
-//! the data travels with the repository without being in its working tree, and no branch rule or CI applies.
+//! the data travels with the repository without being in its working tree, and no branch rule or CI applies. A remote
+//! that refuses such a ref gets a branch instead ([`places`], ADR-018).
 //!
 //! The tree: `items/<the ID's last two hex digits>/<id>.loro`, and `store.json`. A sync is:
 //! - `list`: `git ls-remote` (the one remote query); a `git fetch` only when the ref moved; then `git ls-tree`. Each
@@ -18,7 +19,7 @@ use std::time::Duration;
 
 use loro::LoroDoc;
 
-use super::{RemoteItem, ReplicaRecord, Transport, TransportError, Version};
+use super::{RemoteItem, ReplicaRecord, RevisionRefusal, Transport, TransportError, Version};
 use crate::encoding::{LORO_VERSION, is_newer_loro};
 use crate::{Author, ItemId, ReplicaId, SyncFailureKind};
 
@@ -79,8 +80,11 @@ pub(crate) struct GitOutput {
 }
 
 mod command_line;
+mod places;
 mod repository;
 
+pub(crate) use places::database_ref;
+use places::{Place, PlaceCommits, RemotePlaces, RemoteRef};
 pub use repository::DatabaseRevision;
 pub(crate) use repository::{GitRepository, PastState};
 
@@ -88,13 +92,13 @@ pub(crate) use repository::{GitRepository, PastState};
 /// git user; and its author when the clone has no git user, which [`DatabaseRevision::author`] reads back as none.
 pub(crate) const DATA_COMMIT_IDENTITY: (&str, &str) = ("sidedb", "sidedb@sidedb.invalid");
 
-/// One ref of a remote, through a clone.
+/// One database of a remote, through a clone: at a ref, or on a branch (ADR-018).
 #[derive(Debug)]
 pub struct GitTransport {
     git: Box<dyn Git>,
     remote: String,
-    data_ref: String,
-    tracking_ref: String,
+    places: RemotePlaces,
+    chosen_place: Option<Place>,
     git_dir: PathBuf,
     /// Its commits' author, when its database gave one (ADR-006): over what the clone's configuration says.
     author: Option<Author>,
@@ -102,7 +106,9 @@ pub struct GitTransport {
     /// Blob ID → the version its document's header names.
     versions: HashMap<String, Version>,
     versions_changed: bool,
-    /// The tree as the last `list` saw it: the tracking commit, and each item's blob and version.
+    /// The tree as the last `list` saw it: where the remote keeps it, the tracking commit, and each item's blob and
+    /// version.
+    listed_place: Place,
     listed_commit: Option<String>,
     /// The remote's commit as this transport last knew it: listed, or pushed.
     remote_commit: Option<String>,
@@ -118,6 +124,16 @@ pub struct GitTransport {
     /// was read from.
     replicas: BTreeMap<ReplicaId, ReplicaLine>,
     replicas_blob: Option<String>,
+    stray_tree: Option<StrayTree>,
+}
+
+/// What a ref holds that the branch the database moved to doesn't: a clone that knows only the ref wrote it there.
+#[derive(Debug)]
+struct StrayTree {
+    commit: String,
+    items: BTreeMap<ItemId, (String, Version)>,
+    replicas: BTreeMap<ReplicaId, ReplicaLine>,
+    newer_loro: Option<String>,
 }
 
 /// One replica in the ref's `replicas` file: the commit it last merged whole, and when it said so.
@@ -153,21 +169,17 @@ impl GitTransport {
             None,
             &[],
         )?));
-        let tracking_ref = format!(
-            "refs/sidedb/{:016x}/{}",
-            fnv1a(remote.as_bytes()),
-            &data_ref["refs/".len()..]
-        );
         let mut transport = Self {
             git,
+            places: RemotePlaces::on(&remote, data_ref),
             remote,
-            data_ref,
-            tracking_ref,
+            chosen_place: None,
             git_dir,
             author: None,
             message: "sidedb sync".into(),
             versions: HashMap::new(),
             versions_changed: false,
+            listed_place: Place::Ref,
             listed_commit: None,
             remote_commit: None,
             listed: BTreeMap::new(),
@@ -177,9 +189,17 @@ impl GitTransport {
             newer_loro: None,
             replicas: BTreeMap::new(),
             replicas_blob: None,
+            stray_tree: None,
         };
         transport.load_versions();
         Ok(transport)
+    }
+
+    /// Making the branch from the start for [`Place::Branch`], and never for [`Place::Ref`]; without either, only when
+    /// the remote refuses the ref.
+    fn choosing(mut self, place: Option<Place>) -> Self {
+        self.chosen_place = place;
+        self
     }
 
     /// Its commits authored by `author`, as its database's writes are.
@@ -256,30 +276,116 @@ impl GitTransport {
                 .unwrap_or_default();
             self.replicas_blob = replicas;
         }
-        for oid in unknown {
+        self.keep_versions(&unknown, &mut found)
+    }
+
+    /// Keeps the version of each of the items' blobs `oids`, and its bytes for the fetch that follows.
+    fn keep_versions(
+        &mut self,
+        oids: &[&str],
+        found: &mut HashMap<String, Vec<u8>>,
+    ) -> Result<(), TransportError> {
+        for oid in oids {
             // The same blob may be several items'
-            if self.versions.contains_key(oid) {
+            if self.versions.contains_key(*oid) {
                 continue;
             }
-            let Some(bytes) = found.remove(oid) else {
+            let Some(bytes) = found.remove(*oid) else {
                 return Err(TransportError::Git {
                     command: "cat-file".into(),
                     stderr: format!("{oid} missing"),
                 });
             };
             self.versions
-                .insert(oid.to_owned(), version_of_blob(&bytes));
+                .insert((*oid).to_owned(), version_of_blob(&bytes));
             self.versions_changed = true;
-            self.read.insert(oid.to_owned(), bytes);
+            self.read.insert((*oid).to_owned(), bytes);
         }
         Ok(())
     }
 
+    fn items_of(&self, blobs: Vec<(ItemId, String)>) -> BTreeMap<ItemId, (String, Version)> {
+        let with_version = |(id, oid): (ItemId, String)| {
+            let version = self.versions[&oid].clone();
+            (id, (oid, version))
+        };
+        blobs.into_iter().map(with_version).collect()
+    }
+
+    fn read_stray_tree(
+        &mut self,
+        commit: String,
+        heartbeat: &dyn Fn(),
+    ) -> Result<StrayTree, TransportError> {
+        let TreeListing {
+            items,
+            store_json,
+            replicas,
+        } = self.tree_of(&commit)?;
+        let unknown: Vec<&str> = items
+            .iter()
+            .map(|(_, oid)| oid.as_str())
+            .filter(|oid| !self.versions.contains_key(*oid))
+            .collect();
+        let files = store_json.iter().chain(&replicas).map(String::as_str);
+        let wanted: Vec<&str> = files.chain(unknown.iter().copied()).collect();
+        let mut found: HashMap<String, Vec<u8>> = cat_blobs(&*self.git, &wanted, heartbeat)?
+            .into_iter()
+            .collect();
+        let bytes_of = |oid: Option<String>| {
+            let bytes = oid.and_then(|oid| found.get(&oid).cloned());
+            bytes.unwrap_or_default()
+        };
+        let newer_loro = check_store_json(&bytes_of(store_json))?;
+        let replicas = parse_replicas(&bytes_of(replicas));
+        self.keep_versions(&unknown, &mut found)?;
+        Ok(StrayTree {
+            commit,
+            items: self.items_of(items),
+            replicas,
+            newer_loro,
+        })
+    }
+
+    fn tree_of(&self, commit: &str) -> Result<TreeListing, TransportError> {
+        let tree = self.git(&[
+            "ls-tree",
+            "-r",
+            "-z",
+            commit,
+            "--",
+            "items",
+            "store.json",
+            "replicas",
+        ])?;
+        Ok(TreeListing::parse(&tree.stdout))
+    }
+
+    /// The document whose blob is `oid`.
+    fn document(&mut self, oid: &str) -> Result<Vec<u8>, TransportError> {
+        if let Some(bytes) = self.read.remove(oid) {
+            return Ok(bytes);
+        }
+        Ok(self.git(&["cat-file", "blob", oid])?.stdout)
+    }
+
+    /// The replicas both places record, each as it was recorded last.
+    fn recorded_replicas(&self) -> BTreeMap<ReplicaId, ReplicaLine> {
+        let mut recorded = self.replicas.clone();
+        for (id, line) in self.stray_tree.iter().flat_map(|stray| &stray.replicas) {
+            if recorded.get(id).is_none_or(|known| known.time < line.time) {
+                recorded.insert(*id, line.clone());
+            }
+        }
+        recorded
+    }
+
     fn cache_path(&self) -> PathBuf {
-        self.git_dir.join("sidedb").join(format!(
-            "versions-{:016x}",
-            fnv1a(self.tracking_ref.as_bytes())
-        ))
+        let tracking = &self.places.at(Place::Ref).tracking;
+        let hash = fnv1a(tracking.as_bytes());
+        self.git_dir
+            .join("sidedb")
+            .join(format!("versions-{hash:016x}"))
     }
 
     /// The cache of blob versions: a line per blob, its ID and its version in hex. A line that doesn't parse is
@@ -303,11 +409,10 @@ impl GitTransport {
             return Ok(());
         }
         // Only the blobs the tree still has: the cache doesn't grow past it
-        let live: std::collections::HashSet<&str> =
-            self.listed.values().map(|(oid, _)| oid.as_str()).collect();
+        let live = self.live_blobs();
         let mut cache = String::new();
         for (oid, version) in &self.versions {
-            if live.contains(oid.as_str()) {
+            if live.contains(oid) {
                 let _ = writeln!(cache, "{oid} {}", to_hex(&version.to_bytes()));
             }
         }
@@ -320,26 +425,70 @@ impl GitTransport {
         Ok(())
     }
 
-    /// The remote ref's commit, from the one remote query; `None` when it has no such ref.
-    fn remote_commit(&self, heartbeat: &dyn Fn()) -> Result<Option<String>, TransportError> {
-        let query = ["ls-remote", "--", &self.remote, &self.data_ref];
-        let output = self.long_git(&query, None, heartbeat)?;
-        Ok(text(&output).lines().find_map(|line| {
-            let (oid, name) = line.split_once('\t')?;
-            (name == self.data_ref).then(|| oid.to_owned())
-        }))
+    /// The items' blobs in the trees last listed.
+    fn live_blobs(&self) -> std::collections::HashSet<String> {
+        let strays = self.stray_tree.iter().flat_map(|stray| &stray.items);
+        let items = self.listed.iter().chain(strays);
+        items.map(|(_, (oid, _))| oid.clone()).collect()
     }
 
-    fn tracking_commit(&self) -> Option<String> {
-        self.git(&[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{}^{{commit}}", self.tracking_ref),
-        ])
-        .ok()
-        .map(|output| text(&output))
-        .filter(|oid| !oid.is_empty())
+    /// The remote's commit at each place, from the one remote query.
+    fn remote_commits(&self, heartbeat: &dyn Fn()) -> Result<PlaceCommits, TransportError> {
+        let [data_ref, branch] =
+            [Place::Ref, Place::Branch].map(|place| &self.places.at(place).name);
+        let query = ["ls-remote", "--", &self.remote, data_ref, branch];
+        let output = self.long_git(&query, None, heartbeat)?;
+        Ok(self.places.on_the_remote(&text(&output)))
+    }
+
+    /// Brings the clone's own refs in line with the remote's: a fetch only when one moved.
+    fn follow(&self, remote: &PlaceCommits, heartbeat: &dyn Fn()) -> Result<(), TransportError> {
+        let [data_ref, branch] = [Place::Ref, Place::Branch].map(|place| self.places.at(place));
+        let kept = self.git(&[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "--",
+            &data_ref.tracking,
+            &branch.tracking,
+        ])?;
+        let kept = self.places.in_the_clone(&text(&kept));
+        let mut moved = Vec::new();
+        for place in [Place::Ref, Place::Branch] {
+            let RemoteRef { name, tracking } = self.places.at(place);
+            match (remote.at(place), kept.at(place)) {
+                // The remote ref was deleted (design §5): the next push makes it again
+                (None, Some(_)) => drop(self.git(&["update-ref", "-d", tracking])?),
+                // Forced into the tracking ref: a rewritten remote ref is merged like any other
+                (Some(theirs), ours) if ours != Some(theirs) => {
+                    moved.push(format!("+{name}:{tracking}"));
+                }
+                _ => {}
+            }
+        }
+        if !moved.is_empty() {
+            let fetch = [
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--",
+                &self.remote,
+            ];
+            let moved = moved.iter().map(String::as_str);
+            let fetch: Vec<&str> = fetch.into_iter().chain(moved).collect();
+            self.long_git(&fetch, None, heartbeat)?;
+        }
+        Ok(())
+    }
+
+    /// Refuses a branch of the database's name that holds none: someone else's, whose tree sidedb never writes over.
+    fn check_branch(&self, tree: &TreeListing) -> Result<(), TransportError> {
+        if self.listed_place == Place::Branch && tree.store_json.is_none() {
+            return Err(TransportError::Revision {
+                rev: self.places.at(Place::Branch).name.clone(),
+                reason: RevisionRefusal::NoStore,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -350,79 +499,59 @@ impl Transport for GitTransport {
 
     fn list_beating(&mut self, heartbeat: &dyn Fn()) -> Result<Vec<RemoteItem>, TransportError> {
         self.pending.clear();
-        let remote = self.remote_commit(heartbeat)?;
-        let tracking = self.tracking_commit();
-        match (&remote, &tracking) {
-            (None, Some(_)) => {
-                // The remote ref was deleted (design §5): the remote is empty, and the next push makes it again
-                self.git(&["update-ref", "-d", &self.tracking_ref])?;
-            }
-            (Some(remote), tracking) if tracking.as_ref() != Some(remote) => {
-                // Forced into the tracking ref: a rewritten remote ref is merged like any other
-                let fetch = [
-                    "fetch",
-                    "--no-tags",
-                    "--no-write-fetch-head",
-                    "--",
-                    &self.remote,
-                    &format!("+{}:{}", self.data_ref, self.tracking_ref),
-                ];
-                self.long_git(&fetch, None, heartbeat)?;
-            }
-            _ => {}
-        }
-        self.remote_commit.clone_from(&remote);
-        self.listed_commit = remote;
+        let remote = self.remote_commits(heartbeat)?;
+        self.follow(&remote, heartbeat)?;
+        self.listed_place = remote.kept();
+        self.listed_commit = remote.at(self.listed_place).cloned();
+        self.remote_commit.clone_from(&self.listed_commit);
         self.listed.clear();
+        self.stray_tree = None;
         let Some(commit) = self.listed_commit.clone() else {
             self.replicas.clear();
             self.replicas_blob = None;
             return Ok(Vec::new());
         };
 
-        let tree = self.git(&[
-            "ls-tree",
-            "-r",
-            "-z",
-            &commit,
-            "--",
-            "items",
-            "store.json",
-            "replicas",
-        ])?;
+        let tree = self.tree_of(&commit)?;
+        self.check_branch(&tree)?;
         let TreeListing {
             items: blobs,
             store_json,
             replicas,
-        } = TreeListing::parse(&tree.stdout);
+        } = tree;
         self.read_tree_blobs(&blobs, store_json, replicas, heartbeat)?;
-        // Blobs read before and still in the tree stay for a fetch; the rest go
-        let live: std::collections::HashSet<&String> = blobs.iter().map(|(_, oid)| oid).collect();
-        self.read.retain(|oid, _| live.contains(oid));
-        for (id, oid) in blobs {
-            let version = self.versions[&oid].clone();
-            self.listed.insert(id, (oid, version));
+        self.listed = self.items_of(blobs);
+        let left_at_the_ref = remote
+            .at(Place::Ref)
+            .filter(|_| self.listed_place == Place::Branch);
+        if let Some(stray) = left_at_the_ref {
+            let holds_it = ["merge-base", "--is-ancestor", stray, &commit];
+            if self.git(&holds_it).is_err() {
+                self.stray_tree = Some(self.read_stray_tree(stray.clone(), heartbeat)?);
+            }
         }
+        // Blobs read before and still in a tree stay for a fetch; the rest go
+        let live = self.live_blobs();
+        self.read.retain(|oid, _| live.contains(oid));
         self.save_versions()?;
-        Ok(self
-            .listed
-            .iter()
-            .map(|(id, (_, version))| RemoteItem {
-                id: *id,
-                version: version.clone(),
-            })
-            .collect())
+        Ok(remote_items(&self.listed))
     }
 
     fn fetch(&mut self, id: ItemId) -> Result<Vec<u8>, TransportError> {
-        let (oid, _) = self.listed.get(&id).ok_or_else(|| TransportError::Git {
-            command: "fetch".into(),
-            stderr: format!("no item {id} in the listed tree"),
-        })?;
-        if let Some(bytes) = self.read.remove(oid) {
-            return Ok(bytes);
-        }
-        Ok(self.git(&["cat-file", "blob", oid])?.stdout)
+        let listed = self.listed.get(&id).map(|(oid, _)| oid.clone());
+        self.document(&listed.ok_or_else(|| not_listed(id))?)
+    }
+
+    fn strays(&self) -> Vec<RemoteItem> {
+        let stray = self.stray_tree.as_ref();
+        stray.map_or_else(Vec::new, |stray| remote_items(&stray.items))
+    }
+
+    fn fetch_stray(&mut self, id: ItemId) -> Result<Vec<u8>, TransportError> {
+        let stray = self.stray_tree.as_ref();
+        let listed = stray.and_then(|stray| stray.items.get(&id));
+        let oid = listed.map(|(oid, _)| oid.clone());
+        self.document(&oid.ok_or_else(|| not_listed(id))?)
     }
 
     fn store(
@@ -444,6 +573,9 @@ impl Transport for GitTransport {
     /// push writes nothing, and the record stays where it was, which holds trims back no further than it should. A
     /// commit only to record a replica that fails (no push rights, or another push won) is let go: the next sync
     /// tries again, and a replica that can't push has no changes to lose.
+    ///
+    /// Strays it merged whole are recorded too, by a commit that has theirs as a second parent: no replica reads them
+    /// again.
     fn finish(&mut self, record: &ReplicaRecord) -> Result<Vec<ReplicaId>, TransportError> {
         self.finish_beating(record, &|| {})
     }
@@ -453,7 +585,7 @@ impl Transport for GitTransport {
         record: &ReplicaRecord,
         heartbeat: &dyn Fn(),
     ) -> Result<Vec<ReplicaId>, TransportError> {
-        let mut replicas = self.replicas.clone();
+        let mut replicas = self.recorded_replicas();
         let dropped: Vec<ReplicaId> = replicas
             .iter()
             .filter(|(id, line)| line.time < record.forget_before && **id != record.replica)
@@ -478,22 +610,33 @@ impl Transport for GitTransport {
             );
         }
         let record_only = self.pending.is_empty();
-        if let Some(found) = &self.newer_loro {
+        let stray = self.stray_tree.as_ref();
+        let merged = stray
+            .filter(|_| record.merged_all)
+            .map(|stray| stray.commit.clone());
+        let strays_loro = stray.and_then(|stray| stray.newer_loro.as_ref());
+        if let Some(found) = self.newer_loro.as_ref().or(strays_loro) {
             // Read, never written (design §4.3): not even a replica's record
             if record_only {
                 return Ok(Vec::new());
             }
+            let found = found.clone();
             self.pending.clear();
             return Err(TransportError::NewerDocumentFormat {
-                found: found.clone(),
+                found,
                 supported: LORO_VERSION.to_owned(),
             });
         }
-        if record_only && !(first_record && replicas.contains_key(&record.replica)) {
+        let records_itself = first_record && replicas.contains_key(&record.replica);
+        if record_only && !records_itself && merged.is_none() {
             return Ok(Vec::new());
         }
-        let pending = std::mem::take(&mut self.pending);
-        match self.commit_and_push(&pending, &replicas, heartbeat) {
+        let push = PendingPush {
+            documents: std::mem::take(&mut self.pending),
+            replicas,
+            merged,
+        };
+        match self.commit_and_push(&push, heartbeat) {
             Ok(()) => Ok(dropped),
             Err(_) if record_only => Ok(Vec::new()),
             Err(e) => Err(e),
@@ -515,7 +658,7 @@ impl Transport for GitTransport {
         let mut floor = listed.0.clone();
         let path = path_of_item(id);
         let commits: Vec<String> = self
-            .replicas
+            .recorded_replicas()
             .values()
             .filter(|line| line.time >= forget_before)
             .map(|line| line.commit.clone())
@@ -539,6 +682,29 @@ impl Transport for GitTransport {
         }
         Ok((!floor.is_empty()).then_some(Version(floor)))
     }
+}
+
+fn remote_items(listed: &BTreeMap<ItemId, (String, Version)>) -> Vec<RemoteItem> {
+    let items = listed.iter().map(|(id, (_, version))| RemoteItem {
+        id: *id,
+        version: version.clone(),
+    });
+    items.collect()
+}
+
+fn not_listed(id: ItemId) -> TransportError {
+    TransportError::Git {
+        command: "fetch".into(),
+        stderr: format!("no item {id} in the listed tree"),
+    }
+}
+
+/// What a sync's commit adds to the listed one.
+struct PendingPush {
+    documents: Vec<(ItemId, Vec<u8>)>,
+    replicas: BTreeMap<ReplicaId, ReplicaLine>,
+    /// The commit of the strays it took in.
+    merged: Option<String>,
 }
 
 /// The blobs of a data commit's tree that sidedb reads, from `git ls-tree -r -z`; any other entry is left alone.
@@ -594,8 +760,11 @@ fn lowest(a: &loro::VersionVector, b: &loro::VersionVector) -> loro::VersionVect
 /// Whether a failed `git push` lost to another replica's push, so the sync pulls again and retries: what git says
 /// when the ref moved before the push started (`[rejected]`, client side) and when it moved during the push, at the
 /// server (`incorrect old value provided`, `cannot lock ref`: two pushes racing). Anything else, such as a hook's
-/// refusal, fails the sync.
+/// refusal, fails the sync: also a branch whose name leaves no room for the ref, which no other try can lock either.
 fn push_lost_a_race(said: &str) -> bool {
+    if said.contains("exists; cannot create") {
+        return false;
+    }
     [
         "[rejected]",
         "non-fast-forward",
@@ -655,10 +824,13 @@ impl NetworkSettings {
     }
 }
 
+/// What git prints for whatever ref a server declines, in the server's words after it.
+const REF_REFUSED: &str = "[remote rejected]";
+
 /// What git and ssh say when the remote answered and declined: its own refusal of a ref, HTTP's of a request, and a
 /// login that failed or that git would have to ask the user for.
 const REFUSAL_SIGNS: [&str; 9] = [
-    "[remote rejected]",
+    REF_REFUSED,
     "returned error: 401",
     "returned error: 403",
     "returned error: 413",
@@ -742,16 +914,108 @@ fn format_replicas(replicas: &BTreeMap<ReplicaId, ReplicaLine>) -> String {
 }
 
 impl GitTransport {
+    /// Pushes to where the database is kept; to its branch too, making it, when the remote refuses the ref (ADR-018).
+    /// Refused there as well, it fails with what the remote said of the ref.
+    fn commit_and_push(
+        &mut self,
+        push: &PendingPush,
+        heartbeat: &dyn Fn(),
+    ) -> Result<(), TransportError> {
+        let place = match self.chosen_place {
+            Some(Place::Branch) => Place::Branch,
+            _ => self.listed_place,
+        };
+        let refused = match self.commit_and_push_to(place, push, heartbeat) {
+            Err(TransportError::Git { command, stderr })
+                if command == "push" && stderr.contains(REF_REFUSED) =>
+            {
+                TransportError::Git { command, stderr }
+            }
+            done => return done,
+        };
+        // A replica's own record isn't worth a branch
+        let may_make_the_branch =
+            place == Place::Ref && self.chosen_place.is_none() && !push.documents.is_empty();
+        if !may_make_the_branch {
+            return Err(refused);
+        }
+        match self.commit_and_push_to(Place::Branch, push, heartbeat) {
+            // Another replica made it first
+            Err(TransportError::Conflict) => Err(TransportError::Conflict),
+            Err(_) => Err(refused),
+            Ok(()) => Ok(()),
+        }
+    }
+
     /// Writes the push's commit through one `git fast-import` (SDB-42): its blobs fed from memory, byte for byte (no
     /// filter or line-ending conversion applies), into one pack (or loose objects, below git's `fastimport.unpackLimit`),
     /// the commit's tree the listed one with the stored items replaced; then pushes it. fast-import puts a commit on a
     /// ref: one of its own, deleted at once, so nothing but the push and the tracking ref names the commit.
-    fn commit_and_push(
+    fn commit_and_push_to(
         &mut self,
-        pending: &[(ItemId, Vec<u8>)],
-        replicas: &BTreeMap<ReplicaId, ReplicaLine>,
+        place: Place,
+        push: &PendingPush,
         heartbeat: &dyn Fn(),
     ) -> Result<(), TransportError> {
+        let (commit, blobs) = self.write_commit(place, push, heartbeat)?;
+        let RemoteRef { name, tracking } = self.places.at(place);
+        // `--no-verify`: the clone's own hooks are for its branches; sidedb's data ref is internal to it
+        let pushed = self.git.run_beating(
+            &[
+                "push",
+                "--porcelain",
+                "--no-verify",
+                "--",
+                &self.remote,
+                &format!("{commit}:{name}"),
+            ],
+            None,
+            heartbeat,
+        )?;
+        if !pushed.success {
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&pushed.stdout),
+                String::from_utf8_lossy(&pushed.stderr)
+            );
+            if push_lost_a_race(&said) {
+                return Err(TransportError::Conflict);
+            }
+            return Err(TransportError::Git {
+                command: "push".into(),
+                stderr: said.trim().to_owned(),
+            });
+        }
+        // The tracking ref follows by compare-and-set: another sync in this clone that moved it wins, and the next
+        // list fetches again
+        let listed_here = self
+            .listed_commit
+            .as_deref()
+            .filter(|_| place == self.listed_place);
+        let old = listed_here.unwrap_or(ZERO_OID);
+        let _ = self.git(&["update-ref", tracking, &commit, old]);
+        self.remote_commit = Some(commit);
+        // What it pushed, as the tree now holds it, its versions read from the documents here and kept for the next
+        // transport on the clone (SDB-46): a blob's ID is its bytes' hash, so the version kept for it is that of the
+        // very bytes written, and the next list doesn't read them back. A cache that can't be written costs only that
+        // read; the push stands
+        for ((id, document), oid) in push.documents.iter().zip(blobs) {
+            let version = version_of_blob(document);
+            self.versions.insert(oid.clone(), version.clone());
+            self.listed.insert(*id, (oid, version));
+            self.versions_changed = true;
+        }
+        let _ = self.save_versions();
+        Ok(())
+    }
+
+    /// The commit's ID, and those of the documents' blobs.
+    fn write_commit(
+        &self,
+        place: Place,
+        push: &PendingPush,
+        heartbeat: &dyn Fn(),
+    ) -> Result<(String, Vec<String>), TransportError> {
         // Committed by sidedb, so a sync needs no git user; authored by the clone's git user when it has one, as its
         // writes to items are (as much of it as the database's author mode records), and by sidedb otherwise
         let (sidedb, sidedb_email) = DATA_COMMIT_IDENTITY;
@@ -767,16 +1031,17 @@ impl GitTransport {
             format!("{{\"format\":{STORE_FORMAT},\"fan_out\":2,\"loro\":\"{LORO_VERSION}\"}}\n");
         let push_ref = format!("refs/sidedb/push/{}", unique("push"));
         let stream = ImportStream {
-            documents: pending,
+            documents: &push.documents,
             files: &[
                 ("store.json", store_json.as_bytes()),
-                ("replicas", format_replicas(replicas).as_bytes()),
+                ("replicas", format_replicas(&push.replicas).as_bytes()),
             ],
             parent: self.listed_commit.as_deref(),
+            merged: push.merged.as_deref(),
             push_ref: &push_ref,
             author: &author,
             committer: &identity(sidedb, sidedb_email),
-            message: &self.message,
+            message: &place.message(&self.message),
         }
         .bytes();
         let imported = self.long_git(
@@ -788,68 +1053,19 @@ impl GitTransport {
         let oids: Vec<String> = text(&imported).lines().map(str::to_owned).collect();
         let Some((commit, blobs)) = oids
             .split_last()
-            .filter(|(_, blobs)| blobs.len() == pending.len())
+            .filter(|(_, blobs)| blobs.len() == push.documents.len())
         else {
             return Err(TransportError::Git {
                 command: "fast-import".into(),
                 stderr: format!(
                     "{} object IDs for {} objects",
                     oids.len(),
-                    pending.len() + 1
+                    push.documents.len() + 1
                 ),
             });
         };
-        let commit = commit.clone();
-        let blobs = blobs.to_vec();
-        let _ = self.git(&["update-ref", "-d", &push_ref, &commit]);
-
-        // `--no-verify`: the clone's own hooks are for its branches; sidedb's data ref is internal to it
-        let push = self.git.run_beating(
-            &[
-                "push",
-                "--porcelain",
-                "--no-verify",
-                "--",
-                &self.remote,
-                &format!("{commit}:{}", self.data_ref),
-            ],
-            None,
-            heartbeat,
-        )?;
-        if !push.success {
-            let said = format!(
-                "{}{}",
-                String::from_utf8_lossy(&push.stdout),
-                String::from_utf8_lossy(&push.stderr)
-            );
-            if push_lost_a_race(&said) {
-                return Err(TransportError::Conflict);
-            }
-            return Err(TransportError::Git {
-                command: "push".into(),
-                stderr: said.trim().to_owned(),
-            });
-        }
-        // The tracking ref follows by compare-and-set: another sync in this clone that moved it wins, and the next
-        // list fetches again
-        let old = self
-            .listed_commit
-            .clone()
-            .unwrap_or_else(|| ZERO_OID.to_owned());
-        let _ = self.git(&["update-ref", &self.tracking_ref, &commit, &old]);
-        self.remote_commit = Some(commit);
-        // What it pushed, as the tree now holds it, its versions read from the documents here and kept for the next
-        // transport on the clone (SDB-46): a blob's ID is its bytes' hash, so the version kept for it is that of the
-        // very bytes written, and the next list doesn't read them back. A cache that can't be written costs only that
-        // read; the push stands
-        for ((id, document), oid) in pending.iter().zip(blobs) {
-            let version = version_of_blob(document);
-            self.versions.insert(oid.clone(), version.clone());
-            self.listed.insert(*id, (oid, version));
-            self.versions_changed = true;
-        }
-        let _ = self.save_versions();
-        Ok(())
+        let _ = self.git(&["update-ref", "-d", &push_ref, commit]);
+        Ok((commit.clone(), blobs.to_vec()))
     }
 }
 
@@ -861,6 +1077,8 @@ struct ImportStream<'a> {
     files: &'a [(&'a str, &'a [u8])],
     /// The listed commit, whose tree the commit's starts from; an empty tree without one.
     parent: Option<&'a str>,
+    /// A second parent, whose tree isn't read.
+    merged: Option<&'a str>,
     /// The ref fast-import puts the commit on.
     push_ref: &'a str,
     /// `Name <email>`, from [`identity`].
@@ -900,6 +1118,9 @@ impl ImportStream<'_> {
         data(&mut out, message.as_bytes());
         if let Some(parent) = self.parent {
             out.extend(format!("from {parent}\n").bytes());
+        }
+        if let Some(merged) = self.merged {
+            out.extend(format!("merge {merged}\n").bytes());
         }
         for (path, bytes) in self.files {
             out.extend(format!("M 100644 inline {path}\n").bytes());
@@ -942,11 +1163,6 @@ fn identity(name: &str, email: &str) -> String {
 pub(crate) fn store_folder(git: &dyn Git, name: &str) -> Result<PathBuf, TransportError> {
     let hash = fnv1a(format!("sidedb store\0{name}").as_bytes());
     Ok(stores_folder(git)?.join(format!("{hash:016x}")))
-}
-
-/// The ref the database `name` syncs through, on every remote: sidedb's to choose, never the application's.
-pub(crate) fn database_ref(name: &str) -> String {
-    format!("refs/sidedb/db/{name}")
 }
 
 /// The clone's git configuration as git resolves it (the clone's, the user's, the system's, includes followed), read
@@ -1020,7 +1236,10 @@ pub(crate) fn database_transport(
     name: &str,
 ) -> Result<Result<GitTransport, String>, TransportError> {
     Ok(match synced_remote(config, name) {
-        Ok(remote) => Ok(GitTransport::with_git(git, remote, database_ref(name))?),
+        Ok(remote) => {
+            let place = Place::chosen_in(config, name)?;
+            Ok(GitTransport::with_git(git, remote, database_ref(name))?.choosing(place))
+        }
         Err(remote) => Err(remote),
     })
 }
@@ -1044,26 +1263,15 @@ pub(crate) fn clone_user(config: &GitConfig) -> Option<Author> {
     Some(Author::new(user).email(config.get("user.email").unwrap_or_default()))
 }
 
-/// The databases the clone's `origin` shares, by name: its refs under `refs/sidedb/db/`. None without an `origin`.
+/// The databases the clone's `origin` shares, by name: at a ref or on a branch. None without an `origin`.
 pub(crate) fn shared_databases(git: &dyn Git) -> Result<Vec<String>, TransportError> {
     if !GitConfig::read(git)?.has_remote("origin") {
         return Ok(Vec::new());
     }
-    let listing = text(&checked(
-        git,
-        &["ls-remote", "--refs", "--", "origin", "refs/sidedb/db/*"],
-        None,
-        &[],
-    )?);
-    let mut names: Vec<String> = listing
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .filter_map(|(_, name)| name.strip_prefix("refs/sidedb/db/"))
-        .map(str::to_owned)
-        .collect();
-    names.sort();
-    names.dedup();
-    Ok(names)
+    let [refs, branches] = places::EVERY_DATABASE;
+    let query = ["ls-remote", "--refs", "--", "origin", refs, branches];
+    let listing = text(&checked(git, &query, None, &[])?);
+    Ok(places::database_names(&listing))
 }
 
 /// The folder of the clone's stores, each in a folder of its own.

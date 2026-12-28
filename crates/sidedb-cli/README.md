@@ -88,6 +88,16 @@ it but `sync`.
   tasks	synced 2026-12-17 09:12:04 UTC	failed 2026-12-17 09:40:31 UTC (3 in a row): git ls-remote: fatal: …	next sync 2026-12-17 09:48:31 UTC	writes not shared yet
   ```
 
+**A branch `sidedb/db/<name>`** may appear in your repository. A database is kept beside your branches, but some hosts take
+only branches and tags: there sidedb makes this branch, and every clone follows it by itself.
+
+- Leave it there, and never merge it into your code. If someone deletes it, the next sync makes it again.
+- Your host's rules for branches apply to it: a rule that asks for a pull request on every branch must except
+  `sidedb/db/*`.
+- `git config sidedb.<name>.place branch` uses a branch from the start, and `ref` never makes one. One person's choice of
+  `branch` is enough: the others follow.
+- A clone with sidedb 0.7 or older doesn't see the branch. Upgrade it.
+
 ## When something seems wrong
 
 `sidedb doctor` checks every database the clone keeps, also one too damaged for `db list` to show:

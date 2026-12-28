@@ -370,6 +370,19 @@ fails (offline, rejected) leaves the replica as it was, and the next one picks u
   database,** `refs/sidedb/db/<name>`, on `origin`; `git config sidedb.<name>.remote <remote>` names another remote.
   An application names its database, never a ref, as it names no file (ADR-002). A name no git ref can hold is
   refused where a database is created (`Repository::create`).
+- **A branch, when the remote refuses the ref** ([ADR-018](adr/ADR-018-a-branch-when-the-remote-refuses-the-ref.md)):
+  some hosts take only branches and tags. The database is then kept on the branch `sidedb/db/<name>`, with the same tree
+  and history.
+  - **Once the branch is there, it is where the database is kept:** every clone finds it in its next sync, and pushes
+    there. No clone is told, and no error, status or method names it.
+  - **sidedb makes it** when a push of documents to the ref is `[remote rejected]` and lost no race: the same sync pushes
+    to the branch. When that is refused too, the sync fails with what the remote said of the ref.
+  - **`git config sidedb.<name>.place branch`** chooses it from the start, and `ref` says never to make it. Either way a
+    branch that exists is followed.
+  - **What the ref holds and the branch doesn't,** written by a clone older than 0.8, is pulled too, after the branch's
+    documents, with the same checks and limits. The push that records it is a merge of the ref's commit. The two
+    `replicas` files are read as one, the later record of each replica counting.
+  - **Its commits' messages end with `[skip ci]`,** which `sidedb log` leaves out.
 - **The ref's tree:** one blob per item, each a Loro snapshot of that item, in fan-out folders:
   `items/<the ID's last two hex digits>/<id>.loro`. There is also `store.json`, holding the store's format version,
   its fan-out, the encoding's Loro version and the replicas' last known versions (§4.2).
@@ -385,9 +398,9 @@ fails (offline, rejected) leaves the replica as it was, and the next one picks u
   - **Alternatives:** one blob per kind (any change rewrites a large blob), or update blobs appended per change and
     compacted (smaller writes, more objects). Measure before choosing either over snapshots.
 - **Pulling:**
-  - `git ls-remote <remote> <ref>`, the one remote query. When the ref is still the commit last fetched, nothing else
-    touches the remote. Otherwise it's `git fetch <remote> +<ref>:refs/sidedb/<remote's hash>/<ref>`, forced into that
-    tracking ref, since a rewritten remote ref is merged like any other (§5).
+  - `git ls-remote <remote> <ref> <branch>`, the one remote query. When both are still the commits last fetched, nothing
+    else touches the remote. Otherwise it's one `git fetch <remote> +<ref>:refs/sidedb/<remote's hash>/<ref>` of what
+    moved, forced into that tracking ref, since a rewritten remote ref is merged like any other (§5).
   - `git ls-tree` lists the fetched tree's blob IDs. Each blob's version is read from its header once and cached by
     blob ID in the clone's git folder, so a listing reads only the blobs that changed since: this is the tree diff, done
     by blob ID, so it needs no last merged commit. The store then imports the items whose versions it lacks (§3.1).
@@ -406,7 +419,8 @@ fails (offline, rejected) leaves the replica as it was, and the next one picks u
     fast-import puts a commit on a ref: one of its own under `refs/sidedb/push/`, deleted as soon as the commit is
     written. Before SDB-42, each document went to a temporary file for `git hash-object --stdin-paths`, a loose object
     each: a first push of 10,000 items took 57 s on Windows.
-  - The commit has one parent: the fetched commit. The replica's unsynced changes are in its SQLite file (§4.1), not in
+  - The commit has one parent, the fetched commit, and a second when it takes in what the ref held beside the branch.
+    The replica's unsynced changes are in its SQLite file (§4.1), not in
     a local ref.
   - `git push <remote> <commit>:<ref>`, never forced, is the compare-and-set: a rejection, from another replica or from
     another sync in the same clone, means pull and push again (three attempts a sync; then the items wait for the next
@@ -1097,6 +1111,11 @@ on real git: a revert synced to a second replica that edited concurrently, both 
 
 - **A new place data comes from:** the remote's ref, written by anyone with push rights, without a pull request anyone
   reviews. Item text is data, never commands; an application that hands it to agents says so.
+- **The branch** (ADR-018, §3.2) is a second such place: `sidedb/db/<name>`, written by whoever can push a branch. Making it
+  moves every clone's pushes there. Its documents, `store.json` and `replicas` get the ref's checks, and the two together
+  the limits of one pull. A host can protect it, as it can't the ref. A branch of that name with no `store.json` isn't
+  sidedb's: the sync fails, and nothing is pushed over it. No push is forced. Only `[remote rejected]` makes sidedb
+  create it: never a login or a permission that fails.
 - **A rewritten or deleted remote ref** is merged and pushed back (Loro's merge never loses a change it has seen).
   A blob whose header doesn't read lists with an empty version: nothing is pulled from it, and a replica that has the
   item pushes its own copy over it (git's history keeps the old one). A file in the ref's tree that isn't
@@ -1150,8 +1169,8 @@ on real git: a revert synced to a second replica that edited concurrently, both 
   What sidedb can't reach: a credential helper other than Git Credential Manager that shows its own dialog (a keychain
   asking to be unlocked), and a user's own ssh command that asks. A user fixes a credential by running git themselves
   (`git fetch`), once, then sidedb's next sync uses what the helper stored.
-- **The databases a remote shares** are listed from it: `git ls-remote --refs origin refs/sidedb/db/*`, by
-  `Repository::databases`, `Repository::database` and `Repository::sync`. Each name is the remote's: it is a valid git
+- **The databases a remote shares** are listed from it: `git ls-remote --refs origin refs/sidedb/db/*
+  refs/heads/sidedb/db/*`, by `Repository::databases`, `Repository::database` and `Repository::sync`. Each name is the remote's: it is a valid git
   ref name by git's own rules, so it holds no control character, no space and no `..`. sidedb keeps a database in a
   folder under the clone's git folder named by a hash of its name, never the name itself; passes its ref to git only
   after `--`; and escapes the name when it prints it. Item text is never a name. A remote with very many such refs
@@ -1281,7 +1300,8 @@ on real git: a revert synced to a second replica that edited concurrently, both 
   a sync's checked documents.
 - **Its dependencies:** `loro`, `rusqlite` (bundled SQLite) and `cel` (ADR-005, pinned, its optional features off),
   through `cargo deny`.
-- **CI:** the ref triggers nothing.
+- **CI:** the ref triggers nothing. A push to the branch (ADR-018) has no workflow file and says `[skip ci]`, which GitHub
+  and GitLab honor; a system that runs on every branch needs a rule of its own.
 
 ## 6. The crate in public
 

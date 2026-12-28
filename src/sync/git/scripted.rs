@@ -37,7 +37,8 @@ pub(crate) enum FileSource {
 pub(crate) struct ImportedStream {
     /// Each blob's mark and bytes, in order.
     pub(crate) blobs: Vec<(usize, Vec<u8>)>,
-    /// The commit's lines before its message (`commit <ref>`, `mark`, `author`, `committer`) and after it (`from`).
+    /// The commit's lines before its message (`commit <ref>`, `mark`, `author`, `committer`) and after it (`from`,
+    /// `merge`).
     pub(crate) commit: Vec<String>,
     pub(crate) message: Vec<u8>,
     /// Its `M` lines' paths, each with its mode and bytes.
@@ -91,7 +92,7 @@ impl ImportedStream {
                     if entry.is_empty() {
                         break;
                     }
-                    if entry.starts_with("from ") {
+                    if entry.starts_with("from ") || entry.starts_with("merge ") {
                         read.commit.push(entry);
                         continue;
                     }

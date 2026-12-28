@@ -1,7 +1,7 @@
 # ADR-018: A branch, when the remote refuses the ref
 
-- **Status:** proposed, 2026-12-28 (SDB-97, from SDB-IN-23). Adds to [ADR-001](ADR-001-the-model-sync-and-storage.md) (sync
-  through a git ref)
+- **Status:** accepted, 2026-12-28 (SDB-97, CR-92), and built (SDB-104). Adds to
+  [ADR-001](ADR-001-the-model-sync-and-storage.md) (sync through a git ref)
 - **Design:** §3.2, §5
 
 ## Context
@@ -100,10 +100,15 @@ the branch's, so an old clone's edits aren't trimmed away under it.
   prints for whatever a server declines, not on a host's text. Another cause that git reports so, such as a hook that is
   down, can make a branch that wasn't needed. That does no harm: the database goes on there.
 
-## Implementation, once accepted
+## As built
 
-1. **The transport:** both names in the query, reading from both, the replicas' records kept together, and the listing of
-   shared databases. Tests: each row of the table; two clones that make the branch at once; one with 0.7's transport.
-2. **Falling back and choosing:** the refused push, `sidedb.<name>.place`, `[skip ci]`. Tests on real git, with a server
-   hook that refuses every ref but branches and tags, also one installed after a first sync; one that refuses both.
-3. **The documents,** design §3.2 and §5, and a check by hand on GitHub and GitLab, in a repository of our own.
+- **What the ref holds and the branch doesn't** is pulled after the branch's documents, through the same checks and limits.
+  The next push is a merge commit whose second parent is the ref's commit, so it is taken in once. While something of it
+  was refused or left for the next sync, the push has the branch as its only parent, and the ref is read again.
+- **A push of a replica's record alone** (§4.2) makes no branch: it waits for a push with documents.
+- **A name taken by another branch** isn't a lost race, though git words it like one (`cannot lock ref … exists; cannot
+  create`, or `refname conflict`).
+- **A branch of the name without `store.json`** fails the sync, also when the ref is there and holds the database.
+- **Tested** on real git with a server hook that refuses every ref but branches and tags (`tests/git_branch.rs`). A clone
+  that knows only the ref is one whose remote shows it only the ref, not a build of 0.7.
+- **Not checked yet:** GitHub and GitLab themselves, in a repository of our own.

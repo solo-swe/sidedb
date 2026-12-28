@@ -43,7 +43,9 @@ An application that keeps its data next to a repository (tasks, reviews, notes) 
   every change and merge, in any program that opens the database, and keeps in the index for queries and timelines
   ([below](#derived-data)).
 - **Sync goes through a git ref** outside `refs/heads/`, so a repository's data travels with it and no branch rule or
-  CI run applies. Sync is sidedb's: it syncs on its own schedule, and the application never does.
+  CI run applies. Sync is sidedb's: it syncs on its own schedule, and the application never does. Where a host takes only
+  branches and tags, sidedb uses a branch instead, `sidedb/db/<name>`: it holds the database, so leave it there, and never
+  merge it into your code.
 - **Every push is a commit holding the whole database,** so the ref's history is the database's: `sidedb log` lists
   it, `--at <sync or tag>` reads any point (`Database::at`), and `Database::revert` sets the data back to one with a
   forward change that syncs like any edit (moving the ref back wouldn't: every replica would merge its newer changes

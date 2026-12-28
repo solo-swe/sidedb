@@ -8,7 +8,14 @@ use crate::sync::git::scripted::{Answer, ScriptedGit, prints};
 use crate::{Change, FieldType, Kind, KindSchema, Lens};
 
 const CONFIG: [&str; 3] = ["config", "--list", "-z"];
-const SHARED: [&str; 5] = ["ls-remote", "--refs", "--", "origin", "refs/sidedb/db/*"];
+const SHARED: [&str; 6] = [
+    "ls-remote",
+    "--refs",
+    "--",
+    "origin",
+    "refs/sidedb/db/*",
+    "refs/heads/sidedb/db/*",
+];
 /// A clone's configuration with an `origin` and a git user.
 const WITH_ORIGIN: &str =
     "user.name\nAda\0user.email\nada@example.com\0remote.origin.url\n/srv/x.git\0";

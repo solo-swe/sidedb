@@ -326,7 +326,10 @@ fn a_failed_sync_says_whether_the_remote_refused_or_wasnt_reached() {
         ),
     ];
     for (name, remote, kind) in cases {
-        let db = open(&scratch.clone_of(name, &remote));
+        let clone = scratch.clone_of(name, &remote);
+        // Without the branch it would get instead (ADR-018)
+        git(&clone, &["config", "sidedb.tasks.place", "ref"]);
+        let db = open(&clone);
         create(&db, &Change::new().set("title", "T"));
         match db.sync_with(&SyncOptions::new().now()) {
             Err(Error::Transport(failure)) => {

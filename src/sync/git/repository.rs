@@ -105,11 +105,15 @@ impl GitRepository {
     /// # Errors
     /// As [`GitRepository::databases`].
     pub(crate) fn database(&self, name: &str) -> Result<Option<GitDatabase>, TransportError> {
-        let wanted = super::database_ref(name);
-        Ok(self
-            .databases()?
-            .into_iter()
-            .find(|database| database.data_ref == wanted))
+        let mut found = self.databases()?;
+        // Where it is kept: on its branch, once there is one (ADR-018)
+        let at = [
+            super::places::database_branch(name),
+            super::database_ref(name),
+        ]
+        .iter()
+        .find_map(|wanted| found.iter().position(|found| found.data_ref == *wanted));
+        Ok(at.map(|at| found.swap_remove(at)))
     }
 
     fn git(&self, args: &[&str]) -> Result<GitOutput, TransportError> {
@@ -170,7 +174,8 @@ impl GitRepository {
     }
 
     /// The database's ref's commits that changed items, newest first, at most `limit` of them, only those before the
-    /// commit `after` when it's given (design §4.5): one `git log`. A merge commit lists no items. Configuration that
+    /// commit `after` when it's given (design §4.5): one `git log`. A merge commit, which took strays in (ADR-018),
+    /// lists the items it changed on its branch. Configuration that
     /// would change what `git log` prints (signatures, following renames, relative paths, hiding the first commit's
     /// files) is overridden.
     ///
@@ -196,6 +201,7 @@ impl GitRepository {
             "-z",
             "--raw",
             "--root",
+            "--diff-merges=first-parent",
             "--no-renames",
             "--no-relative",
             "--no-follow",
@@ -354,9 +360,8 @@ fn parse_log(stdout: &[u8]) -> Result<Vec<DatabaseRevision>, TransportError> {
         let email = log_field(&mut rest, "email")?;
         let author = (!name.is_empty() && (name.as_str(), email.as_str()) != DATA_COMMIT_IDENTITY)
             .then(|| Author::new(name).email(email));
-        let message = log_field(&mut rest, "message")?
-            .trim_end_matches('\n')
-            .to_owned();
+        let message = log_field(&mut rest, "message")?;
+        let message = super::places::message_given(&message).to_owned();
         rest = rest.strip_prefix(b"\n").unwrap_or(rest);
         let mut items = BTreeSet::new();
         while rest.first() == Some(&b':') {
