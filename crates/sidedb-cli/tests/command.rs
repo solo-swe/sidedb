@@ -1003,6 +1003,53 @@ fn status_shows_each_database_syncing_and_syncs_nothing() {
 }
 
 #[test]
+fn doctor_fails_for_an_error_and_not_for_a_warning_and_changes_nothing() {
+    let scratch = Scratch::new("doctor");
+    let clone = scratch.clone_dir("clone");
+    assert_eq!(ok(&clone, &["doctor"]), "");
+    add(&manual(&clone, NAME), &["one", "two"]);
+    drop(manual(&clone, "notes"));
+    let sound = |name, count| {
+        format!(
+            "{name}: sound\n  checked  file, schema, {count} documents, {} items' index, 0 links, sync, clashes\n",
+            count - 1
+        )
+    };
+    assert_eq!(ok(&clone, &["doctor", "--db", NAME]), sound(NAME, 3));
+    let reports = json_lines(&ok(&clone, &["doctor", "--json"]));
+    let named: Vec<_> = reports.iter().map(|report| &report["database"]).collect();
+    assert_eq!(named, ["notes", NAME]);
+    assert!(reports.iter().all(|report| report["sound"] == true));
+    assert_eq!(remote_head(&scratch), "", "it syncs nothing");
+
+    std::fs::rename(scratch.remote(), scratch.0.join("moved.git")).unwrap();
+    fails(&clone, &["sync", "--db", NAME]);
+    let warned = ok(&clone, &["doctor", "--db", NAME]);
+    let warning = "tasks: sound, 1 warning\n  warning  sync       failed 1 time in a row, last at ";
+    assert!(warned.starts_with(warning), "{warned}");
+
+    let stores = std::fs::read_dir(clone.join(".git/sidedb")).unwrap();
+    for store in stores {
+        let database = store.unwrap().path().join("0");
+        if std::fs::read(&database).is_ok_and(|bytes| bytes.starts_with(b"SQLite")) {
+            std::fs::write(&database, "not a database").unwrap();
+        }
+    }
+    let output = sidedb(&clone, &["doctor"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output).matches(": 1 error\n").count(), 2);
+    assert_eq!(stderr(&output), "");
+    let named = sidedb(&clone, &["doctor", "--db", NAME, "--json"]);
+    assert_eq!(named.status.code(), Some(1));
+    let report = &json_lines(&stdout(&named))[0];
+    assert_eq!(report["findings"][0]["check"], "file");
+    assert_eq!(
+        fails(&clone, &["doctor", "--db", "ghost"]),
+        "Error: no database ghost in this repository\n"
+    );
+}
+
+#[test]
 fn a_repository_without_its_remote_syncs_nothing_and_says_so_when_asked() {
     let scratch = Scratch::new("solo");
     let solo = scratch.solo_dir("solo");

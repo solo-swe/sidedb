@@ -51,6 +51,7 @@ fails, saying so: it never guesses. `--author 'Name <email>'` writes as someone 
 | `schema list`, `schema show [--version V]`, `schema update <file>` | the schema's versions; one in full; a new one |
 | `event list`, `event count --width D [--by-group]` | the events the schema derives, oldest first (`--newest-first` for `event list`) |
 | `sync [--if-due] [--message M]`, `status` | syncs now, or only when a sync is due; how syncing goes |
+| `doctor [--db NAME]` | checks the health of each database the clone keeps, or one; fails when it finds an error |
 | `log` | the database's syncs, newest first |
 | `changes [--since CURSOR]` | the items, then each change, until stopped |
 
@@ -86,6 +87,24 @@ it but `sync`.
   ```
   tasks	synced 2026-12-17 09:12:04 UTC	failed 2026-12-17 09:40:31 UTC (3 in a row): git ls-remote: fatal: …	next sync 2026-12-17 09:48:31 UTC	writes not shared yet
   ```
+
+## When something seems wrong
+
+`sidedb doctor` checks every database the clone keeps, also one too damaged for `db list` to show:
+
+```
+tasks: 1 error, 1 warning
+  error    index      1 item differs from its document (search), a defect in sidedb to report: 0190f0e0-…
+  warning  links      1 link to items that aren't here, which a sync may bring, held by 1 item: 0190f0e4-…
+  checked  file, schema, 1,205 documents, 1,204 items' index, 318 links, sync, clashes
+```
+
+- An **error** is a database that is damaged, whose lists and searches may be wrong, or that this sidedb can't write. The
+  command then fails.
+- A **warning** is something a sync, the next open or a person settles: a link to an item that isn't here yet, a sync that
+  fails, clashes to settle.
+- It reads each database as it is: it opens, repairs, changes and syncs nothing. It reads every document, so it takes as
+  long as rebuilding the index does.
 
 ## Deleting
 

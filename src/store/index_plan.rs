@@ -3,6 +3,7 @@
 
 pub(crate) mod count;
 pub(crate) mod events;
+pub(crate) mod fingerprint;
 pub(crate) mod layout;
 pub(crate) mod list;
 pub(crate) mod section;

@@ -11,6 +11,7 @@ use crate::page::SortPlace;
 use crate::query::{ClashQuery, Direction, Query};
 use crate::schema::{Combination, Schema};
 use crate::store::document_of;
+use crate::store::index_plan::fingerprint::{IndexFingerprint, IndexPart};
 use crate::store::loro_document::{LoroSnapshot, LoroUpdate, LoroVersion, StoredDocument};
 use crate::{
     Aggregate, Change, Clash, ClashId, ClashSide, DerivedData, Event, EventQuery, FieldType, Item,
@@ -20,7 +21,7 @@ use crate::{
 /// Of two storages on the same empty data.
 type ContractCheck = fn(&dyn Storage, &dyn Storage);
 
-pub(in crate::store) const CONTRACT: [(&str, ContractCheck); 16] = [
+pub(in crate::store) const CONTRACT: [(&str, ContractCheck); 17] = [
     ("a transaction writes all or nothing", all_or_nothing),
     ("a snapshot stays as it was", snapshots),
     ("a data version is of others' commits", data_versions),
@@ -37,6 +38,7 @@ pub(in crate::store) const CONTRACT: [(&str, ContractCheck); 16] = [
     ("derived fields", derived_fields),
     ("events", events),
     ("aggregates' totals", totals),
+    ("the index's fingerprints", fingerprints),
 ];
 
 fn task() -> Kind {
@@ -61,6 +63,9 @@ fn schema() -> Schema {
             "task",
             KindSchema::new()
                 .field("title", FieldType::Scalar)
+                .field("rank", FieldType::Scalar)
+                .index("rank")
+                .search("title")
                 .link("in", ["sprint"])
                 .link("after", ["task"])
                 .derived("size", "1"),
@@ -553,6 +558,97 @@ fn clashes(one: &dyn Storage, _: &dyn Storage) {
     written(one, |tx| tx.write_clashes(b, &[]).unwrap());
     assert!(!one.has_clashes(b).unwrap());
     assert_eq!(read(&every, None, None), all[3..]);
+}
+
+fn fingerprints(one: &dyn Storage, other: &dyn Storage) {
+    use IndexPart::{Aggregates, Clashes, DerivedFields, Events, Fields, Links, Record, Search};
+    indexed(one);
+    let schema = schema();
+    let of = |id: ItemId| {
+        let found = other.snapshot().unwrap().fingerprints(&schema).unwrap();
+        found.get(&id).cloned().unwrap_or_default()
+    };
+    let [id, sprint, kept] = [(); 3].map(|()| ItemId::generate());
+    keep(one, sprint, Change::create("sprint"));
+    keep(one, kept, Change::create("task"));
+    let doc = document_of(id, Change::create("task").set("title", "a b"));
+    let item = Item::read(id, &doc).unwrap();
+    let task = task();
+    let kind = schema.get(&task);
+    let v1 = version("v1");
+    let derived = |size: i64, times: &[i64]| DerivedData {
+        fields: BTreeMap::from([("size".to_owned(), size.into())]),
+        events: times.iter().map(|time| Event::new(*time, "done")).collect(),
+    };
+    let count = AggregateKey {
+        target: sprint,
+        kind: Kind::new("sprint"),
+        name: "count".to_owned(),
+    };
+    let write_all = || {
+        written(one, |tx| {
+            tx.write_snapshot(id, &task, &v1, &snapshot("s")).unwrap();
+            tx.write_index(&item, kind, &v1).unwrap();
+            tx.write_derived(id, kind.map(|kind| (&task, kind)), &derived(1, &[5, 6]))
+                .unwrap();
+            tx.write_clashes(id, &[clash(id, "title")]).unwrap();
+            let parts = BTreeMap::from([(count.clone(), PartValue::Int(1))]);
+            tx.replace_parts(id, &parts).unwrap();
+        });
+    };
+    assert_eq!(of(id), IndexFingerprint::default());
+    write_all();
+    let (first, untouched) = (of(id), of(kept));
+    write_all();
+    assert_eq!(of(id), first, "the same rows, written again");
+
+    let reindexed = |change: Change, at: &LoroVersion| {
+        let item = Item::read(id, &document_of(id, change)).unwrap();
+        written(one, |tx| {
+            tx.write_index(&item, kind, at).unwrap();
+            tx.write_derived(id, kind.map(|kind| (&task, kind)), &derived(1, &[5, 6]))
+                .unwrap();
+        });
+    };
+    let same = || Change::create("task").set("title", "a b");
+    let check = |unlike: &[IndexPart], what: &str| {
+        let unlike: BTreeSet<IndexPart> = unlike.iter().copied().collect();
+        assert_eq!(first.parts_unlike(&of(id)), unlike, "{what}");
+        assert_eq!(of(kept), untouched, "{what}");
+        write_all();
+    };
+    reindexed(same(), &version("v2"));
+    check(&[Record], "another version");
+    reindexed(Change::create("task").set("title", "b a"), &v1);
+    check(&[Search], "another text");
+    reindexed(same().set("rank", 2), &v1);
+    check(&[Fields], "another value");
+    reindexed(same().link("in", sprint), &v1);
+    check(&[Links], "another link");
+    written(one, |tx| {
+        let other = derived(2, &[6, 5]);
+        tx.write_derived(id, kind.map(|kind| (&task, kind)), &other)
+            .unwrap();
+    });
+    check(&[DerivedFields, Events], "other derived data");
+    written(one, |tx| {
+        tx.write_clashes(id, &[]).unwrap();
+        tx.replace_parts(id, &BTreeMap::new()).unwrap();
+    });
+    check(&[Clashes, Aggregates], "no clash and no part");
+
+    let before = of(sprint);
+    written(one, |tx| {
+        tx.write_total(&count, Combination::Count).unwrap();
+    });
+    let parts = before.parts_unlike(&of(sprint));
+    assert_eq!(parts, BTreeSet::from([Aggregates]), "a total");
+    written(one, |tx| {
+        tx.replace_document(id, &version("v3"), &snapshot("trimmed"))
+            .unwrap();
+    });
+    check(&[Record], "a trimmed document");
+    assert_eq!(one.damage().unwrap(), Vec::<String>::new());
 }
 
 fn write_derived(

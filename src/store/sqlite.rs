@@ -14,6 +14,7 @@
 //! - `set_aside`: the database's record, and the items a deletion in force set aside (design §3.6);
 //! - the index's tables ([`index`]), derived from the documents and rebuilt from them at will.
 
+mod health;
 mod index;
 mod opening;
 
@@ -27,6 +28,7 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 
+use super::index_plan::fingerprint::IndexFingerprint;
 use super::loro_document::{LoroSnapshot, LoroUpdate, LoroVersion, StoredDocument};
 use super::storage::{
     AggregateKey, EventRow, ItemState, LOG_ROWS, LogBounds, LogEntry, LogRow, Storage,
@@ -169,7 +171,6 @@ impl SqliteStorage {
     }
 
     /// A database in memory, gone with its connection.
-    #[cfg(any(test, fuzzing))]
     pub(super) fn in_memory() -> Result<Self> {
         Self::prepared(Connection::open_in_memory()?)
     }
@@ -184,11 +185,7 @@ impl SqliteStorage {
     /// # Errors
     /// [`Error::NewerStoreFormat`] or [`Error::OlderStoreFormat`] when it isn't of this sidedb's format.
     pub(super) fn open_read_only(database: &Path) -> Result<Self> {
-        let conn = Connection::open_with_flags(
-            database,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let conn = Self::connection_to_read(database)?;
         let found: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match found {
             FORMAT => Ok(Self(conn)),
@@ -202,6 +199,18 @@ impl SqliteStorage {
             }),
         }
     }
+
+    /// Of a path or a `file:` URI, as [`SqliteStorage::open`] takes, whatever the file's format.
+    fn connection_to_read(database: &Path) -> Result<Connection> {
+        let conn = Connection::open_with_flags(
+            database,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(conn)
+    }
 }
 
 #[derive(Debug)]
@@ -214,6 +223,15 @@ impl StorageDriver for SqliteDriver {
 
     fn open_read_only(&self, location: &Path) -> Result<Box<dyn Storage + Send>> {
         Ok(Box::new(SqliteStorage::open_read_only(location)?))
+    }
+
+    fn open_scratch(&self) -> Result<Box<dyn Storage + Send>> {
+        Ok(Box::new(SqliteStorage::in_memory()?))
+    }
+
+    fn read_meta(&self, location: &Path, key: &str) -> Option<String> {
+        let conn = SqliteStorage::connection_to_read(location).ok()?;
+        SqliteStorage(conn).meta(key).ok().flatten()
     }
 }
 
@@ -418,6 +436,10 @@ impl<C: Deref<Target = Connection>> StorageView for C {
         Ok(one(self, sql, [key], |r| r.get(0)).optional()?)
     }
 
+    fn damage(&self) -> Result<Vec<String>> {
+        health::damage(self)
+    }
+
     fn log_bounds(&self) -> Result<LogBounds> {
         Ok(one(self, LOG_BOUNDS, [], |r| {
             Ok(LogBounds {
@@ -536,6 +558,10 @@ impl<C: Deref<Target = Connection>> StorageView for C {
 
     fn has_index_for(&self, schema: &Schema) -> Result<bool> {
         Ok(index::built_for(self).as_deref() == Some(index::version(schema).as_str()))
+    }
+
+    fn fingerprints(&self, schema: &Schema) -> Result<BTreeMap<ItemId, IndexFingerprint>> {
+        health::fingerprints(self, schema)
     }
 
     fn kind_of(&self, id: ItemId) -> Result<Option<Kind>> {

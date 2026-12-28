@@ -251,7 +251,10 @@ fn drop_tables(tx: &Transaction<'_>) -> Result<()> {
 }
 
 /// The columns of the kind's table, in their order, each with its field; none for a kind with no table.
-fn columns_of_kind(conn: &Connection, kind: &Kind) -> Result<Vec<(String, FieldColumn)>> {
+pub(super) fn columns_of_kind(
+    conn: &Connection,
+    kind: &Kind,
+) -> Result<Vec<(String, FieldColumn)>> {
     let mut stmt = conn.prepare_cached(
         "SELECT field, table_number, column_number, list FROM field_columns WHERE kind = ?1 ORDER BY column_number",
     )?;

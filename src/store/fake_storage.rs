@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::Store;
+use super::index_plan::fingerprint::{IndexFingerprint, IndexPart};
+use super::index_plan::values::{FieldEntry, searched_texts};
 use super::loro_document::{LoroSnapshot, LoroUpdate, LoroVersion, StoredDocument};
 use super::storage::{
     AggregateKey, EventRow, ItemState, LOG_ROWS, LogBounds, LogEntry, LogRow, Storage,
@@ -39,6 +41,12 @@ impl FakeDriver {
     pub(crate) fn script(&self, script: impl FnOnce(&mut ScriptedAnswers)) {
         script(&mut self.answers.lock().unwrap());
     }
+
+    pub(crate) fn damage(&self, location: &Path, found: &[&str]) {
+        let storages = self.storages.lock().unwrap();
+        let damage = found.iter().map(ToString::to_string).collect();
+        storages[location].lock().data.damage = damage;
+    }
 }
 
 impl StorageDriver for FakeDriver {
@@ -64,11 +72,21 @@ impl StorageDriver for FakeDriver {
             None => Err(std::io::Error::from(std::io::ErrorKind::NotFound).into()),
         }
     }
+
+    fn open_scratch(&self) -> Result<Box<dyn Storage + Send>> {
+        Ok(Box::new(FakeStorage::default()))
+    }
+
+    fn read_meta(&self, location: &Path, key: &str) -> Option<String> {
+        let storages = self.storages.lock().unwrap();
+        storages.get(location)?.meta(key).unwrap()
+    }
 }
 
 #[derive(Debug, Clone)]
 struct IndexedItem {
     item: Item,
+    version: LoroVersion,
     derived: BTreeMap<String, Scalar>,
 }
 
@@ -96,6 +114,7 @@ struct FakeData {
     clashes: BTreeMap<ItemId, Vec<Clash>>,
     events: Vec<EventRow>,
     parts: BTreeMap<(AggregateKey, ItemId), PartValue>,
+    damage: Vec<String>,
     answers: Arc<Mutex<ScriptedAnswers>>,
 }
 
@@ -232,6 +251,56 @@ impl FakeData {
             .map(Item::id)
             .collect()
     }
+
+    fn fingerprint(&self, id: ItemId, schema: &Schema) -> IndexFingerprint {
+        let mut found = IndexFingerprint::default();
+        let IndexedItem {
+            item,
+            version,
+            derived,
+        } = &self.indexed[&id];
+        let stamps = format!(
+            "{:?} {:?}",
+            (item.created_by(), item.created_at()),
+            (item.last_updated_by(), item.last_updated_at())
+        );
+        let record = (item.kind(), item.is_deleted(), version.as_bytes(), stamps);
+        found.add(IndexPart::Record, &record);
+        for (link, held) in item.links() {
+            let row = (link.to_string(), &held.rel, held.target);
+            found.add(IndexPart::Links, &row);
+        }
+        if let Some(kind) = schema.get(item.kind()) {
+            for field in kind.columns() {
+                let (part, value) = if kind.is_derived(field) {
+                    let part = if kind.aggregates.contains_key(field) {
+                        IndexPart::Aggregates
+                    } else {
+                        IndexPart::DerivedFields
+                    };
+                    (part, format!("{:?}", derived.get(field)))
+                } else {
+                    let entry = FieldEntry::of(item, kind, field);
+                    (IndexPart::Fields, format!("{entry:?}"))
+                };
+                found.add(part, &(field, item.is_deleted(), value));
+            }
+            for searched in searched_texts(item, kind) {
+                found.add(IndexPart::Search, &searched);
+            }
+        }
+        for ((aggregate, _), value) in self.parts.iter().filter(|((_, giver), _)| *giver == id) {
+            found.add(IndexPart::Aggregates, &format!("{aggregate:?} {value:?}"));
+        }
+        let events = self.events.iter().filter(|row| row.item == id);
+        for (nth, row) in events.enumerate() {
+            found.add(IndexPart::Events, &(nth, format!("{:?}", row.event)));
+        }
+        for clash in self.clashes.get(&id).into_iter().flatten() {
+            found.add(IndexPart::Clashes, &format!("{clash:?}"));
+        }
+        found
+    }
 }
 
 impl StorageView for FakeStorage {
@@ -304,6 +373,10 @@ impl StorageView for FakeStorage {
         self.read(|data| data.meta.get(key).cloned())
     }
 
+    fn damage(&self) -> Result<Vec<String>> {
+        self.read(|data| data.damage.clone())
+    }
+
     fn log_bounds(&self) -> Result<LogBounds> {
         self.read(|data| LogBounds {
             oldest: data.log.front().map(|logged| logged.row.seq),
@@ -345,6 +418,13 @@ impl StorageView for FakeStorage {
 
     fn has_index_for(&self, schema: &Schema) -> Result<bool> {
         self.read(|data| data.index_signature == Some(schema.index_signature()))
+    }
+
+    fn fingerprints(&self, schema: &Schema) -> Result<BTreeMap<ItemId, IndexFingerprint>> {
+        self.read(|data| {
+            let ids = data.indexed.keys();
+            ids.map(|id| (*id, data.fingerprint(*id, schema))).collect()
+        })
     }
 
     fn kind_of(&self, id: ItemId) -> Result<Option<Kind>> {
@@ -552,6 +632,14 @@ impl StorageTransaction for FakeStorage {
         snapshot: &LoroSnapshot,
     ) -> Result<()> {
         assert!(self.holds(id)?, "an item it holds");
+        self.write(|data| {
+            let before = data.documents.get(&id).map(|(version, _)| version);
+            if let Some(indexed) = data.indexed.get_mut(&id)
+                && before == Some(&indexed.version)
+            {
+                indexed.version = version.clone();
+            }
+        })?;
         self.write_snapshot(id, &Kind::new("its own"), version, snapshot)
     }
 
@@ -684,11 +772,12 @@ impl StorageTransaction for FakeStorage {
         &self,
         item: &Item,
         _: Option<&KindSchema>,
-        _: &LoroVersion,
+        version: &LoroVersion,
     ) -> Result<Vec<ItemId>> {
         self.write_for_held_item(item.id(), |data| {
             let indexed = IndexedItem {
                 item: item.clone(),
+                version: version.clone(),
                 derived: BTreeMap::new(),
             };
             let before = data.indexed.insert(item.id(), indexed);

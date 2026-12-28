@@ -22,8 +22,8 @@ pub use git::GitRepository;
 pub use memory::InMemoryRepository;
 
 use crate::{
-    Author, AuthorMode, DatabaseSummary, ReplicaId, Result, Scalar, SchemaChange, SyncMode,
-    SyncPolicy, SyncReport, SyncSchedule, SyncStatus, VersionId,
+    Author, AuthorMode, DatabaseSummary, HealthReport, ReplicaId, Result, Scalar, SchemaChange,
+    SyncMode, SyncPolicy, SyncReport, SyncSchedule, SyncStatus, VersionId,
 };
 
 /// A place databases are kept, each by its name, and synced from.
@@ -158,6 +158,35 @@ pub trait Repository {
     /// # Errors
     /// As [`Repository::databases`].
     fn status(&self) -> Result<impl Iterator<Item = Result<DatabaseStatus>>>;
+
+    /// Checks the database `name`: that its file is intact, its documents read, and its index is what they give; and
+    /// what is left to settle, in its links, its syncing and its clashes (ADR-017). It's checked as it is, without being
+    /// opened: nothing is written, upgraded or synced, and no remote is asked. What is wrong is in the report.
+    ///
+    /// It reads every document and builds an index of them in memory, so it's for when something seems wrong, not for
+    /// every start.
+    ///
+    /// ```
+    /// use sidedb::{InMemoryRepository, Repository};
+    ///
+    /// let repo = InMemoryRepository::new();
+    /// repo.create("tasks")?;
+    /// let report = repo.check("tasks")?;
+    /// assert!(report.is_sound(), "{report}");
+    /// # Ok::<(), sidedb::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// [`Error::DatabaseNotFound`](crate::Error::DatabaseNotFound) for a database it doesn't keep;
+    /// [`Error::Transport`](crate::Error::Transport) when git can't run.
+    fn check(&self, name: &str) -> Result<HealthReport>;
+
+    /// Checks every database it keeps, as [`Repository::check`] does, each as the iterator reaches it: also those too
+    /// damaged for [`Repository::databases`] to list.
+    ///
+    /// # Errors
+    /// As [`Repository::databases`].
+    fn check_all(&self) -> Result<impl Iterator<Item = HealthReport>>;
 }
 
 /// Where a [`GitRepository`] is, and who writes.

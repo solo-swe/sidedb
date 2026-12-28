@@ -6,11 +6,13 @@ use std::sync::Arc;
 use super::storage_engine::{Origin, StorageEngine};
 use super::{Database, DatabaseStatus, Repository, SyncControl, SyncOptions};
 use crate::schema::Schema as KindsAtVersion;
-use crate::store::{StorageDriver, StoragePlace, Store, database_in, summaries_in};
+use crate::store::{
+    NAME, StorageDriver, StoragePlace, Store, check_health, database_in, databases_in, summaries_in,
+};
 use crate::sync::git::{
     Git, GitConfig, GitHandle, clone_user, shared_databases, store_folder, stores_folder,
 };
-use crate::{Author, DatabaseSummary, Error, Result, SchemaChange, SyncReport};
+use crate::{Author, DatabaseSummary, Error, HealthReport, Result, SchemaChange, SyncReport};
 
 /// The file in the clone's folder of stores that names its default database: the clone's own, never committed or
 /// synced, and no git config key (ADR-006).
@@ -208,6 +210,29 @@ impl Repository for GitRepository {
                 .and_then(|(folder, _)| self.open_at(&folder, &name))
                 .and_then(|db| db.status())
         }))
+    }
+
+    fn check(&self, name: &str) -> Result<HealthReport> {
+        let (folder, kept) = self.folder(name)?;
+        if !kept {
+            return Err(Error::DatabaseNotFound(name.to_owned()));
+        }
+        let place = StoragePlace::new(self.driver.clone(), database_in(&folder));
+        Ok(check_health(Some(name.to_owned()), &place))
+    }
+
+    fn check_all(&self) -> Result<impl Iterator<Item = HealthReport>> {
+        let mut kept: Vec<(Option<String>, StoragePlace)> = databases_in(&self.stores()?)?
+            .into_iter()
+            .map(|database| {
+                let place = StoragePlace::new(self.driver.clone(), database);
+                (place.meta(NAME), place)
+            })
+            .collect();
+        kept.sort_by(|(a, _), (b, _)| (a.is_none(), a).cmp(&(b.is_none(), b)));
+        Ok(kept
+            .into_iter()
+            .map(|(name, place)| check_health(name, &place)))
     }
 }
 

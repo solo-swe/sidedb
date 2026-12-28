@@ -1,6 +1,6 @@
 # ADR-017: Checking a database's health
 
-- **Status:** proposed, 2026-12-28 (SDB-93). Adds to
+- **Status:** accepted, 2026-12-28 (SDB-93, CR-91), and built. Adds to
   [ADR-006](ADR-006-one-shape-for-the-api-and-the-command.md)
 - **Design:** §4.1, §4.4, §6
 
@@ -63,20 +63,25 @@ schema, and applies deletions. And a damaged one doesn't open, so nothing on an 
    So the check has no second idea of what an index should hold, and a new kind of index is checked as it's added. It
    costs the memory of a second copy of the database while it runs.
 5. **A check that can't tell says so.** With a damaged file, the others run as far as they can read; one that couldn't
-   run is in `checks` with why, never as passed.
+   run is in `checks` with why, never as passed. In a file that isn't known to be damaged, a check that can't read what it
+   needs is an error too: the database is never sound without having been checked. The index isn't compared while a
+   document doesn't read: what other items derive from that one would differ for that reason alone.
 6. **The command is `sidedb doctor`,** with `--db` for one database and `--json`. It exits with 1 when there is an error,
    and with 0 for warnings alone.
 
    ```text
    $ sidedb doctor
    tasks: 1 error, 2 warnings
-     error    index      3 items differ from their documents (search): 0190f0e0-…, 0190f0e1-…, 0190f0e2-…
-     warning  links      1 link to an item that isn't here (a sync may bring it): 0190f0e4-…
-     warning  sync       fails since 2026-12-28 09:12:04 UTC (unreachable): git ls-remote: Could not resolve host
-     checked  file, schema, 1,204 documents, 1,204 items' index, 318 links, sync, clashes
+     error    index      3 items differ from their documents (search), a defect in sidedb to report: 0190f0e0-…, 0190f0e1-…, 0190f0e2-…
+     warning  links      1 link to items that aren't here, which a sync may bring, held by 1 item: 0190f0e4-…
+     warning  sync       failed 3 times in a row, last at 2026-12-28 09:12:04 UTC (unreachable): git ls-remote: Could not resolve host
+     checked  file, schema, 1,205 documents, 1,204 items' index, 318 links, sync, clashes
    notes: sound
-     checked  file, schema, 87 documents, 87 items' index, 0 links, sync, clashes
+     checked  file, schema, 88 documents, 87 items' index, 0 links, sync, clashes
    ```
+
+   The database's own record (its schema and deletions) is a document more than its items. Checks that didn't run are on
+   a line of their own, `skipped`, with why.
 
    With `--json`, one report a line:
 
@@ -99,13 +104,18 @@ schema, and applies deletions. And a damaged one doesn't open, so nothing on an 
 ## Consequences
 
 - Two methods more on `Repository`, which breaks an application's own implementation of the trait, in 0.8.0 as others do.
-- It reads every document and builds an index, so it runs only when asked: about what a rebuild costs.
+- It reads every document and builds an index, so it runs only when asked: about what a rebuild costs. *Measured*: 0.8 s
+  and 45 MB of memory for 10,000 items with a searched text of 20 words each, 23 MB on disk.
 - SQLite may make its two side files next to a database it reads, as listing databases does today.
 - **`Repository::databases` still leaves a damaged database out.** Whether it should name it is a question of its own.
 
-## Implementation, once accepted
+## As built
 
-1. `src/store/health.rs`: the checks over a `StorageView`, tested on `FakeStorage`, each with nothing wrong and with its
-   problem. The storage gets one read more, an item's index as values that compare, checked in the storage contract.
-2. SQLite's integrity check and the search index's terms, tested on a damaged file and a changed index row.
-3. `Repository::check` and `check_all`, `sidedb doctor`, their output and exit code; the README, the design, the changelog.
+- `src/store/health.rs` has the checks, over a `StorageView`. The storage gives two reads more, in its contract: what it
+  finds wrong with its own file, and a fingerprint of each item's index, a hash for each part of it (fields, links,
+  search, …). Two indexes of the same documents have the same fingerprints, so the comparison names the items and the
+  parts that differ and holds neither index in memory as text.
+- SQLite's part is its integrity check, a check for rows of items that aren't there, and the search index's terms, read
+  back from it.
+- The merge's property tests compare every replica's index, kept up write by write and merge by merge, with one built
+  at once: what a check relies on to never call a sound index wrong.

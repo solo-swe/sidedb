@@ -8,11 +8,11 @@ use crate::item::{ITEM, SCHEMA, VERSION};
 use crate::schema::{SchemaChain, VersionEntry};
 use crate::store::document_of;
 use crate::{
-    Author, AuthorMode, Change, Clash, ClashId, ClashSide, DatabaseRevision, DatabaseSummary, Edge,
-    Event, FieldType, History, Item, ItemId, ItemRevision, ItemRevisionId, KindSchema, LinkId,
-    Page, Position, Refusal, RefusedItem, ReplicaId, RevertReport, Scalar, SchemaChange,
-    SchemaDescription, SchemaVersion, SyncMode, SyncPolicy, SyncReport, SyncSchedule, SyncStatus,
-    Value, VersionId,
+    Author, AuthorMode, Change, CheckSummary, Clash, ClashId, ClashSide, DatabaseRevision,
+    DatabaseSummary, Edge, Event, FieldType, HealthCheck, HealthFinding, HealthReport, History,
+    Item, ItemId, ItemRevision, ItemRevisionId, KindSchema, LinkId, Page, Position, Refusal,
+    RefusedItem, ReplicaId, RevertReport, Scalar, SchemaChange, SchemaDescription, SchemaVersion,
+    Severity, SyncMode, SyncPolicy, SyncReport, SyncSchedule, SyncStatus, Value, VersionId,
 };
 use crate::{DatabaseInfo, DatabaseStatus, EventCount, Update, ValueCount};
 
@@ -62,6 +62,108 @@ fn a_database_is_its_name_and_its_items_or_what_keeps_it_from_having_them() {
     assert_eq!(
         json(&summary("tasks")),
         r#"{"name":"tasks","items":2,"deleted":false,"restorable":0,"kept":true}"#
+    );
+}
+
+fn finding(severity: Severity, check: HealthCheck, items: usize) -> HealthFinding {
+    HealthFinding {
+        severity,
+        check,
+        message: "what\u{1b} is wrong".to_owned(),
+        items: vec![ItemId::DATABASE; items],
+    }
+}
+
+#[test]
+fn a_finding_names_its_first_items_and_counts_the_rest() {
+    let id = ItemId::DATABASE.to_string();
+    let five = [id.as_str(); 5].join(", ");
+    let cases = [
+        (0, String::new()),
+        (1, format!(": {id}")),
+        (5, format!(": {five}")),
+        (1239, format!(": {five} and 1,234 more")),
+    ];
+    for (items, named) in cases {
+        assert_eq!(
+            finding(Severity::Error, HealthCheck::Index, items).to_string(),
+            format!("error    index      what\\u{{1b}} is wrong{named}")
+        );
+    }
+}
+
+#[test]
+fn a_check_is_named_the_same_in_text_and_in_json() {
+    for check in HealthCheck::ALL {
+        assert_eq!(json(&check), format!("\"{}\"", check.as_str()));
+    }
+}
+
+#[test]
+fn a_health_report_says_whether_the_database_is_sound_and_what_was_checked() {
+    let checks = |skipped: &[HealthCheck], examined: usize| -> Vec<CheckSummary> {
+        let checks = HealthCheck::ALL.into_iter();
+        checks
+            .map(|check| CheckSummary {
+                check,
+                examined,
+                skipped: skipped.contains(&check).then(|| "of a reason".to_owned()),
+            })
+            .collect()
+    };
+    let report = |database: Option<&str>, findings, checks| HealthReport {
+        database: database.map(str::to_owned),
+        findings,
+        checks,
+    };
+    let error = || finding(Severity::Error, HealthCheck::Index, 0);
+    let warning = |check| finding(Severity::Warning, check, 0);
+    let cases = [
+        (
+            report(Some("notes"), vec![], checks(&[], 1204)),
+            "notes: sound
+  checked  file, schema, 1,204 documents, 1,204 items' index, 1,204 links, sync, clashes",
+        ),
+        (
+            report(
+                Some("a\u{1b}b"),
+                vec![warning(HealthCheck::Links)],
+                checks(&[], 1),
+            ),
+            "a\\u{1b}b: sound, 1 warning
+  warning  links      what\\u{1b} is wrong
+  checked  file, schema, 1 document, 1 item's index, 1 link, sync, clashes",
+        ),
+        (
+            report(
+                None,
+                vec![
+                    error(),
+                    warning(HealthCheck::Sync),
+                    warning(HealthCheck::Clashes),
+                ],
+                checks(&[HealthCheck::Links, HealthCheck::Clashes], 2),
+            ),
+            "(a database whose name can't be read): 1 error, 2 warnings
+  error    index      what\\u{1b} is wrong
+  warning  sync       what\\u{1b} is wrong
+  warning  clashes    what\\u{1b} is wrong
+  checked  file, schema, 2 documents, 2 items' index, sync
+  skipped  links, clashes: of a reason",
+        ),
+    ];
+    for (report, text) in cases {
+        assert_eq!(report.to_string(), text);
+    }
+
+    let one = CheckSummary {
+        check: HealthCheck::File,
+        examined: 1,
+        skipped: None,
+    };
+    assert_eq!(
+        json(&report(Some("notes"), vec![error()], vec![one])),
+        r#"{"database":"notes","sound":false,"findings":[{"severity":"error","check":"index","message":"what\u001b is wrong","items":[]}],"checks":[{"check":"file","examined":1,"skipped":null}]}"#
     );
 }
 

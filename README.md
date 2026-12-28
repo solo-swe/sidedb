@@ -213,6 +213,17 @@ for update in db.changes(&ChangesQuery::new().follow())? {
   refuses, the next try backs off, and `SyncRecovered` says when one
   works.
 
+When something seems wrong, `sidedb doctor` checks each database, and so does an application:
+
+```rust
+let report = repo.check("tasks")?; // its file, documents, index, links, syncing and clashes, as they are
+if !report.is_sound() {
+    eprintln!("{report}");
+}
+```
+
+It opens, repairs and syncs nothing, and reads every document, so it isn't for every start.
+
 The web app in [`examples/tasks_web`](examples/tasks_web/README.md) follows the feed on its own thread to keep its page
 current. The [design](docs/design.md#35-what-changed-and-when-to-sync) has the details: the cursor, the change log and
 the schedule.

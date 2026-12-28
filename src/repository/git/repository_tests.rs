@@ -202,6 +202,50 @@ fn a_database_is_listed_kept_or_shared_and_opened_only_when_one_or_the_other() {
 }
 
 #[test]
+fn a_check_is_of_a_database_it_keeps_and_of_a_damaged_one_too_with_all() {
+    let git = ScriptedGit::default();
+    let dir = git_dir();
+    let repo = repository(&git, &dir);
+    expect_git_dir(&git, &dir, 1);
+    assert_eq!(repo.check_all().unwrap().count(), 0);
+    created_and_dropped(&git, &repo, &dir);
+    expect_git_dir(&git, &dir, 1);
+    git.expect(&CONFIG, prints(""));
+    drop(repo.create("notes").unwrap());
+
+    expect_git_dir(&git, &dir, 1);
+    let report = repo.check("tasks").unwrap();
+    assert_eq!(report.database.as_deref(), Some("tasks"));
+    assert!(report.is_sound(), "{report}");
+    expect_git_dir(&git, &dir, 1);
+    assert!(matches!(
+        repo.check("ghost"),
+        Err(Error::DatabaseNotFound(name)) if name == "ghost"
+    ));
+
+    expect_git_dir(&git, &dir, 1);
+    let damaged = store_folder(&git, "damaged").unwrap();
+    std::fs::create_dir_all(&damaged).unwrap();
+    std::fs::write(database_in(&damaged), "not a database").unwrap();
+    expect_git_dir(&git, &dir, 1);
+    let reports: Vec<HealthReport> = repo.check_all().unwrap().collect();
+    let checked: Vec<_> = reports
+        .iter()
+        .map(|report| (report.database.as_deref(), report.is_sound()))
+        .collect();
+    assert_eq!(
+        checked,
+        [(Some("notes"), true), (Some("tasks"), true), (None, false)]
+    );
+    expect_git_dir(&git, &dir, 1);
+    let named = repo.check("damaged").unwrap();
+    assert_eq!(named.database.as_deref(), Some("damaged"));
+    assert!(!named.is_sound());
+    git.assert_done();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_clones_status_and_sync_take_each_database_and_say_when_there_is_no_remote() {
     let git = ScriptedGit::default();
     let dir = git_dir();

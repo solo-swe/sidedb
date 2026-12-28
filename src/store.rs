@@ -11,6 +11,7 @@ mod derive;
 mod documents;
 #[cfg(test)]
 mod fake_storage;
+mod health;
 mod index_plan;
 mod loro_document;
 #[cfg(test)]
@@ -25,10 +26,11 @@ mod sync;
 mod tests;
 mod versions;
 
-pub(crate) use databases::summaries_in;
 pub use databases::{DatabaseSummary, SyncSchedule};
+pub(crate) use databases::{NAME, databases_in, summaries_in};
 #[cfg(test)]
 pub(crate) use fake_storage::FakeDriver;
+pub(crate) use health::check as check_health;
 pub use revert::RevertReport;
 pub(crate) use settings::DatabaseSettings;
 pub(crate) use sqlite::{SqliteDriver, database_in};
@@ -204,12 +206,7 @@ impl Store {
         }
         let schema = settled.schema;
         let tx = self.storage.begin()?;
-        let indexed = documents::ensure_index(&*tx, &schema)?;
-        let rebuilt = derive::ChangedItems {
-            alone: indexed.into_iter().collect(),
-            ..derive::ChangedItems::default()
-        };
-        derive::refresh(&*tx, &schema, &rebuilt)?;
+        derive::ensure_index(&*tx, &schema)?;
         tx.commit()?;
         self.schema = schema;
         self.followed = Some(record);
@@ -243,12 +240,7 @@ impl Store {
             (None, unreadable) => Some(ReadOnlyCause::UnreadableSchema(unreadable)),
         };
         let schema = settled.schema;
-        let indexed = documents::ensure_index(&*tx, &schema)?;
-        let rebuilt = derive::ChangedItems {
-            alone: indexed.into_iter().collect(),
-            ..derive::ChangedItems::default()
-        };
-        derive::refresh(&*tx, &schema, &rebuilt)?;
+        derive::ensure_index(&*tx, &schema)?;
         tx.commit()?;
         let mut store = Self {
             schema,

@@ -12,9 +12,10 @@ use std::time::Duration;
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 
 use crate::{
-    AuthorMode, Clash, DatabaseRevision, DatabaseSummary, Edge, Event, History, Item, ItemId,
-    ItemRevision, LinkId, RevertReport, Scalar, SchemaDescription, SchemaVersion, SyncMode,
-    SyncReport, SyncSchedule, SyncStatus, Value,
+    AuthorMode, CheckSummary, Clash, DatabaseRevision, DatabaseSummary, Edge, Event, HealthCheck,
+    HealthFinding, HealthReport, History, Item, ItemId, ItemRevision, LinkId, RevertReport, Scalar,
+    SchemaDescription, SchemaVersion, Severity, SyncMode, SyncReport, SyncSchedule, SyncStatus,
+    Value,
 };
 use crate::{DatabaseInfo, DatabaseStatus, EventCount, Update, ValueCount};
 
@@ -476,6 +477,114 @@ impl Display for Update {
     }
 }
 
+/// The most items a finding's line names.
+const NAMED_ITEMS: usize = 5;
+
+impl Display for HealthReport {
+    /// The database, and whether it is sound; a line for each finding; one for what was checked; and one for each reason
+    /// checks didn't run.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match &self.database {
+            Some(name) => write!(f, "{}: ", escaped(name))?,
+            None => f.write_str("(a database whose name can't be read): ")?,
+        }
+        let (errors, warnings) = (
+            self.count_of(Severity::Error),
+            self.count_of(Severity::Warning),
+        );
+        if errors == 0 {
+            f.write_str("sound")?;
+        } else {
+            write!(f, "{errors} error{}", plural(errors))?;
+        }
+        if warnings > 0 {
+            write!(f, ", {warnings} warning{}", plural(warnings))?;
+        }
+        for finding in &self.findings {
+            write!(f, "\n  {finding}")?;
+        }
+        let examined: Vec<String> = self
+            .checks
+            .iter()
+            .filter(|summary| summary.skipped.is_none())
+            .map(ToString::to_string)
+            .collect();
+        write!(f, "\n  checked  {}", examined.join(", "))?;
+        let mut skipped: Vec<(&str, Vec<&str>)> = Vec::new();
+        for summary in &self.checks {
+            let Some(why) = summary.skipped.as_deref() else {
+                continue;
+            };
+            let check = summary.check.as_str();
+            match skipped.iter_mut().find(|(reason, _)| *reason == why) {
+                Some((_, checks)) => checks.push(check),
+                None => skipped.push((why, vec![check])),
+            }
+        }
+        for (why, checks) in skipped {
+            write!(f, "\n  skipped  {}: {}", checks.join(", "), escaped(why))?;
+        }
+        Ok(())
+    }
+}
+
+impl Display for HealthFinding {
+    /// Its severity, its check and its message, then its first items and how many more there are.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let severity = match self.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        };
+        write!(
+            f,
+            "{severity:<9}{:<11}{}",
+            self.check.as_str(),
+            escaped(&self.message)
+        )?;
+        if self.items.is_empty() {
+            return Ok(());
+        }
+        let named: Vec<String> = self
+            .items
+            .iter()
+            .take(NAMED_ITEMS)
+            .map(ToString::to_string)
+            .collect();
+        write!(f, ": {}", named.join(", "))?;
+        match self.items.len() - named.len() {
+            0 => Ok(()),
+            more => write!(f, " and {} more", grouped(more)),
+        }
+    }
+}
+
+impl Display for CheckSummary {
+    /// The check, and how much it looked at when that says something.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let count = grouped(self.examined);
+        let plural = plural(self.examined);
+        match self.check {
+            HealthCheck::Documents => write!(f, "{count} document{plural}"),
+            HealthCheck::Index if self.examined == 1 => write!(f, "{count} item's index"),
+            HealthCheck::Index => write!(f, "{count} items' index"),
+            HealthCheck::Links => write!(f, "{count} link{plural}"),
+            check => f.write_str(check.as_str()),
+        }
+    }
+}
+
+/// With `sound`, whether there is no error.
+impl Serialize for HealthReport {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut report = serializer.serialize_struct("HealthReport", 4)?;
+        report.serialize_field("database", &self.database)?;
+        report.serialize_field("sound", &self.is_sound())?;
+        report.serialize_field("findings", &self.findings)?;
+        report.serialize_field("checks", &self.checks)?;
+        report.end()
+    }
+}
+
 /// JSON's values: a float that isn't finite is `null`, as JSON has no other.
 impl Serialize for Scalar {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -577,12 +686,25 @@ fn items(count: usize) -> String {
     format!("{count} item{}", plural(count))
 }
 
-fn plural(count: usize) -> &'static str {
+pub(crate) fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 
-fn first_line(text: &str) -> &str {
+pub(crate) fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or_default()
+}
+
+/// A count with a comma between its thousands.
+fn grouped(count: usize) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::new();
+    for (n, digit) in digits.chars().enumerate() {
+        if n > 0 && (digits.len() - n).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
 }
 
 /// A value as JSON, on one line, its control characters escaped: JSON leaves DEL and the C1 controls as they are.

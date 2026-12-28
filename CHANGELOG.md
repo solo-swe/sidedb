@@ -38,7 +38,14 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
   - New: `Item::version`, `ItemVersion` (with a text form, for a page's form), `Error::Conflict`, `Error::UnknownVersion`.
   - What is stored doesn't change. An item's JSON has one more field, `version`.
 
+- For an application's own implementation of `Repository`: it requires `check` and `check_all`.
+
 ### Added
+- **A database's health is checked when you ask** (ADR-017): `sidedb doctor`, `Repository::check(name)` and `check_all`.
+  The `HealthReport` has an error for a damaged file, a document that doesn't read, an index that isn't what the
+  documents give, and data a later sidedb wrote; and a warning for links to items that aren't here, a sync that fails and
+  clashes to settle. The database is checked as it is: not opened, changed or synced. `sidedb doctor` finds a damaged
+  database that `db list` leaves out.
 - **A sync failure has a kind:** `SyncFailure::kind`, and `TransportError::failure_kind` for a sync asked for:
   `Unreachable` (offline, or no repository there), `Refused` (the remote declined: a login, a permission, a hook, a host
   that takes only branches and tags) or `Other`. `--json` has it as `kind`.

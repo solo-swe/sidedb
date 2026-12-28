@@ -73,6 +73,29 @@ fn a_database_is_created_once_and_a_refused_schema_creates_none() {
 }
 
 #[test]
+fn a_check_is_of_a_database_it_keeps() {
+    let repo = repository_without_sqlite();
+    assert_eq!(repo.check_all().unwrap().count(), 0);
+    let db = repo.create_with("tasks").schema(&tasks()).build().unwrap();
+    db.items()
+        .create(&Kind::new("task"), &Change::new().set("title", "T"))
+        .unwrap();
+    repo.create("notes").unwrap();
+    let report = repo.check("tasks").unwrap();
+    assert_eq!(report.database.as_deref(), Some("tasks"));
+    assert!(report.findings.is_empty(), "{report}");
+    let checked: Vec<_> = repo.check_all().unwrap().map(|r| r.database).collect();
+    assert_eq!(
+        checked,
+        [Some("notes".to_owned()), Some("tasks".to_owned())]
+    );
+    assert!(matches!(
+        repo.check("ghost"),
+        Err(Error::DatabaseNotFound(name)) if name == "ghost"
+    ));
+}
+
+#[test]
 fn the_default_database_is_one_it_keeps_until_cleared() {
     let repo = repository_without_sqlite();
     assert!(matches!(

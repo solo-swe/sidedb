@@ -91,6 +91,9 @@ pub enum Command {
     Sync(SyncArgs),
     /// How syncing goes: a database with --db, else each one the clone keeps; syncs nothing
     Status(DbArgs),
+    /// Check a database's health with --db, else each one the clone keeps: its file, documents, index, links, schema,
+    /// syncing and clashes. It changes, repairs and syncs nothing, and fails when it finds an error, not for warnings
+    Doctor(DoctorArgs),
     /// A database's syncs, newest first, as far as the last sync brought them in; when --limit leaves some out, a last
     /// line, next, has the position --after takes
     Log(LogArgs),
@@ -194,6 +197,14 @@ pub enum EventCommand {
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct DbArgs {
     /// The database, by name; the clone's default without it (db set-default)
+    #[arg(long, value_name = "NAME")]
+    pub db: Option<String>,
+}
+
+/// `doctor`.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct DoctorArgs {
+    /// The database, by name; every one the clone keeps without it
     #[arg(long, value_name = "NAME")]
     pub db: Option<String>,
 }

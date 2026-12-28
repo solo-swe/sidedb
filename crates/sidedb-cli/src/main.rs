@@ -18,8 +18,9 @@ use sidedb::cli::{
     LinkQuery, SchemaCommand,
 };
 use sidedb::{
-    Change, ClashId, ClashQuery, Error, Event, EventQuery, HistoryQuery, ItemId, ItemVersion, Kind,
-    LogQuery, Position, Query, Revision, Scalar, SchemaChange, SearchQuery, Settings, SyncReport,
+    Change, ClashId, ClashQuery, Error, Event, EventQuery, HealthReport, HistoryQuery, ItemId,
+    ItemVersion, Kind, LogQuery, Position, Query, Revision, Scalar, SchemaChange, SearchQuery,
+    Settings, SyncReport,
 };
 use sidedb::{ChangesQuery, GitRepository, Repository, RepositoryOptions, SyncOptions};
 
@@ -160,6 +161,10 @@ fn run(cli: &Cli, print: &mut Printer<'_>) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Doctor(args) => match &args.db {
+            Some(name) => doctor([repo.check(name)?], print),
+            None => doctor(repo.check_all()?, print),
+        },
         Command::Log(args) => {
             let db = DatabaseView::from(&args.db).open(&repo)?;
             let page = db.log(&LogQuery::try_from(args)?)?;
@@ -177,6 +182,21 @@ fn run(cli: &Cli, print: &mut Printer<'_>) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// Prints each report as it comes; the command fails when one has an error.
+fn doctor(
+    reports: impl IntoIterator<Item = HealthReport>,
+    print: &mut Printer<'_>,
+) -> anyhow::Result<ExitCode> {
+    let mut code = ExitCode::SUCCESS;
+    for report in reports {
+        print.line(&report)?;
+        if !report.is_sound() {
+            code = ExitCode::FAILURE;
+        }
+    }
+    Ok(code)
 }
 
 /// What a sync of the database `name` did, an empty report when none was due. With `--if-due`, for a script's every run,

@@ -7,6 +7,7 @@ use proptest::prelude::*;
 
 use crate::schema::Schema;
 use crate::store::Store;
+use crate::store::health::database_tests::assert_index_is_as_rebuilt;
 use crate::{
     Aggregate, Change, ClashQuery, Direction, FieldType, HistoryQuery, Item, ItemId, KindSchema,
     LinkId, Query, Scalar, Value,
@@ -250,6 +251,7 @@ proptest! {
             prop_assert_eq!(&store.get(id).unwrap(), &first);
             prop_assert_eq!(&store.clashes(&ClashQuery::new()).unwrap().entries, &listed);
         }
+        stores.iter().for_each(assert_index_is_as_rebuilt);
 
         // A document merged again changes nothing
         let store = &mut stores[0];
@@ -422,6 +424,7 @@ fn aggregates_after_edits_apart(
     }
     let kept = aggregates_of(&stores[0]);
     prop_assert_eq!(&aggregates_of(&stores[1]), &kept);
+    stores.iter().for_each(assert_index_is_as_rebuilt);
     // What a store built from the documents alone derives
     let mut rebuilt = Store::in_memory(aggregates_schema()).unwrap();
     for id in sprints.iter().chain(&tasks) {
@@ -512,6 +515,7 @@ fn reverted_while_others_edit(
     for store in &stores {
         prop_assert_eq!(&store.get(id).unwrap(), &first);
         assert_index_agrees(store, id, &targets);
+        assert_index_is_as_rebuilt(store);
     }
     Ok(())
 }
@@ -574,6 +578,7 @@ fn written_late_and_apart(
             let here = store.get(id).unwrap().unwrap();
             prop_assert_eq!(content(&here), content(&there));
             assert_index_agrees(store, id, &targets);
+            assert_index_is_as_rebuilt(store);
         }
         Err(crate::Error::Conflict {
             clashes: refused, ..
@@ -798,5 +803,6 @@ fn replicas_at_two_versions(actions: &[Action]) -> Result<(), TestCaseError> {
     prop_assert_eq!(old.field("priority"), priority.as_ref());
     // Every replica writes the item, at its own version
     prop_assert!(stores[0].put(Change::update(id).set("title", "x")).is_ok());
+    stores.iter().for_each(assert_index_is_as_rebuilt);
     Ok(())
 }

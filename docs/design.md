@@ -792,6 +792,11 @@ most on Windows. D makes every command pay for git processes, and applications l
   It isn't in the working tree, and is never committed.
 - **In memory,** each replica's SQLite database is its copy, and a copy held in the process's memory is what its
   replicas share.
+- **Its health is checked only when asked** ([ADR-017](adr/ADR-017-checking-a-databases-health.md)): `Repository::check`
+  reads the file as it is, without opening the database, since opening upgrades it and rebuilds its index. It checks
+  that SQLite finds the file intact, that every document reads and is its item's, and that the index is what the
+  documents give, by building it again in memory. Links to missing items, a sync that fails and unsettled clashes are
+  warnings. It writes and repairs nothing.
 
 ### 4.2 No archive: history trimmed instead
 
@@ -894,7 +899,7 @@ JSON with `--json`, a line per item or entry. A list whose `--limit` leaves some
 and the position `--after` takes (ADR-009). A user works with a database and its sync, never with remotes or refs.
 - **Its commands:** `sidedb db list|show|create|update|delete|restore|revert|set-default|show-default|clear-default`;
   `sidedb item list|ids|count|search|show|links|create|update|delete|restore|import|history|revert|trim`;
-  `sidedb clash list|settle`; `sidedb schema list|show|update`; `sidedb event list|count`; and `sidedb sync`, `status`, `log` and `changes`. Reads
+  `sidedb clash list|settle`; `sidedb schema list|show|update`; `sidedb event list|count`; and `sidedb sync`, `status`, `doctor`, `log` and `changes`. Reads
   take `--at <sync or tag>` (`Database::at`) and `--schema-version <V>` (`Database::at_schema`).
 - **A database by name:** a command about one database takes `--db <name>`, or uses the clone's default
   (`sidedb db set-default`, kept by sidedb in the clone and never synced). Without either it fails, saying to name
@@ -911,6 +916,9 @@ and the position `--after` takes (ADR-009). A user works with a database and its
   it), when it syncs next and whether writes wait. It syncs nothing: it reads what the database's file records (a
   `DatabaseStatus`: the `SyncStatus` and the database's `SyncSchedule`). A failure the backoff keeps quiet shows here.
   It names no remote, ref or path of its own; git's message may, as `sidedb sync`'s does.
+- `sidedb doctor` (ADR-017; `Repository::check`, `check_all`) checks the health of every database the clone keeps, or of
+  one with `--db`, and prints a `HealthReport` each: whether it is sound, a line per finding, and what was checked. It
+  fails when a finding is an error, not for warnings alone.
 - **The same database an application opens:** the command opens a `Database` at the database's schema head,
   as any program does, so it indexes, derives and settles clashes by the schema's rules (§2.5, §3.3). No git merge
   driver is involved: the documents merge as any sync merges them.
@@ -1283,7 +1291,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
 - **Its API** ([ADR-006](adr/ADR-006-one-shape-for-the-api-and-the-command.md)), all at the crate root (`sidedb::X`),
   one tree with the `sidedb` command's (§4.4):
   - **The types:** `Repository`, a trait, databases by name (`databases`, `database(name)`, `default_database`, `set_default`,
-    `show_default`, `clear_default`, `create(name)`, `sync`, `sync_with(&SyncOptions)`, `status`; and `database_with(name)`,
+    `show_default`, `clear_default`, `create(name)`, `sync`, `sync_with(&SyncOptions)`, `status`, `check(name)`, `check_all`; and `database_with(name)`,
     `default_database_with` and `create_with(name)`, builders for `SyncControl` and the first `SchemaChange`; ADR-012);
     `Database` (`show`, `update(&Settings)`, `delete`, `restore`, `revert(&Revision)`, `at(&Revision)`,
     `at_schema(&VersionId)`, `log(&LogQuery)`, `changes(&ChangesQuery)`, `cursor()`, `with_author`, `batch(work)`, `sync`, `sync_with(&SyncOptions)`, `status`, and its
@@ -1313,6 +1321,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `AuthorMode`, full or name-only), changed with `Database::update`, each replica's own and never synced; `SyncOptions`,
     `SyncReport`, `SyncStatus`, `SyncFailure`, `SyncFailureKind`, `SyncSchedule`, `DatabaseStatus`, `DatabaseInfo`, `DatabaseSummary`,
     `Clash`, `ClashSide`, `RefusedItem`, `Refusal`, `DatabaseRevision`, `RevertReport` and `EventCount` (§3.5, §3.6, §4.5).
+  - **Health:** `HealthReport`, its `HealthFinding`s (`Severity`, `HealthCheck`) and a `CheckSummary` for each check (§4.1).
   - **The command's arguments:** the `cli` module, one argument type per subcommand converted into the domain types
     the methods take.
   - **Errors:** `Error` and `TransportError`, among them `DatabaseNotFound`, `NoDefaultDatabase`, `DatabaseExists`,

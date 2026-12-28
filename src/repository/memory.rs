@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use super::storage_engine::{Origin, StorageEngine};
 use super::{Database, DatabaseStatus, Repository, SyncControl, SyncOptions};
 use crate::schema::Schema as KindsAtVersion;
-use crate::store::{SqliteDriver, Storage, StorageDriver, StoragePlace, Store};
+use crate::store::{SqliteDriver, Storage, StorageDriver, StoragePlace, Store, check_health};
 use crate::sync::RemoteHandle;
-use crate::{Author, DatabaseSummary, Error, Result, SchemaChange, SyncReport};
+use crate::{Author, DatabaseSummary, Error, HealthReport, Result, SchemaChange, SyncReport};
 
 /// Each in-memory database's name among SQLite's shared in-memory databases, unique in the process.
 static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
@@ -237,6 +237,24 @@ impl Repository for InMemoryRepository {
         Ok(names
             .into_iter()
             .map(move |name| self.open(&name).and_then(|db| db.status())))
+    }
+
+    fn check(&self, name: &str) -> Result<HealthReport> {
+        match self.databases.borrow().get(name) {
+            Some(kept) => Ok(check_health(Some(name.to_owned()), &kept.place)),
+            None => Err(Error::DatabaseNotFound(name.to_owned())),
+        }
+    }
+
+    fn check_all(&self) -> Result<impl Iterator<Item = HealthReport>> {
+        let databases = self.databases.borrow();
+        let kept: Vec<(String, StoragePlace)> = databases
+            .iter()
+            .map(|(name, kept)| (name.clone(), kept.place.clone()))
+            .collect();
+        Ok(kept
+            .into_iter()
+            .map(|(name, place)| check_health(Some(name), &place)))
     }
 }
 

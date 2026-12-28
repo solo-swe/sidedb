@@ -6,6 +6,7 @@ use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::index_plan::fingerprint::IndexFingerprint;
 use super::loro_document::{LoroSnapshot, LoroUpdate, LoroVersion, StoredDocument};
 use crate::changes::{ChangeSource, Schedule, SyncFailure};
 use crate::expression::PartValue;
@@ -93,6 +94,8 @@ pub(crate) trait StorageView {
     fn set_aside_ids(&self) -> Result<Vec<ItemId>>;
 
     fn meta(&self, key: &str) -> Result<Option<String>>;
+    /// What the storage finds wrong with what it is kept in, a line each: none for a sound one.
+    fn damage(&self) -> Result<Vec<String>>;
 
     fn log_bounds(&self) -> Result<LogBounds>;
     fn log_after(&self, seq: i64) -> Result<Vec<LogRow>>;
@@ -101,6 +104,9 @@ pub(crate) trait StorageView {
     fn sync_record(&self) -> Result<SyncRecord>;
 
     fn has_index_for(&self, schema: &Schema) -> Result<bool>;
+    /// Every item's in the index, built for `schema`: the same in any two indexes of the same documents. It reads the
+    /// whole index.
+    fn fingerprints(&self, schema: &Schema) -> Result<BTreeMap<ItemId, IndexFingerprint>>;
     fn kind_of(&self, id: ItemId) -> Result<Option<Kind>>;
     fn links_of(&self, id: ItemId, rel: Option<&str>, direction: Direction) -> Result<Vec<Edge>>;
     fn clashes(
@@ -148,6 +154,10 @@ pub(crate) trait Storage: StorageView + Debug {
 pub(crate) trait StorageDriver: Debug + Send + Sync {
     fn open(&self, location: &Path) -> Result<Box<dyn Storage + Send>>;
     fn open_read_only(&self, location: &Path) -> Result<Box<dyn Storage + Send>>;
+    /// An empty one in memory, gone when it's dropped.
+    fn open_scratch(&self) -> Result<Box<dyn Storage + Send>>;
+    /// The value of a `meta` key, also of a storage [`StorageDriver::open_read_only`] refuses, as far as it reads.
+    fn read_meta(&self, location: &Path, key: &str) -> Option<String>;
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +180,18 @@ impl StoragePlace {
 
     pub(crate) fn storage(&self) -> Result<Box<dyn Storage + Send>> {
         self.driver.open(&self.location)
+    }
+
+    pub(crate) fn storage_to_read(&self) -> Result<Box<dyn Storage + Send>> {
+        self.driver.open_read_only(&self.location)
+    }
+
+    pub(crate) fn scratch_storage(&self) -> Result<Box<dyn Storage + Send>> {
+        self.driver.open_scratch()
+    }
+
+    pub(crate) fn meta(&self, key: &str) -> Option<String> {
+        self.driver.read_meta(&self.location, key)
     }
 }
 

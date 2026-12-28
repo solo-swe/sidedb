@@ -30,6 +30,15 @@ impl ChangedItems {
     }
 }
 
+/// Rebuilds the index, and all that is derived with it, when it's missing or was built for another schema.
+pub(crate) fn ensure_index(tx: &dyn StorageTransaction, schema: &Schema) -> Result<()> {
+    let rebuilt = ChangedItems {
+        alone: documents::ensure_index(tx, schema)?.into_iter().collect(),
+        ..ChangedItems::default()
+    };
+    refresh(tx, schema, &rebuilt)
+}
+
 /// Derives again the items `changed` names, and the neighbors of those written that may derive differently, and
 /// writes what the expressions give into the index; then the totals of the aggregates whose parts changed (ADR-008).
 /// Nothing when no kind has an expression or an aggregate.

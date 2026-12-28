@@ -1,6 +1,6 @@
 //! A repository's databases, by name (design §3.6): their summaries, and a database's deletion and restore.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::deletion::{self, DeletionRecord};
 use super::storage::{StorageDriver, StorageView};
@@ -41,21 +41,28 @@ impl DatabaseSummary {
     }
 }
 
-/// The databases in `folder`, the clone's folder of stores, by name: a store that records no name, or that isn't one
-/// this sidedb reads, isn't listed. A missing folder holds none.
-pub(crate) fn summaries_in(
-    folder: &Path,
-    driver: &dyn StorageDriver,
-) -> Result<Vec<DatabaseSummary>> {
+/// The files of the databases in `folder`, the clone's folder of stores. A missing folder holds none.
+pub(crate) fn databases_in(folder: &Path) -> Result<Vec<PathBuf>> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Ok(Vec::new());
     };
     let mut found = Vec::new();
     for entry in entries {
         let database = database_in(&entry?.path());
-        if !database.is_file() {
-            continue;
+        if database.is_file() {
+            found.push(database);
         }
+    }
+    Ok(found)
+}
+
+/// The databases in `folder`, by name: a store that records no name, or that isn't one this sidedb reads, isn't listed.
+pub(crate) fn summaries_in(
+    folder: &Path,
+    driver: &dyn StorageDriver,
+) -> Result<Vec<DatabaseSummary>> {
+    let mut found = Vec::new();
+    for database in databases_in(folder)? {
         let summary = driver
             .open_read_only(&database)
             .and_then(|storage| summary_in(&*storage));
