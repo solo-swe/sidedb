@@ -48,6 +48,9 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
 ### Fixed
 - **A handle no longer repeats a sync another one has under way** (ADR-015): while a write was being pushed, every other
   managed handle found it still due, and its next call pushed it again and waited as long.
+- **A sync fails when its connection goes silent for a minute** (ADR-015), where git, and the call that synced, waited for
+  good. It is `Unreachable`, and tried again later. Your own `http.lowSpeedLimit`, `http.lowSpeedTime` or ssh command is
+  used as it is; with an ssh command of your own, set its limits there.
 - **`Items::revert` works on an item whose history was trimmed,** back to the oldest revision the trim kept. It refused each
   of them as unknown.
 

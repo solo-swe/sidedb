@@ -83,7 +83,9 @@ fn ssh_runs_in_batch_mode_unless_the_user_names_their_own() {
     // No ssh command of the user's: the ssh on PATH, in batch mode
     let ran = sync(&[]);
     assert!(
-        ran.starts_with("ssh -o BatchMode=yes ") && ran.contains("example.invalid"),
+        ran.starts_with("ssh -o BatchMode=yes ")
+            && ran.contains(" -o ServerAliveInterval=15 ")
+            && ran.contains("example.invalid"),
         "{ran}"
     );
 

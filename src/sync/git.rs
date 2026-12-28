@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use loro::LoroDoc;
 
@@ -608,6 +609,51 @@ fn push_lost_a_race(said: &str) -> bool {
 
 /// The commands that reach the remote.
 const NETWORK_COMMANDS: [&str; 3] = ["fetch", "push", "ls-remote"];
+
+/// How long a sync shows it is alive while a git that nothing stops when its connection goes silent reaches the remote
+/// (ADR-015).
+const UNLIMITED_GIT: Duration = Duration::from_mins(10);
+
+/// Who sets what a command that reaches the remote runs with: sidedb, but for what the user set (ADR-015, design §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NetworkSettings {
+    users_ssh: bool,
+    users_http_limit: bool,
+}
+
+impl NetworkSettings {
+    /// `ssh_in_environment`: whether `GIT_SSH_COMMAND` or `GIT_SSH` names an ssh command.
+    fn beside(config: &GitConfig, ssh_in_environment: bool) -> Self {
+        let sets = |key: &str| config.get(key).is_some_and(|value| !value.is_empty());
+        Self {
+            users_ssh: ssh_in_environment || sets("core.sshcommand"),
+            users_http_limit: sets("http.lowspeedlimit") || sets("http.lowspeedtime"),
+        }
+    }
+
+    /// The options git is given before its command: over HTTP, it gives up on a connection that carried nothing for a
+    /// minute. A server at work sends a sign of life every few seconds.
+    fn git_options(self) -> &'static [&'static str] {
+        if self.users_http_limit {
+            &[]
+        } else {
+            &["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=60"]
+        }
+    }
+
+    /// ssh as sidedb has git run it, unless the user names their own: never asking for a host key or a passphrase, and
+    /// giving up on a server that doesn't answer for a minute.
+    fn ssh_command(self) -> Option<&'static str> {
+        (!self.users_ssh).then_some(
+            "ssh -o BatchMode=yes -o ConnectTimeout=60 -o ServerAliveInterval=15 -o ServerAliveCountMax=4",
+        )
+    }
+
+    /// Whether a command that has run for `elapsed` still counts as alive.
+    fn vouches_for(self, elapsed: Duration) -> bool {
+        !self.users_ssh || elapsed < UNLIMITED_GIT
+    }
+}
 
 /// What git and ssh say when the remote answered and declined: its own refusal of a ref, HTTP's of a request, and a
 /// login that failed or that git would have to ask the user for.
@@ -1228,6 +1274,35 @@ mod transport_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_silent_connection_is_given_up_on_unless_the_user_says_otherwise() {
+        let limit = ["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=60"];
+        // The configuration, an ssh command in the environment; then whether sidedb limits HTTP, and names the ssh
+        let cases = [
+            ("", false, true, true),
+            ("core.sshcommand\n", false, true, true),
+            ("core.sshcommand\nplink\0", false, true, false),
+            ("", true, true, false),
+            ("http.lowspeedtime\n5\0", false, false, true),
+            ("http.lowspeedlimit\n0\0", false, false, true),
+            ("http.proxy\nx\0", false, true, true),
+        ];
+        for (config, ssh_in_environment, limits_http, names_ssh) in cases {
+            let config = GitConfig::parse(config.as_bytes());
+            let settings = NetworkSettings::beside(&config, ssh_in_environment);
+            let options: &[&str] = if limits_http { &limit } else { &[] };
+            assert_eq!(settings.git_options(), options, "{config:?}");
+            let ssh = settings.ssh_command();
+            assert_eq!(ssh.is_some(), names_ssh, "{config:?}");
+            assert!(ssh.is_none_or(|ssh| ssh.contains("ServerAliveInterval=15")));
+            // sidedb's own ends by itself; the user's is vouched for no longer than ten minutes
+            for (minutes, alive) in [(0, true), (9, true), (10, names_ssh), (600, names_ssh)] {
+                let elapsed = Duration::from_mins(minutes);
+                assert_eq!(settings.vouches_for(elapsed), alive, "{config:?} {minutes}");
+            }
+        }
+    }
 
     #[test]
     fn a_push_lost_a_race_when_the_ref_moved_before_or_during_it() {

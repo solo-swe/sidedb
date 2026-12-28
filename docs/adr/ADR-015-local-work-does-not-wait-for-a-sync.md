@@ -1,6 +1,6 @@
 # ADR-015: Local work doesn't wait for a sync
 
-- **Status:** accepted, 2026-12-27 (Hakan, in CR-84), but for points 4 and 5, changed since and proposed (SDB-95). Adds to
+- **Status:** accepted, 2026-12-28 (Hakan, in CR-84, round 2); built in SDB-100 (points 3 and 4) and SDB-101 (point 5). Adds to
   [ADR-012](ADR-012-opening-creating-and-syncing-a-database.md); keeps sidedb without threads of its own (design §8,
   decision 4)
 - **Design:** §3.5

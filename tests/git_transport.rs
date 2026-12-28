@@ -341,6 +341,28 @@ fn a_failed_sync_says_whether_the_remote_refused_or_wasnt_reached() {
 }
 
 #[test]
+fn a_remote_that_goes_silent_fails_the_sync_after_the_users_own_limit() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    // It takes each connection, and never says a word
+    std::thread::spawn(move || listener.incoming().collect::<Vec<_>>());
+    let scratch = Scratch::new("silent");
+    let clone = scratch.clone_dir("a");
+    let url = format!("http://{address}/x.git");
+    git(&clone, &["remote", "add", "origin", &url]);
+    git(&clone, &["config", "http.lowSpeedLimit", "1"]);
+    git(&clone, &["config", "http.lowSpeedTime", "1"]);
+    let db = open(&clone);
+    create(&db, &Change::new().set("title", "T"));
+    match db.sync_with(&SyncOptions::new().now()) {
+        Err(Error::Transport(failure)) => {
+            assert_eq!(failure.failure_kind(), SyncFailureKind::Unreachable);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn a_remote_asking_for_credentials_fails_the_sync_without_prompting() {
     use std::io::{Read, Write};
     // A server that asks every request for credentials

@@ -559,8 +559,7 @@ for update in db.changes(&ChangesQuery::new().follow())? { // waits for each nex
   that finds a sync due runs it, and waits for the fetch and the push; so does dropping a managed handle with writes no
   sync pushed. An application that can't wait follows the feed with a managed handle on a thread of its own, which
   syncs, and reads and writes through manual handles, which never do. No lock is held while a sync waits.
-  **Proposed there, not built:** a managed handle called during another one's sync goes on without a sync of its own;
-  today it starts the same sync again when a write is pending.
+  A managed handle called during another one's sync goes on without a sync of its own (below).
 - **A failed sync doesn't fail the call:** a `TransportError` (offline, a rejected push, a remote refusing) is recorded
   in the database's status (`Database::status`, a `DatabaseStatus` holding its `SyncStatus`) and comes out of the feed
   as `Update::SyncFailed`; local changes still come. Only the database's own errors are `Err` (SQLite, a malformed
@@ -1128,6 +1127,17 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     (`GIT_SSH_COMMAND`, `GIT_SSH`, `core.sshCommand`, read once, before the first command that reaches the
     remote). One the user names runs as it is, sidedb adding nothing: making it never ask is theirs.
     `SSH_ASKPASS_REQUIRE=never` keeps OpenSSH from opening a dialog either way.
+- **git never waits on a silent connection** (ADR-015, SDB-101). A server, or a network that drops packets without a word,
+  could otherwise hold the call that syncs for good, and with it every other handle's sync, as it shows it is alive
+  meanwhile. Such a sync fails as `Unreachable`:
+  - **Over HTTP:** after a minute with nothing sent or received (`http.lowSpeedLimit=1`, `http.lowSpeedTime=60`), unless the
+    user's git configuration sets either. A server at work on a push or a fetch sends a sign of life every few seconds.
+  - **Over ssh:** after a minute without an answer (`ConnectTimeout=60`, `ServerAliveInterval=15`, `ServerAliveCountMax=4`),
+    in the ssh command above, so over what the user's ssh configuration says of these three.
+  - **With the user's own ssh command** the limits are theirs to set. git may then hang for good, but it keeps other
+    handles from syncing for 10 minutes at most.
+  - A server that sends a byte now and then can still hold a sync as long as it likes, and so can one reached by `git://`,
+    for which git has no limit.
 
   What sidedb can't reach: a credential helper other than Git Credential Manager that shows its own dialog (a keychain
   asking to be unlocked), and a user's own ssh command that asks. A user fixes a credential by running git themselves
