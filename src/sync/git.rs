@@ -19,7 +19,7 @@ use loro::LoroDoc;
 
 use super::{RemoteItem, ReplicaRecord, Transport, TransportError, Version};
 use crate::encoding::{LORO_VERSION, is_newer_loro};
-use crate::{Author, ItemId, ReplicaId};
+use crate::{Author, ItemId, ReplicaId, SyncFailureKind};
 
 /// The store's format in `store.json`.
 const STORE_FORMAT: u64 = 1;
@@ -573,6 +573,61 @@ fn push_lost_a_race(said: &str) -> bool {
     ]
     .iter()
     .any(|sign| said.contains(sign))
+}
+
+/// The commands that reach the remote.
+const NETWORK_COMMANDS: [&str; 3] = ["fetch", "push", "ls-remote"];
+
+/// What git and ssh say when the remote answered and declined: its own refusal of a ref, HTTP's of a request, and a
+/// login that failed or that git would have to ask the user for.
+const REFUSAL_SIGNS: [&str; 9] = [
+    "[remote rejected]",
+    "returned error: 401",
+    "returned error: 403",
+    "returned error: 413",
+    "Authentication failed",
+    "terminal prompts disabled",
+    "Permission denied (",
+    "ERROR: Permission to ",
+    "access denied or repository not exported",
+];
+
+/// What git, curl and ssh say when nothing answered, or no repository is there.
+const UNREACHABLE_SIGNS: [&str; 19] = [
+    "Could not resolve host",
+    "Could not resolve proxy",
+    "unable to look up",
+    "Failed to connect to",
+    "Couldn't connect to server",
+    "unable to connect to",
+    "Connection refused",
+    "Connection reset",
+    "Connection closed by",
+    "Connection timed out",
+    "Operation timed out",
+    "Operation too slow",
+    "Timeout, server",
+    "Network is unreachable",
+    "No route to host",
+    "does not appear to be a git repository",
+    "Repository not found",
+    "returned error: 404",
+    "' not found",
+];
+
+/// What kind of failure `git <command>` ended in, by what it printed: git has one exit code for all of them, and prints
+/// in one language (`LC_ALL=C`). A refusal's text may be the remote's own and say anything, so its signs count first.
+pub(super) fn failure_kind(command: &str, said: &str) -> SyncFailureKind {
+    let says = |signs: &[&str]| signs.iter().any(|sign| said.contains(sign));
+    if !NETWORK_COMMANDS.contains(&command) {
+        SyncFailureKind::Other
+    } else if says(&REFUSAL_SIGNS) {
+        SyncFailureKind::Refused
+    } else if says(&UNREACHABLE_SIGNS) {
+        SyncFailureKind::Unreachable
+    } else {
+        SyncFailureKind::Other
+    }
 }
 
 /// The `replicas` file: a line per replica, `<replica ID> <commit> <time>`. It's read from the remote, so a line that
@@ -1156,6 +1211,74 @@ mod tests {
         ];
         for said in failed {
             assert!(!push_lost_a_race(said), "{said}");
+        }
+    }
+
+    /// What follows every failure over ssh, and says nothing by itself.
+    const OVER_SSH: &str = "\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct \
+                            access rights\nand the repository exists.";
+
+    fn assert_kind(command: &str, said: &[&str], kind: SyncFailureKind) {
+        for said in said {
+            for said in [(*said).to_owned(), format!("{said}{OVER_SSH}")] {
+                assert_eq!(failure_kind(command, &said), kind, "{command}: {said}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_remote_that_declines_refused() {
+        let said = [
+            "!\tabc:refs/x\t[remote rejected] (pre-receive hook declined)",
+            "!\tabc:refs/x\t[remote rejected] (deny updating a hidden ref)",
+            // What a hook prints is the remote's own text
+            "remote: Could not resolve host: ci\n!\tabc:refs/x\t[remote rejected] (hook declined)",
+            "fatal: unable to access 'https://h/x/': The requested URL returned error: 403",
+            "error: RPC failed; HTTP 413 curl 22 The requested URL returned error: 413",
+            "fatal: Authentication failed for 'https://h/x/'",
+            "fatal: could not read Username for 'https://h': terminal prompts disabled",
+            "git@h: Permission denied (publickey).",
+            "ERROR: Permission to a/b.git denied to c.",
+            "fatal: remote error: access denied or repository not exported: /x",
+        ];
+        for command in NETWORK_COMMANDS {
+            assert_kind(command, &said, SyncFailureKind::Refused);
+        }
+    }
+
+    #[test]
+    fn a_remote_that_doesnt_answer_or_isnt_there_is_unreachable() {
+        let said = [
+            "fatal: unable to access 'https://h/x/': Could not resolve host: h",
+            "fatal: unable to access 'http://h/x/': Failed to connect to h port 80 after 0 ms: Could not connect to server",
+            "error: RPC failed; curl 28 Operation too slow. Less than 1000 bytes/sec transferred the last 10 seconds",
+            "ssh: connect to host h port 22: Connection refused",
+            "ssh: connect to host h port 22: Network is unreachable",
+            "Timeout, server h not responding.",
+            "fatal: unable to connect to h:\nh[0: 1.2.3.4]: errno=No route to host",
+            "fatal: '/x.git' does not appear to be a git repository",
+            "ERROR: Repository not found.",
+            "fatal: repository 'https://h/x/' not found",
+        ];
+        for command in NETWORK_COMMANDS {
+            assert_kind(command, &said, SyncFailureKind::Unreachable);
+        }
+    }
+
+    #[test]
+    fn an_answer_sidedb_doesnt_know_or_of_a_command_of_the_clones_own_is_another_failure() {
+        let unknown = [
+            "",
+            "Host key verification failed.",
+            "fatal: unable to access 'https://h/x/': The requested URL returned error: 503",
+            "fatal: the remote end hung up unexpectedly",
+        ];
+        for command in NETWORK_COMMANDS {
+            assert_kind(command, &unknown, SyncFailureKind::Other);
+        }
+        let known = ["fatal: Permission denied (13)", "Connection refused"];
+        for command in ["fast-import", "cat-file", ""] {
+            assert_kind(command, &known, SyncFailureKind::Other);
         }
     }
 

@@ -12,7 +12,9 @@ use common::{
     open_without_schema, remote_head, sync, update,
 };
 use sidedb::{Change, Error, ItemId, LogQuery, Query, RevisionRefusal, TransportError, Value};
-use sidedb::{Database, GitRepository, Repository, RepositoryOptions, SyncOptions};
+use sidedb::{
+    Database, GitRepository, Repository, RepositoryOptions, SyncFailureKind, SyncOptions,
+};
 
 /// The tasks the database holds.
 fn count(db: &Database) -> usize {
@@ -296,6 +298,46 @@ fn a_sync_runs_none_of_the_clones_hooks_and_is_committed_by_sidedb() {
         !refused.status.success() && said.contains("refused by the hook"),
         "{said}"
     );
+}
+
+#[test]
+fn a_failed_sync_says_whether_the_remote_refused_or_wasnt_reached() {
+    let scratch = Scratch::new("failure-kinds");
+    // A host that takes no refs but its own kinds
+    let picky = scratch.bare("picky.git");
+    git(&picky, &["config", "receive.hideRefs", "refs/sidedb"]);
+    // One whose hook declines every push
+    let strict = scratch.bare("strict.git");
+    let hook = strict.join("hooks").join("pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho not here >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let cases = [
+        ("picky", picky, SyncFailureKind::Refused),
+        ("strict", strict, SyncFailureKind::Refused),
+        (
+            "gone",
+            scratch.0.join("gone.git"),
+            SyncFailureKind::Unreachable,
+        ),
+    ];
+    for (name, remote, kind) in cases {
+        let db = open(&scratch.clone_of(name, &remote));
+        create(&db, &Change::new().set("title", "T"));
+        match db.sync_with(&SyncOptions::new().now()) {
+            Err(Error::Transport(failure)) => {
+                assert_eq!(failure.failure_kind(), kind, "{failure}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+        let status = db.status().unwrap().status;
+        assert_eq!(status.last_failure.unwrap().kind, kind, "{name}");
+        assert!(status.pending_writes, "{name}: the write is kept");
+    }
 }
 
 #[test]

@@ -241,6 +241,7 @@ fn failures_back_off_keep_local_changes_and_a_success_resets_them() {
     let failure = changes.sync.last_failure.clone().unwrap();
     assert_eq!(failure.time, T0);
     assert_eq!(failure.message, "the transport: offline");
+    assert_eq!(failure.kind, crate::SyncFailureKind::Other);
     assert_eq!(changes.sync.failures, 1);
     assert!(changes.sync.pending_writes);
     // A pending write waits for the backoff: an offline command doesn't try at every run

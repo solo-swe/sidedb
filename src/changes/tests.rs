@@ -69,6 +69,25 @@ fn a_change_source_reads_back_its_name() {
 }
 
 #[test]
+fn a_failure_kind_reads_back_its_name_and_one_unknown_reads_as_other() {
+    for kind in [
+        SyncFailureKind::Unreachable,
+        SyncFailureKind::Refused,
+        SyncFailureKind::Other,
+    ] {
+        assert_eq!(SyncFailureKind::parse(kind.as_str()), kind);
+        assert_eq!(
+            serde_json::to_string(&kind).unwrap(),
+            format!("{:?}", kind.as_str())
+        );
+    }
+    assert_eq!(
+        SyncFailureKind::parse("a later one"),
+        SyncFailureKind::Other
+    );
+}
+
+#[test]
 fn a_policy_out_of_its_bounds_is_invalid_and_one_at_them_is_not() {
     let secs = Duration::from_secs;
     assert_eq!(SyncPolicy::default().invalid(), None);

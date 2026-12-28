@@ -188,7 +188,8 @@ for update in db.changes(&ChangesQuery::new().follow())? {
 - **Two people wrote one field:** the merge keeps one value, and unless a rule in the schema settles it, every replica
   lists the clash with both values and who wrote them (`db.clashes().list(..)`, `sidedb clash list`) until someone
   decides (`db.clashes().settle(&clash.id, value)`) or writes the field again.
-- **A failed sync isn't an error:** it arrives as `SyncFailed`, the next try backs off, and `SyncRecovered` says when one
+- **A failed sync isn't an error:** it arrives as `SyncFailed`, whose `failure.kind` tells being offline from a remote that
+  refuses, the next try backs off, and `SyncRecovered` says when one
   works.
 
 The web app in [`examples/tasks_web`](examples/tasks_web/README.md) follows the feed on its own thread to keep its page

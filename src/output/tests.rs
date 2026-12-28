@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use super::{civil_from_days, duration, escaped, utc};
 use crate::author::{CREATED, Stamp, UPDATED};
-use crate::changes::{ChangeSource, Cursor, SyncFailure};
+use crate::changes::{ChangeSource, Cursor, SyncFailure, SyncFailureKind};
 use crate::item::{ITEM, SCHEMA, VERSION};
 use crate::schema::{SchemaChain, VersionEntry};
 use crate::store::document_of;
@@ -77,8 +77,15 @@ fn status(schedule: SyncSchedule, status: SyncStatus) -> DatabaseStatus {
 fn a_status_says_when_it_synced_what_failed_since_and_when_it_syncs_next() {
     let failed = |time| SyncFailure {
         time,
+        kind: SyncFailureKind::Unreachable,
         message: "offline\u{1b}[2J\nsecond line".to_owned(),
     };
+    assert_eq!(
+        json(&failed(NOON)),
+        format!(
+            r#"{{"time":{NOON},"kind":"unreachable","message":"offline\u001b[2J\nsecond line"}}"#
+        )
+    );
     let cases = [
         (
             status(SyncSchedule::WhenDue, SyncStatus::default()),
@@ -648,6 +655,7 @@ fn each_update_is_its_cursor_what_it_is_and_what_it_says() {
                 cursor,
                 failure: SyncFailure {
                     time: NOON,
+                    kind: SyncFailureKind::Unreachable,
                     message: "offline\nmore".to_owned(),
                 },
             },

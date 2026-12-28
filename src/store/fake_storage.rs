@@ -626,13 +626,10 @@ impl StorageTransaction for FakeStorage {
         })
     }
 
-    fn record_failure(&self, now: i64, message: &str) -> Result<()> {
+    fn record_failure(&self, failure: &SyncFailure) -> Result<()> {
         self.write(|data| {
             data.sync_record.failures_in_a_row += 1;
-            data.sync_record.last_failure = Some(SyncFailure {
-                time: now,
-                message: message.to_owned(),
-            });
+            data.sync_record.last_failure = Some(failure.clone());
         })
     }
 

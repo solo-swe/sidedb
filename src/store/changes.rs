@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use super::storage::LogBounds;
 use super::{Store, documents};
-use crate::changes::{self, Changes, Cursor, ItemChange, Since, SyncPolicy, SyncStatus};
+use crate::changes::{
+    self, Changes, Cursor, ItemChange, Since, SyncFailure, SyncPolicy, SyncStatus,
+};
 use crate::sync::{SyncLimits, Transport, TransportError};
 use crate::{Error, ItemId, RefusedItem, Result, SyncReport};
 
@@ -237,7 +239,11 @@ impl Store {
             }
             Err(Error::Transport(e)) => {
                 let tx = self.storage.begin()?;
-                tx.record_failure(now, &e.to_string())?;
+                tx.record_failure(&SyncFailure {
+                    time: now,
+                    kind: e.failure_kind(),
+                    message: e.to_string(),
+                })?;
                 tx.commit()?;
             }
             Err(_) => {}

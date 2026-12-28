@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use loro::{LoroDoc, VersionVector};
 
-use crate::{Clash, Item, ItemId, ReplicaId};
+use crate::{Clash, Item, ItemId, ReplicaId, SyncFailureKind};
 
 pub use git::DatabaseRevision;
 pub(crate) use git::PastState;
@@ -213,6 +213,29 @@ pub enum TransportError {
         rev: String,
         reason: RevisionRefusal,
     },
+}
+
+impl TransportError {
+    /// What kind of failure a sync that ended in this error is.
+    #[must_use]
+    pub fn failure_kind(&self) -> SyncFailureKind {
+        use std::io::ErrorKind;
+        match self {
+            Self::Git { command, stderr } => git::failure_kind(command, stderr),
+            Self::Io(error) => match error.kind() {
+                ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NotConnected
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::NetworkDown
+                | ErrorKind::TimedOut => SyncFailureKind::Unreachable,
+                _ => SyncFailureKind::Other,
+            },
+            _ => SyncFailureKind::Other,
+        }
+    }
 }
 
 /// Why [`Database::at`](crate::Database::at) refused a revision (design §4.5).

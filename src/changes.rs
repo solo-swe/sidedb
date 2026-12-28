@@ -168,7 +168,44 @@ impl SyncStatus {
 pub struct SyncFailure {
     /// In milliseconds since the epoch.
     pub time: i64,
+    /// What an application can do about it, told without reading the message.
+    pub kind: SyncFailureKind,
     pub message: String,
+}
+
+/// What kind of failure a sync ended in ([`SyncFailure::kind`],
+/// [`TransportError::failure_kind`](crate::TransportError::failure_kind)). Writes are kept in each case, and every kind is
+/// tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SyncFailureKind {
+    /// The remote couldn't be reached: offline, a server that doesn't answer, or no repository there. Trying again may
+    /// work.
+    Unreachable,
+    /// The remote answered and declined: a login it doesn't take, a permission, a hook or a rule, a host that takes only
+    /// branches and tags. Trying again doesn't help until someone changes that.
+    Refused,
+    /// Any other, also one sidedb doesn't recognize: the message says what it is.
+    Other,
+}
+
+impl SyncFailureKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreachable => "unreachable",
+            Self::Refused => "refused",
+            Self::Other => "other",
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Self {
+        match text {
+            "unreachable" => Self::Unreachable,
+            "refused" => Self::Refused,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// When a scheduled database syncs ([`Settings`](crate::Settings)).

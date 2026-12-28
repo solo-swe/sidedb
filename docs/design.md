@@ -622,7 +622,7 @@ db.update(&Settings::new()
 - **Jitter** spreads replicas that started together: each wait is lengthened by up to 10%, by a fraction derived from
   the replica ID and the attempt number, not drawn at random, so tests know it and no RNG is needed.
 - **Its state is in the store file,** in a one-row table `sync_state` (last attempt, attempts, last success, last
-  failure's time and message, failures in a row, the last log row pushed, the last commit), so every process on the
+  failure's time, kind (store format 9) and message, failures in a row, the last log row pushed, the last commit), so every process on the
   file shares one schedule. A sync starts only after a process takes it in an immediate transaction (the schedule read
   and the attempt recorded in one): two processes finding it due at once make one sync, not two.
 - **Pending writes come from the log:** the oldest row of this file's own (a write, a resolve) after the
@@ -658,7 +658,11 @@ feed waking for a write, for another handle's write and for going offline, the t
 - **A wake costs a read, not a lock:** the schedule is read first without the write lock, and the immediate transaction
   is taken only when that read says a sync is due, so a feed woken by every commit another process makes doesn't
   contend with it.
-- `SyncFailure` is the failure's time and git's message, without a kind.
+- `SyncFailure` is the failure's time, git's message and its kind (SDB-96, `SyncFailureKind`): **unreachable** (offline, or
+  no repository there), **refused** (the remote answered and declined: a login, a permission, a hook, a host that takes
+  only branches and tags) or **other**. git has one exit code for all of them, so the kind is told by what git, curl and
+  ssh print, in the C locale (`failure_kind`, `src/sync/git.rs`); what isn't recognized is *other*. It changes nothing in
+  how sidedb tries again: it is for the application to say. A push that lost a race is no failure, so it has none.
 - **Tests:** the fake clock runs actions scheduled at a time (another handle's write) when a sleep passes it, so a test
   puts a write at 3.05 s into a wait and sees it at the 3.1 s look.
 
@@ -1277,7 +1281,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     (§3.5).
   - **Settings and sync:** `Settings` (the sync mode, `SyncMode`, manual or scheduled; the `SyncPolicy` schedule;
     `AuthorMode`, full or name-only), changed with `Database::update`, each replica's own and never synced; `SyncOptions`,
-    `SyncReport`, `SyncStatus`, `SyncFailure`, `SyncSchedule`, `DatabaseStatus`, `DatabaseInfo`, `DatabaseSummary`,
+    `SyncReport`, `SyncStatus`, `SyncFailure`, `SyncFailureKind`, `SyncSchedule`, `DatabaseStatus`, `DatabaseInfo`, `DatabaseSummary`,
     `Clash`, `ClashSide`, `RefusedItem`, `Refusal`, `DatabaseRevision`, `RevertReport` and `EventCount` (§3.5, §3.6, §4.5).
   - **The command's arguments:** the `cli` module, one argument type per subcommand converted into the domain types
     the methods take.

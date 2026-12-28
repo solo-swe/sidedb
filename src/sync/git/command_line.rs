@@ -7,10 +7,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-use super::{Git, GitOutput};
-
-/// The commands that reach the remote, where ssh may run.
-const NETWORK_COMMANDS: [&str; 3] = ["fetch", "push", "ls-remote"];
+use super::{Git, GitOutput, NETWORK_COMMANDS};
 
 /// ssh as sidedb runs it when the user named no ssh command of their own: never asking for a host key or a passphrase.
 const BATCH_SSH: &str = "ssh -o BatchMode=yes";

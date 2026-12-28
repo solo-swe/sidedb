@@ -32,7 +32,7 @@ use super::storage::{
     AggregateKey, EventRow, ItemState, LOG_ROWS, LogBounds, LogEntry, LogRow, Storage,
     StorageDriver, StorageTransaction, StorageView, SyncRecord,
 };
-use crate::changes::{ChangeSource, Schedule, SyncFailure};
+use crate::changes::{ChangeSource, Schedule, SyncFailure, SyncFailureKind};
 use crate::expression::PartValue;
 use crate::page::{EventPlace, IndexValue, SortPlace};
 use crate::query::{ClashQuery, CountQuery, Direction, Edge, Query, SearchQuery};
@@ -46,8 +46,8 @@ use crate::{
 /// `set_aside`, for deleting a database (design §3.6); 6 dropped `remigrate` and the change log's `version`, which
 /// only the code migrations ADR-004 replaced used; 7 added the commits that wrote each value of a concurrent write
 /// (ADR-006); 8 dropped the concurrent writes, which the index now finds in the documents, and marks the changes that
-/// changed an item's clashes (ADR-010).
-pub(super) const FORMAT: i64 = 8;
+/// changed an item's clashes (ADR-010); 9 added what kind of failure the last failed sync ended in.
+pub(super) const FORMAT: i64 = 9;
 
 /// The source a refusal's log row has.
 const REFUSED: &str = "refused";
@@ -143,6 +143,10 @@ const CLASH_CHANGES: &str = "
     ALTER TABLE change_log ADD COLUMN clashes INTEGER NOT NULL DEFAULT 0;
 ";
 
+/// Format 9's addition (design §3.5): the last failure's kind, which an older sidedb didn't tell.
+const FAILURE_KIND: &str =
+    "ALTER TABLE sync_state ADD COLUMN failure_kind TEXT NOT NULL DEFAULT 'other';";
+
 /// How many statements a connection keeps compiled.
 const PREPARED_STATEMENTS: usize = 128;
 
@@ -228,7 +232,7 @@ fn prepare(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let found: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     match found {
-        0..=7 => {
+        0..=8 => {
             // Each format's changes, from the file's on
             let additions = [
                 SCHEMA,
@@ -239,6 +243,7 @@ fn prepare(conn: &mut Connection) -> Result<()> {
                 NO_MIGRATIONS,
                 CONFLICT_COMMITS,
                 CLASH_CHANGES,
+                FAILURE_KIND,
             ];
             let from = usize::try_from(found).unwrap_or(0);
             for sql in &additions[from..] {
@@ -475,11 +480,17 @@ impl<C: Deref<Target = Connection>> StorageView for C {
     fn sync_record(&self) -> Result<SyncRecord> {
         Ok(one(
             self,
-            "SELECT last_success, failure_time, failure_message, failures, last_commit FROM sync_state",
+            "SELECT last_success, failure_time, failure_message, failures, last_commit, failure_kind
+             FROM sync_state",
             [],
             |r| {
+                let kind = SyncFailureKind::parse(&r.get::<_, String>(5)?);
                 let last_failure = match (r.get(1)?, r.get(2)?) {
-                    (Some(time), Some(message)) => Some(SyncFailure { time, message }),
+                    (Some(time), Some(message)) => Some(SyncFailure {
+                        time,
+                        kind,
+                        message,
+                    }),
                     _ => None,
                 };
                 Ok(SyncRecord {
@@ -728,11 +739,12 @@ impl StorageTransaction for Transaction<'_> {
         )
     }
 
-    fn record_failure(&self, now: i64, message: &str) -> Result<()> {
+    fn record_failure(&self, failure: &SyncFailure) -> Result<()> {
         run(
             self,
-            "UPDATE sync_state SET failures = failures + 1, failure_time = ?1, failure_message = ?2",
-            params![now, message],
+            "UPDATE sync_state SET failures = failures + 1,
+             failure_time = ?1, failure_kind = ?2, failure_message = ?3",
+            params![failure.time, failure.kind.as_str(), failure.message],
         )
     }
 

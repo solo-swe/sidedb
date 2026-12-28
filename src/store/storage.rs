@@ -212,7 +212,7 @@ pub(crate) trait StorageTransaction: StorageView {
         pushed_through: Option<i64>,
         last_commit: Option<&str>,
     ) -> Result<()>;
-    fn record_failure(&self, now: i64, message: &str) -> Result<()>;
+    fn record_failure(&self, failure: &SyncFailure) -> Result<()>;
 
     fn reset_index(&self, schema: &Schema) -> Result<()>;
     fn finish_index(&self, schema: &Schema) -> Result<()>;

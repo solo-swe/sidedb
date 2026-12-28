@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use super::{AggregateKey, EventRow, ItemState, LOG_ROWS, LogBounds, LogEntry, Storage};
-use crate::changes::{ChangeSource, SyncFailure};
+use crate::changes::{ChangeSource, SyncFailure, SyncFailureKind};
 use crate::expression::PartValue;
 use crate::page::SortPlace;
 use crate::query::{ClashQuery, Direction, Query};
@@ -320,6 +320,12 @@ fn sync_state(one: &dyn Storage, _: &dyn Storage) {
     assert_eq!((schedule.failures, schedule.pending_since), (0, None));
     assert_eq!(one.sync_record().unwrap(), super::SyncRecord::default());
 
+    let failure = |time, kind, message: &str| SyncFailure {
+        time,
+        kind,
+        message: message.to_owned(),
+    };
+    let last_failure = failure(70, SyncFailureKind::Refused, "a hook declined");
     let id = ItemId::generate();
     written(one, |tx| {
         for (source, time) in [
@@ -330,17 +336,15 @@ fn sync_state(one: &dyn Storage, _: &dyn Storage) {
             tx.log(&entry(id, source, time)).unwrap();
         }
         tx.record_attempt(50).unwrap();
-        tx.record_failure(60, "offline").unwrap();
-        tx.record_failure(70, "still offline").unwrap();
+        tx.record_failure(&failure(60, SyncFailureKind::Unreachable, "offline"))
+            .unwrap();
+        tx.record_failure(&last_failure).unwrap();
     });
     let schedule = one.schedule().unwrap();
     assert_eq!((schedule.last_attempt, schedule.attempts), (Some(50), 1));
     assert_eq!((schedule.failures, schedule.pending_since), (2, Some(2)));
     let record = one.sync_record().unwrap();
-    let last_failure = Some(SyncFailure {
-        time: 70,
-        message: "still offline".to_owned(),
-    });
+    let last_failure = Some(last_failure);
     assert_eq!(record.last_failure, last_failure);
     assert_eq!((record.last_success, record.failures_in_a_row), (None, 2));
 

@@ -192,7 +192,9 @@ mod value;
 
 pub use author::Author;
 pub use change::Change;
-pub use changes::{ChangeSource, Cursor, MalformedCursor, SyncFailure, SyncPolicy, SyncStatus};
+pub use changes::{
+    ChangeSource, Cursor, MalformedCursor, SyncFailure, SyncFailureKind, SyncPolicy, SyncStatus,
+};
 pub use clash::{Clash, ClashId, ClashSide, MalformedClashId};
 pub(crate) use derive::{DerivedData, Neighbor};
 pub use derive::{Event, EventQuery, Width};

@@ -1,4 +1,39 @@
-use super::Refusal;
+use std::io::{Error, ErrorKind};
+
+use super::{Refusal, TransportError};
+use crate::SyncFailureKind;
+
+#[test]
+fn an_errors_failure_kind_is_gits_or_the_connections_and_other_for_the_rest() {
+    let io = |kind| TransportError::Io(Error::from(kind));
+    let git = |stderr: &str| TransportError::Git {
+        command: "push".to_owned(),
+        stderr: stderr.to_owned(),
+    };
+    let cases = [
+        (git("[remote rejected]"), SyncFailureKind::Refused),
+        (git("Connection refused"), SyncFailureKind::Unreachable),
+        (
+            io(ErrorKind::ConnectionRefused),
+            SyncFailureKind::Unreachable,
+        ),
+        (io(ErrorKind::TimedOut), SyncFailureKind::Unreachable),
+        // git isn't installed, or a file of the clone's can't be written: nothing of the remote's
+        (io(ErrorKind::NotFound), SyncFailureKind::Other),
+        (io(ErrorKind::PermissionDenied), SyncFailureKind::Other),
+        (TransportError::MalformedVersion, SyncFailureKind::Other),
+        (
+            TransportError::NewerDocumentFormat {
+                found: "2".to_owned(),
+                supported: "1".to_owned(),
+            },
+            SyncFailureKind::Other,
+        ),
+    ];
+    for (error, kind) in cases {
+        assert_eq!(error.failure_kind(), kind, "{error}");
+    }
+}
 
 #[test]
 fn a_refusal_reads_back_its_text_and_other_text_reads_as_none() {
