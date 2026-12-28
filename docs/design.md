@@ -1006,8 +1006,8 @@ db.items().revert(&[id], &to)?;          // `sidedb item revert <ID> --to 1234:5
 - **`ItemRevision::id`** (an `ItemRevisionId`: its writer's peer and its last operation's counter) names a revision
   in `Items::history`, so an application lists an item's revisions and reverts to one (`Revision::Item`, for one item
   only).
-- **The past item** is `LoroDoc::fork_at` the revision's frontier: the document with that revision and everything it
-  depended on, and nothing after. Read from that fork, it's compared with the current item exactly as above: the same
+- **The past item** is the document checked out at the revision's frontier: that revision and everything it depended on,
+  and nothing after. (`LoroDoc::fork_at` doesn't take a trimmed document.) It's compared with the current item exactly as above: the same
   rules for every value type, the tombstone, the version, and unknown fields. One revision,
   `revert to <peer>:<counter>`.
 - **A revision a trim dropped** isn't in the history (§4.2), so it can't be named; one the document doesn't hold is

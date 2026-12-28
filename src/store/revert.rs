@@ -89,9 +89,8 @@ pub(super) fn targets<'a>(
     Ok(targets)
 }
 
-/// The item `id` at `revision`: its document forked at that revision's frontier.
-pub(super) fn past_of(doc: &LoroDoc, id: ItemId, revision: ItemRevisionId) -> Result<LoroDoc> {
-    let unknown = || Error::UnknownRevision { item: id, revision };
+/// The item `id` at `revision`: its document checked out at that revision's frontier, to be read only.
+pub(super) fn past_of(doc: LoroDoc, id: ItemId, revision: ItemRevisionId) -> Result<LoroDoc> {
     let end = doc.oplog_vv().get(&revision.peer).copied().unwrap_or(0);
     let start = doc
         .shallow_since_vv()
@@ -99,10 +98,10 @@ pub(super) fn past_of(doc: &LoroDoc, id: ItemId, revision: ItemRevisionId) -> Re
         .copied()
         .unwrap_or(0);
     if revision.counter < start || revision.counter >= end {
-        return Err(unknown());
+        return Err(Error::UnknownRevision { item: id, revision });
     }
-    doc.fork_at(&Frontiers::from(revision.id()))
-        .map_err(|_| unknown())
+    doc.checkout(&Frontiers::from(revision.id()))?;
+    Ok(doc)
 }
 
 /// Sets every target back, in one transaction, one commit each with `message`, then derives again what changed.

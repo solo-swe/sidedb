@@ -470,7 +470,7 @@ fn reverted_while_others_edit(
     let commit = at.get(&commits).id;
     let doc = loro::LoroDoc::new();
     doc.import(&stores[0].snapshot(id)).unwrap();
-    let past_doc = super::revert::past_of(&doc, id, commit).unwrap();
+    let past_doc = super::revert::past_of(doc, id, commit).unwrap();
     let past = Item::read(id, &past_doc).unwrap();
 
     for (store, edits) in stores[1..].iter_mut().zip(after) {

@@ -25,6 +25,10 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
   | `Error::Sqlite` for a search text that can't be parsed | `Error::InvalidArgument` |
   | `Error::NewerLoro`, `TransportError::NewerLoro` | `Error::NewerDocumentFormat`, `TransportError::NewerDocumentFormat` |
 
+### Fixed
+- **`Items::revert` works on an item whose history was trimmed,** back to the oldest revision the trim kept. It refused each
+  of them as unknown.
+
 ## 0.7.0 (2026-12-24)
 
 ### Breaking

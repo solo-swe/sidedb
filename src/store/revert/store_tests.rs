@@ -1,4 +1,4 @@
-use loro::{ExportMode, LoroDoc};
+use loro::{ExportMode, Frontiers, LoroDoc};
 
 use super::past_of;
 use crate::item::ITEM;
@@ -283,11 +283,79 @@ fn an_unknown_commit_or_item_is_refused_and_nothing_is_written() {
 }
 
 #[test]
-fn a_commit_a_trim_dropped_is_unknown() {
+fn a_trimmed_item_goes_back_to_each_revision_it_kept_and_to_none_it_dropped() {
+    let mut full = store();
+    let id = create(&mut full, "v0");
+    let mut states = vec![(last_revision(&full, id), get(&full, id))];
+    for n in 1..5 {
+        full.put(
+            Change::update(id)
+                .set("title", format!("v{n}"))
+                .set_text("description", format!("text {n}"))
+                .push("notes", format!("n{n}"))
+                .message(format!("write {n}")),
+        )
+        .unwrap();
+        states.push((last_revision(&full, id), get(&full, id)));
+    }
+    let trimmed_at = Frontiers::from(states[2].0.id());
+    let snapshot = document(&full, id)
+        .export(ExportMode::shallow_snapshot(&trimmed_at))
+        .unwrap();
+    let mut store = store();
+    store.merge(id, &snapshot).unwrap().unwrap();
+
+    let kept = commit_ids(&store, id);
+    assert_eq!(
+        kept,
+        [states[2].0, states[3].0, states[4].0],
+        "the trim's own revision is the oldest kept"
+    );
+    for (dropped, _) in &states[..2] {
+        let err = store.revert_item(id, *dropped).unwrap_err();
+        assert!(
+            matches!(err, Error::UnknownRevision { item, revision } if item == id && revision == *dropped),
+            "{err}"
+        );
+    }
+    assert_eq!(commit_ids(&store, id), kept);
+
+    for (commit, state) in states[2..].iter().rev().chain([&states[4]]) {
+        store.revert_item(id, *commit).unwrap();
+        assert_same(&get(&store, id), state);
+    }
+}
+
+#[test]
+fn a_trimmed_item_goes_back_to_a_revision_written_apart_from_the_one_the_trim_stopped_at() {
+    let (mut a, mut b) = (store(), store());
+    let id = create(&mut a, "shared");
+    b.merge(id, &a.snapshot(id)).unwrap().unwrap();
+    a.put(Change::update(id).set("title", "a's")).unwrap();
+    let trimmed_at = Frontiers::from(last_revision(&a, id).id());
+    b.put(Change::update(id).set_text("description", "b's"))
+        .unwrap();
+    let (apart, then) = (last_revision(&b, id), get(&b, id));
+    a.merge(id, &b.snapshot(id)).unwrap().unwrap();
+    let snapshot = document(&a, id)
+        .export(ExportMode::shallow_snapshot(&trimmed_at))
+        .unwrap();
+    let mut store = store();
+    store.merge(id, &snapshot).unwrap().unwrap();
+    assert!(commit_ids(&store, id).contains(&apart));
+
+    store.revert_item(id, apart).unwrap();
+    assert_same(&get(&store, id), &then);
+}
+
+#[test]
+fn an_operation_before_the_end_of_the_revision_a_trim_stopped_at_is_unknown() {
     let mut store = store();
     let id = create(&mut store, "before");
-    let dropped = last_revision(&store, id);
-    store.put(Change::update(id).set("title", "at")).unwrap();
+    store
+        .put(Change::update(id).set("title", "at").push("notes", "n"))
+        .unwrap();
+    let last = last_revision(&store, id);
     let full = document(&store, id);
     let trimmed = LoroDoc::new();
     trimmed
@@ -297,9 +365,12 @@ fn a_commit_a_trim_dropped_is_unknown() {
                 .unwrap(),
         )
         .unwrap();
-    let err = past_of(&trimmed, id, dropped).unwrap_err();
-    assert!(matches!(err, Error::UnknownRevision { .. }), "{err}");
-    assert!(past_of(&full, id, dropped).is_ok());
+    for counter in 0..last.counter {
+        let within = ItemRevisionId { counter, ..last };
+        let err = past_of(trimmed.fork(), id, within).unwrap_err();
+        assert!(matches!(err, Error::UnknownRevision { .. }), "{err}");
+    }
+    assert!(past_of(trimmed, id, last).is_ok());
 }
 
 #[test]

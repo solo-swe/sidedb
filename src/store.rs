@@ -576,7 +576,7 @@ impl Store {
         self.writable()?;
         let tx = self.storage.begin()?;
         let doc = documents::load(&*tx, id)?.ok_or(Error::ItemNotFound(id))?;
-        let past = revert::past_of(&doc, id, revision)?;
+        let past = revert::past_of(doc, id, revision)?;
         self.publish_versions(&*tx, ChangeSource::Write)?;
         let message = format!("revert to {revision}");
         let report = revert::revert(
