@@ -32,7 +32,7 @@ use super::storage::{
     AggregateKey, EventRow, ItemState, LOG_ROWS, LogBounds, LogEntry, LogRow, Storage,
     StorageDriver, StorageTransaction, StorageView, SyncRecord,
 };
-use crate::changes::{ChangeSource, Schedule, SyncFailure, SyncFailureKind};
+use crate::changes::{ChangeSource, Schedule, SyncFailure, SyncFailureKind, SyncUnderWay};
 use crate::expression::PartValue;
 use crate::page::{EventPlace, IndexValue, SortPlace};
 use crate::query::{ClashQuery, CountQuery, Direction, Edge, Query, SearchQuery};
@@ -46,8 +46,9 @@ use crate::{
 /// `set_aside`, for deleting a database (design §3.6); 6 dropped `remigrate` and the change log's `version`, which
 /// only the code migrations ADR-004 replaced used; 7 added the commits that wrote each value of a concurrent write
 /// (ADR-006); 8 dropped the concurrent writes, which the index now finds in the documents, and marks the changes that
-/// changed an item's clashes (ADR-010); 9 added what kind of failure the last failed sync ended in.
-pub(super) const FORMAT: i64 = 9;
+/// changed an item's clashes (ADR-010); 9 added what kind of failure the last failed sync ended in; 10 added the sync
+/// under way (ADR-015).
+pub(super) const FORMAT: i64 = 10;
 
 /// The source a refusal's log row has.
 const REFUSED: &str = "refused";
@@ -147,6 +148,13 @@ const CLASH_CHANGES: &str = "
 const FAILURE_KIND: &str =
     "ALTER TABLE sync_state ADD COLUMN failure_kind TEXT NOT NULL DEFAULT 'other';";
 
+/// Format 10's addition (ADR-015): when the sync under way last showed it was alive, `NULL` with none; and the log's last
+/// row when it started.
+const SYNC_UNDER_WAY: &str = "
+    ALTER TABLE sync_state ADD COLUMN sync_renewed INTEGER;
+    ALTER TABLE sync_state ADD COLUMN sync_started_after INTEGER NOT NULL DEFAULT 0;
+";
+
 /// How many statements a connection keeps compiled.
 const PREPARED_STATEMENTS: usize = 128;
 
@@ -232,7 +240,7 @@ fn prepare(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let found: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     match found {
-        0..=8 => {
+        0..=9 => {
             // Each format's changes, from the file's on
             let additions = [
                 SCHEMA,
@@ -244,6 +252,7 @@ fn prepare(conn: &mut Connection) -> Result<()> {
                 CONFLICT_COMMITS,
                 CLASH_CHANGES,
                 FAILURE_KIND,
+                SYNC_UNDER_WAY,
             ];
             let from = usize::try_from(found).unwrap_or(0);
             for sql in &additions[from..] {
@@ -274,6 +283,10 @@ pub(super) const LOG_BOUNDS: &str = "SELECT coalesce((SELECT max(seq) FROM chang
 pub(super) const PENDING_SINCE: &str =
     "SELECT time FROM change_log WHERE seq > ?1 AND source IN ('write', 'migration', 'resolve')
      ORDER BY seq LIMIT 1";
+
+/// The first write logged after a sync started. Not what it resolves or pulls itself: its own log rows follow too.
+const WRITTEN_SINCE: &str =
+    "SELECT time FROM change_log WHERE seq > ?1 AND source = 'write' ORDER BY seq LIMIT 1";
 
 /// The one row a query returns, its statement kept compiled for the next call: compiling one takes several times as
 /// long as running it (SDB-81).
@@ -462,19 +475,37 @@ impl<C: Deref<Target = Connection>> StorageView for C {
     }
 
     fn schedule(&self) -> Result<Schedule> {
-        let (last_attempt, attempts, failures, pushed_through): (Option<i64>, u32, u32, i64) = one(
+        let (mut schedule, pushed_through, renewed, started_after) = one(
             self,
-            "SELECT last_attempt, attempts, failures, pushed_through FROM sync_state",
+            "SELECT last_attempt, attempts, failures, pushed_through, sync_renewed, sync_started_after
+             FROM sync_state",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                let schedule = Schedule {
+                    last_attempt: r.get(0)?,
+                    attempts: r.get(1)?,
+                    failures: r.get(2)?,
+                    ..Schedule::default()
+                };
+                Ok((
+                    schedule,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            },
         )?;
-        let pending_since = one(self, PENDING_SINCE, [pushed_through], |r| r.get(0)).optional()?;
-        Ok(Schedule {
-            last_attempt,
-            attempts,
-            failures,
-            pending_since,
-        })
+        schedule.pending_since =
+            one(self, PENDING_SINCE, [pushed_through], |r| r.get(0)).optional()?;
+        if let Some(renewed) = renewed {
+            let written_since =
+                one(self, WRITTEN_SINCE, [started_after], |r| r.get(0)).optional()?;
+            schedule.under_way = Some(SyncUnderWay {
+                renewed,
+                written_since,
+            });
+        }
+        Ok(schedule)
     }
 
     fn sync_record(&self) -> Result<SyncRecord> {
@@ -716,11 +747,30 @@ impl StorageTransaction for Transaction<'_> {
         )
     }
 
-    fn record_attempt(&self, now: i64) -> Result<()> {
+    fn record_attempt(&self, now: i64) -> Result<u32> {
+        Ok(one(
+            self,
+            "UPDATE sync_state SET last_attempt = ?1, attempts = attempts + 1, sync_renewed = ?1,
+             sync_started_after = (SELECT coalesce(max(seq), 0) FROM change_log)
+             RETURNING attempts",
+            [now],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn renew_sync(&self, attempt: u32, now: i64) -> Result<()> {
         run(
             self,
-            "UPDATE sync_state SET last_attempt = ?1, attempts = attempts + 1",
-            [now],
+            "UPDATE sync_state SET sync_renewed = ?2 WHERE attempts = ?1 AND sync_renewed IS NOT NULL",
+            params![attempt, now],
+        )
+    }
+
+    fn end_sync(&self, attempt: u32) -> Result<()> {
+        run(
+            self,
+            "UPDATE sync_state SET sync_renewed = NULL WHERE attempts = ?1",
+            [attempt],
         )
     }
 

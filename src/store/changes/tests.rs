@@ -348,6 +348,160 @@ fn a_write_another_process_makes_while_a_sync_runs_stays_pending_until_the_next(
     assert_eq!(items(&remote), 3);
 }
 
+/// Two stores on one file, each syncing through a remote of its own, so what each syncs can be told apart.
+struct Neighbors {
+    clock: Arc<FakeClock>,
+    syncing: Store,
+    remote: SharedTransport,
+    other: Arc<std::sync::Mutex<Store>>,
+    others_remote: SharedTransport,
+}
+
+impl Neighbors {
+    /// With a write no sync has pushed, though both synced before.
+    fn with_a_pending_write() -> Self {
+        let storage = FakeStorage::default();
+        let clock = clock();
+        let open = |remote: &SharedTransport| {
+            let mut store = storage.open(schema()).unwrap().with_clock(clock.clone());
+            store
+                .sync_through(remote.clone(), SyncPolicy::default())
+                .unwrap();
+            store
+        };
+        let (remote, others_remote) = (SharedTransport::default(), SharedTransport::default());
+        let (mut syncing, other) = (open(&remote), open(&others_remote));
+        syncing.sync_if_due().unwrap();
+        add(&mut syncing, "Pending");
+        clock.advance(Duration::from_secs(5));
+        Self {
+            clock,
+            syncing,
+            remote,
+            other: Arc::new(std::sync::Mutex::new(other)),
+            others_remote,
+        }
+    }
+
+    /// Syncs, `steps` happening one after another while the push waits for the remote.
+    fn sync_while(&mut self, steps: Vec<Box<dyn FnOnce() + Send>>) -> crate::SyncStatus {
+        self.remote.with(|t| t.while_pushing = steps);
+        self.syncing.sync_if_due().unwrap()
+    }
+
+    /// The other store calls a method (`immediate`: is dropped); how many syncs it has made since the start.
+    fn others_call(&self, immediate: bool) -> impl Fn() -> usize + Send + Clone + 'static {
+        let (other, remote) = (self.other.clone(), self.others_remote.clone());
+        move || {
+            other.lock().unwrap().sync_due(immediate).unwrap();
+            lists(&remote)
+        }
+    }
+
+    fn others_write(&self) -> impl Fn() + Send + 'static {
+        let other = self.other.clone();
+        move || {
+            add(&mut other.lock().unwrap(), "Meanwhile");
+        }
+    }
+}
+
+#[test]
+fn a_store_starts_no_sync_while_anothers_is_under_way_but_for_its_own_write_as_it_is_dropped() {
+    let mut stores = Neighbors::with_a_pending_write();
+    let (call, last_call) = (stores.others_call(false), stores.others_call(true));
+    let write = stores.others_write();
+    let status = stores.sync_while(vec![Box::new(move || {
+        assert_eq!(call(), 0, "the write is being pushed");
+        assert_eq!(last_call(), 0);
+        write();
+        assert_eq!(call(), 0, "due once the sync ends");
+        assert_eq!(last_call(), 1, "pushed before it's gone");
+    })]);
+    assert_eq!((status.failures, lists(&stores.remote)), (0, 2));
+}
+
+#[test]
+fn a_write_made_during_a_sync_is_due_by_the_schedule_once_it_ends() {
+    let mut stores = Neighbors::with_a_pending_write();
+    let call = stores.others_call(false);
+    let write = stores.others_write();
+    assert!(stores.sync_while(vec![Box::new(write)]).pending_writes);
+    assert_eq!(call(), 0);
+    stores.clock.advance(Duration::from_secs(5));
+    assert_eq!(call(), 1);
+}
+
+#[test]
+fn a_feed_waits_out_anothers_sync_and_a_sync_asked_for_doesnt() {
+    let mut stores = Neighbors::with_a_pending_write();
+    let (other, others_remote) = (stores.other.clone(), stores.others_remote.clone());
+    let clock = stores.clock.clone();
+    stores.sync_while(vec![Box::new(move || {
+        let mut other = other.lock().unwrap();
+        let since = clock.now_millis();
+        let waited = other.changes(Since::Now, Duration::from_secs(10)).unwrap();
+        assert_eq!(clock.now_millis(), since + 10_000);
+        assert_eq!(waited.sync.next_due, Some(since + 15_000));
+        assert_eq!(lists(&others_remote), 0);
+        other.sync(&mut others_remote.clone()).unwrap();
+        assert_eq!(lists(&others_remote), 1);
+    })]);
+}
+
+#[test]
+fn a_long_sync_stays_under_way_while_it_beats_and_a_silent_one_for_15_seconds() {
+    let mut stores = Neighbors::with_a_pending_write();
+    let steps = (0..20).map(|_| {
+        let (clock, call) = (stores.clock.clone(), stores.others_call(true));
+        Box::new(move || {
+            clock.advance(Duration::from_secs(1));
+            assert_eq!(call(), 0);
+        }) as Box<dyn FnOnce() + Send>
+    });
+    let steps = steps.collect();
+    stores.sync_while(steps);
+
+    let mut stores = Neighbors::with_a_pending_write();
+    let (clock, call) = (stores.clock.clone(), stores.others_call(false));
+    stores.sync_while(vec![Box::new(move || {
+        clock.advance(Duration::from_millis(14_999));
+        assert_eq!(call(), 0);
+        clock.advance(Duration::from_millis(1));
+        assert_eq!(call(), 1, "taken for killed: its write is due again");
+    })]);
+}
+
+#[test]
+fn a_sync_that_ends_is_no_longer_under_way_however_it_ends_and_leaves_anothers_mark() {
+    let mut stores = Neighbors::with_a_pending_write();
+    let under_way = |store: &Store| store.storage.schedule().unwrap().under_way;
+    stores.sync_while(vec![]);
+    assert_eq!(under_way(&stores.syncing), None);
+
+    add(&mut stores.syncing, "Another");
+    stores.remote.with(|t| t.failing = true);
+    assert_eq!(stores.syncing.sync_if_due().unwrap().failures, 1);
+    assert_eq!(under_way(&stores.syncing), None);
+
+    stores.remote.with(|t| t.failing = false);
+    let other = stores.other.clone();
+    stores.remote.with(|t| {
+        t.while_pushing = vec![Box::new(move || {
+            let other = other.lock().unwrap();
+            let tx = other.storage.begin().unwrap();
+            tx.record_attempt(T0).unwrap();
+            tx.commit().unwrap();
+        })];
+    });
+    stores.syncing.sync(&mut stores.remote.clone()).unwrap();
+    assert_eq!(
+        under_way(&stores.syncing).map(|sync| sync.renewed),
+        Some(T0),
+        "the other's sync goes on"
+    );
+}
+
 #[test]
 fn conflicts_a_merge_found_are_seen_by_another_store_on_the_file() {
     let storage = FakeStorage::default();

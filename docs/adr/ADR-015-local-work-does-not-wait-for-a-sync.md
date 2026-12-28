@@ -45,12 +45,13 @@ the store file is in WAL mode, and no transaction is open while a sync waits for
    in the store file every 5 s. Without a renewal for 15 s, its process was killed: the mark counts for nothing, and its
    writes are due again.
    - Between its own steps, a merge of pulled items among them, it renews once 5 s have passed.
-   - While git runs, it waits for it 5 s at a time and renews. A thread reads git's output meanwhile and ends with the
+   - While git runs, it looks each second whether 5 s have passed, and renews. A thread reads git's output meanwhile and ends with the
      command, as the one that writes git's input does today. sidedb still has no thread between calls.
    - A sync shorter than 5 s, as most are, never renews.
    - 15 s is the longest gap a live sync should leave, with room to spare: 5 s between renewals, and up to 5 s waiting for
-     another process's write. Taking a live sync for dead costs a duplicate sync, nothing more. The gap is measured, not
-     guessed, before the number is final: a sync of 10,000 items while another process writes.
+     another process's write. Taking a live sync for dead costs a duplicate sync, nothing more. Measured
+     (SDB-100, this machine, a release build): a sync that pulls 10,000 items while another process writes 100 every 50 ms
+     took 0.58 s in all, so its own steps leave no gap to speak of. On real git, a push held for 20 s stayed under way.
 5. **A git that hangs fails.** Renewals say that the process lives, not that the remote answers, so git gives up on a
    connection that has gone silent, and the sync fails as any does. The call that syncs no longer hangs for it either.
    - Over HTTPS: `http.lowSpeedLimit` and `http.lowSpeedTime`, unless the user's git config sets them. A server that is

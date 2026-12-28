@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use loro::{ExportMode, LoroDoc, VersionVector};
 
+use super::changes::SyncPulse;
 use super::deletion::{self, DeletionRecord};
 use super::storage::StorageTransaction;
 use super::{Committer, Store, derive, documents, put_in_all};
@@ -47,10 +48,11 @@ impl Store {
         // A merge writes to the store as much as a put does
         self.writable()?;
         // It counts as the schedule's attempt (design §3.5), and its outcome goes in the file
+        let now = self.clock.now_millis();
         let tx = self.storage.begin()?;
-        tx.record_attempt(self.clock.now_millis())?;
+        let pulse = SyncPulse::new(tx.record_attempt(now)?, now);
         tx.commit()?;
-        self.recorded_sync(transport, limits)
+        self.recorded_sync(transport, limits, &pulse)
     }
 
     /// Puts what a sync refused in the change log, so a store waiting on the file hears of it too (design §3.5).
@@ -73,13 +75,14 @@ impl Store {
         &mut self,
         transport: &mut dyn Transport,
         limits: SyncLimits,
+        pulse: &SyncPulse,
     ) -> Result<SyncReport> {
         let mut report = SyncReport::default();
         let now = self.clock.now_millis();
         let ttl = i64::try_from(limits.replica_ttl.as_millis()).unwrap_or(i64::MAX);
         let forget_before = now.saturating_sub(ttl);
         for attempt in 1..=PUSH_ATTEMPTS {
-            let (this, merged_all) = self.sync_once(transport, limits, forget_before)?;
+            let (this, merged_all) = self.sync_once(transport, limits, forget_before, pulse)?;
             report.pulled.extend(this.pulled);
             report.clashes.extend(this.clashes);
             report.refused.extend(this.refused);
@@ -90,7 +93,7 @@ impl Store {
                 merged_all,
                 forget_before,
             };
-            match transport.finish(&record) {
+            match transport.finish_beating(&record, &|| self.beat(pulse)) {
                 Ok(dropped) => {
                     report.pushed = this.pushed;
                     report.deferred = this.deferred;
@@ -157,12 +160,13 @@ impl Store {
         transport: &mut dyn Transport,
         limits: SyncLimits,
         forget_before: i64,
+        pulse: &SyncPulse,
     ) -> Result<(SyncReport, bool)> {
         // In line with the database's record first: a deletion or restore another process wrote (design §3.6)
         self.reconcile(ChangeSource::Pull)?;
         let mut report = SyncReport::default();
         let remote: HashMap<ItemId, Version> = transport
-            .list()?
+            .list_beating(&|| self.beat(pulse))?
             .into_iter()
             .map(|item| (item.id, item.version))
             .collect();
@@ -185,6 +189,7 @@ impl Store {
         let mut set_aside = DeletionRecord::read(&*self.storage)?.set_aside();
         let mut fetched = 0_usize;
         for id in pull {
+            self.beat(pulse);
             let bytes = transport.fetch(id)?;
             if bytes.len() > limits.document_bytes {
                 report.refused.push(RefusedItem {
@@ -227,67 +232,76 @@ impl Store {
         self.unpublished.clear();
         self.log_refusals(&report.refused)?;
         let merged_all = report.refused.is_empty() && report.deferred.is_empty();
-        self.push(transport, &remote, limits, forget_before, &mut report)?;
+        for (id, ours) in documents::synced_versions(&*self.storage)? {
+            self.beat(pulse);
+            let theirs = remote.get(&id);
+            self.push_item(
+                transport,
+                (id, &ours),
+                theirs,
+                limits,
+                forget_before,
+                &mut report,
+            )?;
+        }
         Ok((report, merged_all))
     }
 
-    /// Pushes every document the transport lacks changes of, trimmed first where a trim is due (design §4.2).
-    fn push(
+    /// Pushes the document `id`, at the version `ours` here, when the transport lacks changes of it: trimmed first where a
+    /// trim is due (design §4.2).
+    fn push_item(
         &mut self,
         transport: &mut dyn Transport,
-        remote: &HashMap<ItemId, Version>,
+        (id, ours): (ItemId, &VersionVector),
+        theirs: Option<&Version>,
         limits: SyncLimits,
         forget_before: i64,
         report: &mut SyncReport,
     ) -> Result<()> {
-        for (id, ours) in documents::synced_versions(&*self.storage)? {
-            let theirs = remote.get(&id);
-            let requested = self.trim_requests.contains(&id)
-                || id == ItemId::DATABASE && deletion::record_trim(&*self.storage)?.is_some();
-            match theirs {
-                Some(theirs) if theirs.0.includes_vv(&ours) && !requested => continue,
-                // It has changes this store didn't import (refused or deferred): storing ours would drop them
-                Some(theirs) if !ours.includes_vv(&theirs.0) => continue,
-                _ => {}
-            }
-            // A set-aside document is pushed whole, never trimmed: it's kept for a restore (the record: below)
-            let (mut doc, trimmable) = match documents::load(&*self.storage, id)? {
-                Some(doc) => (doc, true),
-                None => match documents::load_set_aside(&*self.storage, id)? {
-                    Some(doc) => (doc, false),
-                    None => continue,
-                },
-            };
-            let mut snapshot = doc.export(ExportMode::snapshot())?;
-            let trimmed = if trimmable && (requested || snapshot.len() > limits.history_bytes) {
-                self.trim_requests.remove(&id);
-                // Losing a clash is better than an item too large to sync
-                let keep = if snapshot.len() > limits.clash_history_bytes {
-                    None
-                } else {
-                    clash::trim_limit(&doc)?
-                };
-                let trimmed =
-                    self.trimmed_item(transport, id, &doc, forget_before, keep.as_ref())?;
-                report.trimmed.extend(trimmed.as_ref().map(|_| id));
-                trimmed
+        let requested = self.trim_requests.contains(&id)
+            || id == ItemId::DATABASE && deletion::record_trim(&*self.storage)?.is_some();
+        match theirs {
+            Some(theirs) if theirs.0.includes_vv(ours) && !requested => return Ok(()),
+            // It has changes this store didn't import (refused or deferred): storing ours would drop them
+            Some(theirs) if !ours.includes_vv(&theirs.0) => return Ok(()),
+            _ => {}
+        }
+        // A set-aside document is pushed whole, never trimmed: it's kept for a restore (the record: below)
+        let (mut doc, trimmable) = match documents::load(&*self.storage, id)? {
+            Some(doc) => (doc, true),
+            None => match documents::load_set_aside(&*self.storage, id)? {
+                Some(doc) => (doc, false),
+                None => return Ok(()),
+            },
+        };
+        let mut snapshot = doc.export(ExportMode::snapshot())?;
+        let trimmed = if trimmable && (requested || snapshot.len() > limits.history_bytes) {
+            self.trim_requests.remove(&id);
+            // Losing a clash is better than an item too large to sync
+            let keep = if snapshot.len() > limits.clash_history_bytes {
+                None
             } else {
-                let trimmed = self.trimmed_record(transport, id, &doc, forget_before)?;
-                // The record's trim not due yet, with nothing new to push
-                if trimmed.is_none() && theirs.is_some_and(|theirs| theirs.0.includes_vv(&ours)) {
-                    continue;
-                }
-                trimmed
+                clash::trim_limit(&doc)?
             };
-            if let Some(trimmed) = trimmed {
-                snapshot = trimmed.export(ExportMode::snapshot())?;
-                doc = trimmed;
+            let trimmed = self.trimmed_item(transport, id, &doc, forget_before, keep.as_ref())?;
+            report.trimmed.extend(trimmed.as_ref().map(|_| id));
+            trimmed
+        } else {
+            let trimmed = self.trimmed_record(transport, id, &doc, forget_before)?;
+            // The record's trim not due yet, with nothing new to push
+            if trimmed.is_none() && theirs.is_some_and(|theirs| theirs.0.includes_vv(ours)) {
+                return Ok(());
             }
-            match transport.store(id, &snapshot, &Version(doc.oplog_vv()), theirs) {
-                Ok(()) => report.pushed.push(id),
-                Err(TransportError::Conflict) => report.deferred.push(id),
-                Err(e) => return Err(e.into()),
-            }
+            trimmed
+        };
+        if let Some(trimmed) = trimmed {
+            snapshot = trimmed.export(ExportMode::snapshot())?;
+            doc = trimmed;
+        }
+        match transport.store(id, &snapshot, &Version(doc.oplog_vv()), theirs) {
+            Ok(()) => report.pushed.push(id),
+            Err(TransportError::Conflict) => report.deferred.push(id),
+            Err(e) => return Err(e.into()),
         }
         Ok(())
     }

@@ -13,7 +13,7 @@ use super::storage::{
     AggregateKey, EventRow, ItemState, LOG_ROWS, LogBounds, LogEntry, LogRow, Storage,
     StorageDriver, StorageTransaction, StorageView, SyncRecord,
 };
-use crate::changes::{ChangeSource, Schedule, SyncFailure};
+use crate::changes::{ChangeSource, Schedule, SyncFailure, SyncUnderWay};
 use crate::expression::PartValue;
 use crate::page::{EventPlace, IndexValue, SortPlace};
 use crate::query::{ClashQuery, CountQuery, Direction, Edge, Order, Query, SearchQuery};
@@ -88,6 +88,8 @@ struct FakeData {
     last_attempt: Option<i64>,
     attempts: u32,
     pushed_through: i64,
+    sync_renewed: Option<i64>,
+    sync_started_after: i64,
     sync_record: SyncRecord,
     index_signature: Option<String>,
     indexed: BTreeMap<ItemId, IndexedItem>,
@@ -204,6 +206,13 @@ fn as_sqlite_keeps_it(value: &Scalar) -> Option<Scalar> {
 }
 
 impl FakeData {
+    fn first_write_time_after(&self, seq: i64) -> Option<i64> {
+        self.log
+            .iter()
+            .find(|LoggedChange { row, .. }| row.seq > seq && row.source == Ok(ChangeSource::Write))
+            .map(|logged| logged.time)
+    }
+
     fn first_unpushed_time(&self) -> Option<i64> {
         self.log
             .iter()
@@ -323,6 +332,10 @@ impl StorageView for FakeStorage {
             attempts: data.attempts,
             failures: data.sync_record.failures_in_a_row,
             pending_since: data.first_unpushed_time(),
+            under_way: data.sync_renewed.map(|renewed| SyncUnderWay {
+                renewed,
+                written_since: data.first_write_time_after(data.sync_started_after),
+            }),
         })
     }
 
@@ -603,10 +616,30 @@ impl StorageTransaction for FakeStorage {
         })
     }
 
-    fn record_attempt(&self, now: i64) -> Result<()> {
+    fn record_attempt(&self, now: i64) -> Result<u32> {
+        let started_after = self.log_bounds()?.newest;
         self.write(|data| {
             data.last_attempt = Some(now);
             data.attempts += 1;
+            data.sync_renewed = Some(now);
+            data.sync_started_after = started_after;
+        })?;
+        self.read(|data| data.attempts)
+    }
+
+    fn renew_sync(&self, attempt: u32, now: i64) -> Result<()> {
+        self.write(|data| {
+            if data.attempts == attempt && data.sync_renewed.is_some() {
+                data.sync_renewed = Some(now);
+            }
+        })
+    }
+
+    fn end_sync(&self, attempt: u32) -> Result<()> {
+        self.write(|data| {
+            if data.attempts == attempt {
+                data.sync_renewed = None;
+            }
         })
     }
 

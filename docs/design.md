@@ -625,6 +625,12 @@ db.update(&Settings::new()
   failure's time, kind (store format 9) and message, failures in a row, the last log row pushed, the last commit), so every process on the
   file shares one schedule. A sync starts only after a process takes it in an immediate transaction (the schedule read
   and the attempt recorded in one): two processes finding it due at once make one sync, not two.
+- **One sync at a time** (ADR-015, SDB-100): `sync_state` also has the sync under way (store format 10): the log's last row
+  when it started, and when it last showed it was alive, every 5 s, between its steps and while git runs. Meanwhile no
+  method and no feed starts another; `Database::sync` and a handle's drop do only for a write logged since it started, and
+  `SyncOptions::now` always does. It is cleared as the sync ends, however it ends; after 15 s of silence its process
+  counts as killed, and the schedule goes on without it. The attempt's number says whose mark it is, so a sync never
+  clears another's.
 - **Pending writes come from the log:** the oldest row of this file's own (a write, a resolve) after the
   last one a sync pushed. A sync that succeeds with nothing deferred has pushed every row before it started; a write
   another process made while it ran may not be in it, so it records the row before that write's.

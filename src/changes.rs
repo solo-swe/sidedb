@@ -303,9 +303,25 @@ pub(crate) struct Schedule {
     pub failures: u32,
     /// The oldest write no sync has pushed.
     pub pending_since: Option<i64>,
+    pub under_way: Option<SyncUnderWay>,
 }
 
-fn millis(duration: Duration) -> i64 {
+/// A sync that started and hasn't ended, as the store file says: its process may have been killed since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SyncUnderWay {
+    /// When its process last showed it was alive.
+    pub renewed: i64,
+    /// The first write made since it started, which it may not push.
+    pub written_since: Option<i64>,
+}
+
+/// How often a sync under way shows it is alive.
+pub(crate) const RENEWAL: Duration = Duration::from_secs(5);
+
+/// How long a sync under way may show nothing before its process counts as killed (ADR-015).
+pub(crate) const SILENCE: Duration = Duration::from_secs(15);
+
+pub(crate) fn millis(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
@@ -326,7 +342,8 @@ pub(crate) fn jitter(replica: ReplicaId, attempt: u32) -> f64 {
 }
 
 /// When the next sync is due, in milliseconds since the epoch. `immediate` is a call with a zero timeout: its pending
-/// write is due at once, still after any backoff.
+/// write is due at once, still after any backoff. While another sync is under way none is due before that one would
+/// count as killed, but an immediate one for a write made since it started (ADR-015).
 pub(crate) fn next_due(
     policy: &SyncPolicy,
     schedule: &Schedule,
@@ -352,18 +369,29 @@ pub(crate) fn next_due(
     let lengthened =
         interval.saturating_add((interval as f64 * jitter(replica, schedule.attempts)) as i64);
     let regular = last.saturating_add(lengthened);
-    let Some(pending) = schedule.pending_since else {
-        return regular;
+    let write_due = |written: i64| {
+        let due = if immediate {
+            written
+        } else {
+            written.saturating_add(millis(policy.after_write))
+        };
+        if schedule.failures > 0 {
+            due.max(regular)
+        } else {
+            due
+        }
     };
-    let mut write_due = if immediate {
-        pending
-    } else {
-        pending.saturating_add(millis(policy.after_write))
+    let scheduled = schedule
+        .pending_since
+        .map_or(regular, |written| write_due(written).min(regular));
+    let Some(sync) = schedule.under_way else {
+        return scheduled;
     };
-    if schedule.failures > 0 {
-        write_due = write_due.max(regular);
+    let after_it = scheduled.max(sync.renewed.saturating_add(millis(SILENCE)));
+    match sync.written_since {
+        Some(written) if immediate => write_due(written).min(after_it),
+        _ => after_it,
     }
-    write_due.min(regular)
 }
 
 #[cfg(test)]

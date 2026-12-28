@@ -28,10 +28,13 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
 ### Added
 - **A sync failure has a kind:** `SyncFailure::kind`, and `TransportError::failure_kind` for a sync asked for:
   `Unreachable` (offline, or no repository there), `Refused` (the remote declined: a login, a permission, a hook, a host
-  that takes only branches and tags) or `Other`. `--json` has it as `kind`. The store file's format goes to 9 as it is
-  opened: an older sidedb refuses the file after that.
+  that takes only branches and tags) or `Other`. `--json` has it as `kind`.
+- **The store file's format goes to 10** as it is opened: an older sidedb refuses the file after that. What syncs doesn't
+  change.
 
 ### Fixed
+- **A handle no longer repeats a sync another one has under way** (ADR-015): while a write was being pushed, every other
+  managed handle found it still due, and its next call pushed it again and waited as long.
 - **`Items::revert` works on an item whose history was trimmed,** back to the oldest revision the trim kept. It refused each
   of them as unknown.
 

@@ -4,8 +4,10 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 use super::{Git, GitOutput, NETWORK_COMMANDS};
 
@@ -68,12 +70,50 @@ impl GitCommandLine {
     }
 }
 
+/// How often a git that runs long lets its caller do something.
+const BEAT: Duration = Duration::from_secs(1);
+
 impl Git for GitCommandLine {
     fn run(
         &self,
         args: &[&str],
         input: Option<&[u8]>,
         env: &[(&str, &std::ffi::OsStr)],
+    ) -> std::io::Result<GitOutput> {
+        self.start(args, input, env, Child::wait_with_output)
+    }
+
+    fn run_beating(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        heartbeat: &dyn Fn(),
+    ) -> std::io::Result<GitOutput> {
+        self.start(args, input, &[], |child| {
+            // Its output is read in a thread, which ends with git: a full pipe would stall it
+            let (done, output) = mpsc::channel();
+            std::thread::spawn(move || done.send(child.wait_with_output()));
+            loop {
+                match output.recv_timeout(BEAT) {
+                    Ok(output) => return output,
+                    Err(RecvTimeoutError::Timeout) => heartbeat(),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(std::io::Error::other("reading git's output panicked"));
+                    }
+                }
+            }
+        })
+    }
+}
+
+impl GitCommandLine {
+    /// Starts git and feeds it `input`; `wait` gives what it printed once it ended.
+    fn start(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        env: &[(&str, &std::ffi::OsStr)],
+        wait: impl FnOnce(Child) -> std::io::Result<Output>,
     ) -> std::io::Result<GitOutput> {
         let mut command = self.command(args);
         if args.first().is_some_and(|c| NETWORK_COMMANDS.contains(c)) && !self.own_ssh() {
@@ -100,7 +140,7 @@ impl Git for GitCommandLine {
             let input = input.to_vec();
             std::thread::spawn(move || stdin.write_all(&input))
         });
-        let output = child.wait_with_output()?;
+        let output = wait(child)?;
         if let Some(writer) = writer {
             let written = writer
                 .join()

@@ -110,6 +110,64 @@ fn the_pending_write_is_read_up_the_log_from_the_last_push_never_all_of_it() {
     );
 }
 
+/// Prints the longest a sync that pulls 10,000 items goes without showing it is alive, while another process writes all
+/// along: what `SILENCE` is chosen by (ADR-015).
+#[test]
+#[ignore = "a measurement, by hand: cargo test --release --lib longest_silence -- --ignored --nocapture"]
+fn the_longest_silence_of_a_sync_of_10_000_items() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    let schema = || Schema::new().kind("task", KindSchema::new().field("title", FieldType::Scalar));
+    let mut remote = crate::store::memory_transport_tests::SharedTransport::default();
+    let mut elsewhere = store();
+    let tasks =
+        |count| (0..count).map(|n| Change::create("task").set("title", format!("Item {n}")));
+    elsewhere.put_all(tasks(10_000)).unwrap();
+    elsewhere.sync(&mut remote).unwrap();
+
+    let dir = std::env::temp_dir().join(format!("sidedb-silence-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("store");
+    let mut syncing = Store::open(&path, schema()).unwrap();
+    let mut writing = Store::open(&path, schema()).unwrap();
+    let watching = Store::open(&path, schema()).unwrap();
+    let ended = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Bounded, and with room for the sync between: a writer that never rests holds the sync up for good
+            for _ in 0..200 {
+                if ended.load(Ordering::Relaxed) {
+                    break;
+                }
+                writing.put_all(tasks(100)).unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let watched = &ended;
+        let longest = scope.spawn(move || {
+            let mut longest = 0;
+            while !watched.load(Ordering::Relaxed) {
+                if let Some(sync) = watching.storage.schedule().unwrap().under_way {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+                    let now = i64::try_from(now.as_millis()).unwrap();
+                    longest = longest.max(now - sync.renewed);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            longest
+        });
+        let start = Instant::now();
+        syncing.sync(&mut remote).unwrap();
+        let took = start.elapsed();
+        ended.store(true, Ordering::Relaxed);
+        let longest = longest.join().unwrap();
+        println!("a sync of {took:?}, silent for {longest} ms at most");
+    });
+    drop((syncing, writing));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn the_logs_bounds_are_looked_up_never_scanned_for() {
     let plan = plan(&store(), crate::store::sqlite::LOG_BOUNDS, []);

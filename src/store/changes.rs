@@ -1,14 +1,15 @@
 //! What changed in the store, and the sync its policy schedules (design §3.5).
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use super::storage::LogBounds;
+use super::storage::{LogBounds, StorageTransaction};
 use super::{Store, documents};
 use crate::changes::{
-    self, Changes, Cursor, ItemChange, Since, SyncFailure, SyncPolicy, SyncStatus,
+    self, Changes, Cursor, ItemChange, RENEWAL, Since, SyncFailure, SyncPolicy, SyncStatus, millis,
 };
 use crate::sync::{SyncLimits, Transport, TransportError};
 use crate::{Error, ItemId, RefusedItem, Result, SyncReport};
@@ -24,6 +25,21 @@ pub(crate) fn stopped(stop: Option<&AtomicBool>) -> bool {
 pub(crate) struct SyncTarget {
     transport: Box<dyn Transport + Send>,
     policy: SyncPolicy,
+}
+
+/// The sync this store has under way, and when it last showed it was alive.
+pub(super) struct SyncPulse {
+    attempt: u32,
+    renewed: Cell<i64>,
+}
+
+impl SyncPulse {
+    pub(super) fn new(attempt: u32, now: i64) -> Self {
+        Self {
+            attempt,
+            renewed: Cell::new(now),
+        }
+    }
 }
 
 impl fmt::Debug for SyncTarget {
@@ -202,9 +218,9 @@ impl Store {
         if now < changes::next_due(policy, &tx.schedule()?, self.replica, immediate) {
             return Ok(None);
         }
-        tx.record_attempt(now)?;
+        let pulse = SyncPulse::new(tx.record_attempt(now)?, now);
         tx.commit()?;
-        match self.recorded_sync(&mut *transport, SyncLimits::default()) {
+        match self.recorded_sync(&mut *transport, SyncLimits::default(), &pulse) {
             Ok(report) => Ok(Some(Ok(report))),
             Err(Error::Transport(failure)) => Ok(Some(Err(failure))),
             Err(e) => Err(e),
@@ -212,14 +228,30 @@ impl Store {
     }
 
     /// A sync whose outcome goes in the file's schedule: on success, the store's own writes it pushed and the remote's
-    /// commit; on the transport's failure, the failure. The attempt was recorded by the caller.
+    /// commit; on the transport's failure, the failure. The attempt, `pulse`'s, was recorded by the caller; the sync is no
+    /// longer under way after it, however it ends.
     pub(super) fn recorded_sync(
         &mut self,
         transport: &mut dyn Transport,
         limits: SyncLimits,
+        pulse: &SyncPulse,
+    ) -> Result<SyncReport> {
+        let result = self.sync_with_outcome(transport, limits, pulse);
+        if result.is_err() {
+            // The sync's own error says more than one here; its mark then counts for nothing once it is silent
+            let _ = self.write_schedule(|tx| tx.end_sync(pulse.attempt));
+        }
+        result
+    }
+
+    fn sync_with_outcome(
+        &mut self,
+        transport: &mut dyn Transport,
+        limits: SyncLimits,
+        pulse: &SyncPulse,
     ) -> Result<SyncReport> {
         let start = self.storage.log_bounds()?.newest;
-        let result = self.unrecorded_sync(transport, limits);
+        let result = self.unrecorded_sync(transport, limits, pulse);
         let now = self.clock.now_millis();
         match &result {
             Ok(report) => {
@@ -233,22 +265,44 @@ impl Store {
                     None
                 };
                 let commit = transport.last_revision();
-                let tx = self.storage.begin()?;
-                tx.record_success(now, pushed_through, commit.as_deref())?;
-                tx.commit()?;
+                self.write_schedule(|tx| {
+                    tx.record_success(now, pushed_through, commit.as_deref())?;
+                    tx.end_sync(pulse.attempt)
+                })?;
             }
-            Err(Error::Transport(e)) => {
-                let tx = self.storage.begin()?;
+            Err(Error::Transport(e)) => self.write_schedule(|tx| {
                 tx.record_failure(&SyncFailure {
                     time: now,
                     kind: e.failure_kind(),
                     message: e.to_string(),
                 })?;
-                tx.commit()?;
-            }
+                tx.end_sync(pulse.attempt)
+            })?,
             Err(_) => {}
         }
         result
+    }
+
+    fn write_schedule(
+        &self,
+        write: impl FnOnce(&dyn StorageTransaction) -> Result<()>,
+    ) -> Result<()> {
+        let tx = self.storage.begin()?;
+        write(&*tx)?;
+        tx.commit()
+    }
+
+    /// Shows that the sync under way is alive, when it last did [`RENEWAL`] ago or longer. One that can't, as another
+    /// process holds the file, tries at the next call.
+    pub(super) fn beat(&self, pulse: &SyncPulse) {
+        let now = self.clock.now_millis();
+        if now.saturating_sub(pulse.renewed.get()) >= millis(RENEWAL)
+            && self
+                .write_schedule(|tx| tx.renew_sync(pulse.attempt, now))
+                .is_ok()
+        {
+            pulse.renewed.set(now);
+        }
     }
 
     fn changes_after(&self, since: Since, start: i64) -> Result<Changes> {

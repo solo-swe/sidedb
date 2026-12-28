@@ -153,7 +153,10 @@ impl Sample {
 
 type Operation = fn(&Sample, &dyn StorageTransaction) -> Result<()>;
 
-const OPERATIONS: [(&str, Operation); 25] = [
+const OPERATIONS: [(&str, Operation); 28] = [
+    ("record_attempt", |_, tx| tx.record_attempt(1).map(drop)),
+    ("renew_sync", |_, tx| tx.renew_sync(1, 1)),
+    ("end_sync", |_, tx| tx.end_sync(1)),
     ("count_by a scalar", |_, tx| {
         let by_rank = CountQuery::new(Query::kind("task"), "rank");
         tx.count_by(&by_rank, None).map(drop)
@@ -268,6 +271,9 @@ fn every_operation_works_on_a_whole_store_and_fails_as_storage_on_a_damaged_one(
         (lost("change_log"), "log_after"),
         (lost("sync_state"), "schedule"),
         (lost("sync_state"), "sync_record"),
+        (lost("sync_state"), "record_attempt"),
+        (lost("sync_state"), "renew_sync"),
+        (lost("sync_state"), "end_sync"),
         (lost("link_index"), "links_of"),
         (lost("link_index"), "write_index"),
         (lost("search_rows"), "write_index"),

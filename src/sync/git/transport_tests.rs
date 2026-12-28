@@ -785,6 +785,33 @@ fn a_finish_with_nothing_stored_by_a_recorded_replica_runs_no_git() {
 }
 
 #[test]
+fn a_sync_beats_while_git_reaches_the_remote_or_reads_or_writes_blobs() {
+    let dir = GitDir::new();
+    let git = ScriptedGit::default();
+    let mut t = open(&git, &dir);
+    let beats = std::cell::Cell::new(0);
+    let beat = || beats.set(beats.get() + 1);
+    expect_list(&git, &t, Some(C1), None);
+    let json = git.object(&store_json(LORO_VERSION));
+    git.expect(&ls_tree_args(C1), tree(&[("store.json", &json)]));
+    git.expect(&["cat-file", "--batch"], Answer::Objects);
+    t.list_beating(&beat).unwrap();
+    assert_eq!(beats.replace(0), 3, "ls-remote, fetch, cat-file");
+
+    let doc = document(1, 2);
+    t.store(ItemId::generate(), &doc, &version_of_blob(&doc), None)
+        .unwrap();
+    expect_commit(&git, C2);
+    expect_push(&git, C2, prints(""));
+    git.expect(&["update-ref", &t.tracking_ref.clone(), C2, C1], prints(""));
+    // Lent, as a store lends its transport
+    let mut lent: &mut dyn Transport = &mut t;
+    Transport::finish_beating(&mut lent, &record(ReplicaId::generate(), true), &beat).unwrap();
+    assert_eq!(beats.get(), 2, "fast-import, push");
+    git.assert_done();
+}
+
+#[test]
 fn a_finish_commits_the_stores_on_the_listed_commit_and_pushes_without_force() {
     let dir = GitDir::new();
     let replica = ReplicaId::generate();

@@ -20,7 +20,7 @@ use crate::{
 /// Of two storages on the same empty data.
 type ContractCheck = fn(&dyn Storage, &dyn Storage);
 
-pub(in crate::store) const CONTRACT: [(&str, ContractCheck); 15] = [
+pub(in crate::store) const CONTRACT: [(&str, ContractCheck); 16] = [
     ("a transaction writes all or nothing", all_or_nothing),
     ("a snapshot stays as it was", snapshots),
     ("a data version is of others' commits", data_versions),
@@ -30,6 +30,7 @@ pub(in crate::store) const CONTRACT: [(&str, ContractCheck); 15] = [
     ("the change log", change_log),
     ("the change log drops its oldest rows", log_limit),
     ("the sync schedule and record", sync_state),
+    ("the sync under way", sync_under_way),
     ("an index is built for a schema", index_schema),
     ("kinds, links and lists", kinds_and_links),
     ("clashes", clashes),
@@ -369,6 +370,41 @@ fn sync_state(one: &dyn Storage, _: &dyn Storage) {
     );
     written(one, |tx| tx.record_success(95, None, None).unwrap());
     assert_eq!(one.schedule().unwrap().pending_since, Some(3));
+}
+
+fn sync_under_way(one: &dyn Storage, _: &dyn Storage) {
+    let id = ItemId::generate();
+    let under_way = || {
+        let sync = one.schedule().unwrap().under_way;
+        sync.map(|sync| (sync.renewed, sync.written_since))
+    };
+    let log = |source, time| {
+        written(one, |tx| tx.log(&entry(id, source, time)).unwrap());
+    };
+    assert_eq!(under_way(), None);
+    log(ChangeSource::Write, 1);
+    written(one, |tx| assert_eq!(tx.record_attempt(10).unwrap(), 1));
+    assert_eq!(under_way(), Some((10, None)), "written before it");
+    log(ChangeSource::Pull, 11);
+    log(ChangeSource::Resolve, 12);
+    assert_eq!(under_way(), Some((10, None)), "the sync's own changes");
+    log(ChangeSource::Write, 13);
+    log(ChangeSource::Write, 14);
+    assert_eq!(under_way(), Some((10, Some(13))), "the first write since");
+    written(one, |tx| tx.renew_sync(1, 15).unwrap());
+    assert_eq!(under_way(), Some((15, Some(13))));
+
+    written(one, |tx| assert_eq!(tx.record_attempt(20).unwrap(), 2));
+    assert_eq!(under_way(), Some((20, None)), "another sync's");
+    written(one, |tx| {
+        tx.renew_sync(1, 25).unwrap();
+        tx.end_sync(1).unwrap();
+    });
+    assert_eq!(under_way(), Some((20, None)), "the first one's no more");
+    written(one, |tx| tx.end_sync(2).unwrap());
+    assert_eq!(under_way(), None);
+    written(one, |tx| tx.renew_sync(2, 30).unwrap());
+    assert_eq!(under_way(), None, "ended for good");
 }
 
 fn index_schema(one: &dyn Storage, _: &dyn Storage) {

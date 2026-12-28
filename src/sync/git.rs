@@ -36,6 +36,14 @@ pub(crate) trait Git: std::fmt::Debug + Send {
         input: Option<&[u8]>,
         env: &[(&str, &std::ffi::OsStr)],
     ) -> std::io::Result<GitOutput>;
+
+    /// [`Git::run`], calling `heartbeat` every second or so until git ends.
+    fn run_beating(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        heartbeat: &dyn Fn(),
+    ) -> std::io::Result<GitOutput>;
 }
 
 /// One git, run by every transport a repository makes (ADR-006).
@@ -49,6 +57,15 @@ impl Git for GitHandle {
         env: &[(&str, &std::ffi::OsStr)],
     ) -> std::io::Result<GitOutput> {
         (**self).run(args, input, env)
+    }
+
+    fn run_beating(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        heartbeat: &dyn Fn(),
+    ) -> std::io::Result<GitOutput> {
+        (**self).run_beating(args, input, heartbeat)
     }
 }
 
@@ -181,17 +198,14 @@ impl GitTransport {
         checked(&*self.git, args, None, &[])
     }
 
-    fn git_with(
+    /// Runs a git that may take long: one that reaches the remote, or reads or writes many objects.
+    fn long_git(
         &self,
         args: &[&str],
         input: Option<&[u8]>,
-        env: &[(&str, &std::ffi::OsStr)],
+        heartbeat: &dyn Fn(),
     ) -> Result<GitOutput, TransportError> {
-        checked(&*self.git, args, input, env)
-    }
-
-    fn cat_blobs(&self, oids: &[&str]) -> Result<Vec<(String, Vec<u8>)>, TransportError> {
-        cat_blobs(&*self.git, oids)
+        succeeded(args, self.git.run_beating(args, input, heartbeat)?)
     }
 
     /// Reads every blob of a listed tree it hasn't read yet, in one `cat-file` (SDB-46): `store.json` and the replicas
@@ -202,6 +216,7 @@ impl GitTransport {
         items: &[(ItemId, String)],
         store_json: Option<String>,
         replicas: Option<String>,
+        heartbeat: &dyn Fn(),
     ) -> Result<(), TransportError> {
         let store_json_unread = store_json
             .clone()
@@ -218,7 +233,9 @@ impl GitTransport {
             .map(String::as_str)
             .chain(unknown.iter().copied())
             .collect();
-        let mut found: HashMap<String, Vec<u8>> = self.cat_blobs(&wanted)?.into_iter().collect();
+        let mut found: HashMap<String, Vec<u8>> = cat_blobs(&*self.git, &wanted, heartbeat)?
+            .into_iter()
+            .collect();
         let bytes_of = |oid: &str| found.get(oid).cloned().unwrap_or_default();
         match store_json {
             Some(oid) if store_json_unread.is_some() => {
@@ -303,8 +320,9 @@ impl GitTransport {
     }
 
     /// The remote ref's commit, from the one remote query; `None` when it has no such ref.
-    fn remote_commit(&self) -> Result<Option<String>, TransportError> {
-        let output = self.git(&["ls-remote", "--", &self.remote, &self.data_ref])?;
+    fn remote_commit(&self, heartbeat: &dyn Fn()) -> Result<Option<String>, TransportError> {
+        let query = ["ls-remote", "--", &self.remote, &self.data_ref];
+        let output = self.long_git(&query, None, heartbeat)?;
         Ok(text(&output).lines().find_map(|line| {
             let (oid, name) = line.split_once('\t')?;
             (name == self.data_ref).then(|| oid.to_owned())
@@ -326,8 +344,12 @@ impl GitTransport {
 
 impl Transport for GitTransport {
     fn list(&mut self) -> Result<Vec<RemoteItem>, TransportError> {
+        self.list_beating(&|| {})
+    }
+
+    fn list_beating(&mut self, heartbeat: &dyn Fn()) -> Result<Vec<RemoteItem>, TransportError> {
         self.pending.clear();
-        let remote = self.remote_commit()?;
+        let remote = self.remote_commit(heartbeat)?;
         let tracking = self.tracking_commit();
         match (&remote, &tracking) {
             (None, Some(_)) => {
@@ -336,14 +358,15 @@ impl Transport for GitTransport {
             }
             (Some(remote), tracking) if tracking.as_ref() != Some(remote) => {
                 // Forced into the tracking ref: a rewritten remote ref is merged like any other
-                self.git(&[
+                let fetch = [
                     "fetch",
                     "--no-tags",
                     "--no-write-fetch-head",
                     "--",
                     &self.remote,
                     &format!("+{}:{}", self.data_ref, self.tracking_ref),
-                ])?;
+                ];
+                self.long_git(&fetch, None, heartbeat)?;
             }
             _ => {}
         }
@@ -371,7 +394,7 @@ impl Transport for GitTransport {
             store_json,
             replicas,
         } = TreeListing::parse(&tree.stdout);
-        self.read_tree_blobs(&blobs, store_json, replicas)?;
+        self.read_tree_blobs(&blobs, store_json, replicas, heartbeat)?;
         // Blobs read before and still in the tree stay for a fetch; the rest go
         let live: std::collections::HashSet<&String> = blobs.iter().map(|(_, oid)| oid).collect();
         self.read.retain(|oid, _| live.contains(oid));
@@ -421,6 +444,14 @@ impl Transport for GitTransport {
     /// commit only to record a replica that fails (no push rights, or another push won) is let go: the next sync
     /// tries again, and a replica that can't push has no changes to lose.
     fn finish(&mut self, record: &ReplicaRecord) -> Result<Vec<ReplicaId>, TransportError> {
+        self.finish_beating(record, &|| {})
+    }
+
+    fn finish_beating(
+        &mut self,
+        record: &ReplicaRecord,
+        heartbeat: &dyn Fn(),
+    ) -> Result<Vec<ReplicaId>, TransportError> {
         let mut replicas = self.replicas.clone();
         let dropped: Vec<ReplicaId> = replicas
             .iter()
@@ -461,7 +492,7 @@ impl Transport for GitTransport {
             return Ok(Vec::new());
         }
         let pending = std::mem::take(&mut self.pending);
-        match self.commit_and_push(&pending, &replicas) {
+        match self.commit_and_push(&pending, &replicas, heartbeat) {
             Ok(()) => Ok(dropped),
             Err(_) if record_only => Ok(Vec::new()),
             Err(e) => Err(e),
@@ -673,6 +704,7 @@ impl GitTransport {
         &mut self,
         pending: &[(ItemId, Vec<u8>)],
         replicas: &BTreeMap<ReplicaId, ReplicaLine>,
+        heartbeat: &dyn Fn(),
     ) -> Result<(), TransportError> {
         // Committed by sidedb, so a sync needs no git user; authored by the clone's git user when it has one, as its
         // writes to items are (as much of it as the database's author mode records), and by sidedb otherwise
@@ -701,10 +733,10 @@ impl GitTransport {
             message: &self.message,
         }
         .bytes();
-        let imported = self.git_with(
+        let imported = self.long_git(
             &["fast-import", "--quiet", "--done", "--date-format=now"],
             Some(&stream),
-            &[],
+            heartbeat,
         )?;
         // A blob's ID per document, then the commit's
         let oids: Vec<String> = text(&imported).lines().map(str::to_owned).collect();
@@ -726,7 +758,7 @@ impl GitTransport {
         let _ = self.git(&["update-ref", "-d", &push_ref, &commit]);
 
         // `--no-verify`: the clone's own hooks are for its branches; sidedb's data ref is internal to it
-        let push = self.git.run(
+        let push = self.git.run_beating(
             &[
                 "push",
                 "--porcelain",
@@ -736,7 +768,7 @@ impl GitTransport {
                 &format!("{commit}:{}", self.data_ref),
             ],
             None,
-            &[],
+            heartbeat,
         )?;
         if !push.success {
             let said = format!(
@@ -1006,7 +1038,10 @@ fn checked(
     input: Option<&[u8]>,
     env: &[(&str, &std::ffi::OsStr)],
 ) -> Result<GitOutput, TransportError> {
-    let output = git.run(args, input, env)?;
+    succeeded(args, git.run(args, input, env)?)
+}
+
+fn succeeded(args: &[&str], output: GitOutput) -> Result<GitOutput, TransportError> {
     if output.success {
         Ok(output)
     } else {
@@ -1018,7 +1053,11 @@ fn checked(
 }
 
 /// Reads blobs through one `git cat-file --batch`; a blob git lacks is left out.
-fn cat_blobs(git: &dyn Git, oids: &[&str]) -> Result<Vec<(String, Vec<u8>)>, TransportError> {
+fn cat_blobs(
+    git: &dyn Git,
+    oids: &[&str],
+    heartbeat: &dyn Fn(),
+) -> Result<Vec<(String, Vec<u8>)>, TransportError> {
     if oids.is_empty() {
         return Ok(Vec::new());
     }
@@ -1026,8 +1065,9 @@ fn cat_blobs(git: &dyn Git, oids: &[&str]) -> Result<Vec<(String, Vec<u8>)>, Tra
         let _ = writeln!(request, "{oid}");
         request
     });
-    let output = checked(git, &["cat-file", "--batch"], Some(request.as_bytes()), &[])?;
-    parse_batch(oids, &output.stdout)
+    let batch = ["cat-file", "--batch"];
+    let output = git.run_beating(&batch, Some(request.as_bytes()), heartbeat)?;
+    parse_batch(oids, &succeeded(&batch, output)?.stdout)
 }
 
 /// The blobs in `git cat-file --batch`'s answer to `oids`, in their order: each is `<oid> <type> <size>`, then its

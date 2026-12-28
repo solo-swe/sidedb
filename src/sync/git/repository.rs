@@ -130,7 +130,8 @@ impl GitRepository {
             }
         }
         let oids: Vec<&str> = found.iter().map(|(_, _, oid)| oid.as_str()).collect();
-        let blobs: HashMap<String, Vec<u8>> = cat_blobs(&*self.git, &oids)?.into_iter().collect();
+        let blobs: HashMap<String, Vec<u8>> =
+            cat_blobs(&*self.git, &oids, &|| {})?.into_iter().collect();
         Ok(found
             .into_iter()
             .map(|(data_ref, commit, store_json)| GitDatabase {
@@ -268,7 +269,7 @@ impl GitRepository {
         let store_json = self
             .store_json_of(&commit)?
             .ok_or(refuse(RevisionRefusal::NoStore))?;
-        let bytes = cat_blobs(&*self.git, &[&store_json])?
+        let bytes = cat_blobs(&*self.git, &[&store_json], &|| {})?
             .pop()
             .map(|(_, bytes)| bytes)
             .unwrap_or_default();
@@ -289,7 +290,8 @@ impl GitRepository {
         let tree = self.git(&["ls-tree", "-r", "-z", &database.commit, "--", "items"])?;
         let listing = TreeListing::parse(&tree.stdout);
         let oids: Vec<&str> = listing.items.iter().map(|(_, oid)| oid.as_str()).collect();
-        let blobs: HashMap<String, Vec<u8>> = cat_blobs(&*self.git, &oids)?.into_iter().collect();
+        let blobs: HashMap<String, Vec<u8>> =
+            cat_blobs(&*self.git, &oids, &|| {})?.into_iter().collect();
         Ok(listing
             .items
             .iter()

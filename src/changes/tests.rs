@@ -14,6 +14,7 @@ fn schedule(last_attempt: Option<i64>, failures: u32, pending_since: Option<i64>
         attempts: 3,
         failures,
         pending_since,
+        under_way: None,
     }
 }
 
@@ -173,6 +174,39 @@ fn failures_back_off_doubling_up_to_the_cap_and_a_pending_write_waits_too() {
             "{failures}"
         );
     }
+}
+
+#[test]
+fn while_a_sync_is_under_way_none_is_due_but_an_immediate_one_for_a_write_since() {
+    let policy = SyncPolicy::default();
+    let due = |failures, written_since, immediate| {
+        let schedule = Schedule {
+            under_way: Some(SyncUnderWay {
+                renewed: 20 * S,
+                written_since,
+            }),
+            ..schedule(Some(0), failures, Some(S))
+        };
+        next_due(&policy, &schedule, replica(), immediate)
+    };
+    assert_eq!(due(0, None, false), 35 * S, "once it would count as killed");
+    assert_eq!(due(0, None, true), 35 * S);
+    assert_eq!(due(0, Some(22 * S), false), 35 * S);
+    assert_eq!(due(0, Some(22 * S), true), 22 * S);
+    // Failing before it: the backoff holds for the write too
+    assert_eq!(due(1, Some(22 * S), true), lengthened(120 * S));
+    // Nothing pending: the interval, when that is later
+    let idle = Schedule {
+        under_way: Some(SyncUnderWay {
+            renewed: 20 * S,
+            written_since: None,
+        }),
+        ..schedule(Some(0), 0, None)
+    };
+    assert_eq!(
+        next_due(&policy, &idle, replica(), false),
+        lengthened(60 * S)
+    );
 }
 
 #[test]

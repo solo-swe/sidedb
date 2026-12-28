@@ -31,6 +31,8 @@ pub(crate) struct MemoryTransport {
     pub commit: Option<String>,
     /// What another process does while a sync finishes, once
     pub during_finish: Option<Box<dyn FnOnce() + Send>>,
+    /// What happens while a sync waits for its push to end, a heartbeat after each
+    pub while_pushing: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 impl Transport for MemoryTransport {
@@ -143,6 +145,18 @@ impl Transport for SharedTransport {
 
     fn finish(&mut self, record: &ReplicaRecord) -> Result<Vec<ReplicaId>, TransportError> {
         self.with(|t| t.finish(record))
+    }
+
+    fn finish_beating(
+        &mut self,
+        record: &ReplicaRecord,
+        heartbeat: &dyn Fn(),
+    ) -> Result<Vec<ReplicaId>, TransportError> {
+        for happens in self.with(|t| std::mem::take(&mut t.while_pushing)) {
+            happens();
+            heartbeat();
+        }
+        self.finish(record)
     }
 
     fn last_revision(&self) -> Option<String> {

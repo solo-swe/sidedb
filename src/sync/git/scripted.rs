@@ -271,6 +271,17 @@ impl ScriptedGit {
 }
 
 impl Git for ScriptedGit {
+    /// One beat for each command
+    fn run_beating(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        heartbeat: &dyn Fn(),
+    ) -> std::io::Result<GitOutput> {
+        heartbeat();
+        self.run(args, input, &[])
+    }
+
     fn run(
         &self,
         args: &[&str],

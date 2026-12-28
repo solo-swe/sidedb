@@ -65,14 +65,16 @@ fn a_store_of_a_later_format_is_refused() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
-fn a_store_of_an_earlier_format_is_migrated() {
-    // What each format had or lacked: 1 had no meta table, 2 no remigrate table, 3 no change log or sync schedule, 4
-    // no set-aside documents; 3 to 5 had the remigrate table and 4 and 5 the change log's version, which 6 dropped;
-    // 4 to 6 had no commits in a concurrent write's row, which 7 added; 4 to 7 kept those rows, which 8 dropped, and
-    // had no mark in the change log for a change of an item's clashes; 4 to 8 didn't tell a failure's kind
-    const KIND: &str = "ALTER TABLE sync_state DROP COLUMN failure_kind; \
-                        UPDATE sync_state SET failure_time = 5, failure_message = 'offline';";
+/// What makes a file of this format one of each earlier format. What each had or lacked: 1 had no meta table, 2 no
+/// remigrate table, 3 no change log or sync schedule, 4 no set-aside documents; 3 to 5 had the remigrate table and 4 and
+/// 5 the change log's version, which 6 dropped; 4 to 6 had no commits in a concurrent write's row, which 7 added; 4 to 7
+/// kept those rows, which 8 dropped, and had no mark in the change log for a change of an item's clashes; 4 to 8 didn't
+/// tell a failure's kind; 4 to 9 had no sync under way.
+fn undone_to_each_earlier_format() -> [(i64, String); 9] {
+    const UNDER_WAY: &str = "ALTER TABLE sync_state DROP COLUMN sync_renewed; \
+                             ALTER TABLE sync_state DROP COLUMN sync_started_after; \
+                             UPDATE sync_state SET failure_time = 5, failure_message = 'offline';";
+    const KIND: &str = "ALTER TABLE sync_state DROP COLUMN failure_kind;";
     const CLASHES: &str = "ALTER TABLE change_log DROP COLUMN clashes; \
                            CREATE TABLE change_conflicts (seq INTEGER NOT NULL, field TEXT NOT NULL, ours TEXT, \
                            theirs TEXT, kept TEXT, our_commit TEXT, their_commit TEXT) STRICT;";
@@ -82,22 +84,17 @@ fn a_store_of_an_earlier_format_is_migrated() {
     const COMMITS: &str = "ALTER TABLE change_conflicts DROP COLUMN our_commit; \
                            ALTER TABLE change_conflicts DROP COLUMN their_commit;";
     const CHANGES: &str = "DROP TABLE set_aside; DROP TABLE change_log; DROP TABLE sync_state;";
-    let earlier = [
-        (8, format!("{KIND} PRAGMA user_version = 8;")),
-        (7, format!("{KIND} {CLASHES} PRAGMA user_version = 7;")),
-        (
-            6,
-            format!("{KIND} {CLASHES} {COMMITS} PRAGMA user_version = 6;"),
-        ),
-        (
-            5,
-            format!("{KIND} {CLASHES} {COMMITS} {REMIGRATE} {VERSION} PRAGMA user_version = 5;"),
-        ),
+    let to_7 = format!("{UNDER_WAY} {KIND} {CLASHES}");
+    let to_5 = format!("{to_7} {COMMITS} {REMIGRATE} {VERSION}");
+    [
+        (9, format!("{UNDER_WAY} PRAGMA user_version = 9;")),
+        (8, format!("{UNDER_WAY} {KIND} PRAGMA user_version = 8;")),
+        (7, format!("{to_7} PRAGMA user_version = 7;")),
+        (6, format!("{to_7} {COMMITS} PRAGMA user_version = 6;")),
+        (5, format!("{to_5} PRAGMA user_version = 5;")),
         (
             4,
-            format!(
-                "{KIND} {CLASHES} {COMMITS} {REMIGRATE} {VERSION} DROP TABLE set_aside; PRAGMA user_version = 4;"
-            ),
+            format!("{to_5} DROP TABLE set_aside; PRAGMA user_version = 4;"),
         ),
         (
             1,
@@ -105,8 +102,12 @@ fn a_store_of_an_earlier_format_is_migrated() {
         ),
         (2, format!("{CHANGES} PRAGMA user_version = 2;")),
         (3, format!("{CHANGES} {REMIGRATE} PRAGMA user_version = 3;")),
-    ];
-    for (format, undo) in earlier {
+    ]
+}
+
+#[test]
+fn a_store_of_an_earlier_format_is_migrated() {
+    for (format, undo) in undone_to_each_earlier_format() {
         let dir = tempdir();
         let path = dir.join("store");
         let id = create(

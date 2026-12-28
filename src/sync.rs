@@ -108,6 +108,29 @@ pub trait Transport {
         Ok(Vec::new())
     }
 
+    /// [`Transport::list`], calling `heartbeat` every second or so while it waits for the remote, as one that can wait
+    /// long does (ADR-015).
+    ///
+    /// # Errors
+    /// As [`Transport::list`].
+    fn list_beating(&mut self, heartbeat: &dyn Fn()) -> Result<Vec<RemoteItem>, TransportError> {
+        let _ = heartbeat;
+        self.list()
+    }
+
+    /// [`Transport::finish`], calling `heartbeat` as [`Transport::list_beating`] does.
+    ///
+    /// # Errors
+    /// As [`Transport::finish`].
+    fn finish_beating(
+        &mut self,
+        record: &ReplicaRecord,
+        heartbeat: &dyn Fn(),
+    ) -> Result<Vec<ReplicaId>, TransportError> {
+        let _ = heartbeat;
+        self.finish(record)
+    }
+
     /// The database's revision after the last sync, for a transport that keeps revisions: what
     /// [`SyncStatus::last_revision`](crate::SyncStatus::last_revision) shows. `None` by default.
     fn last_revision(&self) -> Option<String> {
@@ -152,6 +175,18 @@ impl<T: Transport + ?Sized> Transport for &mut T {
 
     fn finish(&mut self, record: &ReplicaRecord) -> Result<Vec<ReplicaId>, TransportError> {
         (**self).finish(record)
+    }
+
+    fn list_beating(&mut self, heartbeat: &dyn Fn()) -> Result<Vec<RemoteItem>, TransportError> {
+        (**self).list_beating(heartbeat)
+    }
+
+    fn finish_beating(
+        &mut self,
+        record: &ReplicaRecord,
+        heartbeat: &dyn Fn(),
+    ) -> Result<Vec<ReplicaId>, TransportError> {
+        (**self).finish_beating(record, heartbeat)
     }
 
     fn last_revision(&self) -> Option<String> {

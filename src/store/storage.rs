@@ -205,7 +205,12 @@ pub(crate) trait StorageTransaction: StorageView {
 
     /// Drops the oldest row past [`LOG_ROWS`].
     fn log(&self, entry: &LogEntry<'_>) -> Result<()>;
-    fn record_attempt(&self, now: i64) -> Result<()>;
+    /// Marks the attempt's sync as the one under way. Returns the attempt's number.
+    fn record_attempt(&self, now: i64) -> Result<u32>;
+    /// Does nothing once another attempt's sync is the one under way, or none is.
+    fn renew_sync(&self, attempt: u32, now: i64) -> Result<()>;
+    /// Does nothing once another attempt's sync is the one under way.
+    fn end_sync(&self, attempt: u32) -> Result<()>;
     fn record_success(
         &self,
         now: i64,
