@@ -82,8 +82,13 @@ impl GitRepository {
         Ok((folder, kept))
     }
 
-    /// Opens the database `name` kept in `folder`, creating it there when it isn't.
-    fn open_at(&self, folder: &std::path::Path, name: &str) -> Result<StorageEngine> {
+    /// Opens the database `name` kept in `folder`, creating it there when it isn't, its handle syncing as `sync` says.
+    fn open_at(
+        &self,
+        folder: &std::path::Path,
+        name: &str,
+        sync: SyncControl,
+    ) -> Result<StorageEngine> {
         std::fs::create_dir_all(folder)?;
         let place = StoragePlace::new(self.driver.clone(), database_in(folder));
         let store = Store::open_at(&place, name, KindsAtVersion::stored())?;
@@ -98,6 +103,7 @@ impl GitRepository {
             store,
             Origin::Git(self.git.clone()),
             author,
+            sync,
         ))
     }
 
@@ -141,8 +147,7 @@ impl Repository for GitRepository {
         if !kept && !shared_databases(&*self.git)?.contains(&name_owned) {
             return Err(Error::DatabaseNotFound(name_owned));
         }
-        let engine = self.open_at(&folder, name)?;
-        Ok(Database::on(engine.controlled_by(sync)))
+        Ok(Database::on(self.open_at(&folder, name, sync)?))
     }
 
     fn set_default(&self, name: &str) -> Result<()> {
@@ -174,7 +179,7 @@ impl Repository for GitRepository {
         if kept {
             return Err(Error::DatabaseExists(name.to_owned()));
         }
-        let database = Database::on(self.open_at(&folder, name)?.controlled_by(sync));
+        let database = Database::on(self.open_at(&folder, name, sync)?);
         let refused = schema.and_then(|change| database.schema().update(change).err());
         if let Some(refused) = refused {
             // Nothing is created then: the folder made for it goes, once its file is closed
@@ -197,7 +202,7 @@ impl Repository for GitRepository {
         Ok(names.into_iter().map(move |name| {
             let report = self
                 .folder(&name)
-                .and_then(|(folder, _)| self.open_at(&folder, &name))
+                .and_then(|(folder, _)| self.open_at(&folder, &name, SyncControl::Managed))
                 .and_then(|db| db.sync_with(&options));
             (name, report)
         }))
@@ -207,7 +212,7 @@ impl Repository for GitRepository {
         let names = self.kept_names()?;
         Ok(names.into_iter().map(move |name| {
             self.folder(&name)
-                .and_then(|(folder, _)| self.open_at(&folder, &name))
+                .and_then(|(folder, _)| self.open_at(&folder, &name, SyncControl::Manual))
                 .and_then(|db| db.status())
         }))
     }

@@ -3,6 +3,12 @@
 What each release of sidedb and sidedb-cli changed. Before 1.0, a release may break the API and the data an earlier one
 wrote (the design's §4.3); each break is named here under **Breaking**.
 
+## Unreleased
+
+### Fixed
+- **`Repository::status` no longer syncs.** It pushed the writes a `SyncControl::Manual` handle had left waiting, and synced
+  a database that was due. On an `InMemoryRepository`, `databases` did too.
+
 ## 0.8.0 (2026-12-28)
 
 ### Breaking

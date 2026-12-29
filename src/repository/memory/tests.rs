@@ -150,6 +150,70 @@ fn a_database_made_or_opened_as_manual_is_never_synced_by_its_handle() {
 }
 
 #[test]
+fn listing_databases_or_their_status_leaves_a_manual_handles_write_pending() {
+    let ours = repository_without_sqlite();
+    let theirs = ours.replica();
+    let manual = ours
+        .create_with("tasks")
+        .schema(&tasks())
+        .sync(SyncControl::Manual)
+        .build()
+        .unwrap();
+    let write = |title: &str| {
+        let change = Change::new().set("title", title);
+        manual.items().create(&Kind::new("task"), &change).unwrap();
+    };
+    let pending = || {
+        let statuses = ours.status().unwrap();
+        let pending: Vec<bool> = statuses
+            .map(|status| status.unwrap().status.pending_writes)
+            .collect();
+        pending
+    };
+
+    write("Before its first sync");
+    for _ in 0..2 {
+        assert_eq!(pending(), [true]);
+        assert_eq!(names(&ours, true), [("tasks".to_owned(), true)]);
+    }
+    assert_eq!(names(&theirs, true), []);
+
+    manual.sync().unwrap();
+    assert_eq!(pending(), [false]);
+    let copy = theirs.database("tasks").unwrap();
+    let copied = || {
+        copy.sync_with(&SyncOptions::new().now()).unwrap();
+        copy.items().count(&Query::all()).unwrap()
+    };
+    assert_eq!(copied(), 1);
+
+    write("After it");
+    for _ in 0..2 {
+        assert_eq!(pending(), [true]);
+        assert_eq!(names(&ours, true), [("tasks".to_owned(), true)]);
+    }
+    assert_eq!(copied(), 1);
+    manual.sync_with(&SyncOptions::new().now()).unwrap();
+    assert_eq!(pending(), [false]);
+    assert_eq!(copied(), 2);
+}
+
+#[test]
+fn a_database_whose_schema_is_refused_is_never_shared() {
+    let lens = SchemaChange::new(Lens::new().add_field("task", "notes", FieldType::Text, None));
+    for control in [SyncControl::Managed, SyncControl::Manual] {
+        let ours = repository_without_sqlite();
+        let refused = ours.create_with("tasks").schema(&lens).sync(control);
+        assert!(matches!(
+            refused.build(),
+            Err(Error::SchemaChangeRefused(_))
+        ));
+        assert_eq!(names(&ours, true), [], "{control:?}");
+        assert_eq!(names(&ours.replica(), true), [], "{control:?}");
+    }
+}
+
+#[test]
 fn a_replica_lists_what_the_other_shared_and_takes_it_in_at_first_use() {
     let ours = repository_without_sqlite();
     let db = ours.create_with("tasks").schema(&tasks()).build().unwrap();

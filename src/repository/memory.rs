@@ -98,8 +98,8 @@ impl InMemoryRepository {
         self
     }
 
-    /// Opens the database `name`, which it keeps, or makes when it doesn't.
-    fn open(&self, name: &str) -> Result<StorageEngine> {
+    /// Opens the database `name`, which it keeps, or makes when it doesn't, its handle syncing as `sync` says.
+    fn open(&self, name: &str, sync: SyncControl) -> Result<StorageEngine> {
         let kept = self
             .databases
             .borrow()
@@ -128,6 +128,7 @@ impl InMemoryRepository {
                 default: self.default.clone(),
             },
             self.author.clone(),
+            sync,
         ))
     }
 
@@ -158,7 +159,7 @@ impl Repository for InMemoryRepository {
         let kept: Vec<String> = self.databases.borrow().keys().cloned().collect();
         let mut found = Vec::new();
         for name in &kept {
-            let summary = self.open(name)?.store_summary()?;
+            let summary = self.open(name, SyncControl::Manual)?.store_summary()?;
             if let Some(summary) = summary.filter(|s| include_deleted || !s.deleted) {
                 found.push(Ok(summary));
             }
@@ -176,7 +177,7 @@ impl Repository for InMemoryRepository {
         if !self.kept(name) && !self.shared(name) {
             return Err(Error::DatabaseNotFound(name.to_owned()));
         }
-        Ok(Database::on(self.open(name)?.controlled_by(sync)))
+        Ok(Database::on(self.open(name, sync)?))
     }
 
     fn set_default(&self, name: &str) -> Result<()> {
@@ -206,7 +207,7 @@ impl Repository for InMemoryRepository {
         if self.kept(name) {
             return Err(Error::DatabaseExists(name.to_owned()));
         }
-        let database = Database::on(self.open(name)?.controlled_by(sync));
+        let database = Database::on(self.open(name, sync)?);
         let refused = schema.and_then(|change| database.schema().update(change).err());
         if let Some(refused) = refused {
             // Nothing is created then
@@ -227,16 +228,19 @@ impl Repository for InMemoryRepository {
         names.dedup();
         let options = options.clone();
         Ok(names.into_iter().map(move |name| {
-            let report = self.open(&name).and_then(|db| db.sync_with(&options));
+            let report = self
+                .open(&name, SyncControl::Managed)
+                .and_then(|db| db.sync_with(&options));
             (name, report)
         }))
     }
 
     fn status(&self) -> Result<impl Iterator<Item = Result<DatabaseStatus>>> {
         let names: Vec<String> = self.databases.borrow().keys().cloned().collect();
-        Ok(names
-            .into_iter()
-            .map(move |name| self.open(&name).and_then(|db| db.status())))
+        Ok(names.into_iter().map(move |name| {
+            self.open(&name, SyncControl::Manual)
+                .and_then(|db| db.status())
+        }))
     }
 
     fn check(&self, name: &str) -> Result<HealthReport> {

@@ -153,7 +153,8 @@ pub trait Repository {
         options: &SyncOptions,
     ) -> Result<impl Iterator<Item = (String, Result<Option<SyncReport>>)> + use<'_, Self>>;
 
-    /// How each database it keeps syncs, and how syncing has gone.
+    /// How each database it keeps syncs, and how syncing has gone. Nothing is synced, whatever is due or waits to be, and
+    /// no remote is asked.
     ///
     /// # Errors
     /// As [`Repository::databases`].

@@ -324,7 +324,8 @@ fn memory() -> StoragePlace {
 
 fn handle(place: &StoragePlace, origin: Origin) -> Database {
     let store = Store::open_at(place, "tasks", crate::schema::Schema::stored()).unwrap();
-    let engine = StorageEngine::new("tasks", place.clone(), store, origin, None);
+    let control = SyncControl::Managed;
+    let engine = StorageEngine::new("tasks", place.clone(), store, origin, None, control);
     Database::on(engine)
 }
 

@@ -173,13 +173,15 @@ fn lock(remote: &RemoteHandle) -> std::sync::MutexGuard<'_, MemoryRemote> {
 }
 
 impl StorageEngine {
-    /// The database `name` kept in `store`, which opened at `place`, writing as `author` as its author mode says.
+    /// The database `name` kept in `store`, which opened at `place`, writing as `author` as its author mode says. Its
+    /// handle syncs as `control` says, also when it is dropped: one opened only to read is manual.
     pub(crate) fn new(
         name: &str,
         place: StoragePlace,
         store: Store,
         origin: Origin,
         author: Option<Author>,
+        control: SyncControl,
     ) -> Self {
         Self {
             name: name.to_owned(),
@@ -188,15 +190,9 @@ impl StorageEngine {
             origin,
             author,
             no_remote: Cell::new(false),
-            control: SyncControl::Managed,
+            control,
             batches: Cell::new(0),
         }
-    }
-
-    /// The database, its handle syncing as `control` says.
-    pub(crate) fn controlled_by(mut self, control: SyncControl) -> Self {
-        self.control = control;
-        self
     }
 
     /// The database as the documents `documents` hold it, synced into a store of its own in memory, read-only: each
@@ -222,7 +218,14 @@ impl StorageEngine {
             default: DefaultName::default(),
         };
         Ok((
-            Self::new(&self.name, place, store.into_read_only(), origin, None),
+            Self::new(
+                &self.name,
+                place,
+                store.into_read_only(),
+                origin,
+                None,
+                SyncControl::Manual,
+            ),
             refused,
         ))
     }
@@ -470,8 +473,8 @@ impl StorageEngine {
             store,
             self.origin.clone(),
             self.author.clone(),
-        )
-        .controlled_by(self.control))
+            self.control,
+        ))
     }
 
     pub(super) fn log(&self, query: &LogQuery) -> Result<Page<DatabaseRevision>> {

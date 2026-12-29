@@ -257,16 +257,23 @@ fn a_clones_status_and_sync_take_each_database_and_say_when_there_is_no_remote()
     let git = ScriptedGit::default();
     let dir = git_dir();
     let repo = repository(&git, &dir);
-    created_and_dropped(&git, &repo, &dir);
+    expect_git_dir(&git, &dir, 1);
+    git.expect(&CONFIG, prints(""));
+    drop(repo.create_with("tasks").schema(&schema()).build().unwrap());
 
-    expect_git_dir(&git, &dir, 2);
-    git.expect(&CONFIG, prints(""));
-    // Dropped after: its due sync finds no remote
-    git.expect(&CONFIG, prints(""));
-    let statuses: Vec<DatabaseStatus> = repo.status().unwrap().map(Result::unwrap).collect();
-    assert_eq!(statuses.len(), 1);
-    assert_eq!(statuses[0].schedule, crate::SyncSchedule::Never);
-    assert_eq!(statuses[0].status.next_due, None);
+    // Its configuration alone is read, also with a remote and a write to push
+    for (config, schedule) in [
+        ("", crate::SyncSchedule::Never),
+        (WITH_ORIGIN, crate::SyncSchedule::WhenDue),
+    ] {
+        expect_git_dir(&git, &dir, 2);
+        git.expect(&CONFIG, prints(config));
+        let statuses: Vec<DatabaseStatus> = repo.status().unwrap().map(Result::unwrap).collect();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].schedule, schedule);
+        assert!(statuses[0].status.pending_writes);
+        git.assert_done();
+    }
 
     expect_git_dir(&git, &dir, 1);
     git.expect(&CONFIG, prints(""));
