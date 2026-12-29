@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use crate::schema::Schema;
 use crate::store::Store;
 use crate::{
-    Change, Direction, Error, FieldType, ItemId, KindSchema, Query, Scalar, SchemaChange,
-    SearchQuery,
+    Change, Condition, Direction, Error, FieldType, ItemId, KindSchema, Order, Query, Scalar,
+    SchemaChange, SearchQuery,
 };
 
 fn task_schema() -> KindSchema {
@@ -311,6 +311,124 @@ fn a_list_is_found_by_each_of_its_elements_whole() {
         assert_eq!(store.count(&query).unwrap(), expected.len(), "{query:?}");
         let paged = store.query(&query.clone().limit(1)).unwrap();
         assert_eq!(paged, expected[..expected.len().min(1)], "{query:?}");
+    }
+}
+
+#[test]
+fn any_of_several_conditions_lists_once_each_item_that_one_of_them_lists() {
+    let mut store = Store::in_memory(labeled_schema()).unwrap();
+    let mut task = |status: Option<&str>, labels: &[&str]| {
+        let labels: Vec<Scalar> = labels.iter().map(|label| Scalar::from(*label)).collect();
+        let id = labeled(&mut store, "task", &labels);
+        if let Some(status) = status {
+            store.put(Change::update(id).set("status", status)).unwrap();
+        }
+        id
+    };
+    let todo = task(Some("todo"), &[]);
+    let doing_ui = task(Some("doing"), &["ui"]);
+    let bare = task(None, &[]);
+    let done_both = task(Some("done"), &["ui", "api"]);
+    let deleted = task(Some("todo"), &["ui"]);
+    store.put(Change::update(deleted).delete()).unwrap();
+    let note = labeled(&mut store, "note", &["ui".into()]);
+
+    let is = Condition::eq;
+    let empty = Condition::empty;
+    let unindexed = || is("owner", "ada");
+    let cases: Vec<(Vec<Condition>, Vec<ItemId>)> = vec![
+        (vec![], vec![]),
+        (vec![is("status", "todo")], vec![todo]),
+        (
+            vec![is("status", "todo"), empty("status")],
+            vec![todo, bare],
+        ),
+        (
+            vec![is("status", "todo"), is("status", "done")],
+            vec![todo, done_both],
+        ),
+        // One item in both, by a scalar and by a list, and by two elements
+        (
+            vec![is("status", "doing"), is("labels", "ui")],
+            vec![doing_ui, done_both],
+        ),
+        (
+            vec![is("labels", "ui"), is("labels", "api")],
+            vec![doing_ui, done_both],
+        ),
+        (
+            vec![is("labels", "api"), empty("labels")],
+            vec![todo, bare, done_both],
+        ),
+        (vec![empty("status"), empty("labels")], vec![todo, bare]),
+        // What can match nothing adds nothing
+        (
+            vec![
+                unindexed(),
+                Condition::is_in("status", []),
+                is("status", "todo"),
+            ],
+            vec![todo],
+        ),
+        (vec![unindexed(), empty("owner")], vec![]),
+        (vec![Condition::eq("status", Scalar::List(vec![]))], vec![]),
+    ];
+    let orders = [
+        Order::Id,
+        Order::Creation,
+        Order::CreationNewestFirst,
+        Order::LastUpdateNewestFirst,
+    ];
+    for (conditions, expected) in cases {
+        let query = Query::kind("task").any_of(conditions.clone());
+        assert_eq!(store.query(&query).unwrap(), expected, "{query:?}");
+        for base in [
+            Query::kind("task"),
+            Query::kind("task").with_deleted(),
+            Query::all(),
+            Query::all().with_deleted(),
+        ] {
+            for order in orders.clone() {
+                let query = base.clone().order(order).any_of(conditions.clone());
+                let mut each: Vec<ItemId> = conditions
+                    .iter()
+                    .flat_map(|one| store.query(&base.clone().any_of([one.clone()])).unwrap())
+                    .collect();
+                each.sort();
+                each.dedup();
+                let mut listed = store.query(&query).unwrap();
+                assert_eq!(store.count(&query).unwrap(), listed.len(), "{query:?}");
+                listed.sort();
+                assert_eq!(listed, each, "{query:?}");
+            }
+        }
+    }
+
+    let ui_or_api = [is("labels", "ui"), is("labels", "api")];
+    let anything = Query::all().with_deleted().any_of(ui_or_api.clone());
+    assert_eq!(
+        store.query(&anything).unwrap(),
+        [doing_ui, done_both, deleted, note]
+    );
+    // Beside other conditions, and another any_of: all are required
+    let tasks = Query::kind("task").any_of(ui_or_api);
+    assert_eq!(
+        store.query(&tasks.clone().eq("status", "done")).unwrap(),
+        [done_both]
+    );
+    let two = tasks.any_of([is("status", "todo"), is("status", "doing")]);
+    assert_eq!(store.query(&two).unwrap(), [doing_ui]);
+}
+
+#[test]
+fn any_of_may_have_more_conditions_than_sqlite_joins_selects() {
+    let mut store = Store::in_memory(labeled_schema()).unwrap();
+    let id = labeled(&mut store, "task", &["label-999".into()]);
+    let conditions = (0..1_000).map(|n| Condition::eq("labels", format!("label-{n}")));
+    let conditions: Vec<Condition> = conditions.collect();
+    for base in [Query::kind("task"), Query::all()] {
+        let query = base.any_of(conditions.clone());
+        assert_eq!(store.query(&query).unwrap(), [id]);
     }
 }
 

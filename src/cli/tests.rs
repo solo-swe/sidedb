@@ -4,7 +4,7 @@ use clap::Parser;
 
 use super::parse;
 use super::*;
-use crate::{Direction, InMemoryRepository, Order, Scalar, SortKey};
+use crate::{Condition, Direction, InMemoryRepository, Order, Scalar, SortKey};
 
 pub(super) fn command(args: &[&str]) -> Command {
     let mut line = vec!["sidedb"];
@@ -448,6 +448,10 @@ fn an_item_list_is_one_query_with_every_filter_given() {
         "sprint=S1,S2",
         "--empty",
         "labels",
+        "--any-of",
+        "team=core,web",
+        "--any-of",
+        "team",
         "--created-by",
         "ada",
         "--last-updated-by",
@@ -468,6 +472,10 @@ fn an_item_list_is_one_query_with_every_filter_given() {
         .eq("status", "open")
         .is_in("sprint", [Scalar::from("S1"), Scalar::from("S2")])
         .empty("labels")
+        .any_of([
+            Condition::is_in("team", ["core".into(), "web".into()]),
+            Condition::empty("team"),
+        ])
         .created_by("ada")
         .last_updated_by("bob")
         .created_between(0, 1000)
@@ -483,6 +491,10 @@ fn an_item_list_is_one_query_with_every_filter_given() {
         format!("{:?}", Query::try_from(&ItemListArgs::default()).unwrap()),
         format!("{:?}", Query::all())
     );
+}
+
+#[test]
+fn an_item_lists_filter_that_doesnt_read_as_its_flag_says_is_refused() {
     let refusals = [
         (
             ItemListArgs {
@@ -497,6 +509,20 @@ fn an_item_list_is_one_query_with_every_filter_given() {
                 ..ItemListArgs::default()
             },
             "FIELD=VALUE,VALUE",
+        ),
+        (
+            ItemListArgs {
+                any_of: vec!["x".into(), "=a".into()],
+                ..ItemListArgs::default()
+            },
+            "FIELD=VALUE,VALUE",
+        ),
+        (
+            ItemListArgs {
+                any_of: vec![String::new()],
+                ..ItemListArgs::default()
+            },
+            "or FIELD",
         ),
         (
             ItemListArgs {

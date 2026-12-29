@@ -1314,6 +1314,14 @@ fn item_commands_write_link_query_and_delete_through_their_methods() {
         )),
         [form.parse::<ItemId>().unwrap()]
     );
+    let either = ["--any-of", "status=done,blocked", "--any-of", "status"];
+    assert_eq!(
+        ids(&ok(
+            &solo,
+            &[&["item", "list", "--json"][..], &either].concat()
+        )),
+        [form.parse::<ItemId>().unwrap()]
+    );
     let latest = json_lines(&ok(
         &solo,
         &[
@@ -1518,6 +1526,7 @@ fn help_and_version_are_printed() {
         "--kind <KIND>",
         "--eq <FIELD=VALUE>",
         "--is-in <FIELD=A,B>",
+        "--any-of <FIELD[=A,B]>",
         "--created-by <WHO>",
         "--created-between <START..END>",
         "--order <ORDER>",

@@ -10,9 +10,9 @@ use std::num::NonZeroU64;
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use serde_json::{Value, json};
 use sidedb::{
-    Aggregate, Change, CountQuery, Direction, EventQuery, EventRule, FieldType, HistoryQuery,
-    ItemId, ItemVersion, Kind, KindSchema, Order, Query, Scalar, SchemaChange, SearchQuery,
-    SortKey, Width,
+    Aggregate, Change, Condition, CountQuery, Direction, EventQuery, EventRule, FieldType,
+    HistoryQuery, ItemId, ItemVersion, Kind, KindSchema, Order, Query, Scalar, SchemaChange,
+    SearchQuery, SortKey, Width,
 };
 use sidedb::{Database, InMemoryRepository, Repository};
 
@@ -231,10 +231,15 @@ fn ordered(c: &mut Criterion) {
             &format!("ordered: 50 of 10,000 by three fields from the middle, their IDs, {name}"),
             |b| b.iter(|| black_box(items.ids(&page).unwrap().entries.len())),
         );
-        let done = page.eq("status", "done");
+        let done = page.clone().eq("status", "done");
         c.bench_function(
             &format!("ordered: the same, of the 5,000 done ones, {name}"),
             |b| b.iter(|| black_box(items.ids(&done).unwrap().entries.len())),
+        );
+        let either = page.any_of([Condition::eq("status", "done"), Condition::eq("rank", 1)]);
+        c.bench_function(
+            &format!("ordered: the same, of those done or of one rank, {name}"),
+            |b| b.iter(|| black_box(items.ids(&either).unwrap().entries.len())),
         );
     }
 }

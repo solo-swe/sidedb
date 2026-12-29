@@ -8,7 +8,7 @@ use super::layout::{
     DeclaredIndex, FieldColumn, KeyColumn, KindTable, not_a_column, refused_order,
 };
 use crate::page::IndexValue;
-use crate::query::{Condition, Order, Query};
+use crate::query::{Condition, Order, Query, WantedValue};
 use crate::{ItemId, Result, Scalar};
 
 /// How many matches of a filter are few enough to read them all and sort them, rather than to look for them along the
@@ -33,11 +33,11 @@ pub(crate) struct ValueCondition {
 }
 
 impl ValueCondition {
-    pub(crate) fn of(condition: &Condition) -> Self {
-        let scalars = match condition {
-            Condition::Eq(value) => std::slice::from_ref(value),
-            Condition::In(values) => values.as_slice(),
-            Condition::Empty => &[Scalar::Null],
+    fn of(wanted: &WantedValue) -> Self {
+        let scalars = match wanted {
+            WantedValue::Equal(value) => std::slice::from_ref(value),
+            WantedValue::OneOf(values) => values.as_slice(),
+            WantedValue::Nothing => &[Scalar::Null],
         };
         let (nothing, values): (Vec<_>, Vec<_>) = scalars
             .iter()
@@ -49,24 +49,87 @@ impl ValueCondition {
         }
     }
 
-    pub(crate) fn matches_no_item(&self) -> bool {
+    fn matches_no_item(&self) -> bool {
         !self.nothing && self.values.is_empty()
+    }
+
+    fn or(&mut self, other: Self) {
+        self.nothing |= other.nothing;
+        self.values.extend(other.values);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ColumnCondition {
+    pub(crate) column: FieldColumn,
+    pub(crate) condition: ValueCondition,
+}
+
+impl ColumnCondition {
+    /// What an item matches one of to match one of `conditions`, each column once however many conditions are on its field:
+    /// none when no item can. `columns_of` gives the columns that hold a field.
+    pub(crate) fn any_of(
+        conditions: &[Condition],
+        columns_of: impl Fn(&str) -> Result<Vec<FieldColumn>>,
+    ) -> Result<Vec<Self>> {
+        let mut any_of: Vec<Self> = Vec::new();
+        for Condition { field, wanted } in conditions {
+            let condition = ValueCondition::of(wanted);
+            if condition.matches_no_item() {
+                continue;
+            }
+            for column in columns_of(field)? {
+                match any_of.iter_mut().find(|other| other.column == column) {
+                    Some(same_column) => same_column.condition.or(condition.clone()),
+                    None => any_of.push(Self {
+                        column,
+                        condition: condition.clone(),
+                    }),
+                }
+            }
+        }
+        Ok(any_of)
     }
 }
 
 /// How a row of the kind's table is told to be one the filter keeps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FilterTest {
-    ColumnHasNothing,
-    ColumnHasOneOfTheValues,
-    /// Its item is one of the filter's, read alone: some are found by a list's elements, or among those with nothing.
+    ColumnHasNothing(FieldColumn),
+    ColumnHasOneOf(FieldColumn, Vec<IndexValue>),
+    /// Its columns match one of the filter's conditions. No index has those items together, so its item is looked for
+    /// among the filter's, read alone, unless the rows are read along the order's index.
+    RowMatchesACondition,
+    /// Its item is one of the filter's, read alone: some are found by a list's elements.
     ItemIsAMatch,
+}
+
+impl FilterTest {
+    fn of(any_of: &[ColumnCondition], index: &dyn IndexContents) -> Result<Self> {
+        for ColumnCondition { column, condition } in any_of {
+            // Few scalar fields hold lists, and those that don't are worth telling
+            if !condition.values.is_empty()
+                && (column.list || index.holds_element(*column, &condition.values)?)
+            {
+                return Ok(Self::ItemIsAMatch);
+            }
+        }
+        Ok(match any_of {
+            [ColumnCondition { column, condition }] if condition.values.is_empty() => {
+                Self::ColumnHasNothing(*column)
+            }
+            [ColumnCondition { column, condition }] if !condition.nothing => {
+                Self::ColumnHasOneOf(*column, condition.values.clone())
+            }
+            _ => Self::RowMatchesACondition,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Filter {
-    pub(crate) column: FieldColumn,
-    pub(crate) condition: ValueCondition,
+    /// One at least; an item the filter keeps matches one of them.
+    pub(crate) any_of: Vec<ColumnCondition>,
     pub(crate) test: FilterTest,
 }
 
@@ -78,41 +141,39 @@ impl Filter {
         index: &dyn IndexContents,
     ) -> Result<Option<Vec<Self>>> {
         let mut filters = Vec::new();
-        for (field, condition) in &query.conditions {
-            let condition = ValueCondition::of(condition);
-            let Some(column) = table.columns.get(field).copied() else {
-                return Ok(None);
-            };
-            if condition.matches_no_item() {
+        for conditions in &query.conditions {
+            let any_of = ColumnCondition::any_of(conditions, |field| {
+                Ok(table.columns.get(field).copied().into_iter().collect())
+            })?;
+            if any_of.is_empty() {
                 return Ok(None);
             }
-            let test = if condition.values.is_empty() {
-                FilterTest::ColumnHasNothing
-            } else if condition.nothing
-                || column.list
-                // Few scalar fields hold lists, and those that don't are worth telling
-                || index.holds_element(column, &condition.values)?
-            {
-                FilterTest::ItemIsAMatch
-            } else {
-                FilterTest::ColumnHasOneOfTheValues
-            };
-            filters.push(Self {
-                column,
-                condition,
-                test,
-            });
+            let test = FilterTest::of(&any_of, index)?;
+            filters.push(Self { any_of, test });
         }
         Ok(Some(filters))
     }
 
-    /// Whether all its items have one thing in the column: an index can then begin with it.
-    pub(crate) fn keeps_one_value(&self) -> bool {
-        match self.test {
-            FilterTest::ColumnHasNothing => true,
-            FilterTest::ColumnHasOneOfTheValues => self.condition.values.len() == 1,
-            FilterTest::ItemIsAMatch => false,
+    /// The column all its items have one thing in, when there is one: an index can then begin with it.
+    pub(crate) fn column_of_one_value(&self) -> Option<i64> {
+        match &self.test {
+            FilterTest::ColumnHasNothing(column) => Some(column.column),
+            FilterTest::ColumnHasOneOf(column, values) if values.len() == 1 => Some(column.column),
+            FilterTest::ColumnHasOneOf(..)
+            | FilterTest::RowMatchesACondition
+            | FilterTest::ItemIsAMatch => None,
         }
+    }
+
+    fn is_told_by_its_items(&self) -> bool {
+        matches!(
+            self.test,
+            FilterTest::RowMatchesACondition | FilterTest::ItemIsAMatch
+        )
+    }
+
+    fn is_only_on(&self, column: i64) -> bool {
+        self.any_of.iter().all(|on| on.column.column == column)
     }
 
     pub(super) fn matches_few(&self, query: &Query, index: &dyn IndexContents) -> Result<bool> {
@@ -149,7 +210,7 @@ impl Access {
         let keeps_one = |key: &KeyColumn| {
             filters
                 .iter()
-                .any(|filter| filter.column.column == key.column && filter.keeps_one_value())
+                .any(|filter| filter.column_of_one_value() == Some(key.column))
         };
         let declared: Option<(&DeclaredIndex, &[KeyColumn])> = table
             .indexes
@@ -159,9 +220,7 @@ impl Access {
             .max_by_key(|(_, begins_with)| begins_with.len());
         let begins_with = declared.map_or(&[][..], |(_, begins_with)| begins_with);
         for (n, filter) in filters.iter().enumerate() {
-            let in_the_index = begins_with
-                .iter()
-                .any(|key| key.column == filter.column.column);
+            let in_the_index = begins_with.iter().any(|key| filter.is_only_on(key.column));
             if !in_the_index && filter.matches_few(query, index)? {
                 return Ok(Self::Matches(n));
             }
@@ -173,7 +232,7 @@ impl Access {
         })
     }
 
-    fn has_the_order(self) -> bool {
+    pub(crate) fn has_the_order(self) -> bool {
         matches!(self, Self::Declared(_) | Self::Column(_))
     }
 }
@@ -334,9 +393,7 @@ impl ItemSource {
         Self {
             table,
             access: Access::Any,
-            looks_items_up: filters
-                .iter()
-                .any(|filter| filter.test == FilterTest::ItemIsAMatch),
+            looks_items_up: filters.iter().any(Filter::is_told_by_its_items),
             filters,
         }
     }

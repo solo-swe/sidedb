@@ -34,7 +34,7 @@ use crate::query::{
 use crate::schema::{Combination, Schema};
 use crate::store::index_plan::events::{EventStart, with_one_start};
 use crate::store::index_plan::layout::{FieldColumn, KeyColumn, KindTable};
-use crate::store::index_plan::list::{ValueCondition, reads_a_kinds_table};
+use crate::store::index_plan::list::{ColumnCondition, reads_a_kinds_table};
 use crate::store::index_plan::section::{Section, counted_sections, listed_sections};
 use crate::store::index_plan::values::{FieldEntry, derived_value, searched_texts};
 use crate::store::loro_document::LoroVersion;
@@ -1086,23 +1086,19 @@ fn deleted_condition(with_deleted: bool) -> &'static str {
     }
 }
 
-/// The items a condition keeps, as a `SELECT` of their IDs, from the columns that hold its field: one at least, and the
-/// condition matches some item.
-fn matching_items(
-    columns: &[FieldColumn],
-    with_deleted: bool,
-    condition: &ValueCondition,
-) -> Statement {
+/// The items that match one of the conditions, of which there is one at least, as a `SELECT` of their IDs: one that matches
+/// several is there more than once.
+fn matching_items(any_of: &[ColumnCondition], with_deleted: bool) -> Statement {
     let deleted = deleted_condition(with_deleted);
-    let values = placeholders(condition.values.len());
     let mut args = Vec::new();
     let mut selects = Vec::new();
-    for FieldColumn {
-        table,
-        column,
-        list,
-    } in columns
-    {
+    for ColumnCondition { column, condition } in any_of {
+        let FieldColumn {
+            table,
+            column,
+            list,
+        } = column;
+        let values = placeholders(condition.values.len());
         if !condition.values.is_empty() {
             if !list {
                 selects.push(format!(
@@ -1146,13 +1142,14 @@ fn query_statement(
     let mut args: Vec<SqlValue> = Vec::new();
     let mut wheres: Vec<String> = Vec::new();
     let mut sets: Vec<String> = Vec::new();
-    for (field, condition) in &query.conditions {
-        let condition = ValueCondition::of(condition);
-        let columns = columns_of_field(conn, query.kind.as_ref(), field)?;
-        if columns.is_empty() || condition.matches_no_item() {
+    for conditions in &query.conditions {
+        let any_of = ColumnCondition::any_of(conditions, |field| {
+            columns_of_field(conn, query.kind.as_ref(), field)
+        })?;
+        if any_of.is_empty() {
             return Ok(None);
         }
-        let (set, set_args) = matching_items(&columns, query.with_deleted, &condition);
+        let (set, set_args) = matching_items(&any_of, query.with_deleted);
         sets.push(set);
         args.extend(set_args);
     }

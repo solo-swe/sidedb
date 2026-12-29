@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 
 use super::*;
-use crate::{FieldType, KindSchema, Lens, Order, Scalar, SchemaChange, SortKey};
+use crate::{Condition, FieldType, KindSchema, Lens, Order, Scalar, SchemaChange, SortKey};
 
 /// `ready` is derived from the tasks it depends on: a write of one of them moves it.
 const READY: &str = "!neighbors.exists(n, n.edge.rel == 'after' && n.edge.from == item.id && n.item.fields.status != 'done')";
@@ -162,6 +162,20 @@ fn every_order_filter_and_page_is_the_items_sorted() {
             // In a scalar, and in a scalar's list
             Query::kind("task").eq("rank", "P1"),
             Query::kind("task").is_in("rank", [Scalar::Null, "P1".into(), 2.into()]),
+            // Either: of one field, a list among them, of several with items in both, and beside a condition
+            Query::kind("task").any_of([
+                Condition::is_in("rank", ["P1".into(), 2.into()]),
+                Condition::empty("rank"),
+            ]),
+            Query::kind("task").any_of([
+                Condition::eq("status", "todo"),
+                Condition::eq("labels", "ui"),
+                Condition::empty("number"),
+            ]),
+            Query::kind("task").eq("status", "todo").any_of([
+                Condition::eq("labels", "ui"),
+                Condition::is_in("number", [1.into(), 3.into()]),
+            ]),
             Query::kind("task").created_between(0, i64::MAX),
             Query::kind("task").eq("status", "nothing"),
         ];

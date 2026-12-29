@@ -68,14 +68,14 @@ fn a_kinds_table_answers_lists_by_its_fields_and_by_id_with_filters() {
 #[test]
 fn a_condition_matches_its_scalars_and_null_as_nothing() {
     let nested = Scalar::List(vec!["x".into()]);
-    for (condition, nothing, values) in [
-        (Condition::Empty, true, vec![]),
-        (Condition::Eq(Scalar::Null), true, vec![]),
-        (Condition::Eq("todo".into()), false, vec![text("todo")]),
-        (Condition::Eq(nested.clone()), false, vec![]),
-        (Condition::In(vec![]), false, vec![]),
+    for (wanted, nothing, values) in [
+        (WantedValue::Nothing, true, vec![]),
+        (WantedValue::Equal(Scalar::Null), true, vec![]),
+        (WantedValue::Equal("todo".into()), false, vec![text("todo")]),
+        (WantedValue::Equal(nested.clone()), false, vec![]),
+        (WantedValue::OneOf(vec![]), false, vec![]),
         (
-            Condition::In(vec![
+            WantedValue::OneOf(vec![
                 1.into(),
                 Scalar::Null,
                 nested,
@@ -86,41 +86,149 @@ fn a_condition_matches_its_scalars_and_null_as_nothing() {
             vec![IndexValue::Integer(1), IndexValue::Integer(1)],
         ),
     ] {
-        let of = ValueCondition::of(&condition);
+        let of = ValueCondition::of(&wanted);
         assert_eq!(of.matches_no_item(), !nothing && values.is_empty());
-        assert_eq!(of, ValueCondition { nothing, values }, "{condition:?}");
+        assert_eq!(of, ValueCondition { nothing, values }, "{wanted:?}");
+    }
+}
+
+#[test]
+fn conditions_any_of_which_will_do_are_one_for_each_column_and_none_that_matches_no_item() {
+    let on = |column, nothing, values: &[&str]| ColumnCondition {
+        column,
+        condition: ValueCondition {
+            nothing,
+            values: values.iter().map(|value| text(value)).collect(),
+        },
+    };
+    let columns_of = |field: &str| {
+        Ok(match field {
+            "status" => vec![STATUS],
+            "labels" => vec![LABELS],
+            "of two kinds" => vec![STATUS, TOPICS],
+            _ => vec![],
+        })
+    };
+    for (conditions, want) in [
+        (vec![], vec![]),
+        (
+            vec![
+                Condition::eq("title", "not indexed"),
+                Condition::is_in("status", []),
+            ],
+            vec![],
+        ),
+        (
+            vec![
+                Condition::eq("status", "todo"),
+                Condition::empty("labels"),
+                Condition::eq("title", "not indexed"),
+                Condition::is_in("status", ["done".into(), "todo".into()]),
+                Condition::empty("status"),
+            ],
+            vec![
+                on(STATUS, true, &["todo", "done", "todo"]),
+                on(LABELS, true, &[]),
+            ],
+        ),
+        (
+            vec![
+                Condition::eq("of two kinds", "a"),
+                Condition::eq("status", "b"),
+            ],
+            vec![on(STATUS, false, &["a", "b"]), on(TOPICS, false, &["a"])],
+        ),
+    ] {
+        let any_of = ColumnCondition::any_of(&conditions, columns_of).unwrap();
+        assert_eq!(any_of, want, "{conditions:?}");
     }
 }
 
 #[test]
 fn a_filter_is_told_by_its_column_unless_lists_or_nothing_match_it_too() {
-    use FilterTest::{ColumnHasNothing, ColumnHasOneOfTheValues, ItemIsAMatch};
+    use FilterTest::{ColumnHasNothing, ColumnHasOneOf, ItemIsAMatch, RowMatchesACondition};
     let index = FakeContents::default().with_list(TOPICS, vec![text("tax")]);
     let or_nothing = tasks().is_in("status", [Scalar::Null, "todo".into()]);
     let several = tasks().is_in("status", ["todo".into(), "done".into()]);
-    for (query, column, test, keeps_one_value) in [
-        (tasks().empty("status"), STATUS, ColumnHasNothing, true),
-        (tasks().empty("labels"), LABELS, ColumnHasNothing, true),
-        (todo(), STATUS, ColumnHasOneOfTheValues, true),
-        (several, STATUS, ColumnHasOneOfTheValues, false),
-        (or_nothing, STATUS, ItemIsAMatch, false),
-        (tasks().eq("labels", "ui"), LABELS, ItemIsAMatch, false),
-        (tasks().eq("topics", "tax"), TOPICS, ItemIsAMatch, false),
+    let any_of = |conditions: &[Condition]| tasks().any_of(conditions.to_vec());
+    let (is_todo, is_done) = (
+        Condition::eq("status", "todo"),
+        Condition::eq("status", "done"),
+    );
+    let has = |column, values: &[&str]| {
+        ColumnHasOneOf(column, values.iter().map(|value| text(value)).collect())
+    };
+    for (query, test, column_of_one_value) in [
         (
-            tasks().eq("topics", "x"),
-            TOPICS,
-            ColumnHasOneOfTheValues,
-            true,
+            tasks().empty("status"),
+            ColumnHasNothing(STATUS),
+            Some(STATUS),
+        ),
+        (
+            tasks().empty("labels"),
+            ColumnHasNothing(LABELS),
+            Some(LABELS),
+        ),
+        (todo(), has(STATUS, &["todo"]), Some(STATUS)),
+        (several, has(STATUS, &["todo", "done"]), None),
+        (or_nothing, RowMatchesACondition, None),
+        (tasks().eq("labels", "ui"), ItemIsAMatch, None),
+        (tasks().eq("topics", "tax"), ItemIsAMatch, None),
+        (tasks().eq("topics", "x"), has(TOPICS, &["x"]), Some(TOPICS)),
+        // Conditions on one column are as one with all their values
+        (
+            any_of(std::slice::from_ref(&is_todo)),
+            has(STATUS, &["todo"]),
+            Some(STATUS),
+        ),
+        (
+            any_of(&[is_todo.clone(), is_done]),
+            has(STATUS, &["todo", "done"]),
+            None,
+        ),
+        (
+            any_of(&[is_todo.clone(), Condition::eq("title", "not indexed")]),
+            has(STATUS, &["todo"]),
+            Some(STATUS),
+        ),
+        (
+            any_of(&[is_todo.clone(), Condition::empty("status")]),
+            RowMatchesACondition,
+            None,
+        ),
+        (
+            any_of(&[
+                is_todo.clone(),
+                Condition::empty("labels"),
+                Condition::eq("topics", "x"),
+            ]),
+            RowMatchesACondition,
+            None,
+        ),
+        (
+            any_of(&[is_todo.clone(), Condition::eq("labels", "ui")]),
+            ItemIsAMatch,
+            None,
+        ),
+        (
+            any_of(&[is_todo, Condition::eq("topics", "tax")]),
+            ItemIsAMatch,
+            None,
         ),
     ] {
         let source = plan(&query, &index).source;
         let [filter] = &source.filters[..] else {
             panic!("{query:?}: one filter: {source:?}");
         };
-        assert_eq!((filter.column, filter.test), (column, test), "{query:?}");
-        assert_eq!(filter.keeps_one_value(), keeps_one_value, "{query:?}");
+        assert_eq!(filter.test, test, "{query:?}");
+        assert_eq!(
+            filter.column_of_one_value(),
+            column_of_one_value.map(|column| column.column),
+            "{query:?}"
+        );
         assert_eq!(source.access, Access::Any);
-        assert_eq!(source.looks_items_up, test == ItemIsAMatch, "{query:?}");
+        let by_items = [ItemIsAMatch, RowMatchesACondition].contains(&test);
+        assert_eq!(source.looks_items_up, by_items, "{query:?}");
     }
 }
 
@@ -128,6 +236,11 @@ fn a_filter_is_told_by_its_column_unless_lists_or_nothing_match_it_too() {
 fn a_list_no_item_can_match_has_no_plan() {
     for query in [
         tasks().is_in("status", []),
+        tasks().any_of([]),
+        todo().any_of([
+            Condition::eq("title", "not indexed"),
+            Condition::is_in("rank", []),
+        ]),
         todo().eq("status", Scalar::List(vec![])),
         todo().eq("title", "not indexed"),
         Query::kind("note").eq("status", "todo"),
@@ -142,6 +255,12 @@ fn a_list_is_read_from_the_index_with_its_order_unless_a_filter_has_few_items() 
     let few = |field| FakeContents::matching([(field, FEW_MATCHES)]);
     let many = || FakeContents::matching([(STATUS, MANY), (TOPICS, MANY)]);
     let taxed = || todo().eq("topics", "tax");
+    let either = || {
+        tasks().any_of([
+            Condition::eq("status", "todo"),
+            Condition::eq("topics", "tax"),
+        ])
+    };
     let by = |fields: &[&str]| Order::by(fields.iter().copied());
     for (query, order, index, access) in [
         (tasks(), Order::Id, many(), Access::Any),
@@ -211,6 +330,25 @@ fn a_list_is_read_from_the_index_with_its_order_unless_a_filter_has_few_items() 
             Access::Declared(BY_STATUS_AND_RANK),
         ),
         (taxed(), by(&["rank", "number"]), many(), Access::Any),
+        // Either of two columns: few when both together are, and in no index that begins with one of them
+        (
+            either(),
+            by(&["rank"]),
+            FakeContents::matching([(STATUS, FEW_MATCHES - 1), (TOPICS, 1)]),
+            Access::Matches(0),
+        ),
+        (
+            either(),
+            by(&["rank"]),
+            FakeContents::matching([(STATUS, FEW_MATCHES), (TOPICS, 1)]),
+            Access::Column(RANK.column),
+        ),
+        (
+            todo().any_of([Condition::eq("status", "todo"), Condition::empty("topics")]),
+            by(&["rank"]),
+            FakeContents::matching([(STATUS, 1), (TOPICS, 1)]),
+            Access::Matches(1),
+        ),
     ] {
         let query = query.order(order);
         assert_eq!(plan(&query, &index).source.access, access, "{query:?}");

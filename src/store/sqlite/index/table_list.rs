@@ -16,7 +16,8 @@ use crate::query::Query;
 use crate::store::index_plan::IndexContents;
 use crate::store::index_plan::layout::{DeclaredIndex, FieldColumn, KeyColumn, KindTable};
 use crate::store::index_plan::list::{
-    Access, Filter, FilterTest, ItemSource, KeyBound, ListPart, ListPlan, OrderTerm,
+    Access, ColumnCondition, Filter, FilterTest, ItemSource, KeyBound, ListPart, ListPlan,
+    OrderTerm,
 };
 use crate::{ItemId, Kind, Result};
 
@@ -83,7 +84,7 @@ impl IndexContents for SqliteIndex<'_> {
 
 /// The items the filter keeps, read alone.
 fn items_of(filter: &Filter, with_deleted: bool) -> Statement {
-    matching_items(&[filter.column], with_deleted, &filter.condition)
+    matching_items(&filter.any_of, with_deleted)
 }
 
 /// The terms of an `ORDER BY`, or of the index that has the order: a key's items without a value come last.
@@ -189,6 +190,22 @@ fn part_statement(part: &ListPart, declared: bool, (base, args): (&str, &[SqlVal
     (format!("{base}{condition} ORDER BY {order}f.item"), args)
 }
 
+/// That a row's columns match one of the conditions, its arguments added to `args`.
+fn row_condition(any_of: &[ColumnCondition], args: &mut Vec<SqlValue>) -> String {
+    let mut matches = Vec::new();
+    for ColumnCondition { column, condition } in any_of {
+        if !condition.values.is_empty() {
+            args.extend(sql_values(&condition.values));
+            let values = placeholders(condition.values.len());
+            matches.push(format!("f.c{} IN ({values})", column.column));
+        }
+        if condition.nothing {
+            matches.push(format!("f.c{} IS NULL", column.column));
+        }
+    }
+    format!("({})", matches.join(" OR "))
+}
+
 /// Where the query's items are read from, with every filter's condition: `FROM … WHERE …`, their rows as `f`.
 fn from_statement(query: &Query, source: &ItemSource) -> Statement {
     let mut args = Vec::new();
@@ -215,23 +232,24 @@ fn from_statement(query: &Query, source: &ItemSource) -> Statement {
         if source.access == Access::Matches(n) {
             continue;
         }
-        let column = filter.column.column;
-        wheres.push(match filter.test {
-            FilterTest::ColumnHasNothing => format!("f.c{column} IS NULL"),
-            FilterTest::ColumnHasOneOfTheValues => {
-                args.extend(sql_values(&filter.condition.values));
-                let values = placeholders(filter.condition.values.len());
-                format!("f.c{column} IN ({values})")
+        wheres.push(match &filter.test {
+            FilterTest::ColumnHasNothing(column) => format!("f.c{} IS NULL", column.column),
+            FilterTest::ColumnHasOneOf(column, values) => {
+                args.extend(sql_values(values));
+                format!("f.c{} IN ({})", column.column, placeholders(values.len()))
             }
-            FilterTest::ItemIsAMatch => {
+            FilterTest::RowMatchesACondition if source.access.has_the_order() => {
+                row_condition(&filter.any_of, &mut args)
+            }
+            FilterTest::RowMatchesACondition | FilterTest::ItemIsAMatch => {
                 let (items, items_args) = items_of(filter, query.with_deleted);
                 args.extend(items_args);
                 format!("f.item IN ({items})")
             }
         });
         // As the index's terms have it, for SQLite to seek by
-        if matches!(source.access, Access::Declared(_)) && filter.keeps_one_value() {
-            let nothing = u8::from(filter.test == FilterTest::ColumnHasNothing);
+        if let (Access::Declared(_), Some(column)) = (source.access, filter.column_of_one_value()) {
+            let nothing = u8::from(matches!(filter.test, FilterTest::ColumnHasNothing(_)));
             wheres.push(format!("(f.c{column} IS NULL) = {nothing}"));
         }
     }

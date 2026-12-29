@@ -2,7 +2,7 @@
 
 use super::order_tests::{compared, declared, store_of, value};
 use super::*;
-use crate::{Order, Scalar};
+use crate::{Condition, Order, Scalar};
 
 type Counts = Vec<(Option<Scalar>, u64)>;
 
@@ -92,6 +92,13 @@ fn every_fields_counts_are_those_of_the_listed_items_whole_and_a_page_at_a_time(
         task().eq("labels", "ui"),
         task().empty("labels"),
         task().is_in("rank", [Scalar::Null, "P1".into()]),
+        task().any_of([Condition::eq("rank", "P1"), Condition::empty("rank")]),
+        task().any_of([
+            Condition::eq("labels", "ui"),
+            Condition::empty("labels"),
+            Condition::eq("status", "todo"),
+        ]),
+        task().any_of([]),
         task().eq("status", "todo").eq("ready", true),
         task().created_between(0, i64::MAX),
         task().created_by("nobody"),

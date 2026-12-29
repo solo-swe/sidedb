@@ -16,8 +16,8 @@ use crate::store::sqlite::index::{
     search_statement,
 };
 use crate::{
-    ClashQuery, CountQuery, Direction, EventQuery, FieldType, ItemId, KindSchema, Order, Position,
-    Query, Scalar, SearchQuery, SortKey,
+    ClashQuery, Condition, CountQuery, Direction, EventQuery, FieldType, ItemId, KindSchema, Order,
+    Position, Query, Scalar, SearchQuery, SortKey,
 };
 
 /// The first statement the query runs
@@ -95,6 +95,13 @@ fn assert_indexed(shapes: Vec<(&str, Statement, &str)>) {
     }
 }
 
+fn either() -> Query {
+    Query::kind("task").any_of([
+        Condition::eq("status", "todo"),
+        Condition::eq("sprint", "S3"),
+    ])
+}
+
 /// A seek in the index of `status`, the third column by name after `labels` and `sprint`
 const STATUS: &str = "fields_0_c2 (deleted=? AND c2=?)";
 
@@ -156,6 +163,25 @@ fn every_item_query_shape_is_answered_from_an_index() {
             query_statement(
                 &Query::kind("task").is_in("status", [Scalar::Null, Scalar::from("todo")]),
             )
+            .unwrap(),
+            STATUS,
+        ),
+        (
+            "either of two fields: the first",
+            query_statement(&either()).unwrap(),
+            STATUS,
+        ),
+        (
+            "either of two fields: the second",
+            query_statement(&either()).unwrap(),
+            "fields_0_c1 (deleted=? AND c1=?)",
+        ),
+        (
+            "either of two fields, of any kind and by time",
+            query_statement(&Query {
+                kind: None,
+                ..either().order(Order::LastUpdate)
+            })
             .unwrap(),
             STATUS,
         ),
@@ -278,6 +304,13 @@ fn a_page_by_fields_seeks_in_the_index_that_fits_and_sorts_nothing() {
     let (one, five) = (IndexValue::Integer(1), IndexValue::Integer(5));
     let tasks = Query::kind("task");
     let todo = tasks.clone().eq("status", "todo");
+    let todo_or = |other| {
+        tasks
+            .clone()
+            .any_of([Condition::eq("status", "todo"), other])
+    };
+    let todo_or_first = todo_or(Condition::eq("rank", 1));
+    let todo_or_none = todo_or(Condition::empty("status"));
     let cases = [
         // (the query, where its position is, the index, how many statements)
         (&tasks, two.clone(), None, "fields_0_i0", 1),
@@ -304,6 +337,9 @@ fn a_page_by_fields_seeks_in_the_index_that_fits_and_sorts_nothing() {
         ),
         // Over 1,000 match the filter: looked for along the order's index
         (&todo, two.clone(), None, "fields_0_i0", 1),
+        // Either of two columns, or nothing in one: told by each row, no set of the items made
+        (&todo_or_first, two.clone(), None, "fields_0_i0", 1),
+        (&todo_or_none, Order::by(["number"]), None, "fields_0_c0", 2),
         // The index begins with the filtered field
         (&todo, Order::by(["rank"]), None, "fields_0_i1", 1),
         (

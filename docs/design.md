@@ -140,7 +140,8 @@ keeps a search to one kind inside the query, so its pages are full; the kind is 
 **A kind's fields are one row per item** ([ADR-011](adr/ADR-011-query-indexes.md), index format 12, SDB-78): each kind with
 indexed or derived fields has a table with a column per field, each with an SQLite index. An indexed list has a row per
 element in a table beside them, so `Query::eq` finds an element whole, and `Query::empty` finds the items with nothing in
-a field. **A list goes by an application's own fields** too (`Order::by`, SDB-79): the schema declares indexes over several
+a field. A query's conditions are all required; `Query::any_of` (SDB-106, [ADR-019](adr/ADR-019-or-in-queries.md)) is one
+that takes several, of which any will do. **A list goes by an application's own fields** too (`Order::by`, SDB-79): the schema declares indexes over several
 of them (`KindSchema::index_by`), which SQLite keeps, and a page is read from one in steps, each a seek. An order no index
 fits sorts. SQLite has no statistics on a store, so `src/store/index_plan/list.rs` chooses what a list is read from: a
 filter few items match, or else the order's index. **`Items::count_by`** (SDB-80) groups a query's items by a field's
@@ -1332,7 +1333,7 @@ on real git: a revert synced to a second replica that edited concurrently, both 
     `Aggregate` (`count`, `sum`, `when`; ADR-008), `VersionId`,
     `SchemaVersion`, `SchemaDescription` (§2.3, §2.5, §2.6).
   - **Writes and reads:** `Change::new().set(..).set_text(..)` and the other operations, given to `Items::create` or
-    `Items::update`; `Query`, `CountQuery`, `ValueCount`, `SearchQuery`, `Order`, `SortKey`, `Page`, `Position`, `Direction`, `Edge`; `Item`, `ItemId`, `ItemVersion`, `Kind`, `Link`, `LinkId`, `Scalar`,
+    `Items::update`; `Query`, `Condition`, `CountQuery`, `ValueCount`, `SearchQuery`, `Order`, `SortKey`, `Page`, `Position`, `Direction`, `Edge`; `Item`, `ItemId`, `ItemVersion`, `Kind`, `Link`, `LinkId`, `Scalar`,
     `Value`, `Author`; `History`, `HistoryQuery`, `LogQuery`, `ItemRevision`, `ItemRevisionId` and `Revision` (§2.1, §2.4, §4.5).
   - **The changes feed:** `Database::changes(&ChangesQuery)` yields `Update`s (`Reset`, `Item`, `Removed`, `Clashes`,
     `Refused`, `SyncFailed`, `SyncRecovered`), each with a `Cursor`; `ChangesQuery::new().since(cursor).kind(k).follow().timeout(d)`

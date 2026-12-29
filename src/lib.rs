@@ -209,8 +209,8 @@ pub use item::{Item, ItemId, Link, LinkId, ReplicaId};
 pub use item_version::{ItemVersion, MalformedItemVersion};
 pub use page::{MalformedPosition, Page, Position};
 pub use query::{
-    ClashQuery, CountQuery, Direction, Edge, HistoryQuery, LogQuery, Order, Query, SearchQuery,
-    SortKey,
+    ClashQuery, Condition, CountQuery, Direction, Edge, HistoryQuery, LogQuery, Order, Query,
+    SearchQuery, SortKey,
 };
 pub use repository::{
     ChangesQuery, Clashes, Database, DatabaseBuilder, DatabaseInfo, DatabaseStatus, EventCount,

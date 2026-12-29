@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use crate::schema::JsonScalar;
 use crate::{
-    Author, ClashId, Direction, Error, ItemId, ItemVersion, LinkId, Order, Position, Result,
-    Scalar, SortKey,
+    Author, ClashId, Condition, Direction, Error, ItemId, ItemVersion, LinkId, Order, Position,
+    Result, Scalar, SortKey,
 };
 
 fn invalid(what: &str, text: &str) -> Error {
@@ -153,6 +153,18 @@ pub(crate) fn field_values(text: &str) -> Result<(String, Vec<Scalar>)> {
         _ => given.split(',').map(scalar).collect(),
     };
     Ok((field.to_owned(), values))
+}
+
+/// `FIELD=A,B,C`, one of the values as [`field_values`] reads them; or `FIELD` alone, nothing in it.
+pub(crate) fn condition(text: &str) -> Result<Condition> {
+    if text.is_empty() {
+        return Err(invalid("expected FIELD=VALUE,VALUE,... or FIELD", text));
+    }
+    if text.contains('=') {
+        let (field, values) = field_values(text)?;
+        return Ok(Condition::is_in(field, values));
+    }
+    Ok(Condition::empty(text))
 }
 
 /// An item's ID.

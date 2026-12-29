@@ -430,6 +430,9 @@ pub struct ItemListArgs {
     /// Only items with nothing in the indexed FIELD: no value, null, or an empty list; repeatable
     #[arg(long, value_name = "FIELD")]
     pub empty: Vec<String>,
+    /// Only items that match at least one of the --any-of given: FIELD=A,B as --is-in has it, or FIELD alone as --empty
+    #[arg(long, value_name = "FIELD[=A,B]")]
+    pub any_of: Vec<String>,
     /// Only items whose creator's email or name is this
     #[arg(long, value_name = "WHO")]
     pub created_by: Option<String>,
@@ -479,6 +482,10 @@ impl TryFrom<&ItemListArgs> for Query {
         }
         for field in &args.empty {
             query = query.empty(field);
+        }
+        if !args.any_of.is_empty() {
+            let conditions = args.any_of.iter().map(|text| parse::condition(text));
+            query = query.any_of(conditions.collect::<Result<Vec<_>>>()?);
         }
         if let Some(who) = &args.created_by {
             query = query.created_by(who);

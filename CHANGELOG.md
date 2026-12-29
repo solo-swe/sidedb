@@ -5,6 +5,11 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
 
 ## Unreleased
 
+### Added
+- **OR in queries** (ADR-019): `Query::any_of` takes `Condition`s (`eq`, `is_in`, `empty`), on one field or several, and an
+  item matches at least one of them. `sidedb item list`, `ids` and `count` have `--any-of FIELD=A,B`, or `--any-of FIELD`
+  for nothing in the field; given several times, any one of them will do.
+
 ### Fixed
 - **`Repository::status` no longer syncs.** It pushed the writes a `SyncControl::Manual` handle had left waiting, and synced
   a database that was due. On an `InMemoryRepository`, `databases` did too.

@@ -10,7 +10,7 @@ use crate::{FieldType, Kind, KindSchema, Result, SortKey};
 /// An index of tasks alone, their columns by name: `labels` 0, `number` 1, `rank` 2, `status` 3, `topics` 4.
 #[derive(Debug, Default)]
 pub(super) struct FakeContents {
-    /// How many items a filter on the column matches: none, unless set.
+    /// How many items a condition on the column matches, no item matching two: none, unless set.
     pub(super) matches: BTreeMap<i64, i64>,
     /// The columns where an item has a list, with the list's elements.
     pub(super) elements: BTreeMap<i64, Vec<IndexValue>>,
@@ -78,7 +78,10 @@ impl IndexContents for FakeContents {
 
     fn count_matches(&self, filter: &Filter, with_deleted: bool, up_to: i64) -> Result<i64> {
         self.counted_with_deleted.borrow_mut().insert(with_deleted);
-        let matches = self.matches.get(&filter.column.column);
-        Ok(matches.copied().unwrap_or(0).min(up_to))
+        let matches = filter
+            .any_of
+            .iter()
+            .filter_map(|on| self.matches.get(&on.column.column));
+        Ok(matches.sum::<i64>().min(up_to))
     }
 }

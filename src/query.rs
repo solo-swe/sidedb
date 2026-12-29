@@ -20,7 +20,8 @@ use crate::{ItemId, Kind, LinkId, Position, Scalar};
 #[derive(Debug, Clone, Default)]
 pub struct Query {
     pub(crate) kind: Option<Kind>,
-    pub(crate) conditions: Vec<(String, Condition)>,
+    /// An item matches one condition at least of each group.
+    pub(crate) conditions: Vec<Vec<Condition>>,
     pub(crate) writes: Vec<(Write, WriteCondition)>,
     pub(crate) with_deleted: bool,
     pub(crate) limit: Option<u32>,
@@ -28,11 +29,47 @@ pub struct Query {
     pub(crate) after: Option<Position>,
 }
 
+/// A condition on an indexed field, for [`Query::any_of`]: what the [`Query`] method of the same name asks for.
 #[derive(Debug, Clone)]
-pub(crate) enum Condition {
-    Eq(Scalar),
-    In(Vec<Scalar>),
-    Empty,
+pub struct Condition {
+    pub(crate) field: String,
+    pub(crate) wanted: WantedValue,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum WantedValue {
+    Equal(Scalar),
+    OneOf(Vec<Scalar>),
+    Nothing,
+}
+
+impl Condition {
+    /// As [`Query::eq`].
+    #[must_use]
+    pub fn eq(field: impl Into<String>, value: impl Into<Scalar>) -> Self {
+        Self {
+            field: field.into(),
+            wanted: WantedValue::Equal(value.into()),
+        }
+    }
+
+    /// As [`Query::is_in`].
+    #[must_use]
+    pub fn is_in(field: impl Into<String>, values: impl IntoIterator<Item = Scalar>) -> Self {
+        Self {
+            field: field.into(),
+            wanted: WantedValue::OneOf(values.into_iter().collect()),
+        }
+    }
+
+    /// As [`Query::empty`].
+    #[must_use]
+    pub fn empty(field: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            wanted: WantedValue::Nothing,
+        }
+    }
 }
 
 /// Which of an item's recorded writes a condition is about.
@@ -227,29 +264,40 @@ impl Query {
     /// let both = Query::kind("task").eq("labels", "ui").eq("labels", "urgent");
     /// ```
     #[must_use]
-    pub fn eq(mut self, field: impl Into<String>, value: impl Into<Scalar>) -> Self {
-        self.conditions
-            .push((field.into(), Condition::Eq(value.into())));
-        self
+    pub fn eq(self, field: impl Into<String>, value: impl Into<Scalar>) -> Self {
+        self.any_of([Condition::eq(field, value)])
     }
 
     /// Items with nothing in the indexed `field`: no value, null, or an empty list. An item of a kind without the field
     /// isn't one, nor is any item when the field isn't indexed.
     #[must_use]
-    pub fn empty(mut self, field: impl Into<String>) -> Self {
-        self.conditions.push((field.into(), Condition::Empty));
-        self
+    pub fn empty(self, field: impl Into<String>) -> Self {
+        self.any_of([Condition::empty(field)])
     }
 
     /// Items whose indexed `field` equals any of `values`, or is a list with an element that does; none matches nothing.
     #[must_use]
-    pub fn is_in(
-        mut self,
-        field: impl Into<String>,
-        values: impl IntoIterator<Item = Scalar>,
-    ) -> Self {
-        self.conditions
-            .push((field.into(), Condition::In(values.into_iter().collect())));
+    pub fn is_in(self, field: impl Into<String>, values: impl IntoIterator<Item = Scalar>) -> Self {
+        self.any_of([Condition::is_in(field, values)])
+    }
+
+    /// Items that match at least one of `conditions`, on one field or several: an OR, where the query's other conditions
+    /// are all required, another `any_of` too. An item that matches several is listed, and counted, once. No conditions
+    /// match nothing, and one on a field that isn't indexed adds nothing to the others.
+    ///
+    /// ```
+    /// use sidedb::{Condition, Query};
+    /// // The open tasks of two sprints and of the backlog, which are in no sprint
+    /// let planned_or_not = Query::kind("task")
+    ///     .eq("status", "open")
+    ///     .any_of([
+    ///         Condition::is_in("sprint", ["S3".into(), "S4".into()]),
+    ///         Condition::empty("sprint"),
+    ///     ]);
+    /// ```
+    #[must_use]
+    pub fn any_of(mut self, conditions: impl IntoIterator<Item = Condition>) -> Self {
+        self.conditions.push(conditions.into_iter().collect());
         self
     }
 
