@@ -99,10 +99,11 @@ fn values(clash: &Clash) -> Vec<Option<Scalar>> {
 #[test]
 fn concurrent_writes_found() {
     let mut transport = MemoryTransport::default();
-    let mut a = store();
+    let clock = Arc::new(FakeClock::at_millis(1_700_000_000_000));
+    let mut a = store().with_clock(clock.clone());
     let id = task(&mut a, "Sign-in page");
     a.sync(&mut transport).unwrap();
-    let mut b = store();
+    let mut b = store().with_clock(clock.clone());
     b.sync(&mut transport).unwrap();
 
     // Both set status; only a sets title, only b sets priority: one concurrent write, two clean ones
@@ -134,6 +135,7 @@ fn concurrent_writes_found() {
     let theirs = b.sync(&mut transport).unwrap();
     assert_eq!(theirs.clashes, report.clashes);
     // Reported once: the next pull of the item brings nothing new about it
+    clock.advance(Duration::from_millis(1));
     a.put(Change::update(id).set("priority", "P1")).unwrap();
     a.sync(&mut transport).unwrap();
     let again = b.sync(&mut transport).unwrap();
@@ -141,6 +143,27 @@ fn concurrent_writes_found() {
     assert_eq!(a.get(id).unwrap(), b.get(id).unwrap());
     assert_eq!(scalar(&a, id, "title"), Some("The sign-in page".into()));
     assert_eq!(scalar(&a, id, "priority"), Some("P1".into()));
+}
+
+#[test]
+fn a_write_in_the_millisecond_of_the_one_before_is_shared_unless_it_changes_nothing() {
+    for (value, is_shared) in [("P2", true), ("P1", false)] {
+        let mut transport = MemoryTransport::default();
+        let clock = Arc::new(FakeClock::at_millis(1_700_000_000_000));
+        let mut a = store().with_clock(clock.clone());
+        let id = task(&mut a, "T");
+        a.put(Change::update(id).set("priority", "P1")).unwrap();
+        a.sync(&mut transport).unwrap();
+        let mut b = store().with_clock(clock);
+        b.sync(&mut transport).unwrap();
+
+        a.put(Change::update(id).set("priority", value)).unwrap();
+        let shared: &[ItemId] = if is_shared { &[id] } else { &[] };
+        assert_eq!(a.sync(&mut transport).unwrap().pushed, shared, "{value}");
+        assert_eq!(b.sync(&mut transport).unwrap().pulled, shared, "{value}");
+        assert_eq!(scalar(&b, id, "priority"), Some(value.into()));
+        assert_eq!(b.get(id).unwrap(), a.get(id).unwrap(), "{value}");
+    }
 }
 
 #[test]
