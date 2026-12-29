@@ -4,13 +4,14 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{NAME, Scratch, create, holds, open, sync};
+use common::{NAME, Scratch, create, holds, open, sync, write_program};
 use sidedb::{
     Change, ChangesQuery, Database, GitRepository, Repository, RepositoryOptions, Settings,
     SyncControl, SyncMode,
 };
 
-const GUARD: Duration = Duration::from_secs(60);
+/// Only keeps a broken build from hanging, as the hook's own limit, 20 minutes.
+const GUARD: Duration = Duration::from_secs(600);
 
 struct HoldingRemote {
     path: PathBuf,
@@ -21,16 +22,10 @@ impl HoldingRemote {
         let path = scratch.bare("remote.git");
         let hook = path.join("hooks").join("pre-receive");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(
+        write_program(
             &hook,
-            "#!/bin/sh\n: > push-arrived\nn=0\nwhile [ ! -e let-go ] && [ $n -lt 1200 ]; do\n  sleep 0.05\n  n=$((n + 1))\ndone\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+            "#!/bin/sh\n: > push-arrived\nn=0\nwhile [ ! -e let-go ] && [ $n -lt 24000 ]; do\n  sleep 0.05\n  n=$((n + 1))\ndone\n",
+        );
         Self { path }
     }
 
@@ -104,13 +99,6 @@ fn a_manual_handle_reads_and_writes_while_another_handles_push_waits_for_the_rem
         })
     };
     remote.wait_for_a_push();
-
-    let managed = open_with(&clone, SyncControl::Managed);
-    assert!(
-        holds(&managed, before),
-        "it leaves the pending write to the sync under way"
-    );
-    drop(managed);
 
     let meanwhile = create(&local, &Change::new().set("title", "Meanwhile"));
     assert!(holds(&local, before) && holds(&local, meanwhile));

@@ -6,9 +6,13 @@
 //! version stored) and works at its own version (`db.at_schema`). The second test runs its own binary again as the
 //! version 1 process, which reports what it read on stdout.
 
-use std::path::{Path, PathBuf};
+#[path = "common/git.rs"]
+mod common;
+
+use std::path::Path;
 use std::process::Command;
 
+use common::Scratch;
 use sidedb::{
     Change, Error, FieldType, HistoryQuery, ItemId, Kind, KindSchema, Lens, Query, SchemaChange,
     Settings, SyncMode, Value, VersionId,
@@ -67,20 +71,6 @@ fn open_2(clone: &Path) -> Database {
     db.at_schema(&v2).unwrap()
 }
 
-/// A clone of the test's own
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("sidedb-versions-{name}-{}", std::process::id()));
-    let clone = dir.join("clone");
-    std::fs::create_dir_all(&clone).unwrap();
-    let init = Command::new("git")
-        .current_dir(&clone)
-        .args(["init", "--quiet"])
-        .status()
-        .unwrap();
-    assert!(init.success());
-    clone
-}
-
 fn scalar(text: &str) -> Value {
     Value::Scalar(text.into())
 }
@@ -91,7 +81,8 @@ fn count(db: &Database, query: &Query) -> usize {
 
 #[test]
 fn a_database_version_1_wrote_is_read_at_version_2_and_never_rewritten() {
-    let clone = scratch("open");
+    let scratch = Scratch::new("versions-open");
+    let clone = scratch.clone_dir("clone");
     let (ids, v1) = {
         let (db, v1) = open_1(&clone);
         let changes: String = (0..ITEMS)
@@ -136,8 +127,6 @@ fn a_database_version_1_wrote_is_read_at_version_2_and_never_rewritten() {
         count(&db, &Query::kind("task").eq("owner", "bob")),
         ITEMS / 2
     );
-    drop(db);
-    std::fs::remove_dir_all(clone.parent().unwrap()).unwrap();
 }
 
 /// The version 1 process: runs only when the test below starts it; prints what it reads, writes, and reads again
@@ -177,7 +166,8 @@ fn run_version_1(clone: &Path, id: ItemId) -> String {
 
 #[test]
 fn two_processes_at_two_versions_share_one_file() {
-    let clone = scratch("shared");
+    let scratch = Scratch::new("versions-shared");
+    let clone = scratch.clone_dir("clone");
     let (id, v1) = {
         let (db, v1) = open_1(&clone);
         let id = db
@@ -213,6 +203,4 @@ fn two_processes_at_two_versions_share_one_file() {
         .map(|item| item.id())
         .collect();
     assert_eq!(found, [id]);
-    drop(db);
-    std::fs::remove_dir_all(clone.parent().unwrap()).unwrap();
 }

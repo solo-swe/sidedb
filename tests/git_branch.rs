@@ -6,7 +6,9 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{DATA_REF, NAME, Scratch, create, field, git, holds, item, open, sync, update};
+use common::{
+    DATA_REF, NAME, Scratch, create, field, git, holds, item, open, sync, update, write_program,
+};
 use sidedb::{
     Change, Error, GitRepository, LogQuery, Repository, RepositoryOptions, SyncFailureKind,
     SyncOptions, SyncReport, TransportError, Value,
@@ -25,15 +27,6 @@ fn take_only_branches_and_tags(bare: &Path) {
     let script = "#!/bin/sh\ncase \"$1\" in\nrefs/heads/*|refs/tags/*) exit 0 ;;\nesac\n\
                   echo only branches and tags >&2\nexit 1\n";
     write_program(&hook, script);
-}
-
-fn write_program(path: &Path, script: &str) {
-    std::fs::write(path, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
 }
 
 fn picky_remote(scratch: &Scratch) -> PathBuf {

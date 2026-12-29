@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::{RemoteItem, ReplicaRecord, RevisionRefusal, Transport, TransportError, Version};
-use crate::clock::{Clock, SystemClock};
+use crate::clock::default_clock;
 use crate::{Author, DatabaseRevision, ItemId, ReplicaId};
 
 /// The documents of one database, by item.
@@ -255,7 +255,7 @@ impl Transport for MemoryTransport {
         let commit = DatabaseRevision {
             id: push_id(remote.pushes),
             // To the second, as a git commit's time is
-            time: SystemClock.now_millis() / 1000 * 1000,
+            time: default_clock().now_millis() / 1000 * 1000,
             author: self.author.clone(),
             message: self.message.trim_end_matches('\n').to_owned(),
             items: changed,

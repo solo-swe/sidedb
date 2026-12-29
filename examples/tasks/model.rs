@@ -131,8 +131,16 @@ fn text(item: &Item, field: &str) -> String {
 pub struct Date(i64);
 
 impl Date {
-    /// Today, in UTC.
+    /// Today, in UTC; in a test one day all along, also past midnight: a unit test's own, or the one an end-to-end test
+    /// names in `SIDEDB_EXAMPLE_TODAY`, as days since 1970-01-01.
     pub fn today() -> Self {
+        if cfg!(test) {
+            return Self(20_600);
+        }
+        let named = std::env::var("SIDEDB_EXAMPLE_TODAY").ok();
+        if let Some(days) = named.and_then(|days| days.parse().ok()) {
+            return Self(days);
+        }
         let seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());

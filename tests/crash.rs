@@ -5,10 +5,14 @@
 //! The kill waits on the writer's reports, never on a timer: a slow machine changes where it lands, never whether
 //! the test passes.
 
+#[path = "common/git.rs"]
+mod common;
+
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use common::Scratch;
 use sidedb::{
     Change, Error, FieldType, ItemId, Kind, KindSchema, SchemaChange, Settings, SyncMode,
 };
@@ -97,15 +101,8 @@ fn database_file(clone: &Path) -> PathBuf {
 
 #[test]
 fn a_killed_write_leaves_both_or_neither() {
-    let dir = std::env::temp_dir().join(format!("sidedb-crash-{}", std::process::id()));
-    let path = dir.join("clone");
-    std::fs::create_dir_all(&path).unwrap();
-    let init = Command::new("git")
-        .current_dir(&path)
-        .args(["init", "--quiet"])
-        .status()
-        .unwrap();
-    assert!(init.success());
+    let scratch = Scratch::new("crash");
+    let path = scratch.clone_dir("clone");
     let exe = std::env::current_exe().unwrap();
     for round in 0..ROUNDS {
         let mut writer = Command::new(&exe)
@@ -143,7 +140,6 @@ fn a_killed_write_leaves_both_or_neither() {
         written >= i64::from(ROUNDS),
         "the writers wrote only {written} items"
     );
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// The file after a kill: every item has its index row and no index row lacks its item, every document loads, and

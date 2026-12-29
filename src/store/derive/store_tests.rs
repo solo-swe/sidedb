@@ -359,17 +359,13 @@ fn derived_fields_of_every_scalar_type_read_back() {
 #[test]
 fn a_kind_without_a_rule_leaves_concurrent_writes_unsettled() {
     let transport = SharedTransport::default();
-    let clock = reading_clock();
-    let store = || {
-        let store = Store::on_fake_storage(every_type_schema()).unwrap();
-        store.with_clock(clock.clone())
-    };
-    let (mut a, mut b) = (store(), store());
+    let (mut a, mut b) = (
+        Store::on_fake_storage(every_type_schema()).unwrap(),
+        Store::on_fake_storage(every_type_schema()).unwrap(),
+    );
     let id = task(&mut a, "todo");
     a.sync(&mut transport.clone()).unwrap();
     b.sync(&mut transport.clone()).unwrap();
-    // A millisecond on: two of a replica's writes in one are one revision (ADR-007)
-    clock.advance(Duration::from_millis(1));
     a.put(Change::update(id).set("status", "done")).unwrap();
     b.put(Change::update(id).set("status", "blocked")).unwrap();
     a.sync(&mut transport.clone()).unwrap();

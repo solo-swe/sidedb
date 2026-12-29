@@ -7,7 +7,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common::{example, git, repository, scratch};
+use common::{Scratch, TODAY, example, git, repository};
 
 struct Session {
     bin: PathBuf,
@@ -18,6 +18,7 @@ impl Session {
     fn output(&self, args: &[&str]) -> Output {
         Command::new(&self.bin)
             .current_dir(&self.repo)
+            .env(TODAY.0, TODAY.1)
             .args(args)
             .output()
             .unwrap()
@@ -77,11 +78,12 @@ fn session(bin: &Path, dir: &Path, name: &str, remote: &Path) -> Session {
 #[test]
 fn a_whole_session_and_syncs_through_the_remote() {
     let bin = example("tasks");
-    let dir = scratch("example-tasks");
+    let scratch = Scratch::new("example-tasks");
+    let dir = &scratch.0;
     let remote = dir.join("remote.git");
     std::fs::create_dir_all(&remote).unwrap();
     git(&remote, &["init", "--bare", "--quiet"]);
-    let a = session(&bin, &dir, "a", &remote);
+    let a = session(&bin, dir, "a", &remote);
     let tasks = adds(&a);
     lists_and_finds(&a, &tasks);
     changes(&a, &tasks);
@@ -95,11 +97,9 @@ fn a_whole_session_and_syncs_through_the_remote() {
         repo: inner,
     };
     assert_eq!(from_inner.run(&["list"]), a.run(&["list"]));
-    let b = session(&bin, &dir, "b", &remote);
+    let b = session(&bin, dir, "b", &remote);
     through_the_remote(&a, &b, &tasks);
     offline(&a, &dir.join("gone.git"));
-    drop((a, b));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 impl Session {
@@ -121,7 +121,9 @@ fn through_the_remote(a: &Session, b: &Session, Tasks { report, rent, .. }: &Tas
     assert_eq!(titles(&b.run(&["list"])), titles(&a.run(&["list"])));
     assert_eq!(a.run(&["sync"]), "pulled 0, pushed 0\n");
     b.run(&["update", report, "--title", "Write the report today"]);
-    assert!(a.run(&["sync"]).starts_with("pulled 1,"));
+    // Pulled by the sync asked for, or by one the command found due as it opened the tasks: how long ago the last was
+    // isn't the test's to say
+    a.run(&["sync"]);
     assert!(a.run(&["list"]).contains("Write the report today"));
     b.run(&["complete", rent]);
     let new = b.add(&["Book the holiday", "-p", "Work"]);

@@ -9,7 +9,7 @@ use std::path::Path;
 
 use common::{
     DATA_REF, NAME, Scratch, create, create_titled, field, git, holds, item, open, open_named,
-    open_without_schema, remote_head, sync, update,
+    open_without_schema, remote_head, sync, update, write_program,
 };
 use sidedb::{Change, Error, ItemId, LogQuery, Query, RevisionRefusal, TransportError, Value};
 use sidedb::{
@@ -249,12 +249,7 @@ fn a_sync_runs_none_of_the_clones_hooks_and_is_committed_by_sidedb() {
     let clone = scratch.clone_of("a", &bare);
     // A hook that refuses every push, as a project's may refuse pushes it doesn't expect
     let hook = clone.join(".git/hooks/pre-push");
-    std::fs::write(&hook, "#!/bin/sh\necho refused by the hook >&2\nexit 1\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_program(&hook, "#!/bin/sh\necho refused by the hook >&2\nexit 1\n");
     let a = open(&clone);
     let id = create(&a, &Change::new().set("title", "T"));
     assert_eq!(sync(&a).pushed, [id]);
@@ -310,12 +305,7 @@ fn a_failed_sync_says_whether_the_remote_refused_or_wasnt_reached() {
     let strict = scratch.bare("strict.git");
     let hook = strict.join("hooks").join("pre-receive");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, "#!/bin/sh\necho not here >&2\nexit 1\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_program(&hook, "#!/bin/sh\necho not here >&2\nexit 1\n");
     let cases = [
         ("picky", picky, SyncFailureKind::Refused),
         ("strict", strict, SyncFailureKind::Refused),
@@ -367,15 +357,18 @@ fn a_remote_that_goes_silent_fails_the_sync_after_the_users_own_limit() {
 
 #[test]
 fn a_remote_asking_for_credentials_fails_the_sync_without_prompting() {
-    use std::io::{Read, Write};
-    // A server that asks every request for credentials
+    use std::io::{BufRead, BufReader, Write};
+    // A server that asks every request for credentials, once it read it to its end: closed with some of it unread, the
+    // connection is reset, and git may never see the answer
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let mut request = [0; 4096];
-            let _ = stream.read(&mut request);
+            let _ = BufReader::new(&stream)
+                .lines()
+                .map_while(Result::ok)
+                .find(String::is_empty);
             let _ = stream.write_all(
                 b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"sidedb\"\r\n\
                   Content-Length: 0\r\nConnection: close\r\n\r\n",
@@ -388,19 +381,11 @@ fn a_remote_asking_for_credentials_fails_the_sync_without_prompting() {
     // A program that would ask the user, as a desktop's askpass dialog does: it only leaves a mark here
     let asked = scratch.0.join("asked");
     let askpass = scratch.0.join("askpass.sh");
-    std::fs::write(
-        &askpass,
-        format!(
-            "#!/bin/sh\necho asked > '{}'\necho secret\n",
-            asked.display()
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let script = format!(
+        "#!/bin/sh\necho asked > '{}'\necho secret\n",
+        asked.display()
+    );
+    write_program(&askpass, &script);
     git(
         &clone,
         &["config", "core.askPass", askpass.to_str().unwrap()],
@@ -591,20 +576,15 @@ fn a_remote_ref_rewritten_is_merged_and_pushed_back() {
 /// `staged` before the push it serves reaches it, as a replica that pushed first would; then serves the push.
 #[cfg(unix)]
 fn racing_receive_pack(scratch: &Scratch, bare: &Path, staged: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let once = scratch.0.join("race-once");
     std::fs::write(&once, "").unwrap();
     let program = scratch.0.join("racing-receive-pack");
-    std::fs::write(
-        &program,
-        format!(
-            "#!/bin/sh\nif [ -e '{once}' ]; then\n  rm '{once}'\n  git --git-dir='{bare}' update-ref {DATA_REF} {staged}\nfi\nexec git receive-pack \"$@\"\n",
-            once = once.display(),
-            bare = bare.display(),
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = format!(
+        "#!/bin/sh\nif [ -e '{once}' ]; then\n  rm '{once}'\n  git --git-dir='{bare}' update-ref {DATA_REF} {staged}\nfi\nexec git receive-pack \"$@\"\n",
+        once = once.display(),
+        bare = bare.display(),
+    );
+    write_program(&program, &script);
     program
 }
 

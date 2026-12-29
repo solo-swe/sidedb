@@ -7,11 +7,10 @@
 #[path = "common/git.rs"]
 mod common;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-use common::{Scratch, create, git, open};
+use common::{Scratch, create, git, open, write_program};
 use sidedb::Change;
 use sidedb::SyncOptions;
 
@@ -32,15 +31,11 @@ fn ssh_sync() {
 
 /// A program at `path` that logs `<name> <its arguments>` to `log` and fails, as ssh does when it can't connect.
 fn logging_program(path: &Path, name: &str, log: &Path) {
-    std::fs::write(
-        path,
-        format!(
-            "#!/bin/sh\necho \"{name} $*\" >> '{}'\nexit 1\n",
-            log.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = format!(
+        "#!/bin/sh\necho \"{name} $*\" >> '{}'\nexit 1\n",
+        log.display()
+    );
+    write_program(path, &script);
 }
 
 #[test]

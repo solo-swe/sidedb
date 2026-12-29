@@ -129,9 +129,11 @@ fn the_longest_silence_of_a_sync_of_10_000_items() {
     let dir = std::env::temp_dir().join(format!("sidedb-silence-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("store");
-    let mut syncing = Store::open(&path, schema()).unwrap();
-    let mut writing = Store::open(&path, schema()).unwrap();
-    let watching = Store::open(&path, schema()).unwrap();
+    let open = || {
+        let store = Store::open(&path, schema()).unwrap();
+        store.with_clock(std::sync::Arc::new(crate::clock::SystemClock))
+    };
+    let (mut syncing, mut writing, watching) = (open(), open(), open());
     let ended = AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {

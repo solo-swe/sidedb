@@ -4,6 +4,7 @@
 //! restore. In-memory stores, documents passed by hand: no transport.
 
 use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
 
 use crate::schema::Schema;
 use crate::store::Store;
@@ -209,14 +210,18 @@ fn case() -> impl Strategy<Value = (Vec<Vec<Edit>>, Vec<Vec<usize>>)> {
     (edits, orders)
 }
 
-/// 16 cases in the integration suite, to stay within its budget; `PROPTEST_CASES` asks for more
-/// (`cargo make proptest` runs 4,096).
+/// 16 cases in the integration suite, to stay within its budget, and the same ones each run: a check that fails, fails for
+/// what changed. `PROPTEST_CASES` asks for more, drawn anew each run (`cargo make proptest` runs 4,096).
 fn config() -> ProptestConfig {
     let config = ProptestConfig::default();
     if std::env::var_os("PROPTEST_CASES").is_some() {
         config
     } else {
-        ProptestConfig::with_cases(16)
+        ProptestConfig {
+            cases: 16,
+            rng_seed: RngSeed::Fixed(16),
+            ..config
+        }
     }
 }
 

@@ -47,7 +47,7 @@ use crate::author::{CREATED, Stamp, UPDATED};
 use crate::change::{ChangeTarget, FieldOp};
 use crate::changes::ChangeSource;
 use crate::clash;
-use crate::clock::{Clock, SystemClock};
+use crate::clock::{Clock, default_clock};
 use crate::item::{
     self, COUNTER_PREFIX, FIELDS, ITEM, LINKS, LIST_PREFIX, Link, SCHEMA, TEXT_PREFIX, VERSION,
 };
@@ -229,7 +229,7 @@ impl Store {
     pub(crate) fn on(storage: Box<dyn Storage + Send>, schema: Schema) -> Result<Self> {
         // Loro draws a new document's peer at random: the store takes that one
         let peer = LoroDoc::new().peer_id();
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let clock = default_clock();
         let tx = storage.begin()?;
         let replica = documents::replica(&*tx)?;
         let newer_loro = documents::newer_loro(&*tx)?;
@@ -334,7 +334,7 @@ impl Store {
             storage,
             trim_requests: BTreeSet::new(),
             read_only: Some(ReadOnlyCause::Opened),
-            clock: Arc::new(SystemClock),
+            clock: default_clock(),
             remote: None,
             unpublished: Vec::new(),
             author: None,

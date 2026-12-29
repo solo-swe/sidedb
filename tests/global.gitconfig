@@ -1,2 +1,9 @@
-# The global git config the tests run under (Makefile.toml's GIT_CONFIG_GLOBAL): empty, as on a clean machine.
-# Whatever a test needs, it sets in its own repository.
+# The global git config the tests run under (Makefile.toml's GIT_CONFIG_GLOBAL): nothing of anyone's, as on a clean
+# machine. Whatever a test needs, it sets in its own repository.
+# Git's upkeep runs on in the background after a command ends: off, so nothing writes to a repository its test is done with
+[gc]
+	auto = 0
+[maintenance]
+	auto = false
+[receive]
+	autogc = false

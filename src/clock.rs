@@ -1,5 +1,6 @@
 //! The time sidedb reads: a commit's time, a sync's record of when a replica last merged, and how long a folder's lock
-//! has been waited for. Unit tests use [`FakeClock`] instead of the system's.
+//! has been waited for. No test of the crate's own reads the system's unless it asks for it: a store has the test's own
+//! (`default_clock`), or a [`FakeClock`] the test moves.
 
 use std::fmt::Debug;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -29,6 +30,43 @@ impl Clock for SystemClock {
 
     fn sleep(&self, duration: Duration) {
         std::thread::sleep(duration);
+    }
+}
+
+/// The clock a store reads unless it is given another: the system's.
+#[cfg(not(test))]
+pub(crate) fn default_clock() -> std::sync::Arc<dyn Clock> {
+    std::sync::Arc::new(SystemClock)
+}
+
+/// The clock a store reads unless it is given another: in a test, the test's own, never the machine's.
+#[cfg(test)]
+pub(crate) fn default_clock() -> std::sync::Arc<dyn Clock> {
+    std::sync::Arc::new(TestClock)
+}
+
+/// A test's own time, which its thread keeps: each reading is a millisecond after the one before, and a sleep moves it on
+/// at once. So two writes never share a millisecond, which would make them one revision (ADR-007), and how fast the
+/// machine is changes nothing.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TestClock;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MILLIS: std::cell::Cell<u64> = const { std::cell::Cell::new(1_798_000_000_000) };
+}
+
+#[cfg(test)]
+impl Clock for TestClock {
+    fn now(&self) -> SystemTime {
+        self.sleep(Duration::from_millis(1));
+        UNIX_EPOCH + Duration::from_millis(TEST_MILLIS.get())
+    }
+
+    fn sleep(&self, duration: Duration) {
+        let slept = u64::try_from(duration.as_millis()).unwrap();
+        TEST_MILLIS.set(TEST_MILLIS.get() + slept);
     }
 }
 
@@ -147,6 +185,15 @@ mod tests {
         clock.sleep(Duration::from_secs(1));
         assert_eq!(seen.lock().unwrap().len(), 3, "each once");
         assert!(format!("{clock:?}").starts_with("FakeClock { now: "));
+    }
+
+    #[test]
+    fn a_tests_clock_gives_no_time_twice_and_sleeps_at_once() {
+        let clock = default_clock();
+        let first = clock.now_millis();
+        assert_eq!(default_clock().now_millis(), first + 1, "one for the test");
+        clock.sleep(Duration::from_secs(3_600));
+        assert_eq!(clock.now_millis(), first + 3_600_002);
     }
 
     #[test]

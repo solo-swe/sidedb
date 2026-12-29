@@ -2,10 +2,14 @@
 //! changes on its own thread; another handle on the same database, in the same clone, writes. The test waits on what
 //! the feed hands over, never on time: a receive's limit only keeps a broken build from hanging.
 
+#[path = "common/git.rs"]
+mod common;
+
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use common::Scratch;
 use sidedb::{
     Change, Error, FieldType, ItemId, Kind, KindSchema, Scalar, SchemaChange, Settings, SyncMode,
     Value,
@@ -21,7 +25,7 @@ enum Handover {
     Other,
 }
 
-const GUARD: Duration = Duration::from_secs(60);
+const GUARD: Duration = Duration::from_secs(600);
 
 /// The database `tasks` of the clone, made by the first open, syncing only when asked: it has nothing to sync with
 fn open(clone: &Path) -> Database {
@@ -61,15 +65,8 @@ fn create(db: &Database, title: &str) -> ItemId {
 
 #[test]
 fn a_feed_followed_on_its_own_thread_sees_another_handles_writes_and_ends_when_no_one_listens() {
-    let dir = std::env::temp_dir().join(format!("sidedb-watch-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let init = std::process::Command::new("git")
-        .current_dir(&dir)
-        .args(["init", "--quiet"])
-        .status()
-        .unwrap();
-    assert!(init.success());
+    let scratch = Scratch::new("watch");
+    let dir = scratch.clone_dir("clone");
     let writer = open(&dir);
     let first = create(&writer, "Before the feed");
     let (send, seen) = mpsc::channel();
@@ -114,6 +111,4 @@ fn a_feed_followed_on_its_own_thread_sees_another_handles_writes_and_ends_when_n
     drop(seen);
     create(&writer, "After");
     follower.join().unwrap().unwrap();
-    drop(writer);
-    std::fs::remove_dir_all(dir).unwrap();
 }

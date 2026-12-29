@@ -57,10 +57,28 @@ pub fn repository(dir: &std::path::Path, name: &str, remote: Option<&std::path::
     repo
 }
 
-/// A folder of the test's own, emptied first
-pub fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("sidedb-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// A folder of the test's own, removed when dropped
+pub struct Scratch(pub PathBuf);
+
+impl Scratch {
+    pub fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("sidedb-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
 }
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The variable that gives the examples the day it is, as days since 1970-01-01: a test that goes on past midnight has
+/// one day all along
+pub const TODAY: (&str, &str) = ("SIDEDB_EXAMPLE_TODAY", "20600");

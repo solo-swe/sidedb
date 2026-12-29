@@ -903,6 +903,20 @@ fn a_database_syncs_when_due_unless_manual_and_a_failure_shows_in_its_status() {
     let clone = scratch.clone_dir("clone");
     let schema = scratch.file("schema.json", r#"{"kinds": {"task": {}}}"#);
     ok(&clone, &["db", "create", NAME, "--schema", &schema]);
+    // Once synced, or failed, none is due again however long the test takes
+    ok(
+        &clone,
+        &[
+            "db",
+            "update",
+            "--db",
+            NAME,
+            "--sync-every",
+            "10000d",
+            "--backoff-cap",
+            "10000d",
+        ],
+    );
     // Never synced: due, so the first command syncs it
     ok(&clone, &["db", "list"]);
     let head = remote_head(&scratch);

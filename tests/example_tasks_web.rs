@@ -9,7 +9,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-use common::{example, git, repository, scratch};
+use common::{Scratch, TODAY, example, git, repository};
 
 /// The server, stopped when dropped
 struct Server {
@@ -24,6 +24,7 @@ impl Server {
             .arg("-C")
             .arg(repo)
             .args(["--port", "0"])
+            .env(TODAY.0, TODAY.1)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -87,7 +88,7 @@ impl Server {
     /// `GET /api/live` until its body passes `done`: the server's watch runs on its own thread. Asked every 20 ms; the
     /// limit only keeps a broken build from hanging
     fn live_until(&self, done: impl Fn(&str) -> bool) -> String {
-        for _ in 0..1_500 {
+        for _ in 0..30_000 {
             let (status, body) = self.get("/api/live");
             assert_eq!(status, 200, "{body}");
             if done(&body) {
@@ -128,11 +129,12 @@ fn string_field(body: &str, key: &str) -> String {
 
 #[test]
 fn every_endpoint_answers_over_http_and_refuses_what_it_should() {
-    let dir = scratch("example-tasks-web");
+    let scratch = Scratch::new("example-tasks-web");
+    let dir = &scratch.0;
     let remote = dir.join("remote.git");
     std::fs::create_dir_all(&remote).unwrap();
     git(&remote, &["init", "--bare", "--quiet"]);
-    let repo = repository(&dir, "repo", Some(&remote));
+    let repo = repository(dir, "repo", Some(&remote));
     let server = Server::start(&repo);
 
     // The page, which may load nothing from elsewhere nor be framed
@@ -233,14 +235,14 @@ fn every_endpoint_answers_over_http_and_refuses_what_it_should() {
 
     watches(&server, &repo);
     refuses(&server);
-    drop(server);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// The watch on its own thread: the tasks synced through the remote, and it counts the changes it sees, the CLI's
 /// included
 fn watches(server: &Server, repo: &Path) {
-    let synced = server.live_until(|body| body.contains("\"last_success\":1"));
+    let synced = server.live_until(|body| {
+        body.contains("\"last_success\":") && !body.contains("\"last_success\":null")
+    });
     assert!(synced.contains("\"syncing\":true"), "{synced}");
     assert!(synced.contains("\"stopped\":null"), "{synced}");
     let changes = |body: &str| -> i64 {

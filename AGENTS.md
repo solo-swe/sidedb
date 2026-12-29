@@ -75,10 +75,16 @@ From the repository root:
   its storages through a `StorageDriver`: a unit test gives it `FakeDriver`
   (`InMemoryRepository::on`, `GitRepository::with_git`).
 - **A clean machine, wherever the tests run:** `cargo make` runs every test with no system or global git config
-  (`GIT_CONFIG_NOSYSTEM`, and `GIT_CONFIG_GLOBAL` set to the empty `tests/global.gitconfig`): no git user, no
+  (`GIT_CONFIG_NOSYSTEM`, and `GIT_CONFIG_GLOBAL` set to `tests/global.gitconfig`): no git user, no
   credential helper, no line-ending conversion. What a test needs (a git user for its own commit, a hostile setting)
   it sets in its own repository, so a test never passes only on the developer's machine. The suites run with
   `--no-fail-fast`, so one failure doesn't hide another.
+- **No flaky test.** A test passes or fails by the code alone, never by the machine's speed, the time of day or luck. One
+  that failed at random is fixed at its cause and at every test with that cause, never run again until it passes.
+  - In the crate's own tests a store reads the test's own clock (`default_clock`), never the machine's.
+  - In `tests/`, nothing assumes how much time passes between two steps: a schedule that must not come due is set to days,
+    and a time limit only keeps a broken build from hanging.
+  - A program a test runs is written by `common::write_program`, and a folder is a `Scratch`.
 - **Coverage is two checks,** each at least `COVERAGE_MIN_LINES` (99) percent of lines, and each listing the lines it
   finds uncovered. `cargo make coverage` runs both (cargo-llvm-cov, and the toolchain's `llvm-tools`), and `check` does
   on Linux.

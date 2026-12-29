@@ -450,7 +450,7 @@ fn a_followed_feed_reads_on_until_its_timeout_passes_with_nothing_new() {
 }
 
 fn now() -> u64 {
-    u64::try_from(crate::clock::SystemClock.now_millis()).unwrap()
+    u64::try_from(crate::clock::default_clock().now_millis()).unwrap()
 }
 
 /// When the item an update holds was last changed.

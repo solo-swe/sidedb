@@ -42,6 +42,27 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+/// Writes `script` as a program at `path`, from another process: one this process had open for writing could still be open
+/// in a process another test starts just then, and Linux runs no file that is ("Text file busy").
+pub fn write_program(path: &Path, script: &str) {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        let mut writer = Command::new("sh")
+            .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = writer.stdin.take().unwrap();
+        stdin.write_all(script.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(writer.wait().unwrap().success(), "{}", path.display());
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, script).unwrap();
+}
+
 /// A folder of the test's own, removed when dropped
 pub struct Scratch(pub PathBuf);
 

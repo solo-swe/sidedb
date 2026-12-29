@@ -99,11 +99,10 @@ fn values(clash: &Clash) -> Vec<Option<Scalar>> {
 #[test]
 fn concurrent_writes_found() {
     let mut transport = MemoryTransport::default();
-    let clock = Arc::new(FakeClock::at_millis(1_700_000_000_000));
-    let mut a = store().with_clock(clock.clone());
+    let mut a = store();
     let id = task(&mut a, "Sign-in page");
     a.sync(&mut transport).unwrap();
-    let mut b = store().with_clock(clock.clone());
+    let mut b = store();
     b.sync(&mut transport).unwrap();
 
     // Both set status; only a sets title, only b sets priority: one concurrent write, two clean ones
@@ -135,7 +134,6 @@ fn concurrent_writes_found() {
     let theirs = b.sync(&mut transport).unwrap();
     assert_eq!(theirs.clashes, report.clashes);
     // Reported once: the next pull of the item brings nothing new about it
-    clock.advance(Duration::from_millis(1));
     a.put(Change::update(id).set("priority", "P1")).unwrap();
     a.sync(&mut transport).unwrap();
     let again = b.sync(&mut transport).unwrap();
