@@ -13,6 +13,8 @@ wrote (the design's §4.3); each break is named here under **Breaking**.
 ### Fixed
 - **`Repository::status` no longer syncs.** It pushed the writes a `SyncControl::Manual` handle had left waiting, and synced
   a database that was due. On an `InMemoryRepository`, `databases` did too.
+- **`sidedb status` says that syncing fails whenever it does.** It compared the last failure's time with the last success's,
+  so a clock set back could hide a failure, or keep showing one that was over.
 
 ## 0.8.0 (2026-12-28)
 

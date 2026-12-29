@@ -49,12 +49,7 @@ fn sync_state(f: &mut Formatter<'_>, schedule: SyncSchedule, status: &SyncStatus
         Some(at) => write!(f, "synced {}", utc(at))?,
         None => f.write_str("never synced")?,
     }
-    let failure = status.last_failure.as_ref().filter(|failure| {
-        status
-            .last_success
-            .is_none_or(|success| failure.time > success)
-    });
-    if let Some(failure) = failure {
+    if let Some(failure) = status.standing_failure() {
         write!(
             f,
             "\tfailed {} ({} in a row): {}",

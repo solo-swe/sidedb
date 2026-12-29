@@ -207,17 +207,29 @@ fn a_status_says_when_it_synced_what_failed_since_and_when_it_syncs_next() {
             ),
             "tasks\tsynced 2026-12-18 12:00:00 UTC\tfailed 2026-12-18 12:00:01 UTC (2 in a row): offline\\u{1b}[2J\tnext sync 2026-12-18 12:01:00 UTC\twrites not shared yet",
         ),
-        // A failure before the last success is over
+        // A failure before the last success is over, and one after it stands, whatever a clock set back says of their times
         (
             status(
                 SyncSchedule::WhenAsked,
                 SyncStatus {
                     last_success: Some(NOON),
-                    last_failure: Some(failed(NOON - 1000)),
+                    last_failure: Some(failed(NOON + 1000)),
                     ..SyncStatus::default()
                 },
             ),
             "tasks\tsynced 2026-12-18 12:00:00 UTC\tsyncs when asked (sidedb sync)",
+        ),
+        (
+            status(
+                SyncSchedule::WhenAsked,
+                SyncStatus {
+                    last_success: Some(NOON),
+                    last_failure: Some(failed(NOON)),
+                    failures: 1,
+                    ..SyncStatus::default()
+                },
+            ),
+            "tasks\tsynced 2026-12-18 12:00:00 UTC\tfailed 2026-12-18 12:00:00 UTC (1 in a row): offline\\u{1b}[2J\tsyncs when asked (sidedb sync)",
         ),
         (
             status(
