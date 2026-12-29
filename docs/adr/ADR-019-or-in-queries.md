@@ -1,6 +1,6 @@
 # ADR-019: OR in queries
 
-- **Status:** proposed, 2026-12-29 (SDB-106), and built with it. Adds to [ADR-011](ADR-011-query-indexes.md) (filters)
+- **Status:** accepted, 2026-12-29 (SDB-106, CR-98), and built. Adds to [ADR-011](ADR-011-query-indexes.md) (filters)
 - **Design:** §2.4, §6
 
 ## Context
