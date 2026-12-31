@@ -13,8 +13,8 @@ use std::path::Path;
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Instant;
 
-use sidedb::fuzzing::{Schema, Store, Transport};
-use sidedb::{Change, FieldType, ItemId, KindSchema, Query, SyncReport};
+use sidedb::fuzzing::{RemoteItem, Schema, Store, Transport, Version};
+use sidedb::{Change, FieldType, ItemId, KindSchema, SyncReport, TransportError};
 
 #[cfg(feature = "git")]
 pub use git::{GitLocation, GixTransport};
@@ -118,6 +118,29 @@ impl RequestCounter {
     }
 }
 
+/// Holds nothing and keeps nothing: a build with it alone still has all of sidedb's engine, for its size.
+struct NoTransport;
+
+impl Transport for NoTransport {
+    fn list(&mut self) -> Result<Vec<RemoteItem>, TransportError> {
+        Ok(Vec::new())
+    }
+
+    fn fetch(&mut self, id: ItemId) -> Result<Vec<u8>, TransportError> {
+        Err(std::io::Error::other(format!("no item {id}")).into())
+    }
+
+    fn store(
+        &mut self,
+        _id: ItemId,
+        _document: &[u8],
+        _version: &Version,
+        _expected: Option<&Version>,
+    ) -> Result<(), TransportError> {
+        Ok(())
+    }
+}
+
 /// The schema every scenario uses: a task, as atm's, with a searched description.
 fn schema() -> Schema {
     Schema::new().kind(
@@ -152,11 +175,7 @@ impl Replica {
                 location.clone(),
                 counter.clone(),
             )?),
-            SharedHome::Nowhere => {
-                return Err(SpikeError::Failed {
-                    message: "no remote".into(),
-                });
-            }
+            SharedHome::Nowhere => Box::new(NoTransport),
             #[cfg(feature = "s3")]
             SharedHome::S3 { location } => Box::new(S3Transport::new(location, counter.clone())?),
         };
@@ -193,19 +212,18 @@ impl Replica {
     pub fn edit(&mut self, ids: &[ItemId], round: usize) -> Result<(), SpikeError> {
         let changes = ids.iter().map(|id| {
             Change::update(*id)
-                .set("status", if round.is_multiple_of(2) { "doing" } else { "todo" })
+                .set(
+                    "status",
+                    if round.is_multiple_of(2) {
+                        "doing"
+                    } else {
+                        "todo"
+                    },
+                )
                 .insert_text("description", 0, format!("Edit {round}. "))
         });
         self.store.put_all(changes)?;
         Ok(())
-    }
-
-    /// Every task's ID.
-    ///
-    /// # Errors
-    /// What the index can't answer.
-    pub fn ids(&self) -> Result<Vec<ItemId>, SpikeError> {
-        Ok(self.store.query(&Query::all())?)
     }
 
     /// Syncs, and measures it.

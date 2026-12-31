@@ -9,7 +9,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 DATA="${SIDEDB_ANDROID_HOME:-$HOME/.local/share/sidedb-android}"
 SDK="$DATA/sdk"
 ADB="$SDK/platform-tools/adb"
-NAME=sidedb-spike
+NAME="${2:-sidedb-spike}"
 CONTAINER=sidedb-spike-emulator
 
 case "${1:-}" in
@@ -51,7 +51,7 @@ down)
     "$ADB" kill-server > /dev/null 2>&1 || true
     ;;
 *)
-    echo "usage: emulator.sh up|down" >&2
+    echo "usage: emulator.sh up [virtual device]|down" >&2
     exit 2
     ;;
 esac
